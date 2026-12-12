@@ -1,13 +1,16 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createCore, type MintCore } from '../../src/main/app'
+import { claudeSystemPrompt } from '../../src/main/agents/claude'
+import { AgentError, type AgentRuntime, type AgentTurnRequest } from '../../src/main/agents/types'
 import { validateContents } from '../../src/main/learning/contents'
-import { cleanMinutes, cleanSectionBody, validateQuickPlan } from '../../src/main/learning/quick'
+import { cleanMinutes, cleanSectionBody, earlierPartsContext, hasToolCallMarkup, validateQuickPlan } from '../../src/main/learning/quick'
+import { planQuickCourse, writeQuickSection } from '../../src/main/jobs'
 import { describeClass } from '../../src/main/jobs/context'
 import { classMode, quickStreamId, quickStreamSection, readingTime } from '@shared/mode'
-import type { ClassBundle, SourceMeta, StreamEvent } from '@shared/types'
+import type { ClassBundle, QuickSection, SourceMeta, StreamEvent } from '@shared/types'
 
 /** Simple mode (a list of what the materials contain) and quick mode (a short written course). */
 const root = resolve(import.meta.dirname, '../..')
@@ -151,6 +154,52 @@ describe('the plan of a quick course, checked by code', () => {
     expect([5, 60, 90, 180].map(readingTime)).toEqual(['5 min', '1 h', '1 h 30 min', '3 h'])
     expect(quickStreamSection('class_1', quickStreamId('class_1', 'p2'))).toBe('p2')
     expect(quickStreamSection('class_2', quickStreamId('class_1', 'p2'))).toBeNull()
+  })
+
+  it('detects raw XML tool-call markup in prose while ignoring code blocks', () => {
+    expect(hasToolCallMarkup('<invoke name="Read">\n<parameter name="file_path">/Users/me/COURSE.md</parameter>\n</invoke>')).toBe(true)
+    expect(hasToolCallMarkup('<invoke name="Read">\n<parameter name="file_path">')).toBe(true)
+    expect(hasToolCallMarkup('<antml:function_calls><antml:invoke name="Bash">')).toBe(true)
+    expect(hasToolCallMarkup('```xml\n<invoke name="Read">\n<parameter name="file_path">/tmp/a</parameter>\n</invoke>\n```')).toBe(false)
+    expect(hasToolCallMarkup('Show `<invoke name="Read"><parameter name="file_path">x</parameter></invoke>` inline.')).toBe(false)
+    expect(hasToolCallMarkup('```foo``` <invoke name="Read"><parameter name="file_path">x</parameter></invoke>')).toBe(true)
+    expect(hasToolCallMarkup('Launch `vecAdd<<<blocks, threads>>>(a, b, c)` when `i < n`.')).toBe(false)
+  })
+
+  it('passes bounded earlier-parts context without leaking corrupted parts', () => {
+    const mk = (i: number, body?: string): QuickSection => ({ id: `p${i}`, title: `Part ${i}`, covers: `Covers ${i}`, minutes: 10, body })
+    expect(earlierPartsContext([mk(1, 'First')], 0)).toBe('')
+
+    // Short courses include all earlier parts in full.
+    const small = [mk(1, 'Alpha example.'), mk(2, 'Beta example.'), mk(3)]
+    const full = earlierPartsContext(small, 2, 5000)
+    expect(full).toContain('### Part 1: Part 1\n\nAlpha example.')
+    expect(full).toContain('### Part 2: Part 2\n\nBeta example.')
+
+    // Long courses stay strictly within the character budget and prioritize the immediately preceding part.
+    const huge = [mk(1, `START_1 ${'word '.repeat(2500)} END_1`), mk(2, `START_2 ${'word '.repeat(2500)} END_2`), mk(3, `START_3 ${'word '.repeat(2500)} END_3`), mk(4)]
+    const clipped = earlierPartsContext(huge, 3, 4000)
+    expect(clipped.length).toBeLessThanOrEqual(4000)
+    expect(clipped).toContain('START_1')
+    expect(clipped).toContain('START_3')
+    expect(clipped).toContain('END_3')
+    expect(clipped).toContain('[…]')
+
+    // Previously corrupted parts with raw tool-call markup are skipped.
+    const dirty = [mk(1, 'Clean opening.'), mk(2, '<invoke name="Read">\n<parameter name="file_path">/tmp/COURSE.md</parameter>\n</invoke>'), mk(3)]
+    const cleaned = earlierPartsContext(dirty, 2)
+    expect(cleaned).toContain('Clean opening.')
+    expect(cleaned).not.toContain('<invoke')
+  })
+
+  it('appends a tool-disabled policy to Claude turns without file access', () => {
+    const noTools = claudeSystemPrompt({ system: 'Base prompt.', readFiles: false })
+    expect(noTools).toContain('# Tool policy')
+    expect(noTools).toContain('<invoke>')
+    const webOnly = claudeSystemPrompt({ system: 'Base prompt.', readFiles: false, web: { allowedDomains: ['example.com'] } })
+    expect(webOnly).toContain('use only web tools')
+    expect(webOnly).toContain('<invoke>')
+    expect(claudeSystemPrompt({ system: 'Base prompt.', readFiles: true })).toBe('Base prompt.')
   })
 })
 
@@ -329,5 +378,105 @@ describe('a quick class', () => {
     await core.handlers.classes.remove(meta.id)
     await new Promise((r) => setTimeout(r, 300))
     expect(existsSync(core.kernel.repo.dir(meta.id))).toBe(false)
+  })
+
+  it('never asks the quick-course writer to read COURSE.md when file tools are disabled', async () => {
+    const ctx = await core.kernel.context(id)
+    const course = ctx.quickCourse!
+    const captured: AgentTurnRequest[] = []
+    const fake: AgentRuntime = {
+      id: 'demo',
+      async run(req) {
+        captured.push(req)
+        const ans = (await req.demo?.()) ?? {}
+        return { text: ans.text ?? JSON.stringify(ans.structured ?? null), structured: ans.structured }
+      },
+      check: async () => ({ ok: true, message: 'ok' }),
+      listModels: async () => [],
+      dispose: async () => undefined
+    }
+    await planQuickCourse({ runtime: fake, ctx }, 'Teach me CUDA kernels', 60)
+    await writeQuickSection({ runtime: fake, ctx }, course, 1, () => undefined)
+    expect(captured).toHaveLength(2)
+    for (const req of captured) {
+      expect(req.readFiles).toBe(false)
+      expect(req.prompt).not.toContain('COURSE.md')
+      expect(req.prompt).not.toContain('read its file')
+    }
+    // Part 2 receives the already-written Part 1 text directly instead of a file path.
+    expect(captured[1].prompt).toContain(course.sections[0].body!.slice(0, 60))
+    expect(captured[1].system).toContain('do not try to read files')
+  })
+
+  it('aborts and retries if a quick-course turn emits raw tool-call markup, and never saves malformed text', async () => {
+    const meta = await core.handlers.classes.start({ mode: 'quick' })
+    const planned = validateQuickPlan(
+      {
+        title: 'CUDA Kernels',
+        summary: 'Learn CUDA.',
+        minutes: 20,
+        sections: [
+          { title: 'Why a GPU', covers: 'CPU loop limit.', minutes: 10 },
+          { title: 'Your first kernel', covers: 'Threads and blocks.', minutes: 10 }
+        ]
+      },
+      'Teach me CUDA',
+      20
+    )!
+    planned.sections[0].body = 'Part 1 clean prose explaining CPU loops.'
+    await core.kernel.repo.write(meta.id, 'quickCourse', planned)
+
+    let calls = 0
+    let failAlways = false
+    const runtime: AgentRuntime = {
+      id: 'claude',
+      async run(req) {
+        calls++
+        if (calls === 1 || failAlways) {
+          req.onDelta?.('<invoke name="Read">\n')
+          req.onDelta?.('<parameter name="file_path">/tmp/COURSE.md</parameter>\n</invoke>')
+          if (req.signal?.aborted) throw new AgentError('Cancelled', 'aborted')
+          return { text: '<invoke name="Read">\n<parameter name="file_path">/tmp/COURSE.md</parameter>\n</invoke>' }
+        }
+        expect(req.prompt).toContain('Your previous attempt tried to call tools')
+        const good = 'Each GPU thread computes one element using its global index.'
+        req.onDelta?.(good)
+        return { text: good }
+      },
+      check: async () => ({ ok: true, message: 'ok' }),
+      listModels: async () => [],
+      dispose: async () => undefined
+    }
+    const spy = vi.spyOn(core.kernel, 'runtime').mockResolvedValue(runtime)
+    try {
+      // First attempt emits <invoke>, gets aborted + stream reset, and succeeds on the retry.
+      streams.length = 0
+      await core.handlers.quick.resume(meta.id)
+      const done = await until(async () => {
+        const c = (await bundle(meta.id)).quickCourse
+        return c && c.status !== 'writing' ? c : null
+      })
+      expect(calls).toBe(2)
+      expect(done.status).toBe('ready')
+      expect(done.sections[1].body).toBe('Each GPU thread computes one element using its global index.')
+      expect(streams.some((e) => e.streamId === quickStreamId(meta.id, 'p2') && e.reset)).toBe(true)
+
+      // If both attempts emit raw tool-call markup, the run fails cleanly without saving garbage.
+      failAlways = true
+      await core.kernel.repo.lock(meta.id, () =>
+        core.kernel.repo.update(meta.id, 'quickCourse', (c) => (c ? { ...c, status: 'stopped' as const, sections: c.sections.map((s, i) => (i === 1 ? { ...s, body: undefined } : s)) } : c))
+      )
+      await core.handlers.quick.resume(meta.id)
+      const failed = await until(async () => {
+        const c = (await bundle(meta.id)).quickCourse
+        return c && c.status !== 'writing' ? c : null
+      })
+      expect(failed.status).toBe('failed')
+      expect(failed.sections[1].body).toBeUndefined()
+      expect(failed.error).toMatch(/malformed/i)
+    } finally {
+      spy.mockRestore()
+      await core.handlers.classes.remove(meta.id)
+    }
   })
 })

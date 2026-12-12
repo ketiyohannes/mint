@@ -43,7 +43,7 @@ export class ClaudeRuntime implements AgentRuntime {
     const stderr: string[] = []
     const options: Options = {
       cwd: req.cwd,
-      systemPrompt: req.system,
+      systemPrompt: claudeSystemPrompt(req),
       tools,
       allowedTools: req.schema ? [...tools, STRUCTURED_OUTPUT_TOOL] : tools,
       permissionMode: 'dontAsk',
@@ -226,6 +226,19 @@ function textDelta(msg: SDKMessage): string | null {
   const ev = msg.event
   if (ev.type === 'content_block_delta' && ev.delta.type === 'text_delta') return ev.delta.text
   return null
+}
+
+/**
+ * Append a tool-disabled note whenever file tools are off: the shared tutor
+ * prompt mentions reading files, and with `tools: []` Claude can otherwise try
+ * to emit raw `<invoke>` XML as assistant text.
+ */
+export function claudeSystemPrompt(req: Pick<AgentTurnRequest, 'system' | 'readFiles' | 'web'>): string {
+  if (req.readFiles) return req.system
+  const rule = req.web
+    ? 'File and shell tools are disabled on this turn; use only web tools and the information in this conversation. Never try to read local files, run shell commands, or write raw tool-call tags (such as <invoke>).'
+    : 'You have no file, shell, or web tools on this turn. Never try to read files, run commands, or write raw tool-call tags (such as <invoke>). Answer directly from the information given in this conversation.'
+  return `${req.system.trim()}\n\n# Tool policy\n- ${rule}`
 }
 
 function classify(message: string, stderr: string[]): AgentError {

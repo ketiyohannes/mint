@@ -22,6 +22,7 @@ import type {
 } from '@shared/types'
 import type { AgentRuntime } from '../agents/types'
 import { describeClass, describeTopic, type ClassContext } from './context'
+import { earlierPartsContext } from '../learning/quick'
 import { tutor } from './format'
 import { runStructured, runText } from './run'
 import {
@@ -80,7 +81,7 @@ Rules:
 - Every URL must be a real page you saw in search results or fetched. Never invent URLs. Use the canonical page URL (no tracking parameters).
 - For YouTube use the watch URL (https://www.youtube.com/watch?v=...). kind is "youtube" for videos, otherwise "web".
 - "why" says in one sentence why this source is trustworthy; "covers" says what part of the mission it covers.`,
-    prompt: `${describeClass(env.ctx, { includeRecords: false })}
+    prompt: `${describeClass(env.ctx, { includeRecords: false, includeFiles: false })}
 
 ${focus ? `Focus for this search: ${focus}\n` : ''}${existingUrls.length ? `Already in the library (do not repeat): ${existingUrls.join(', ')}\n` : ''}Propose the sources now.`,
     schema: SourceProposalsSchema,
@@ -196,10 +197,11 @@ Write the list now.`,
 const QUICK_VOICE = `It reads like a good long blog post by someone who knows the subject and likes explaining it: one continuous piece of writing, read start to finish. It is NOT a set of lessons: no learning objectives, no "in this part you will", no recap lists, no quiz after each part.`
 
 export function planQuickCourse(env: JobEnv, request: string, minutes: number | null): Promise<QuickPlanOutput> {
+  const hasSources = env.ctx.sources.length > 0
   return runStructured(env.runtime, {
     ...base(env),
     purpose: 'quick-plan',
-    readFiles: env.ctx.sources.length > 0,
+    readFiles: hasSources,
     effort: 'medium',
     system: `${tutor('help')}
 
@@ -216,7 +218,7 @@ Your job now: plan a short written course for the learner, from their descriptio
   - "covers": 2 or 3 sentences for the writer: the question this part answers, the ideas and the one example it uses, and where it stops.
   - "minutes": its reading time. The parts add up to the whole.
 - Order it as one story (the method under "How to explain an idea"): start from the problem that makes the subject worth learning, and let each part need only what came before it. Pitch it to what the learner said about themselves.`,
-    prompt: `${describeClass(env.ctx, { includeRecords: false })}
+    prompt: `${describeClass(env.ctx, { includeRecords: false, includeFiles: hasSources, includeCourse: false })}
 
 What the learner wants to learn, in their words:
 ${request}
@@ -230,16 +232,18 @@ Plan the course now.`,
 /** Reading speed the lengths are planned at. */
 const WORDS_PER_MINUTE = 200
 
-export function writeQuickSection(env: JobEnv, course: QuickCourse, index: number, onDelta: (d: string) => void): Promise<string> {
+export function writeQuickSection(env: JobEnv, course: QuickCourse, index: number, onDelta: (d: string) => void, retry = false): Promise<string> {
   const section = course.sections[index]
   const last = index === course.sections.length - 1
-  const before = course.sections.slice(0, index)
-  // The end of the part before, so this one picks up where it stopped.
-  const tail = before.at(-1)?.body?.slice(-900)
+  const hasSources = env.ctx.sources.length > 0
+  const prior = earlierPartsContext(course.sections, index)
+  const retryNote = retry
+    ? '\n\nYour previous attempt tried to call tools instead of writing prose. Do not call tools or write <invoke> tags; everything you need is in this prompt. Write the part now as plain markdown.'
+    : ''
   return runText(env.runtime, {
     ...base(env),
     purpose: 'quick-section',
-    readFiles: env.ctx.sources.length > 0,
+    readFiles: hasSources,
     effort: 'medium',
     onDelta,
     system: `${tutor('help')}
@@ -252,16 +256,16 @@ Your job now: write one part of a short written course. ${QUICK_VOICE}
 - Use "###" subheadings only where a long part changes subject. Bold a term where it is first named. No bullet lists where sentences read better.
 - Do not repeat what earlier parts explained; build on it. ${index === 0 ? "This is the first part: open with the problem or question that makes the subject worth the reader's time, not with a definition." : 'Pick up from where the part before stopped, without announcing it.'}
 - ${last ? 'This is the last part: end with a short closing paragraph on what the reader can now do, and one or two concrete things to try or read next.' : 'End where the next part can pick up. No summary, no preview of what comes next.'}
-- No [[cite:...]] directives unless the class lists source materials.`,
-    prompt: `${describeClass(env.ctx, { includeRecords: false })}
+- No [[cite:...]] directives unless the class lists source materials.${hasSources ? '' : '\n- Everything you need is in this prompt: do not try to read files, run commands, or call tools.'}`,
+    prompt: `${describeClass(env.ctx, { includeRecords: false, includeFiles: hasSources, includeCourse: false })}
 
 The course: "${course.title}". ${course.summary}
 The learner asked for: ${course.request}
 
 All parts, in order:
 ${course.sections.map((s, i) => `${i + 1}. ${s.title}${i === index ? '  <- write this one' : ''}\n   ${s.covers}`).join('\n')}
-${tail ? `\nHow part ${index} ended:\n…${tail}\n` : ''}
-Write part ${index + 1} of ${course.sections.length} now: "${section.title}".`,
+${prior ? `\nAlready written (keep to its terms, code and examples, and do not repeat it):\n\n${prior}\n` : ''}
+Write part ${index + 1} of ${course.sections.length} now: "${section.title}".${retryNote}`,
     demo: () => demo.quickSection(course, index)
   })
 }
@@ -399,7 +403,7 @@ Your job now: close the session the way the /teach method does.
 - summary: 2 sentences on what the learner showed, written to them ("you").
 - records: learning records ONLY for decision-grade evidence from this session: genuine understanding demonstrated (passed checks), a misconception corrected, or a stated piece of prior knowledge. Coverage is not learning; if nothing qualifies, return an empty list. Each needs evidence quoting the learner.
 - terms: glossary candidates ONLY for terms the learner used correctly in their own answers. Definition: one or two tight sentences in the learner's own wording where possible. "avoid": looser synonyms to avoid. Skip terms already in their glossary.`,
-    prompt: `${describeClass(env.ctx)}
+    prompt: `${describeClass(env.ctx, { includeFiles: false })}
 
 ${describeTopic(env.ctx, topic)}
 

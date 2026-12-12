@@ -58,13 +58,15 @@ export function QuickCoursePanel({ bundle, onQuote }: Props): JSX.Element {
   const scrollRef = useRef<HTMLDivElement>(null)
 
   // The part being written arrives as a stream until it is stored with the course.
-  const [live, setLive] = useState<{ sectionId: string; text: string } | null>(null)
+  const [live, setLive] = useState<{ classId: string; sectionId: string; text: string } | null>(null)
   useEffect(
     () =>
       api.on.stream((e) => {
         const sectionId = quickStreamSection(classId, e.streamId)
-        if (!sectionId || !e.delta) return
-        setLive((l) => (l && l.sectionId === sectionId ? { sectionId, text: l.text + e.delta } : { sectionId, text: e.delta! }))
+        if (!sectionId) return
+        if (e.reset) return setLive((l) => (l && l.classId === classId && l.sectionId === sectionId ? null : l))
+        if (!e.delta) return
+        setLive((l) => (l && l.classId === classId && l.sectionId === sectionId ? { classId, sectionId, text: l.text + e.delta } : { classId, sectionId, text: e.delta! }))
       }),
     [classId]
   )
@@ -168,7 +170,7 @@ export function QuickCoursePanel({ bundle, onQuote }: Props): JSX.Element {
         )}
 
         {course.sections.map((s, i) => {
-          const streaming = s.body === undefined && live?.sectionId === s.id && course.status === 'writing' ? live.text : null
+          const streaming = s.body === undefined && live?.classId === classId && live.sectionId === s.id && course.status === 'writing' ? live.text : null
           return (
             <section key={s.id} className="course-part" data-section-id={s.id} data-testid="course-part">
               <h2>

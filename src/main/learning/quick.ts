@@ -14,6 +14,91 @@ const MAX_SECTIONS = 14
 const MAX_SECTION_MINUTES = 25
 /** A part's text, at most (far beyond what its reading time needs). */
 const MAX_BODY = 80_000
+/** Total characters of already-written parts included as context for the next part. */
+const MAX_PRIOR_CONTEXT = 24_000
+
+/**
+ * Raw XML tool-call markup emitted as plain text when a model tries to call a
+ * tool on a turn with no tools (for example `<invoke name="Read"><parameter ...>`).
+ */
+const TOOL_CALL_MARKUP = /<(?:antml:)?(?:function_calls|tool_call)\b[^>]*>|<(?:antml:)?invoke\b[^>]*\bname\s*=\s*["'][^"']+["'][^>]*>[\s\S]*?(?:<(?:antml:)?parameter\b|<\/(?:antml:)?invoke>)/i
+
+/** Strip fenced code blocks and inline code spans so checks only inspect prose. */
+function stripCode(markdown: string): string {
+  const out: string[] = []
+  let fence: { char: string; len: number } | null = null
+  for (const line of markdown.split('\n')) {
+    const trimmed = line.trimStart()
+    if (!fence) {
+      const open = /^(`{3,})[^`]*$/.exec(trimmed) ?? /^(~{3,})/.exec(trimmed)
+      if (open) {
+        fence = { char: open[1][0], len: open[1].length }
+        continue
+      }
+      out.push(line.replace(/(`+)[^\n]*?\1/g, ''))
+    } else if (new RegExp(`^${fence.char}{${fence.len},}\\s*$`).test(trimmed)) {
+      fence = null
+    }
+  }
+  return out.join('\n')
+}
+
+/** True when text contains raw XML tool-call markup outside code blocks. */
+export function hasToolCallMarkup(text: string): boolean {
+  if (!text.includes('<')) return false
+  return TOOL_CALL_MARKUP.test(stripCode(text))
+}
+
+/** Keep the opening and ending of a long part within `limit` characters. */
+function clipEnds(text: string, limit: number, headRatio: number): string {
+  if (text.length <= limit) return text
+  const marker = '\n\n[…]\n\n'
+  if (limit <= marker.length + 40) return text.slice(-Math.max(0, limit))
+  const avail = limit - marker.length
+  const headLen = Math.floor(avail * headRatio)
+  const tailLen = avail - headLen
+  const rawHead = headLen > 0 ? text.slice(0, headLen) : ''
+  const head = rawHead ? rawHead.replace(/\s+\S*$/, '') || rawHead : ''
+  const rawTail = text.slice(-tailLen)
+  const tail = rawTail.replace(/^\S+\s+/, '') || rawTail
+  return head ? `${head}${marker}${tail}` : `…${tail}`
+}
+
+/**
+ * Bounded excerpt of the parts already written before `index`, so the writer
+ * keeps the same terms, code and examples without needing to read COURSE.md.
+ */
+export function earlierPartsContext(sections: QuickSection[], index: number, maxChars = MAX_PRIOR_CONTEXT): string {
+  const written = sections
+    .slice(0, index)
+    .map((s, i) => ({ num: i + 1, title: s.title, body: s.body?.trim() ?? '' }))
+    .filter((s) => s.body && !hasToolCallMarkup(s.body))
+  if (!written.length) return ''
+
+  const format = (num: number, title: string, body: string) => `### Part ${num}: ${title}\n\n${body}`
+  const full = written.map((s) => format(s.num, s.title, s.body)).join('\n\n')
+  if (full.length <= maxChars) return full
+
+  const prev = written[written.length - 1]
+  const older = written.slice(0, -1)
+  const overhead = written.reduce((n, s) => n + format(s.num, s.title, '').length, 0) + (written.length - 1) * 2
+  const bodyBudget = Math.max(0, maxChars - overhead)
+  if (bodyBudget === 0) return ''
+
+  if (!older.length) {
+    return format(prev.num, prev.title, clipEnds(prev.body, bodyBudget, 0.25))
+  }
+
+  // Keep as much of the immediately preceding part as possible so the transition stays seamless.
+  const olderRaw = older.reduce((n, s) => n + s.body.length, 0)
+  const prevBudget = Math.min(prev.body.length, Math.max(Math.floor(bodyBudget * 0.45), bodyBudget - olderRaw))
+  const olderBudget = Math.max(0, bodyBudget - prevBudget)
+  const perOlder = Math.floor(olderBudget / older.length)
+
+  const parts = older.map((s) => format(s.num, s.title, s.body.length <= perOlder ? s.body : clipEnds(s.body, perOlder, 0.6)))
+  parts.push(format(prev.num, prev.title, prev.body.length <= prevBudget ? prev.body : clipEnds(prev.body, prevBudget, 0.2)))
+  return parts.join('\n\n')
+}
 
 const oneLine = (s: string, max: number) =>
   String(s ?? '')

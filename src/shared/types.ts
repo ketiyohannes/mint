@@ -730,6 +730,8 @@ export interface StreamEvent {
   /** Sent once at the start of an Ask turn so the UI knows the thread before the reply finishes. */
   threadId?: string
   delta?: string
+  /** Clear any text buffered for this stream (e.g. before retrying a malformed turn). */
+  reset?: boolean
   done?: boolean
   error?: string
 }

@@ -1,7 +1,8 @@
 import { quickStreamId } from '@shared/mode'
 import { UNNAMED_CLASS, type QuickCourse } from '@shared/types'
 import { planQuickCourse, writeQuickSection } from '../jobs'
-import { cleanSectionBody, validateQuickPlan } from '../learning/quick'
+import type { ClassContext } from '../jobs/context'
+import { cleanSectionBody, hasToolCallMarkup, validateQuickPlan } from '../learning/quick'
 import { AgentError } from '../agents/types'
 import { nowIso } from '../store/fsutil'
 import type { Kernel } from './kernel'
@@ -95,12 +96,7 @@ export class QuickCourseService {
           const section = course.sections[index]
           const streamId = quickStreamId(classId, section.id)
           const ctx = await this.k.context(classId)
-          const text = await writeQuickSection({ runtime: await this.k.runtime(), ctx, signal }, course, index, (delta) => {
-            if (!signal.aborted) this.k.emitter.stream({ streamId, delta })
-          })
-          if (signal.aborted) throw new AgentError('Cancelled', 'aborted')
-          const body = cleanSectionBody(text)
-          if (!body) throw userError(`Part ${index + 1} came back empty.`)
+          const body = await this.writePart(ctx, course, index, streamId, signal)
           await this.setStatus(classId, (c) => ({ ...c, sections: c.sections.map((s) => (s.id === section.id ? { ...s, body } : s)) }))
         }
       })
@@ -112,6 +108,57 @@ export class QuickCourseService {
       await this.setStatus(classId, (c) => (stopped ? { ...c, status: 'stopped' } : { ...c, status: 'failed', error: userMessage(err) }))
       if (!stopped) throw err
     }
+  }
+
+  /**
+   * Write one part of the course. If the model emits raw tool-call XML (e.g.
+   * `<invoke name="Read">`) instead of prose, abort that turn right away,
+   * clear the live stream, and retry once before failing cleanly.
+   */
+  private async writePart(ctx: ClassContext, course: QuickCourse, index: number, streamId: string, signal: AbortSignal): Promise<string> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (signal.aborted) throw new AgentError('Cancelled', 'aborted')
+      const attemptAbort = new AbortController()
+      const onAbort = () => attemptAbort.abort()
+      signal.addEventListener('abort', onAbort, { once: true })
+      let streamed = ''
+      let toolMarkupSeen = false
+      let text = ''
+      try {
+        text = await writeQuickSection(
+          { runtime: await this.k.runtime(), ctx, signal: attemptAbort.signal },
+          course,
+          index,
+          (delta) => {
+            if (signal.aborted || toolMarkupSeen) return
+            streamed += delta
+            if (hasToolCallMarkup(streamed)) {
+              toolMarkupSeen = true
+              this.k.emitter.stream({ streamId, reset: true })
+              attemptAbort.abort()
+              return
+            }
+            this.k.emitter.stream({ streamId, delta })
+          },
+          attempt > 0
+        )
+      } catch (err) {
+        if (signal.aborted) throw new AgentError('Cancelled', 'aborted')
+        if (!toolMarkupSeen) throw err
+      } finally {
+        signal.removeEventListener('abort', onAbort)
+      }
+      if (signal.aborted) throw new AgentError('Cancelled', 'aborted')
+      if (toolMarkupSeen || hasToolCallMarkup(text)) {
+        this.k.emitter.stream({ streamId, reset: true })
+        if (attempt === 0) continue
+        throw new AgentError(`Part ${index + 1} came back malformed. Try writing the rest again.`, 'invalid-output')
+      }
+      const body = cleanSectionBody(text)
+      if (!body) throw userError(`Part ${index + 1} came back empty.`)
+      return body
+    }
+    throw new AgentError(`Part ${index + 1} came back malformed. Try writing the rest again.`, 'invalid-output')
   }
 
   private async setStatus(classId: string, fn: (course: QuickCourse) => QuickCourse): Promise<void> {
