@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type JSX, type KeyboardEvent, type ReactNode } from 'react'
 import type { ProviderId, SecretName, Settings, TutorStyle } from '@shared/types'
-import { FONT_SIZES, FONTS, MONO_FONTS, PALETTES } from '@shared/appearance'
+import { DARK_PALETTES, DEFAULT_FONT, DEFAULT_FONT_SIZE, DEFAULT_MONO_FONT, DEFAULT_THEME, FONT_SIZES, FONTS, getPalette, LIGHT_PALETTES, MONO_FONTS, type PaletteOption } from '@shared/appearance'
 import { PHASE_LABEL, STUDY_DEPTHS } from '@shared/depth'
+import { normalizeDomain } from '@shared/links'
 import { useApp } from '../state/app'
 import { api, timeAgo } from '../lib/api'
 import { useUpdates } from '../lib/useUpdates'
@@ -9,26 +10,84 @@ import { Icon } from '../components/Icon'
 import { ModelSelect } from '../components/ModelPicker'
 import { SHORTCUT_GROUPS, shortcutLabel } from '../lib/shortcuts'
 
+const DARK_QUERY = '(prefers-color-scheme: dark)'
+
+/**
+ * Roving focus for a radio group (WAI-ARIA radio pattern): arrows move and select,
+ * Home and End jump to the ends. Only the checked radio sits in the tab order.
+ */
+function onRadioGroupKeyDown(e: KeyboardEvent<HTMLElement>): void {
+  if (e.altKey || e.ctrlKey || e.metaKey) return
+  const radios = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]:not(:disabled)'))
+  if (!radios.length) return
+  const focused = radios.findIndex((r) => r === document.activeElement)
+  const current = focused >= 0 ? focused : radios.findIndex((r) => r.getAttribute('aria-checked') === 'true')
+  let next: number
+  switch (e.key) {
+    case 'ArrowRight':
+    case 'ArrowDown':
+      next = (current + 1) % radios.length
+      break
+    case 'ArrowLeft':
+    case 'ArrowUp':
+      next = (current - 1 + radios.length) % radios.length
+      break
+    case 'Home':
+      next = 0
+      break
+    case 'End':
+      next = radios.length - 1
+      break
+    default:
+      return
+  }
+  e.preventDefault()
+  const target = radios[next]
+  if (!target) return
+  target.focus()
+  target.click()
+}
+
+/** Props every option in a radio group shares: checked state and roving tab stop. */
+function radioProps(selected: boolean) {
+  return { type: 'button', role: 'radio', 'aria-checked': selected, tabIndex: selected ? 0 : -1 } as const
+}
+
 export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Element {
   const { settings, setSettings, run, route } = useApp()
   const [testing, setTesting] = useState<ProviderId | null>(null)
   const [test, setTest] = useState<{ provider: ProviderId; ok: boolean; message: string } | null>(null)
   const [anthropicKey, setAnthropicKey] = useState('')
   const [domain, setDomain] = useState('')
+  const [domainError, setDomainError] = useState<string | null>(null)
+  const [domainsOpen, setDomainsOpen] = useState(false)
+  const [systemDark, setSystemDark] = useState(() => window.matchMedia(DARK_QUERY).matches)
 
-  // Opened on the shortcuts list: bring it to the top. Scrolls the page itself (scrollIntoView would move the app shell too).
+  useEffect(() => {
+    const media = window.matchMedia(DARK_QUERY)
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches)
+    media.addEventListener('change', onChange)
+    return () => media.removeEventListener('change', onChange)
+  }, [])
+
+  // Opened on a section: bring it to the top. Scrolls the page itself (scrollIntoView would move the app shell too).
   const pageRef = useRef<HTMLDivElement>(null)
   const shortcutsRef = useRef<HTMLHeadingElement>(null)
+  const appearanceRef = useRef<HTMLHeadingElement>(null)
   const loaded = Boolean(settings)
   useEffect(() => {
+    if (!loaded || route.name !== 'settings' || !route.section) return
     const page = pageRef.current
-    const heading = shortcutsRef.current
-    if (!loaded || route.name !== 'settings' || route.section !== 'shortcuts' || !page || !heading) return
-    page.scrollTo({ top: heading.getBoundingClientRect().top - page.getBoundingClientRect().top + page.scrollTop - 16 })
+    const heading = route.section === 'appearance' ? appearanceRef.current : shortcutsRef.current
+    if (!page || !heading) return
+    page.scrollTo({ top: heading.getBoundingClientRect().top - page.getBoundingClientRect().top + page.scrollTop - 16, behavior: 'smooth' })
   }, [route, loaded])
 
   if (!settings) return <div className="page-inner empty">Loading…</div>
   const depth = STUDY_DEPTHS.find((d) => d.id === settings.studyDepth) ?? STUDY_DEPTHS[STUDY_DEPTHS.length - 1]
+  const isDefaultAppearance = settings.theme === DEFAULT_THEME && settings.font === DEFAULT_FONT && settings.monoFont === DEFAULT_MONO_FONT && settings.fontSize === DEFAULT_FONT_SIZE
+  const light = getPalette('light').tokens
+  const dark = getPalette('dark').tokens
 
   const update = async (patch: Partial<Settings>) => {
     const s = await run(() => api.settings.update(patch))
@@ -50,6 +109,25 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
     }
   }
 
+  function addDomain() {
+    if (!settings) return
+    const clean = normalizeDomain(domain)
+    if (!clean) {
+      setDomainError('Enter a domain like ocw.mit.edu.')
+      return
+    }
+    if (settings.trustedDomains.includes(clean)) {
+      setDomainError(`${clean} is already in the list.`)
+      return
+    }
+    void update({ trustedDomains: [...settings.trustedDomains, clean] }).then(() => {
+      setDomain('')
+      setDomainError(null)
+      // Show the list so the learner sees the new domain land.
+      setDomainsOpen(true)
+    })
+  }
+
   const providers: { id: ProviderId; title: string; desc: ReactNode }[] = [
     { id: 'claude', title: 'Claude Agent SDK', desc: 'Uses your Claude login or an Anthropic API key.' },
     {
@@ -68,6 +146,28 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
     { id: 'coach', title: 'Coach', desc: 'Least help first: a pointer, then a guiding question, a hint, and the full explanation when you ask.' }
   ]
 
+  const paletteSwatch = (p: PaletteOption) => {
+    const active = settings.theme === p.id
+    return (
+      <button key={p.id} {...radioProps(active)} className={`theme-swatch ${active ? 'on' : ''}`} onClick={() => void update({ theme: p.id })} data-testid={`theme-${p.id}`}>
+        <span className="theme-preview" aria-hidden="true">
+          <span className="theme-preview-side" style={{ background: p.tokens['--bg-sidebar'] }} />
+          <span className="theme-preview-main" style={{ background: p.tokens['--bg'] }}>
+            <span className="theme-preview-card" style={{ background: p.tokens['--surface'] }}>
+              <span className="theme-preview-line" style={{ background: p.tokens['--fg'] }} />
+              <span className="theme-preview-dot" style={{ background: p.tokens['--accent'] }} />
+            </span>
+          </span>
+        </span>
+        <span className="theme-swatch-foot">
+          <span className="theme-swatch-name">{p.label}</span>
+          {active && <Icon name="check" size={11} className="theme-swatch-check" />}
+        </span>
+      </button>
+    )
+  }
+  const systemActive = settings.theme === 'system'
+
   return (
     <>
       <div className="topbar">
@@ -85,9 +185,15 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
           <h1 className="page-title">Settings</h1>
 
           <h2 className="section-title">Agent harness</h2>
-          <div className="radio-cards">
+          <div className="radio-cards" role="radiogroup" aria-label="Agent harness" onKeyDown={onRadioGroupKeyDown}>
             {providers.map((p) => (
-              <button key={p.id} className={`radio-card ${settings.provider === p.id ? 'on' : ''}`} onClick={() => void update({ provider: p.id })} data-testid={`provider-${p.id}`}>
+              <button
+                key={p.id}
+                {...radioProps(settings.provider === p.id)}
+                className={`radio-card ${settings.provider === p.id ? 'on' : ''}`}
+                onClick={() => void update({ provider: p.id })}
+                data-testid={`provider-${p.id}`}
+              >
                 <b>{p.title}</b>
                 <span className="small muted">{p.desc}</span>
               </button>
@@ -98,7 +204,7 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
               {testing ? <span className="spinner" /> : <Icon name="shield" size={14} />} Test connection
             </button>
             {test && test.provider === settings.provider && (
-              <span className="small" style={{ color: test.ok ? 'var(--primary)' : 'var(--danger)' }} data-testid="test-result">
+              <span className="small" style={{ color: test.ok ? 'var(--ok)' : 'var(--danger)' }} data-testid="test-result">
                 {test.ok ? '✓' : '✕'} {test.message}
               </span>
             )}
@@ -109,24 +215,31 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
               <ModelSelect provider="claude" />
               <div className="field" style={{ marginBottom: 0 }}>
                 <label htmlFor="ak">Anthropic API key (optional)</label>
-                <div className="row">
+                <form
+                  className="row"
+                  onSubmit={(e) => {
+                    e.preventDefault()
+                    if (anthropicKey.trim()) void saveKey('anthropic', anthropicKey)
+                  }}
+                >
                   <input
                     id="ak"
                     className="input"
                     type="password"
+                    autoComplete="off"
                     placeholder={settings.hasAnthropicKey ? '•••••••• saved' : 'sk-ant-…'}
                     value={anthropicKey}
                     onChange={(e) => setAnthropicKey(e.target.value)}
                   />
-                  <button className="btn" disabled={!anthropicKey.trim()} onClick={() => saveKey('anthropic', anthropicKey)}>
+                  <button type="submit" className="btn" disabled={!anthropicKey.trim()}>
                     Save
                   </button>
                   {settings.hasAnthropicKey && (
-                    <button className="btn ghost" onClick={() => saveKey('anthropic', null)}>
+                    <button type="button" className="btn ghost" onClick={() => void saveKey('anthropic', null)}>
                       Remove
                     </button>
                   )}
-                </div>
+                </form>
                 <span className="hint">Without a key, mint uses the Claude login on this machine. Keys are encrypted with your system keychain.</span>
               </div>
             </div>
@@ -141,12 +254,11 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
           )}
 
           <h2 className="section-title">How the tutor answers</h2>
-          <div className="radio-cards">
+          <div className="radio-cards" role="radiogroup" aria-label="How the tutor answers" onKeyDown={onRadioGroupKeyDown}>
             {tutorStyles.map((t) => (
               <button
                 key={t.id}
-                role="radio"
-                aria-checked={settings.tutorStyle === t.id}
+                {...radioProps(settings.tutorStyle === t.id)}
                 className={`radio-card ${settings.tutorStyle === t.id ? 'on' : ''}`}
                 onClick={() => void update({ tutorStyle: t.id })}
                 data-testid={`tutor-${t.id}`}
@@ -157,89 +269,59 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
             ))}
           </div>
 
-          <h2 className="section-title">Default trusted domains</h2>
-          <div className="card stack">
-            <span className="hint">New classes start with this list when building a curriculum from public sources. Each class keeps its own copy.</span>
-            <div className="chips">
-              {settings.trustedDomains.map((d) => (
-                <span key={d} className="chip">
-                  {d}
-                  <button aria-label={`Remove ${d}`} onClick={() => void update({ trustedDomains: settings.trustedDomains.filter((x) => x !== d) })}>
-                    <Icon name="x" size={12} />
-                  </button>
-                </span>
-              ))}
-            </div>
-            <form
-              className="row"
-              onSubmit={(e) => {
-                e.preventDefault()
-                if (domain.trim()) void update({ trustedDomains: [...settings.trustedDomains, domain.trim()] }).then(() => setDomain(''))
-              }}
+          <div className="section-head">
+            <h2 className="section-title" ref={appearanceRef}>
+              Appearance
+            </h2>
+            <button
+              type="button"
+              className="btn ghost sm"
+              disabled={isDefaultAppearance}
+              onClick={() => void update({ theme: DEFAULT_THEME, font: DEFAULT_FONT, monoFont: DEFAULT_MONO_FONT, fontSize: DEFAULT_FONT_SIZE })}
+              data-testid="reset-appearance"
             >
-              <input className="input" placeholder="Add a domain, e.g. ocw.mit.edu" value={domain} onChange={(e) => setDomain(e.target.value)} />
-              <button className="btn" disabled={!domain.trim()}>
-                Add
-              </button>
-            </form>
+              <Icon name="rotate" size={13} /> Reset to defaults
+            </button>
           </div>
-
-          <h2 className="section-title">Appearance</h2>
           <div className="card stack">
             <div className="appearance-group">
               <span className="appearance-label">Theme</span>
-              <div className="theme-grid" role="radiogroup" aria-label="Theme">
-                <button
-                  role="radio"
-                  aria-checked={settings.theme === 'system'}
-                  className={`theme-swatch ${settings.theme === 'system' ? 'on' : ''}`}
-                  onClick={() => void update({ theme: 'system' })}
-                  data-testid="theme-system"
-                >
-                  <span className="theme-preview" aria-hidden="true">
-                    <span className="theme-preview-split">
-                      <span style={{ background: '#f6f6f4' }}>
-                        <span className="theme-preview-dot" style={{ background: '#161616' }} />
-                      </span>
-                      <span style={{ background: '#111111' }}>
-                        <span className="theme-preview-dot" style={{ background: '#e7e7e5' }} />
-                      </span>
-                    </span>
-                  </span>
-                  <span className="theme-swatch-name">System</span>
-                </button>
-                {PALETTES.map((p) => (
-                  <button
-                    key={p.id}
-                    role="radio"
-                    aria-checked={settings.theme === p.id}
-                    className={`theme-swatch ${settings.theme === p.id ? 'on' : ''}`}
-                    onClick={() => void update({ theme: p.id })}
-                    data-testid={`theme-${p.id}`}
-                  >
+              <div className="theme-groups" role="radiogroup" aria-label="Theme" onKeyDown={onRadioGroupKeyDown}>
+                <div className="theme-system-row">
+                  <button {...radioProps(systemActive)} className={`theme-swatch ${systemActive ? 'on' : ''}`} onClick={() => void update({ theme: 'system' })} data-testid="theme-system">
                     <span className="theme-preview" aria-hidden="true">
-                      <span className="theme-preview-side" style={{ background: p.tokens['--bg-sidebar'] }} />
-                      <span className="theme-preview-main" style={{ background: p.tokens['--bg'] }}>
-                        <span className="theme-preview-card" style={{ background: p.tokens['--surface'] }}>
-                          <span className="theme-preview-line" style={{ background: p.tokens['--fg'] }} />
-                          <span className="theme-preview-dot" style={{ background: p.tokens['--accent'] }} />
+                      <span className="theme-preview-split">
+                        <span style={{ background: light['--bg'] }}>
+                          <span className="theme-preview-dot" style={{ background: light['--fg'] }} />
+                        </span>
+                        <span style={{ background: dark['--bg'] }}>
+                          <span className="theme-preview-dot" style={{ background: dark['--fg'] }} />
                         </span>
                       </span>
                     </span>
-                    <span className="theme-swatch-name">{p.label}</span>
+                    <span className="theme-swatch-foot">
+                      <span className="theme-swatch-name">System</span>
+                      {systemActive && <Icon name="check" size={11} className="theme-swatch-check" />}
+                    </span>
                   </button>
-                ))}
+                  <span className="hint theme-system-note" data-testid="theme-system-status">
+                    Follows your system (currently {systemDark ? 'Dark' : 'Light'}).
+                  </span>
+                </div>
+                <span className="theme-sublabel">Light</span>
+                <div className="theme-grid">{LIGHT_PALETTES.map(paletteSwatch)}</div>
+                <span className="theme-sublabel">Dark</span>
+                <div className="theme-grid">{DARK_PALETTES.map(paletteSwatch)}</div>
               </div>
             </div>
 
             <div className="appearance-group">
               <span className="appearance-label">Font</span>
-              <div className="font-grid" role="radiogroup" aria-label="Font">
+              <div className="font-grid" role="radiogroup" aria-label="Font" onKeyDown={onRadioGroupKeyDown}>
                 {FONTS.map((f) => (
                   <button
                     key={f.id}
-                    role="radio"
-                    aria-checked={settings.font === f.id}
+                    {...radioProps(settings.font === f.id)}
                     className={`font-card ${settings.font === f.id ? 'on' : ''}`}
                     style={{ fontFamily: f.stack }}
                     onClick={() => void update({ font: f.id })}
@@ -257,12 +339,11 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
 
             <div className="appearance-group">
               <span className="appearance-label">Code font</span>
-              <div className="mono-grid" role="radiogroup" aria-label="Code font">
+              <div className="mono-grid" role="radiogroup" aria-label="Code font" onKeyDown={onRadioGroupKeyDown}>
                 {MONO_FONTS.map((m) => (
                   <button
                     key={m.id}
-                    role="radio"
-                    aria-checked={settings.monoFont === m.id}
+                    {...radioProps(settings.monoFont === m.id)}
                     className={`font-card ${settings.monoFont === m.id ? 'on' : ''}`}
                     style={{ fontFamily: m.stack }}
                     onClick={() => void update({ monoFont: m.id })}
@@ -278,14 +359,13 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
               </div>
             </div>
 
-            <div className="row">
-              <span style={{ width: 120 }}>Text size</span>
-              <div className="tabs" role="radiogroup" aria-label="Text size">
+            <div className="row wrap">
+              <span className="settings-row-label">Text size</span>
+              <div className="tabs" role="radiogroup" aria-label="Text size" onKeyDown={onRadioGroupKeyDown}>
                 {FONT_SIZES.map((s) => (
                   <button
                     key={s.id}
-                    role="radio"
-                    aria-checked={settings.fontSize === s.id}
+                    {...radioProps(settings.fontSize === s.id)}
                     className={`tab ${settings.fontSize === s.id ? 'active' : ''}`}
                     onClick={() => void update({ fontSize: s.id })}
                     data-testid={`font-size-${s.id}`}
@@ -295,6 +375,7 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
                 ))}
               </div>
             </div>
+            <span className="hint">Scales reading, chat, and notes prose.</span>
 
             <div className="appearance-sample" data-testid="appearance-sample">
               <p className="appearance-sample-prose">Every idea is easier to hold once you see the problem it answered. Read a short passage, test your intuition, and keep what clicks.</p>
@@ -306,11 +387,60 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
             </div>
           </div>
 
+          <h2 className="section-title">Default trusted domains</h2>
+          <div className="card stack">
+            <div className="domains-head">
+              <span className="hint">New classes start with this list when building a curriculum from public sources. Each class keeps its own copy.</span>
+              <button type="button" className="btn ghost sm" aria-expanded={domainsOpen} onClick={() => setDomainsOpen((o) => !o)} data-testid="trusted-domains-toggle">
+                {domainsOpen ? 'Hide' : 'Show'} {settings.trustedDomains.length} domains
+              </button>
+            </div>
+            {domainsOpen && (
+              <div className="chips" data-testid="trusted-domains-list">
+                {settings.trustedDomains.map((d) => (
+                  <span key={d} className="chip">
+                    {d}
+                    <button type="button" aria-label={`Remove ${d}`} onClick={() => void update({ trustedDomains: settings.trustedDomains.filter((x) => x !== d) })}>
+                      <Icon name="x" size={12} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+            <form
+              className="row"
+              onSubmit={(e) => {
+                e.preventDefault()
+                addDomain()
+              }}
+            >
+              <input
+                className="input"
+                aria-label="Add trusted domain"
+                placeholder="Add a domain, e.g. ocw.mit.edu"
+                value={domain}
+                onChange={(e) => {
+                  setDomain(e.target.value)
+                  setDomainError(null)
+                }}
+                data-testid="trusted-domain-input"
+              />
+              <button type="submit" className="btn" disabled={!domain.trim()}>
+                Add
+              </button>
+            </form>
+            {domainError && (
+              <span className="hint warn" role="alert" data-testid="domain-error">
+                {domainError}
+              </span>
+            )}
+          </div>
+
           <h2 className="section-title">Study and data</h2>
           <div className="card stack">
-            <div className="row">
-              <span style={{ width: 120 }}>Lessons</span>
-              <div className="tabs" role="radiogroup" aria-label="Where lessons show">
+            <div className="row wrap">
+              <span className="settings-row-label">Lessons</span>
+              <div className="tabs" role="radiogroup" aria-label="Where lessons show" onKeyDown={onRadioGroupKeyDown}>
                 {(
                   [
                     ['dock', 'Over the chat'],
@@ -319,8 +449,7 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
                 ).map(([view, label]) => (
                   <button
                     key={view}
-                    role="radio"
-                    aria-checked={settings.lessonView === view}
+                    {...radioProps(settings.lessonView === view)}
                     className={`tab ${settings.lessonView === view ? 'active' : ''}`}
                     onClick={() => void update({ lessonView: view })}
                     data-testid={`lessons-in-${view}`}
@@ -335,14 +464,13 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
                 ? `The open lesson’s brief, reading and checks float at the top of whichever chat you’re in. Drag its bar to move it anywhere over the chat, and fold it to one line with ${shortcutLabel('foldLesson')}.`
                 : 'The open lesson’s brief, reading and checks show in the Study tab beside whichever chat you’re in.'}
             </span>
-            <div className="row">
-              <span style={{ width: 120 }}>Study depth</span>
-              <div className="tabs" role="radiogroup" aria-label="Study depth">
+            <div className="row wrap">
+              <span className="settings-row-label">Study depth</span>
+              <div className="tabs" role="radiogroup" aria-label="Study depth" onKeyDown={onRadioGroupKeyDown}>
                 {STUDY_DEPTHS.map((d) => (
                   <button
                     key={d.id}
-                    role="radio"
-                    aria-checked={settings.studyDepth === d.id}
+                    {...radioProps(settings.studyDepth === d.id)}
                     className={`tab ${settings.studyDepth === d.id ? 'active' : ''}`}
                     onClick={() => void update({ studyDepth: d.id })}
                     data-testid={`depth-${d.id}`}
@@ -357,8 +485,8 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
               {depth.checks.length === 1 ? 'that check' : `those ${depth.checks.length} checks`}. An open lesson changes at once, keeping any step you have already opened.
             </span>
             <div className="row">
-              <span style={{ width: 120 }}>Data folder</span>
-              <code className="small" style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              <span className="settings-row-label">Data folder</span>
+              <code className="small" title={settings.dataDir} style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {settings.dataDir}
               </code>
               <button className="btn sm" onClick={() => void api.settings.openDataDir()}>
@@ -431,7 +559,7 @@ function UpdatesCard(): JSX.Element | null {
       <h2 className="section-title">Updates</h2>
       <div className="card stack" data-testid="updates">
         <div className="row">
-          <span style={{ width: 120 }}>Version</span>
+          <span className="settings-row-label">Version</span>
           <code className="small" data-testid="app-version">
             {status.currentVersion}
           </code>

@@ -8,6 +8,7 @@ import { IS_MAC, shortcutLabel } from '../lib/shortcuts'
 import { MODE_ICON, NEW_CLASS_KINDS, useNewClass, type NewClassKind } from '../lib/newClass'
 import { useDeleteClass } from '../lib/deleteClass'
 import { Icon, type IconName } from './Icon'
+import { ThemePopover } from './ThemePopover'
 
 export { IS_MAC }
 
@@ -59,7 +60,7 @@ export function Sidebar({ bundle, onCollapse }: { bundle: ClassBundle | null; on
           return (
             <div key={c.id} className="class-group">
               <div className={`class-row ${active ? 'active' : ''}`}>
-                <button className="class-open" onClick={() => go({ name: 'class', classId: c.id })} title={c.title} data-testid="sidebar-class">
+                <button className="class-open" aria-current={active ? 'page' : undefined} onClick={() => go({ name: 'class', classId: c.id })} title={c.title} data-testid="sidebar-class">
                   <Icon name={c.mode === 'course' ? (active ? 'folderOpen' : 'folder') : MODE_ICON[c.mode]} size={14} />
                   <span className="ellipsis">{c.title}</span>
                 </button>
@@ -87,7 +88,7 @@ export function Sidebar({ bundle, onCollapse }: { bundle: ClassBundle | null; on
                 <div className="chat-list">
                   {chats.map((t) => (
                     <div key={t.id} className={`chat-row ${activeChat === t.id ? 'active' : ''}`} data-testid="sidebar-chat">
-                      <button className="chat-open" onClick={() => go({ name: 'class', classId: c.id, chatId: t.id })} title={t.title}>
+                      <button className="chat-open" aria-current={activeChat === t.id ? 'page' : undefined} onClick={() => go({ name: 'class', classId: c.id, chatId: t.id })} title={t.title}>
                         <span className="ellipsis">{t.title}</span>
                         <span className="chat-time">{timeAgo(t.updatedAt).replace(' ago', '')}</span>
                       </button>
@@ -113,20 +114,24 @@ export function Sidebar({ bundle, onCollapse }: { bundle: ClassBundle | null; on
             </div>
           )
         })}
-        {!classes.length && <div className="side-empty">Open a folder of materials to start your first class.</div>}
+        {!classes.length && <div className="side-empty">Start from a folder, web links, a paper to explain, or a quick course.</div>}
       </nav>
 
       {newClassDialog}
       <div className="sidebar-foot">
         <UpdateRow />
-        <button
-          className={`class-row plain ${route.name === 'settings' ? 'active' : ''}`}
-          onClick={() => go({ name: 'settings' })}
-          title={`Settings (${shortcutLabel('settings')})`}
-          data-testid="nav-settings"
-        >
-          <Icon name="settings" size={14} /> Settings
-        </button>
+        <div className="sidebar-foot-row">
+          <button
+            className={`class-row plain ${route.name === 'settings' ? 'active' : ''}`}
+            aria-current={route.name === 'settings' ? 'page' : undefined}
+            onClick={() => go({ name: 'settings' })}
+            title={`Settings (${shortcutLabel('settings')})`}
+            data-testid="nav-settings"
+          >
+            <Icon name="settings" size={14} /> Settings
+          </button>
+          <ThemePopover />
+        </div>
       </div>
     </aside>
   )
