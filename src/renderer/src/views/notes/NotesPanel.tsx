@@ -81,7 +81,7 @@ export function NotesPanel({ bundle }: { bundle: ClassBundle }): JSX.Element {
             data-testid="notes-search"
           />
           {query && (
-            <button type="button" className="icon-btn notes-search-clear" aria-label="Clear search" title="Clear search" onClick={() => setQuery('')} data-testid="notes-search-clear">
+            <button type="button" className="notes-search-clear" aria-label="Clear search" title="Clear search" onClick={() => setQuery('')} data-testid="notes-search-clear">
               <Icon name="x" size={12} />
             </button>
           )}

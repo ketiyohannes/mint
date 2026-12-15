@@ -51,7 +51,7 @@ export function ThemePopover(): JSX.Element | null {
           style={{ background: `radial-gradient(circle, ${p.tokens['--accent']} 0 34%, ${p.tokens['--bg']} 36%)`, borderColor: p.tokens['--border-strong'] }}
           aria-hidden="true"
         />
-        {p.label}
+        <span>{p.label}</span>
         {on && <Icon name="check" size={11} />}
       </button>
     )
@@ -82,7 +82,7 @@ export function ThemePopover(): JSX.Element | null {
             data-testid="quick-theme-system"
           >
             <span className="theme-popover-split-dot" style={{ background: `linear-gradient(135deg, ${LIGHT_BG} 50%, ${DARK_BG} 50%)` }} aria-hidden="true" />
-            System
+            <span>System</span>
             {theme === 'system' && <Icon name="check" size={11} />}
           </button>
           <div className="theme-popover-group">

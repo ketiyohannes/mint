@@ -89,7 +89,7 @@ export function SessionPanel({ session, onOpenReading, onDone, onClose, bare = f
           <div className="card-title">
             <Icon name="check" /> Session complete
           </div>
-          {session.wrap?.summary && <RichText text={session.wrap.summary} className="small" />}
+          {session.wrap?.summary && <RichText text={session.wrap.summary} className="small wrap-summary" />}
           <button className="btn" onClick={onClose} data-testid="close-finished">
             Back to the plan
           </button>
@@ -214,7 +214,7 @@ function CheckCard({ session, kind, onOpenReading }: { session: Session; kind: C
           <span className="badge">{kind}</span> {CHECK_HELP[kind]}
           {passed && <span className="badge green">passed</span>}
         </div>
-        <RichText text={prompt} testId="check-prompt" />
+        <RichText text={prompt} className="check-prompt" testId="check-prompt" />
         {readings.length > 0 && (
           <div className="row wrap small muted" style={{ marginTop: 10, gap: 6 }} data-testid="check-readings">
             Re-read:

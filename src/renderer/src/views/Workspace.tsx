@@ -1273,11 +1273,11 @@ function ClassMenu({ title, mode, onMode, onRename, onDelete }: ClassMenuProps):
   }, [open, title])
   return (
     <div className="menu-anchor" ref={ref}>
-      <button className="icon-btn" aria-label="Class options" title="Class options" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((o) => !o)} data-testid="class-menu">
+      <button className="icon-btn" aria-label="Class options" title="Class options" aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen((o) => !o)} data-testid="class-menu">
         <Icon name="more" size={15} />
       </button>
       {open && (
-        <div className="menu" role="menu">
+        <div className="menu" role="dialog" aria-label="Class options">
           <form
             onSubmit={(e) => {
               e.preventDefault()
@@ -1315,7 +1315,6 @@ function ClassMenu({ title, mode, onMode, onRename, onDelete }: ClassMenuProps):
           )}
           <button
             className="menu-item danger"
-            role="menuitem"
             onClick={() => {
               setOpen(false)
               onDelete()
