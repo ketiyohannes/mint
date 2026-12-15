@@ -20,15 +20,18 @@ export function ThemePopover(): JSX.Element | null {
       if (e.target instanceof Node && !ref.current?.contains(e.target)) setOpen(false)
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
+      if (e.key !== 'Escape' || e.isComposing) return
+      // Consume Escape in capture phase so outer routes (like Settings) stay open when closing only the popover.
+      e.preventDefault()
+      e.stopPropagation()
       setOpen(false)
       triggerRef.current?.focus()
     }
     window.addEventListener('mousedown', onDown)
-    window.addEventListener('keydown', onKey)
+    window.addEventListener('keydown', onKey, true)
     return () => {
       window.removeEventListener('mousedown', onDown)
-      window.removeEventListener('keydown', onKey)
+      window.removeEventListener('keydown', onKey, true)
     }
   }, [open])
 

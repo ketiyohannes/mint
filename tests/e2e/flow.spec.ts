@@ -220,9 +220,11 @@ test('a learner opens a folder, talks to the tutor, and learns with lessons, qui
   await page.getByTestId('quick-theme-light').click()
   await expect(page.locator('html')).toHaveAttribute('data-palette', 'light')
   await expect(page.getByTestId('theme-light')).toHaveAttribute('aria-checked', 'true')
-  // Escape closes the popover; on Settings it also goes back to the class it came from.
+  // First Escape closes only the popover; second Escape leaves Settings back to the class it came from.
   await page.keyboard.press('Escape')
   await expect(page.getByTestId('quick-theme-popover')).toHaveCount(0)
+  await expect(page.getByTestId('reset-appearance')).toBeVisible()
+  await page.keyboard.press('Escape')
   await expect(page.getByTestId('reset-appearance')).toHaveCount(0)
   await expect(page.getByTestId('sidebar-class')).toHaveAttribute('aria-current', 'page')
   await expect(page.getByTestId('chat-hero')).toContainText('What do you want to learn?')
