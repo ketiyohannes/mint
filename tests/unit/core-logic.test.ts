@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { extractDirectives, splitDirectives } from '@shared/directives'
 import { matchSection, validateCurriculum, type RawCurriculum } from '../../src/main/learning/curriculum'
@@ -357,5 +357,128 @@ describe('tutor offers', () => {
       { type: 'offer', tool: 'code', arg: 'scaling | in python' },
       { type: 'offer', tool: 'diagram', arg: 'a stretch' }
     ])
+  })
+})
+
+/** WCAG 2.1 relative luminance of a 6-digit hex colour. Fails loudly on anything else so a token cannot slip past the check. */
+function relativeLuminance(hex: string): number {
+  const match = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex)
+  if (!match) throw new Error(`Expected a 6-digit hex colour, got "${hex}"`)
+  const [r, g, b] = [match[1], match[2], match[3]].map((part) => {
+    const c = parseInt(part, 16) / 255
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+  })
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+function contrastRatio(a: string, b: string): number {
+  const [hi, lo] = [relativeLuminance(a), relativeLuminance(b)].sort((x, y) => y - x)
+  return (hi + 0.05) / (lo + 0.05)
+}
+
+describe('appearance registry', () => {
+  it('lists seven light and seven dark palettes, each with every token', async () => {
+    const { PALETTES, LIGHT_PALETTES, DARK_PALETTES, PALETTE_TOKEN_NAMES } = await import('../../src/shared/appearance')
+    expect(PALETTES).toHaveLength(14)
+    expect(LIGHT_PALETTES).toHaveLength(7)
+    expect(DARK_PALETTES).toHaveLength(7)
+    expect(PALETTE_TOKEN_NAMES).toHaveLength(36)
+    expect(new Set(PALETTES.map((p) => p.id)).size).toBe(14)
+    expect(new Set(PALETTES.map((p) => p.label)).size).toBe(14)
+    for (const p of PALETTES) {
+      expect(Object.keys(p.tokens).sort(), p.id).toEqual([...PALETTE_TOKEN_NAMES].sort())
+    }
+  })
+
+  it('computes WCAG contrast the way the spec does', () => {
+    expect(contrastRatio('#000000', '#ffffff')).toBeCloseTo(21, 5)
+    expect(contrastRatio('#ffffff', '#ffffff')).toBeCloseTo(1, 5)
+    expect(contrastRatio('#767676', '#ffffff')).toBeCloseTo(4.54, 2)
+    expect(() => relativeLuminance('rgba(0, 0, 0, 0.5)')).toThrow(/6-digit hex/)
+  })
+
+  it('meets WCAG AA contrast in every palette', async () => {
+    const { PALETTES } = await import('../../src/shared/appearance')
+    const failures: string[] = []
+    const expectContrast = (id: string, fg: string, bg: string, min: number, tokens: Record<string, string>) => {
+      const ratio = contrastRatio(tokens[fg], tokens[bg])
+      if (ratio < min) failures.push(`${id}: ${fg} on ${bg} is ${ratio.toFixed(2)}, needs ${min}`)
+    }
+    for (const p of PALETTES) {
+      const t: Record<string, string> = p.tokens
+      for (const bg of ['--bg', '--surface', '--bg-sidebar']) expectContrast(p.id, '--fg', bg, 7, t)
+      for (const fg of ['--fg-2', '--muted', '--primary', '--accent', '--ok', '--warn', '--danger']) {
+        for (const bg of ['--bg', '--surface']) expectContrast(p.id, fg, bg, 4.5, t)
+      }
+      expectContrast(p.id, '--primary-fg', '--primary', 4.5, t)
+      for (const fg of ['--code-keyword', '--code-string', '--code-number', '--code-type', '--code-name', '--code-atom', '--code-builtin']) {
+        expectContrast(p.id, fg, '--surface-2', 4.5, t)
+      }
+    }
+    expect(failures).toEqual([])
+  })
+})
+
+describe('settings store themes', () => {
+  it('persists every new palette and System across a reload, and sanitizes unknown ones to the default', async () => {
+    const { mkdtempSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const { SettingsStore } = await import('../../src/main/store/settingsStore')
+    const { DEFAULT_THEME } = await import('../../src/shared/appearance')
+    const dir = mkdtempSync(join(tmpdir(), 'mint-themes-'))
+    const cipher = { available: () => true, encrypt: (p: string) => p, decrypt: (c: string) => c }
+    for (const theme of ['paper', 'rose', 'sand', 'midnight', 'plum', 'system'] as const) {
+      await new SettingsStore(dir, cipher).update({ theme })
+      expect((await new SettingsStore(dir, cipher).get()).theme).toBe(theme)
+    }
+    for (const bogus of ['bogus', '', 'Dark', 42, null]) {
+      const saved = await new SettingsStore(dir, cipher).update({ theme: bogus as never })
+      expect(saved.theme).toBe(DEFAULT_THEME)
+      expect((await new SettingsStore(dir, cipher).get()).theme).toBe(DEFAULT_THEME)
+    }
+  })
+})
+
+describe('core theme hook', () => {
+  it('tells the host about every saved theme, sanitized, and exposes no window theme handler', async () => {
+    const { mkdtempSync, rmSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const { createCore } = await import('../../src/main/app')
+    const dir = mkdtempSync(join(tmpdir(), 'mint-theme-core-'))
+    const onThemeChange = vi.fn()
+    const core = createCore({
+      dataDir: dir,
+      cipher: { available: () => true, encrypt: (p) => p, decrypt: (c) => c },
+      emitter: { stream: () => undefined, progress: () => undefined, classChanged: () => undefined },
+      host: { platform: 'darwin', pickFiles: async () => [], openPath: async () => undefined, openExternal: async () => undefined, onThemeChange }
+    })
+    try {
+      await core.handlers.settings.update({ theme: 'plum' })
+      expect(onThemeChange).toHaveBeenLastCalledWith('plum')
+      await core.handlers.settings.update({ theme: 'system' })
+      expect(onThemeChange).toHaveBeenLastCalledWith('system')
+      await expect(core.handlers.settings.update({ theme: 'bogus' as never })).resolves.toMatchObject({ theme: 'light' })
+      expect(onThemeChange).toHaveBeenLastCalledWith('light')
+      expect(onThemeChange).toHaveBeenCalledTimes(3)
+      expect('windowTheme' in core.handlers.system).toBe(false)
+    } finally {
+      await core.dispose()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('trusted domain input', () => {
+  it('reduces whatever a learner types to a bare host, or nothing', async () => {
+    const { normalizeDomain } = await import('@shared/links')
+    expect(normalizeDomain('https://WWW.Example.org:8443/path')).toBe('example.org')
+    expect(normalizeDomain('http://ocw.mit.edu/courses?x=1')).toBe('ocw.mit.edu')
+    expect(normalizeDomain('  www.Arxiv.org/abs/1706.03762 ')).toBe('arxiv.org')
+    expect(normalizeDomain('wikipedia.org:443')).toBe('wikipedia.org')
+    expect(normalizeDomain('not a domain')).toBe('')
+    expect(normalizeDomain('localhost')).toBe('')
+    expect(normalizeDomain('')).toBe('')
   })
 })

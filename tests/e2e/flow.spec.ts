@@ -103,28 +103,82 @@ test('a learner opens a folder, talks to the tutor, and learns with lessons, qui
   await expect(page.getByTestId('app-version')).toHaveText(/^\d+\.\d+\.\d+/)
   await expect(page.getByTestId('update-status')).toContainText('off during tests')
   await expect(page.getByTestId('update-row')).toHaveCount(0)
-  // Appearance: themes, reading fonts, code fonts and text size apply at once.
+  // Appearance sits above the trusted domains, which stay folded until asked for.
+  const html = page.locator('html')
+  const appearanceHead = page.getByRole('heading', { name: 'Appearance' })
+  const domainsHead = page.getByRole('heading', { name: 'Default trusted domains' })
+  await expect(appearanceHead).toBeVisible()
+  expect((await appearanceHead.boundingBox())!.y).toBeLessThan((await domainsHead.boundingBox())!.y)
+  await expect(page.getByTestId('trusted-domains-list')).toHaveCount(0)
+  await page.getByTestId('trusted-domains-toggle').click()
+  await expect(page.getByTestId('trusted-domains-list')).toBeVisible()
+  await page.getByTestId('trusted-domain-input').fill('not a domain')
+  await page.getByTestId('trusted-domain-input').press('Enter')
+  await expect(page.getByTestId('domain-error')).toContainText('Enter a domain')
+  await page.getByTestId('trusted-domain-input').fill('mit.edu')
+  await page.getByTestId('trusted-domain-input').press('Enter')
+  await expect(page.getByTestId('domain-error')).toContainText('already in the list')
+  await page.getByTestId('trusted-domain-input').fill('')
+  await page.getByTestId('trusted-domains-toggle').click()
+  await expect(page.getByTestId('trusted-domains-list')).toHaveCount(0)
+  // Every theme is offered: System, then seven light and seven dark palettes.
+  await expect(page.getByTestId('theme-system')).toBeVisible()
+  await expect(page.getByTestId('theme-system-status')).toContainText('Follows your system')
+  for (const id of ['light', 'paper', 'sepia', 'mint', 'slate', 'rose', 'sand', 'dark', 'midnight', 'espresso', 'nord', 'forest', 'dusk', 'plum']) {
+    await expect(page.getByTestId(`theme-${id}`)).toHaveCount(1)
+  }
+  await expect(page.getByTestId('reset-appearance')).toBeDisabled()
+  // Themes, reading fonts, code fonts and text size apply at once.
   await page.getByTestId('theme-sepia').scrollIntoViewIfNeeded()
-  await page.getByTestId('theme-sepia').click()
-  await expect(page.locator('html')).toHaveAttribute('data-palette', 'sepia')
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
-  await page.getByTestId('theme-nord').click()
-  await expect(page.locator('html')).toHaveAttribute('data-palette', 'nord')
-  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+  for (const [id, mode] of [
+    ['sepia', 'light'],
+    ['rose', 'light'],
+    ['sand', 'light'],
+    ['nord', 'dark']
+  ] as const) {
+    await page.getByTestId(`theme-${id}`).click()
+    await expect(html).toHaveAttribute('data-palette', id)
+    await expect(html).toHaveAttribute('data-theme', mode)
+    await expect(page.getByTestId(`theme-${id}`)).toHaveAttribute('aria-checked', 'true')
+  }
   await page.getByTestId('font-newsreader').click()
-  await expect(page.locator('html')).toHaveAttribute('data-font', 'newsreader')
+  await expect(html).toHaveAttribute('data-font', 'newsreader')
   await page.getByTestId('mono-font-jetbrains-mono').click()
-  await expect(page.locator('html')).toHaveAttribute('data-mono-font', 'jetbrains-mono')
+  await expect(html).toHaveAttribute('data-mono-font', 'jetbrains-mono')
   await page.getByTestId('font-size-lg').click()
-  await expect(page.locator('html')).toHaveAttribute('data-font-size', 'lg')
+  await expect(html).toHaveAttribute('data-font-size', 'lg')
   await expect(page.getByTestId('appearance-sample')).toBeVisible()
   await shot(page, 'appearance-nord')
-  // Restore defaults so the remaining flow screenshots stay consistent.
-  await page.getByTestId('theme-light').click()
-  await page.getByTestId('font-geist').click()
-  await page.getByTestId('mono-font-geist-mono').click()
-  await page.getByTestId('font-size-md').click()
-  await expect(page.locator('html')).toHaveAttribute('data-palette', 'light')
+  for (const id of ['midnight', 'plum']) {
+    await page.getByTestId(`theme-${id}`).click()
+    await expect(html).toHaveAttribute('data-palette', id)
+    await expect(html).toHaveAttribute('data-theme', 'dark')
+  }
+  // The choices survive a reload.
+  await page.reload()
+  await page.getByTestId('nav-settings').click() // a reload starts at home
+  await expect(page.getByTestId('theme-plum')).toHaveAttribute('aria-checked', 'true')
+  await expect(html).toHaveAttribute('data-palette', 'plum')
+  await expect(html).toHaveAttribute('data-theme', 'dark')
+  await expect(html).toHaveAttribute('data-font', 'newsreader')
+  await expect(html).toHaveAttribute('data-mono-font', 'jetbrains-mono')
+  await expect(html).toHaveAttribute('data-font-size', 'lg')
+  // Reset brings back the defaults, so the remaining flow screenshots stay consistent.
+  await page.getByTestId('reset-appearance').click()
+  await expect(html).toHaveAttribute('data-palette', 'light')
+  await expect(html).toHaveAttribute('data-theme', 'light')
+  await expect(html).toHaveAttribute('data-font', 'geist')
+  await expect(html).toHaveAttribute('data-mono-font', 'geist-mono')
+  await expect(html).toHaveAttribute('data-font-size', 'md')
+  await expect(page.getByTestId('reset-appearance')).toBeDisabled()
+  // With the sidebar hidden, Settings offers its own way back.
+  await expect(page.getByTestId('settings-back')).toHaveCount(0)
+  await page.getByTestId('sidebar-collapse').click()
+  await expect(page.getByTestId('settings-back')).toBeVisible()
+  await page.getByTestId('settings-back').click()
+  await expect(page.getByTestId('welcome-open-folder')).toBeVisible()
+  await page.getByTestId('sidebar-expand').click()
+  await page.getByTestId('nav-settings').click()
   // Every keyboard shortcut is listed, written the way this system writes keys.
   await expect(page.getByTestId('shortcuts')).toContainText('New chat in the open class')
   await expect(page.getByTestId('shortcuts')).toContainText(process.platform === 'darwin' ? '⌘N' : 'Ctrl+N')
@@ -144,6 +198,36 @@ test('a learner opens a folder, talks to the tutor, and learns with lessons, qui
   await page.keyboard.press('Escape')
   await expect(page.getByTestId('model-menu')).toHaveCount(0)
   await shot(page, 'new-class')
+
+  // --- Quick theme switcher in the sidebar: stays open to compare themes --------------------
+  await page.getByTestId('quick-theme-trigger').click()
+  await expect(page.getByTestId('quick-theme-popover')).toBeVisible()
+  await page.getByTestId('quick-theme-dusk').click()
+  await expect(page.locator('html')).toHaveAttribute('data-palette', 'dusk')
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark')
+  await expect(page.getByTestId('quick-theme-popover')).toBeVisible()
+  await shot(page, 'workspace-dusk')
+  await page.getByTestId('quick-theme-sepia').click()
+  await expect(page.locator('html')).toHaveAttribute('data-palette', 'sepia')
+  await expect(page.locator('html')).toHaveAttribute('data-theme', 'light')
+  await shot(page, 'workspace-sepia')
+  // Its foot opens the full appearance settings.
+  await page.getByTestId('quick-theme-settings').click()
+  await expect(page.getByTestId('quick-theme-popover')).toHaveCount(0)
+  await expect(page.getByTestId('reset-appearance')).toBeVisible()
+  await expect(page.getByTestId('theme-sepia')).toHaveAttribute('aria-checked', 'true')
+  await page.getByTestId('quick-theme-trigger').click()
+  await page.getByTestId('quick-theme-light').click()
+  await expect(page.locator('html')).toHaveAttribute('data-palette', 'light')
+  await expect(page.getByTestId('theme-light')).toHaveAttribute('aria-checked', 'true')
+  // Escape closes the popover; on Settings it also goes back to the class it came from.
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('quick-theme-popover')).toHaveCount(0)
+  await expect(page.getByTestId('reset-appearance')).toHaveCount(0)
+  await expect(page.getByTestId('sidebar-class')).toHaveAttribute('aria-current', 'page')
+  await expect(page.getByTestId('chat-hero')).toContainText('What do you want to learn?')
+  await expect(page.getByTestId('source-tab')).toHaveCount(2)
+  await expect(page.getByTestId('model-picker')).toContainText('Demo')
 
   // --- Intake as questions in the chat (like a coding agent asking before it plans) ------
   await say(page, 'I want to understand eigenvectors well enough for machine learning')
@@ -567,6 +651,21 @@ test('a learner opens a folder, talks to the tutor, and learns with lessons, qui
   await shot(lessonWindow, 'lesson-window')
   await shot(panelWindow, 'panel-window')
   await shot(page, 'main-without-panel')
+  // A theme picked in the main window repaints the panel's window at once.
+  await page.getByTestId('quick-theme-trigger').click()
+  await page.getByTestId('quick-theme-nord').click()
+  for (const w of [page, panelWindow]) {
+    await expect(w.locator('html')).toHaveAttribute('data-palette', 'nord')
+    await expect(w.locator('html')).toHaveAttribute('data-theme', 'dark')
+  }
+  await shot(panelWindow, 'panel-window-nord')
+  await page.getByTestId('quick-theme-light').click()
+  for (const w of [page, panelWindow]) {
+    await expect(w.locator('html')).toHaveAttribute('data-palette', 'light')
+    await expect(w.locator('html')).toHaveAttribute('data-theme', 'light')
+  }
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('quick-theme-popover')).toHaveCount(0)
   await page.getByTestId('composer-quote').getByRole('button').click()
   await expect(page.getByTestId('composer-quote')).toHaveCount(0)
   // An answer written in the lesson's window is the one the dock shows when the lesson comes back.
