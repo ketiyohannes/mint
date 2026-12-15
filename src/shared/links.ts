@@ -51,3 +51,16 @@ export function linksFromInput(text: string): string[] {
   const link = clean(`https://${bare}`)
   return link ? [link] : []
 }
+
+/** A bare host ("arxiv.org") from whatever a learner typed: a URL, a host with "www." or a port. Empty when it is not a domain. */
+export function normalizeDomain(input: string): string {
+  let d = String(input ?? '')
+    .trim()
+    .toLowerCase()
+  d = d
+    .replace(/^[a-z]+:\/\//, '')
+    .replace(/\/.*$/, '')
+    .replace(/^www\./, '')
+    .replace(/:\d+$/, '')
+  return /^[a-z0-9.-]+\.[a-z]{2,}$/.test(d) ? d : ''
+}

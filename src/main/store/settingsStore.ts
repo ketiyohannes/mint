@@ -1,9 +1,13 @@
 import { join } from 'node:path'
 import { USER_ERROR_PREFIX } from '@shared/api'
 import type { SecretName, Settings, SettingsView } from '@shared/types'
+import { DEFAULT_FONT, DEFAULT_FONT_SIZE, DEFAULT_MONO_FONT, DEFAULT_THEME, isFontId, isFontSize, isMonoFontId, isThemePref } from '@shared/appearance'
 import { DEFAULT_FOCUS, sanitizeFocus } from '@shared/focus'
 import { DEFAULT_STUDY_DEPTH, isStudyDepth } from '@shared/depth'
+import { normalizeDomain } from '@shared/links'
 import { readJson, writeJson } from './fsutil'
+
+export { normalizeDomain } from '@shared/links'
 
 /** Curated starting allowlist for curricula built from public sources. */
 export const DEFAULT_TRUSTED_DOMAINS = [
@@ -44,7 +48,10 @@ export const DEFAULT_SETTINGS: Settings = {
   claudeModel: '',
   codexModel: '',
   trustedDomains: DEFAULT_TRUSTED_DOMAINS,
-  theme: 'light',
+  theme: DEFAULT_THEME,
+  font: DEFAULT_FONT,
+  monoFont: DEFAULT_MONO_FONT,
+  fontSize: DEFAULT_FONT_SIZE,
   lessonView: 'dock',
   studyDepth: DEFAULT_STUDY_DEPTH,
   tutorStyle: 'teach',
@@ -168,7 +175,10 @@ function sanitize(input: Settings): Settings {
     ...s,
     provider,
     trustedDomains: domains.length ? domains : DEFAULT_TRUSTED_DOMAINS,
-    theme: (['light', 'dark', 'system'] as const).includes(s.theme) ? s.theme : 'light',
+    theme: isThemePref(s.theme) ? s.theme : DEFAULT_THEME,
+    font: isFontId(s.font) ? s.font : DEFAULT_FONT,
+    monoFont: isMonoFontId(s.monoFont) ? s.monoFont : DEFAULT_MONO_FONT,
+    fontSize: isFontSize(s.fontSize) ? s.fontSize : DEFAULT_FONT_SIZE,
     lessonView: s.lessonView === 'tab' ? 'tab' : 'dock',
     studyDepth: isStudyDepth(s.studyDepth) ? s.studyDepth : DEFAULT_STUDY_DEPTH,
     tutorStyle: s.tutorStyle === 'coach' ? 'coach' : 'teach',
@@ -176,16 +186,4 @@ function sanitize(input: Settings): Settings {
     claudeModel: (s.claudeModel ?? '').trim(),
     codexModel: (s.codexModel ?? '').trim()
   }
-}
-
-export function normalizeDomain(input: string): string {
-  let d = String(input ?? '')
-    .trim()
-    .toLowerCase()
-  d = d
-    .replace(/^[a-z]+:\/\//, '')
-    .replace(/\/.*$/, '')
-    .replace(/^www\./, '')
-    .replace(/:\d+$/, '')
-  return /^[a-z0-9.-]+\.[a-z]{2,}$/.test(d) ? d : ''
 }

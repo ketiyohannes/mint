@@ -321,6 +321,31 @@ describe('settings store', () => {
     expect(JSON.parse(readFileSync(join(dir, 'secrets.json'), 'utf8'))).toEqual({ anthropic: 'enc-a' })
     expect(await store.getSecret('anthropic')).toBe('enc-a')
   })
+
+  it('persists valid theme and font choices and falls back on unknown ones', async () => {
+    const { mkdtempSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const { SettingsStore } = await import('../../src/main/store/settingsStore')
+    const { PALETTES, FONTS, MONO_FONTS, FONT_SIZES, resolvePalette } = await import('../../src/shared/appearance')
+    const dir = mkdtempSync(join(tmpdir(), 'mint-appearance-'))
+    const store = new SettingsStore(dir, { available: () => true, encrypt: (p) => p, decrypt: (c) => c })
+
+    const updated = await store.update({ theme: 'nord', font: 'newsreader', monoFont: 'jetbrains-mono', fontSize: 'lg' })
+    expect(updated).toMatchObject({ theme: 'nord', font: 'newsreader', monoFont: 'jetbrains-mono', fontSize: 'lg' })
+
+    const sanitized = await store.update({ theme: 'bogus' as never, font: 'comic' as never, monoFont: 'bad' as never, fontSize: 'huge' as never })
+    expect(sanitized).toMatchObject({ theme: 'light', font: 'geist', monoFont: 'geist-mono', fontSize: 'md' })
+
+    expect(resolvePalette('system', false).id).toBe('light')
+    expect(resolvePalette('system', true).id).toBe('dark')
+    expect(resolvePalette('sepia', true)).toMatchObject({ id: 'sepia', appearance: 'light' })
+    expect(resolvePalette('forest', false)).toMatchObject({ id: 'forest', appearance: 'dark' })
+    expect(PALETTES.length).toBeGreaterThanOrEqual(9)
+    expect(FONTS.length).toBeGreaterThanOrEqual(6)
+    expect(MONO_FONTS.length).toBeGreaterThanOrEqual(4)
+    expect(FONT_SIZES.map((s) => s.id)).toEqual(['sm', 'md', 'lg', 'xl'])
+  })
 })
 
 describe('tutor offers', () => {

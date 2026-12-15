@@ -9,7 +9,7 @@ import type { LanguageId } from '@shared/languages'
 import { codeLanguage, indentSize } from '../lib/codeLanguages'
 
 const theme = EditorView.theme({
-  '&': { fontSize: '12.5px', backgroundColor: 'var(--surface-2)', color: 'var(--fg)' },
+  '&': { fontSize: 'calc(12.5px * var(--text-scale, 1))', backgroundColor: 'var(--surface-2)', color: 'var(--fg)' },
   '.cm-content': { fontFamily: 'var(--font-mono)', caretColor: 'var(--fg)' },
   '.cm-gutters': { backgroundColor: 'var(--surface-2)', color: 'var(--muted)', border: 'none' },
   '.cm-activeLine, .cm-activeLineGutter': { backgroundColor: 'color-mix(in srgb, var(--surface-3) 60%, transparent)' },

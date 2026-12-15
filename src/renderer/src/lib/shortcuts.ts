@@ -32,7 +32,9 @@ const COMBOS = {
   saveSticky: { key: 'Enter', mod: true },
   bold: { key: 'b', mod: true },
   italic: { key: 'i', mod: true },
-  underline: { key: 'u', mod: true }
+  underline: { key: 'u', mod: true },
+  undo: { key: 'z', mod: true },
+  redo: { key: 'z', mod: true, shift: true }
 } as const satisfies Record<string, Combo>
 
 export type ShortcutId = keyof typeof COMBOS

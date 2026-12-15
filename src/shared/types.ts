@@ -7,9 +7,12 @@
  * these structures after schema validation.
  */
 
+import type { FontId, FontSize, MonoFontId, ThemePref } from './appearance'
 import type { FocusSpec } from './focus'
 import type { StudyDepth } from './depth'
 import type { LanguageId } from './languages'
+
+export type { FontId, FontSize, MonoFontId, PaletteId, ThemePref } from './appearance'
 
 export type ID = string
 
@@ -28,7 +31,6 @@ export interface ModelOption {
   /** The harness's own default. */
   isDefault?: boolean
 }
-export type ThemePref = 'light' | 'dark' | 'system'
 /** Where the open lesson's brief, reading and checks show: docked over the chat, or in the Study tab beside it. */
 export type LessonView = 'dock' | 'tab'
 /**
@@ -46,6 +48,9 @@ export interface Settings {
   /** Default allowlist used when a class builds a curriculum from trusted sources. */
   trustedDomains: string[]
   theme: ThemePref
+  font: FontId
+  monoFont: MonoFontId
+  fontSize: FontSize
   lessonView: LessonView
   /** How many checks a lesson has after the reading (shared/depth.ts). */
   studyDepth: StudyDepth

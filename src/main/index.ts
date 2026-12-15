@@ -11,7 +11,8 @@ import { diagramResourcesDir, handleDiagramProtocol, registerDiagramScheme, rest
 import { createFixtureFetch } from './testing/fixtureFetch'
 import { Updater } from './updater'
 import { Popouts, type PopoutSize } from './windows'
-import type { PopoutKind } from '@shared/types'
+import type { PaletteId, PopoutKind, ThemePref } from '@shared/types'
+import { getPalette, resolvePalette } from '@shared/appearance'
 
 // Electron's ESM loader only exposes a default export for 'electron'.
 const { app, BrowserWindow, dialog, ipcMain, nativeTheme, safeStorage, screen, session, shell } = electron
@@ -99,13 +100,35 @@ const isWindows = process.platform === 'win32'
  * the window and Windows draws its own buttons over the top-right corner, in
  * the header's colours (1px short of the 52px header, so its border shows).
  */
-const WINDOW_CONTROLS = {
-  light: { color: '#f6f6f4', symbolColor: '#161616' },
-  dark: { color: '#111111', symbolColor: '#e7e7e5' },
-  height: 51
+const WINDOW_CONTROLS_HEIGHT = 51
+/** The saved theme preference; 'system' follows the OS as it changes. */
+let activeTheme: ThemePref = 'system'
+/** The palette it resolves to. Windows are painted in its background until the page has drawn itself, so dark or tinted themes never flash white. */
+let windowPalette: PaletteId = 'light'
+
+function windowColors(id: PaletteId): { color: string; symbolColor: string } {
+  const p = getPalette(id)
+  return { color: p.tokens['--bg'], symbolColor: p.tokens['--fg'] }
 }
-/** Whether the interface is dark. The window is painted in the theme's background until the page has drawn itself, so a dark theme never flashes white. */
-let darkWindow = false
+
+/**
+ * The one place the window chrome follows the theme. Idempotent: the settings
+ * handler, start-up and OS theme changes all call it. A concrete palette pins
+ * nativeTheme to its appearance, so web content and native controls agree;
+ * 'system' hands the choice back to the OS.
+ */
+function applyWindowTheme(theme: ThemePref): void {
+  activeTheme = theme
+  const source = theme === 'system' ? 'system' : getPalette(theme).appearance
+  if (nativeTheme.themeSource !== source) nativeTheme.themeSource = source
+  windowPalette = resolvePalette(theme, nativeTheme.shouldUseDarkColors).id
+  const colors = windowColors(windowPalette)
+  for (const win of [mainWindow, ...(popouts?.all() ?? [])]) {
+    if (!win || win.isDestroyed()) continue
+    win.setBackgroundColor(colors.color)
+    if (isWindows) win.setTitleBarOverlay({ ...colors, height: WINDOW_CONTROLS_HEIGHT })
+  }
+}
 
 /**
  * One of mint's windows: the main one, or a part of it (the lesson, the panel)
@@ -113,7 +136,7 @@ let darkWindow = false
  * with the same restrictions.
  */
 function openWindow(view: 'main' | PopoutKind, size: PopoutSize, at: Rectangle | null): BrowserWindowType {
-  const colors = darkWindow ? WINDOW_CONTROLS.dark : WINDOW_CONTROLS.light
+  const colors = windowColors(windowPalette)
   const win = new BrowserWindow({
     ...size,
     ...(at ?? {}),
@@ -122,7 +145,7 @@ function openWindow(view: 'main' | PopoutKind, size: PopoutSize, at: Rectangle |
     backgroundColor: colors.color,
     titleBarStyle: isMac ? 'hiddenInset' : isWindows ? 'hidden' : 'default',
     trafficLightPosition: { x: 16, y: 18 },
-    ...(isWindows ? { titleBarOverlay: { ...colors, height: WINDOW_CONTROLS.height } } : {}),
+    ...(isWindows ? { titleBarOverlay: { ...colors, height: WINDOW_CONTROLS_HEIGHT } } : {}),
     webPreferences: {
       preload: join(here, '../preload/index.cjs'),
       sandbox: true,
@@ -280,14 +303,7 @@ function start(): void {
     },
     host: {
       platform: process.platform,
-      setWindowTheme: (dark) => {
-        darkWindow = dark
-        const colors = dark ? WINDOW_CONTROLS.dark : WINDOW_CONTROLS.light
-        for (const win of [mainWindow, ...(popouts?.all() ?? [])]) {
-          win?.setBackgroundColor(colors.color)
-          if (isWindows) win?.setTitleBarOverlay({ ...colors, height: WINDOW_CONTROLS.height })
-        }
-      },
+      onThemeChange: applyWindowTheme,
       openExternal: (url) => shell.openExternal(url),
       openPath: async (p) => {
         await shell.openPath(p)
@@ -306,6 +322,10 @@ function start(): void {
     }
   })
   registerIpc(core)
+  // Under 'system', an OS switch between light and dark repaints the chrome; a concrete palette ignores it.
+  nativeTheme.on('updated', () => {
+    if (activeTheme === 'system') applyWindowTheme('system')
+  })
   // The saved theme decides the window's first colour; without it (a first run, an unreadable file) the system's does.
   void core.handlers.settings
     .get()
@@ -314,7 +334,7 @@ function start(): void {
       () => 'system' as const
     )
     .then((theme) => {
-      darkWindow = theme === 'dark' || (theme === 'system' && nativeTheme.shouldUseDarkColors)
+      applyWindowTheme(theme)
       if (!mainWindow) createWindow()
       updater?.start()
     })

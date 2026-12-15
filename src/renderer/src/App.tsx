@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type JSX } from 'react'
+import { useCallback, useEffect, useRef, useState, type JSX } from 'react'
 import { LAST_CLASS_KEY, useApp, type Route } from './state/app'
 import { useClassBundle } from './state/useClass'
 import { Sidebar } from './components/Sidebar'
@@ -7,9 +7,7 @@ import { Toasts } from './components/Toasts'
 import { SettingsView } from './views/SettingsView'
 import { Workspace } from './views/Workspace'
 import { Icon } from './components/Icon'
-import { api } from './lib/api'
 import { useUpdates } from './lib/useUpdates'
-import { useDarkTheme } from './lib/useDarkTheme'
 import { holdForClass, useWindowMessages } from './lib/windows'
 import { useNewClass } from './lib/newClass'
 import { ErrorBoundary } from './components/ErrorBoundary'
@@ -35,6 +33,11 @@ export function App(): JSX.Element {
   /** Where Esc in Settings goes back to. */
   const beforeSettings = useRef<Route | null>(null)
   if (route.name !== 'settings') beforeSettings.current = route
+  const leaveSettings = useCallback(() => {
+    const { classes } = nav.current
+    const classId = classes.find((c) => c.id === localStorage.getItem(LAST_CLASS_KEY))?.id ?? classes[0]?.id
+    go(beforeSettings.current ?? (classId ? { name: 'class', classId } : { name: 'home' }))
+  }, [go])
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       // An editor that used the key (a code exercise's ⌘/, say) keeps it.
@@ -55,14 +58,13 @@ export function App(): JSX.Element {
         e.preventDefault()
         go(matchesShortcut(e, 'shortcuts') ? { name: 'settings', section: 'shortcuts' } : { name: 'settings' })
       } else if (e.key === 'Escape' && !e.isComposing && route.name === 'settings' && !isTypingTarget(e.target)) {
-        const classId = lastClass()
         e.preventDefault()
-        go(beforeSettings.current ?? (classId ? { name: 'class', classId } : { name: 'home' }))
+        leaveSettings()
       }
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [go])
+  }, [go, leaveSettings])
   // The lesson's or the panel's window asked something of the chat while this window was elsewhere
   // (Settings, another class): go to that class, where the workspace takes it from there.
   useWindowMessages((m) => {
@@ -72,10 +74,6 @@ export function App(): JSX.Element {
     holdForClass(m)
     go({ name: 'class', classId: m.classId })
   })
-  // The window's own controls (drawn over the app on Windows) follow the theme.
-  const dark = useDarkTheme()
-  useEffect(() => void api.system.windowTheme(dark).catch(() => undefined), [dark])
-
   // An update waiting in the hidden sidebar still gets noticed.
   const updateState = useUpdates().status?.state.status
   const updateWaiting = updateState === 'available' || updateState === 'ready'
@@ -99,7 +97,7 @@ export function App(): JSX.Element {
       {sidebarOpen && <Sidebar bundle={bundle} onCollapse={() => setSidebarOpen(false)} />}
       <main className="main">
         {route.name === 'settings' ? (
-          <SettingsView />
+          <SettingsView onBack={sidebarOpen ? undefined : leaveSettings} />
         ) : classId ? (
           bundle ? (
             <ErrorBoundary key={classId} label="this class">

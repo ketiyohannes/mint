@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type JSX, type ReactNode } from 'react'
 import type { ProviderId, SecretName, Settings, TutorStyle } from '@shared/types'
+import { FONT_SIZES, FONTS, MONO_FONTS, PALETTES } from '@shared/appearance'
 import { PHASE_LABEL, STUDY_DEPTHS } from '@shared/depth'
 import { useApp } from '../state/app'
 import { api, timeAgo } from '../lib/api'
@@ -8,7 +9,7 @@ import { Icon } from '../components/Icon'
 import { ModelSelect } from '../components/ModelPicker'
 import { SHORTCUT_GROUPS, shortcutLabel } from '../lib/shortcuts'
 
-export function SettingsView(): JSX.Element {
+export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Element {
   const { settings, setSettings, run, route } = useApp()
   const [testing, setTesting] = useState<ProviderId | null>(null)
   const [test, setTest] = useState<{ provider: ProviderId; ok: boolean; message: string } | null>(null)
@@ -70,6 +71,11 @@ export function SettingsView(): JSX.Element {
   return (
     <>
       <div className="topbar">
+        {onBack && (
+          <button className="icon-btn" onClick={onBack} title="Back (Esc)" aria-label="Back" data-testid="settings-back">
+            <Icon name="back" size={15} />
+          </button>
+        )}
         <div className="crumbs">
           <b>Settings</b>
         </div>
@@ -178,24 +184,130 @@ export function SettingsView(): JSX.Element {
             </form>
           </div>
 
-          <h2 className="section-title">Appearance and data</h2>
+          <h2 className="section-title">Appearance</h2>
           <div className="card stack">
-            <div className="row">
-              <span style={{ width: 120 }}>Theme</span>
-              <div className="tabs">
-                {(
-                  [
-                    ['light', 'Light'],
-                    ['dark', 'Dark'],
-                    ['system', 'System']
-                  ] as const
-                ).map(([t, label]) => (
-                  <button key={t} className={`tab ${settings.theme === t ? 'active' : ''}`} onClick={() => void update({ theme: t })} data-testid={`theme-${t}`}>
-                    {label}
+            <div className="appearance-group">
+              <span className="appearance-label">Theme</span>
+              <div className="theme-grid" role="radiogroup" aria-label="Theme">
+                <button
+                  role="radio"
+                  aria-checked={settings.theme === 'system'}
+                  className={`theme-swatch ${settings.theme === 'system' ? 'on' : ''}`}
+                  onClick={() => void update({ theme: 'system' })}
+                  data-testid="theme-system"
+                >
+                  <span className="theme-preview" aria-hidden="true">
+                    <span className="theme-preview-split">
+                      <span style={{ background: '#f6f6f4' }}>
+                        <span className="theme-preview-dot" style={{ background: '#161616' }} />
+                      </span>
+                      <span style={{ background: '#111111' }}>
+                        <span className="theme-preview-dot" style={{ background: '#e7e7e5' }} />
+                      </span>
+                    </span>
+                  </span>
+                  <span className="theme-swatch-name">System</span>
+                </button>
+                {PALETTES.map((p) => (
+                  <button
+                    key={p.id}
+                    role="radio"
+                    aria-checked={settings.theme === p.id}
+                    className={`theme-swatch ${settings.theme === p.id ? 'on' : ''}`}
+                    onClick={() => void update({ theme: p.id })}
+                    data-testid={`theme-${p.id}`}
+                  >
+                    <span className="theme-preview" aria-hidden="true">
+                      <span className="theme-preview-side" style={{ background: p.tokens['--bg-sidebar'] }} />
+                      <span className="theme-preview-main" style={{ background: p.tokens['--bg'] }}>
+                        <span className="theme-preview-card" style={{ background: p.tokens['--surface'] }}>
+                          <span className="theme-preview-line" style={{ background: p.tokens['--fg'] }} />
+                          <span className="theme-preview-dot" style={{ background: p.tokens['--accent'] }} />
+                        </span>
+                      </span>
+                    </span>
+                    <span className="theme-swatch-name">{p.label}</span>
                   </button>
                 ))}
               </div>
             </div>
+
+            <div className="appearance-group">
+              <span className="appearance-label">Font</span>
+              <div className="font-grid" role="radiogroup" aria-label="Font">
+                {FONTS.map((f) => (
+                  <button
+                    key={f.id}
+                    role="radio"
+                    aria-checked={settings.font === f.id}
+                    className={`font-card ${settings.font === f.id ? 'on' : ''}`}
+                    style={{ fontFamily: f.stack }}
+                    onClick={() => void update({ font: f.id })}
+                    data-testid={`font-${f.id}`}
+                  >
+                    <span className="font-card-sample" aria-hidden="true">
+                      Aa
+                    </span>
+                    <span className="font-card-name">{f.label}</span>
+                    <span className="font-card-note">{f.note}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="appearance-group">
+              <span className="appearance-label">Code font</span>
+              <div className="mono-grid" role="radiogroup" aria-label="Code font">
+                {MONO_FONTS.map((m) => (
+                  <button
+                    key={m.id}
+                    role="radio"
+                    aria-checked={settings.monoFont === m.id}
+                    className={`font-card ${settings.monoFont === m.id ? 'on' : ''}`}
+                    style={{ fontFamily: m.stack }}
+                    onClick={() => void update({ monoFont: m.id })}
+                    data-testid={`mono-font-${m.id}`}
+                  >
+                    <span className="font-card-sample" aria-hidden="true">
+                      {'fn(x)'}
+                    </span>
+                    <span className="font-card-name">{m.label}</span>
+                    <span className="font-card-note">{m.note}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="row">
+              <span style={{ width: 120 }}>Text size</span>
+              <div className="tabs" role="radiogroup" aria-label="Text size">
+                {FONT_SIZES.map((s) => (
+                  <button
+                    key={s.id}
+                    role="radio"
+                    aria-checked={settings.fontSize === s.id}
+                    className={`tab ${settings.fontSize === s.id ? 'active' : ''}`}
+                    onClick={() => void update({ fontSize: s.id })}
+                    data-testid={`font-size-${s.id}`}
+                  >
+                    {s.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="appearance-sample" data-testid="appearance-sample">
+              <p className="appearance-sample-prose">Every idea is easier to hold once you see the problem it answered. Read a short passage, test your intuition, and keep what clicks.</p>
+              <div className="appearance-sample-code">
+                <span className="tok-keyword">function</span> <span className="tok-variableName tok-definition">halve</span>(n) {'{ '}
+                <span className="tok-keyword">return</span> n * <span className="tok-number">0.5</span> {'} '}
+                <span className="tok-comment">{'// keeps code crisp'}</span>
+              </div>
+            </div>
+          </div>
+
+          <h2 className="section-title">Study and data</h2>
+          <div className="card stack">
             <div className="row">
               <span style={{ width: 120 }}>Lessons</span>
               <div className="tabs" role="radiogroup" aria-label="Where lessons show">

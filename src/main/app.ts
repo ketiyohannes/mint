@@ -2,7 +2,7 @@ import type { MintApi } from '@shared/api'
 import { ClassRepo } from './store/classRepo'
 import { SettingsStore, type SecretCipher } from './store/settingsStore'
 import { Kernel, userError, userMessage, type Emitter, type KernelOptions } from './services/kernel'
-import type { ModelOption, ProviderId, UpdateStatus } from '@shared/types'
+import type { ModelOption, ProviderId, ThemePref, UpdateStatus } from '@shared/types'
 import { ClassService } from './services/classes'
 import { SourceService } from './services/sources'
 import { IntakeService } from './services/intake'
@@ -25,8 +25,8 @@ export interface HostBridge {
   openPath(path: string): Promise<void>
   openExternal(url: string): Promise<void>
   platform: string
-  /** Match the window's own controls to the app theme (Windows draws them over the app). */
-  setWindowTheme?(dark: boolean): void
+  /** The saved theme changed: the window background and native controls follow it. */
+  onThemeChange?(theme: ThemePref): void
 }
 
 /** The app updater lives in the Electron layer; headless cores (tests) report updates as disabled. */
@@ -77,7 +77,8 @@ export function createCore(opts: { dataDir: string; cipher: SecretCipher; emitte
     settings: {
       get: () => settings.view(),
       update: async (patch) => {
-        await settings.update(patch)
+        const next = await settings.update(patch)
+        opts.host.onThemeChange?.(next.theme)
         return settings.view()
       },
       setSecret: async (name, value) => {
@@ -249,8 +250,7 @@ export function createCore(opts: { dataDir: string; cipher: SecretCipher; emitte
         if (!/^https?:\/\//i.test(String(url))) throw userError('Only web links can be opened.')
         await opts.host.openExternal(url)
       },
-      platform: async () => opts.host.platform,
-      windowTheme: async (dark) => opts.host.setWindowTheme?.(dark === true)
+      platform: async () => opts.host.platform
     },
     updates: opts.updates ?? disabledUpdates(),
     windows: opts.windows ?? noWindows()

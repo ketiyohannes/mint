@@ -1,13 +1,14 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type JSX, type ReactNode } from 'react'
 import type { ClassSummary, ProgressEvent, SettingsView } from '@shared/types'
 import { api, errorMessage } from '../lib/api'
+import { applyAppearance } from '../lib/appearance'
 import { sendToWindows, useWindowMessages } from '../lib/windows'
 
 /**
  * `chatId: null` is a new chat (the centered prompt); omitted means "the latest chat".
  * Settings can open scrolled to one of its sections.
  */
-export type Route = { name: 'home' } | { name: 'settings'; section?: 'shortcuts' } | { name: 'class'; classId: string; chatId?: string | null }
+export type Route = { name: 'home' } | { name: 'settings'; section?: 'shortcuts' | 'appearance' } | { name: 'class'; classId: string; chatId?: string | null }
 
 export interface Toast {
   id: number
@@ -33,9 +34,6 @@ interface AppState {
 }
 
 export const LAST_CLASS_KEY = 'mint.lastClass'
-/** The theme last shown ('light' or 'dark'), so the next start paints it before Settings load. */
-export const THEME_KEY = 'mint.theme'
-
 const Ctx = createContext<AppState | null>(null)
 
 export function useApp(): AppState {
@@ -105,24 +103,15 @@ export function AppProvider({ children }: { children: ReactNode }): JSX.Element 
     }
   }, [refreshClasses, toast])
 
-  // Theme. Until Settings load, the theme main.tsx painted (the last one shown) stays.
+  // Appearance (theme, fonts, text size). Until Settings load, what main.tsx painted stays.
   useEffect(() => {
-    const pref = settings?.theme
-    if (!pref) return
+    if (!settings) return
     const media = window.matchMedia('(prefers-color-scheme: dark)')
-    const apply = () => {
-      const dark = pref === 'dark' || (pref === 'system' && media.matches)
-      document.documentElement.dataset.theme = dark ? 'dark' : 'light'
-      try {
-        localStorage.setItem(THEME_KEY, dark ? 'dark' : 'light')
-      } catch {
-        // The next start paints light first.
-      }
-    }
+    const apply = () => applyAppearance({ theme: settings.theme, font: settings.font, monoFont: settings.monoFont, fontSize: settings.fontSize }, media.matches)
     apply()
     media.addEventListener('change', apply)
     return () => media.removeEventListener('change', apply)
-  }, [settings?.theme])
+  }, [settings?.theme, settings?.font, settings?.monoFont, settings?.fontSize])
 
   // Settings changed here are told to the other windows, which read them again (the theme, where lessons show).
   const setSettings = useCallback((s: SettingsView) => {
