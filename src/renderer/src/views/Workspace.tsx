@@ -31,6 +31,7 @@ import { BrowserPanel } from './BrowserPanel'
 import { NotesPanel } from './notes/NotesPanel'
 import { ErrorBoundary } from '../components/ErrorBoundary'
 import { LinksDialog } from '../components/LinksDialog'
+import { MODE_ICON } from '../lib/newClass'
 
 type PanelTab = 'sources' | 'lessons' | 'study' | 'browser' | 'notes'
 
@@ -100,6 +101,9 @@ const DEFAULT_PANEL = 560
 // The narrowest each side gets. styles.css clamps the panel with the same two numbers (--panel-min, --chat-min).
 const MIN_PANEL = 340
 const MIN_CHAT = 420
+/** How far one arrow key press moves the panel's edge or the split. */
+const PANEL_STEP = 24
+const SPLIT_STEP = 0.05
 
 /**
  * A class, like a project in a coding agent: the chat with the tutor, and a
@@ -301,6 +305,36 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
     document.body.classList.add('resizing')
     window.addEventListener('mousemove', move)
     window.addEventListener('mouseup', up)
+  }
+
+  // The splitters move with the arrow keys too, the same way they follow the mouse.
+  const resizeByKey = (e: React.KeyboardEvent) => {
+    if (e.key === 'Home' || e.key === '0') {
+      e.preventDefault()
+      setPanelW(DEFAULT_PANEL)
+      return
+    }
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+    e.preventDefault()
+    const workspace = (e.currentTarget as HTMLElement).parentElement!
+    const startW = workspace.querySelector(':scope > .side-panel')?.getBoundingClientRect().width ?? panelW
+    const maxPanel = Math.max(MIN_PANEL, workspace.getBoundingClientRect().width - MIN_CHAT - 1)
+    // The panel sits right of the chat unless the sides are swapped.
+    const dx = e.key === 'ArrowLeft' ? -PANEL_STEP : PANEL_STEP
+    setPanelW(Math.max(MIN_PANEL, Math.min(maxPanel, swapped ? startW + dx : startW - dx)))
+  }
+
+  const resizeSplitByKey = (e: React.KeyboardEvent) => {
+    if (e.key === 'Home' || e.key === '0') {
+      e.preventDefault()
+      setSplit((s) => ({ ...s, ratio: 0.5 }))
+      return
+    }
+    const [less, more] = split.dir === 'row' ? ['ArrowLeft', 'ArrowRight'] : ['ArrowUp', 'ArrowDown']
+    if (e.key !== less && e.key !== more) return
+    e.preventDefault()
+    const step = e.key === less ? -SPLIT_STEP : SPLIT_STEP
+    setSplit((s) => ({ ...s, ratio: Math.min(0.8, Math.max(0.2, s.ratio + step)) }))
   }
 
   // --- sources viewer -----------------------------------------------------------
@@ -673,7 +707,7 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
     <section key="chat" className={`chat-pane ${dockHere ? 'has-dock' : ''}`} data-testid="chat-pane">
       <div className="pane-head">
         <div className="crumbs">
-          <Icon name="folder" size={14} />
+          <Icon name={MODE_ICON[mode]} size={14} />
           <span className="ellipsis">{bundle.meta.title}</span>
           <span className="muted">/</span>
           <b className="ellipsis" data-testid="chat-title">
@@ -683,7 +717,7 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
         <span className="spacer" />
         <Activity classId={classId} />
         <FocusTimer />
-        <button className="icon-btn" onClick={() => setSwapped((s) => !s)} title="Swap the chat and the panel" aria-label="Swap sides" data-testid="swap">
+        <button className="icon-btn" onClick={() => setSwapped((s) => !s)} title="Swap the chat and the panel" aria-label="Swap sides" aria-pressed={swapped} data-testid="swap">
           <Icon name="swap" size={14} />
         </button>
         <button
@@ -691,6 +725,7 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
           onClick={togglePanel}
           title={`${popouts.panel ? 'Bring the panel back from its window' : panelOpen ? 'Hide the panel' : 'Show the panel'} (${shortcutLabel('togglePanel')})`}
           aria-label="Toggle panel"
+          aria-pressed={panelShown}
           data-testid="toggle-panel"
         >
           <Icon name="sidebar" size={14} />
@@ -737,7 +772,7 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
   const panel = (
     <section key="panel" className="side-panel" data-testid="panel">
       <div className="pane-head">
-        <div className="panel-tabs" role="tablist">
+        <div className="panel-tabs" role="tablist" aria-label="Panel tabs">
           {panelTabs.map((t) => (
             <button
               key={t.id}
@@ -790,6 +825,7 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
                     className={`panel-tab ${splitTab === t.id ? 'active' : ''}`}
                     onClick={() => setPaneTab('b', t.id)}
                     title={t.label}
+                    aria-label={t.label}
                     data-testid={`split-tab-${t.id}`}
                   >
                     <Icon name={t.icon} size={13} />
@@ -811,7 +847,18 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
                 <Icon name="x" size={13} />
               </button>
             </div>
-            <div className="split-divider" onMouseDown={startSplitResize} role="separator" aria-orientation={split.dir === 'row' ? 'vertical' : 'horizontal'} aria-label="Resize the split" />
+            <div
+              className="split-divider"
+              onMouseDown={startSplitResize}
+              onKeyDown={resizeSplitByKey}
+              tabIndex={0}
+              role="separator"
+              aria-orientation={split.dir === 'row' ? 'vertical' : 'horizontal'}
+              aria-label="Resize the split"
+              aria-valuenow={Math.round(split.ratio * 100)}
+              aria-valuemin={20}
+              aria-valuemax={80}
+            />
           </>
         )}
         {/* Sources and Browser stay mounted, so switching tabs keeps your place. */}
@@ -828,6 +875,7 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
                     setFocus(null)
                   }}
                   title={s.title}
+                  aria-current={s.id === activeSourceId ? 'true' : undefined}
                   data-testid="source-tab"
                 >
                   <Icon name={KIND_ICON[s.kind]} size={12} />
@@ -837,10 +885,10 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
             </div>
             {activeMeta?.kind === 'pdf' && (
               <div className="seg" role="group" aria-label="PDF view">
-                <button className={pageView ? 'on' : ''} onClick={() => setTextMode((s) => new Set([...s].filter((x) => x !== activeMeta.id)))} data-testid="view-page">
+                <button className={pageView ? 'on' : ''} aria-pressed={pageView} onClick={() => setTextMode((s) => new Set([...s].filter((x) => x !== activeMeta.id)))} data-testid="view-page">
                   Page
                 </button>
-                <button className={!pageView ? 'on' : ''} onClick={() => showText(activeMeta.id)} data-testid="view-text">
+                <button className={!pageView ? 'on' : ''} aria-pressed={!pageView} onClick={() => showText(activeMeta.id)} data-testid="view-text">
                   Text
                 </button>
               </div>
@@ -857,9 +905,18 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
                 <Icon name={pdfDark ? 'sun' : 'moon'} size={14} />
               </button>
             )}
-            <button className="icon-btn" onClick={() => setHidePins((h) => !h)} title={hidePins ? 'Show stickies' : 'Hide stickies'} aria-label="Toggle stickies" data-testid="toggle-pins">
-              <Icon name={hidePins ? 'eyeOff' : 'eye'} size={14} />
-            </button>
+            {activeMeta && (
+              <button
+                className="icon-btn"
+                onClick={() => setHidePins((h) => !h)}
+                title={hidePins ? 'Show stickies' : 'Hide stickies'}
+                aria-label="Show stickies"
+                aria-pressed={!hidePins}
+                data-testid="toggle-pins"
+              >
+                <Icon name={hidePins ? 'eyeOff' : 'eye'} size={14} />
+              </button>
+            )}
             <button className="icon-btn" onClick={() => setAskLinks(true)} title="Add links: pages, PDFs, documents, videos" aria-label="Add links" data-testid="add-link">
               <Icon name="link" size={13} />
             </button>
@@ -911,7 +968,7 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
             ) : docError ? (
               <div className="empty">{docError}</div>
             ) : !doc ? (
-              <div className="empty">
+              <div className="empty" role="status" aria-label="Loading">
                 <span className="spinner" />
               </div>
             ) : pageView ? (
@@ -1058,9 +1115,14 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
             className="splitter"
             onMouseDown={startResize}
             onDoubleClick={() => setPanelW(DEFAULT_PANEL)}
+            onKeyDown={resizeByKey}
+            tabIndex={0}
             role="separator"
             aria-orientation="vertical"
             aria-label="Resize"
+            aria-valuenow={Math.round(panelW)}
+            aria-valuemin={MIN_PANEL}
+            aria-valuemax={Math.max(MIN_PANEL, window.innerWidth - MIN_CHAT)}
             title="Drag to resize, double-click to reset"
             data-testid="splitter"
           />
@@ -1153,15 +1215,18 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
 function EmptySources({ bundle, onPick, onLinks }: { bundle: ClassBundle; onPick: () => void; onLinks: () => void }): JSX.Element {
   const { jobs } = useApp()
   const importing = jobs.find((j) => j.classId === bundle.meta.id && /^(Reading|Importing)/.test(j.label))
+  const mode = classMode(bundle.meta)
   return (
     <div className="empty">
       {importing ? (
         <div className="status-line">
           <span className="spinner tiny" /> {importing.label}…
         </div>
+      ) : mode === 'quick' ? (
+        <p>A quick course is written from your prompt, with no materials to add.</p>
       ) : (
         <>
-          <p>No sources yet. Drop files, a folder or a link here, or let the tutor find trusted sources.</p>
+          <p>{mode === 'simple' ? 'No sources yet. Drop files, a folder or a link here.' : 'No sources yet. Drop files, a folder or a link here, or let the tutor find trusted sources.'}</p>
           <div className="row">
             <button className="btn" onClick={onPick} data-testid="reader-add">
               <Icon name="plus" size={13} /> Add files
@@ -1208,11 +1273,11 @@ function ClassMenu({ title, mode, onMode, onRename, onDelete }: ClassMenuProps):
   }, [open, title])
   return (
     <div className="menu-anchor" ref={ref}>
-      <button className="icon-btn" aria-label="Class options" title="Class options" onClick={() => setOpen((o) => !o)} data-testid="class-menu">
+      <button className="icon-btn" aria-label="Class options" title="Class options" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen((o) => !o)} data-testid="class-menu">
         <Icon name="more" size={15} />
       </button>
       {open && (
-        <div className="menu">
+        <div className="menu" role="menu">
           <form
             onSubmit={(e) => {
               e.preventDefault()
@@ -1234,6 +1299,7 @@ function ClassMenu({ title, mode, onMode, onRename, onDelete }: ClassMenuProps):
                   <button
                     key={m}
                     className={mode === m ? 'on' : ''}
+                    aria-pressed={mode === m}
                     title={m === 'course' ? 'A plan of lessons with checks' : 'No lessons: a list of what is in your material, explained when you pick'}
                     onClick={() => {
                       setOpen(false)
@@ -1249,6 +1315,7 @@ function ClassMenu({ title, mode, onMode, onRename, onDelete }: ClassMenuProps):
           )}
           <button
             className="menu-item danger"
+            role="menuitem"
             onClick={() => {
               setOpen(false)
               onDelete()

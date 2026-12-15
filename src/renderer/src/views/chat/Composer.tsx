@@ -149,13 +149,15 @@ export function Composer(props: Props): JSX.Element {
   return (
     <div className={`composer-box ${centered ? 'centered' : ''}`} data-testid="composer">
       {showSlash && (
-        <div className="slash-menu" role="listbox" data-testid="slash-menu">
+        <div className="slash-menu" id="composer-slash-menu" role="listbox" data-testid="slash-menu">
           {matches.map((c, i) => (
             <button
               key={c.command}
+              id={`slash-opt-${c.command}`}
               role="option"
               aria-selected={i === slashIndex}
               className={`slash-item ${i === slashIndex ? 'on' : ''}`}
+              onMouseEnter={() => setSlashIndex(i)}
               onMouseDown={(e) => {
                 e.preventDefault()
                 complete(c.command)
@@ -199,6 +201,11 @@ export function Composer(props: Props): JSX.Element {
       <textarea
         ref={inputRef}
         rows={1}
+        role="combobox"
+        aria-autocomplete="list"
+        aria-expanded={showSlash}
+        aria-controls={showSlash ? 'composer-slash-menu' : undefined}
+        aria-activedescendant={showSlash && matches[slashIndex] ? `slash-opt-${matches[slashIndex].command}` : undefined}
         placeholder={placeholder}
         value={draft}
         onChange={(e) => {
@@ -246,13 +253,14 @@ export function Composer(props: Props): JSX.Element {
       />
       <div className="composer-bar">
         <div className="menu-anchor" ref={menuRef}>
-          <button className="icon-btn" aria-label="Actions" title="Actions" onClick={() => setMenu((m) => !m)} data-testid="composer-actions">
+          <button className="icon-btn" aria-label="Actions" title="Actions" aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu((m) => !m)} data-testid="composer-actions">
             <Icon name="plus" size={15} />
           </button>
           {menu && (
-            <div className="menu up">
+            <div className="menu up" role="menu">
               <button
                 className="menu-item"
+                role="menuitem"
                 onClick={() => {
                   setMenu(false)
                   onAddMaterials()
@@ -264,6 +272,7 @@ export function Composer(props: Props): JSX.Element {
               {onAskLinks && (
                 <button
                   className="menu-item"
+                  role="menuitem"
                   onClick={() => {
                     setMenu(false)
                     onAskLinks()
@@ -274,17 +283,17 @@ export function Composer(props: Props): JSX.Element {
                 </button>
               )}
               {mode === 'course' && (
-                <button className="menu-item" disabled={busy} onClick={() => action('/lesson')} data-testid="action-lesson">
+                <button className="menu-item" role="menuitem" disabled={busy} onClick={() => action('/lesson')} data-testid="action-lesson">
                   <Icon name="lesson" size={14} /> Start the next lesson
                 </button>
               )}
-              <button className="menu-item" disabled={busy} onClick={() => action('/quiz')} data-testid="action-quiz">
+              <button className="menu-item" role="menuitem" disabled={busy} onClick={() => action('/quiz')} data-testid="action-quiz">
                 <Icon name="quiz" size={14} /> Quiz me
               </button>
-              <button className="menu-item" disabled={busy} onClick={() => action('/code')} data-testid="action-code">
+              <button className="menu-item" role="menuitem" disabled={busy} onClick={() => action('/code')} data-testid="action-code">
                 <Icon name="code" size={14} /> Code exercise
               </button>
-              <button className="menu-item" onClick={() => action('/diagram ')} data-testid="action-diagram">
+              <button className="menu-item" role="menuitem" onClick={() => action('/diagram ')} data-testid="action-diagram">
                 <Icon name="diagram" size={14} /> Diagram…
               </button>
             </div>
@@ -298,7 +307,7 @@ export function Composer(props: Props): JSX.Element {
             <Icon name="stop" size={11} />
           </button>
         ) : (
-          <button className="send-btn" aria-label="Send" disabled={(!draft.trim() && !quote) || busy} onClick={send} data-testid="ask-send">
+          <button className="send-btn" aria-label="Send" title="Send (Enter)" disabled={(!draft.trim() && !quote) || busy} onClick={send} data-testid="ask-send">
             {busy ? <span className="spinner tiny" /> : <Icon name="arrowUp" size={14} />}
           </button>
         )}

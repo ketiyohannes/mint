@@ -66,7 +66,25 @@ export function NotesPanel({ bundle }: { bundle: ClassBundle }): JSX.Element {
       <div className="notes-bar">
         <label className="notes-search">
           <Icon name="search" size={13} />
-          <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search notes" data-testid="notes-search" />
+          <input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              // Esc clears the search first; only an empty box lets it reach the rest of the window.
+              if (e.key !== 'Escape' || e.nativeEvent.isComposing || !query) return
+              e.preventDefault()
+              e.stopPropagation()
+              setQuery('')
+            }}
+            placeholder="Search notes"
+            aria-label="Search notes"
+            data-testid="notes-search"
+          />
+          {query && (
+            <button type="button" className="icon-btn notes-search-clear" aria-label="Clear search" title="Clear search" onClick={() => setQuery('')} data-testid="notes-search-clear">
+              <Icon name="x" size={12} />
+            </button>
+          )}
         </label>
         <button className="btn sm primary" onClick={() => setOpen(NEW)} data-testid="note-new">
           <Icon name="plus" size={13} /> New note
@@ -93,7 +111,14 @@ export function NotesPanel({ bundle }: { bundle: ClassBundle }): JSX.Element {
             </button>
           </div>
         )}
-        {notes.length > 0 && !shown.length && <div className="notes-empty muted">No notes match “{query}”.</div>}
+        {notes.length > 0 && !shown.length && (
+          <div className="notes-empty muted">
+            <p>No notes match “{query}”.</p>
+            <button className="btn sm" onClick={() => setQuery('')} data-testid="notes-clear-search">
+              Clear search
+            </button>
+          </div>
+        )}
       </div>
     </div>
   )
@@ -339,8 +364,8 @@ function Toolbar({ editor }: { editor: Editor }): JSX.Element {
   return (
     <div className="note-toolbar" role="toolbar" aria-label="Formatting" onMouseDown={(e) => (e.target as HTMLElement).tagName !== 'INPUT' && e.preventDefault()}>
       <Group>
-        <Btn icon={ArrowCounterClockwiseIcon} label="Undo" disabled={!s.canUndo} onClick={() => c().undo().run()} />
-        <Btn icon={ArrowClockwiseIcon} label="Redo" disabled={!s.canRedo} onClick={() => c().redo().run()} />
+        <Btn icon={ArrowCounterClockwiseIcon} label={`Undo (${shortcutLabel('undo')})`} disabled={!s.canUndo} onClick={() => c().undo().run()} />
+        <Btn icon={ArrowClockwiseIcon} label={`Redo (${shortcutLabel('redo')})`} disabled={!s.canRedo} onClick={() => c().redo().run()} />
       </Group>
       <Group>
         <Btn icon={TextHOneIcon} label="Heading 1" on={s.h1} onClick={() => c().toggleHeading({ level: 1 }).run()} />

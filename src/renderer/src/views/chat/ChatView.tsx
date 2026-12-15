@@ -316,7 +316,7 @@ export function ChatView({ bundle, thread, onThread, onAddMaterials, onAskLinks,
               : mode === 'simple'
                 ? 'Ask anything about this material, or type / for tools'
                 : 'Ask anything, or type / for tools'
-            : 'Reply…  (/ for tools)'
+            : 'Reply… (/ for tools)'
       }
       centered={empty}
       mode={mode}
@@ -350,7 +350,7 @@ export function ChatView({ bundle, thread, onThread, onAddMaterials, onAskLinks,
               ) : mode === 'simple' ? (
                 <span>Add the paper or book you want to read. mint lists what is in it and explains what you pick.</span>
               ) : (
-                <span>No materials yet: I will find trusted sources, or add your own.</span>
+                <span>No materials yet: mint finds trusted sources, or add your own.</span>
               )}
               {mode === 'simple' && listing && !job && (
                 <span className="hero-job">
@@ -368,11 +368,23 @@ export function ChatView({ bundle, thread, onThread, onAddMaterials, onAskLinks,
               <div className="hero-length" data-testid="quick-length">
                 <span className="muted small">Length</span>
                 <div className="seg" role="group" aria-label="Length of the course">
-                  <button className={minutes === null ? 'on' : ''} onClick={() => setMinutes(null)} title="mint picks a length from what you ask for" data-testid="quick-length-auto">
+                  <button
+                    className={minutes === null ? 'on' : ''}
+                    aria-pressed={minutes === null}
+                    onClick={() => setMinutes(null)}
+                    title="mint picks a length from what you ask for"
+                    data-testid="quick-length-auto"
+                  >
                     Auto
                   </button>
                   {QUICK_LENGTHS.map((l) => (
-                    <button key={l.minutes} className={minutes === l.minutes ? 'on' : ''} onClick={() => setMinutes(l.minutes)} data-testid={`quick-length-${l.minutes}`}>
+                    <button
+                      key={l.minutes}
+                      className={minutes === l.minutes ? 'on' : ''}
+                      aria-pressed={minutes === l.minutes}
+                      onClick={() => setMinutes(l.minutes)}
+                      data-testid={`quick-length-${l.minutes}`}
+                    >
                       {l.label}
                     </button>
                   ))}
@@ -441,7 +453,7 @@ export function ChatView({ bundle, thread, onThread, onAddMaterials, onAskLinks,
         </>
       )}
       {follow && shown && (
-        <div className="sel-toolbar floating-ask" style={{ left: follow.x, top: follow.y - 6 }} onMouseDown={(e) => e.preventDefault()}>
+        <div className="sel-toolbar floating-ask" style={{ left: follow.x, top: Math.max(8, follow.y - 44) }} onMouseDown={(e) => e.preventDefault()}>
           <button
             onClick={() => {
               setQuote({ text: follow.quote, source: 'Tutor' })
@@ -552,7 +564,7 @@ function MessageView({ m, isLast, ladder, canMoreHelp, onMoreHelp, onRetry }: Me
       {m.widget && <Widget message={m} />}
       {m.text && !m.error && (
         <div className={`msg-actions ${isLast ? 'last' : ''}`}>
-          <button className="icon-btn" title={copied ? 'Copied' : 'Copy'} aria-label="Copy reply" onClick={() => void copy()} data-testid="copy-reply">
+          <button className="icon-btn" title={copied ? 'Copied' : 'Copy'} aria-label={copied ? 'Copied' : 'Copy reply'} onClick={() => void copy()} data-testid="copy-reply">
             <Icon name={copied ? 'check' : 'copy'} size={14} />
           </button>
           {ladder && m.rung && !m.widget && (

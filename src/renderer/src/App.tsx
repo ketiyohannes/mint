@@ -104,9 +104,14 @@ export function App(): JSX.Element {
               <Workspace bundle={bundle} chatId={route.name === 'class' ? route.chatId : undefined} />
             </ErrorBoundary>
           ) : error ? (
-            <div className="empty">{error}</div>
+            <div className="empty stack" style={{ alignItems: 'center' }}>
+              <p>{error}</p>
+              <button className="btn sm" onClick={() => void loaded.reload()} data-testid="retry-class">
+                <Icon name="refresh" size={13} /> Retry
+              </button>
+            </div>
           ) : (
-            <div className="empty">
+            <div className="empty" role="status" aria-label="Loading">
               <span className="spinner" />
             </div>
           )
@@ -121,19 +126,19 @@ export function App(): JSX.Element {
                 mint
               </div>
               <p className="muted">Open a folder of books, papers, notes or slides. Then tell the tutor what you want to learn. The more you use it, the less you will need it.</p>
-              <div className="row" style={{ justifyContent: 'center' }}>
+              <div className="row wrap" style={{ justifyContent: 'center' }}>
                 <button className="btn primary" disabled={creating} onClick={() => void create('course')} data-testid="welcome-open-folder">
-                  <Icon name="folderPlus" size={14} /> Open a folder
+                  <Icon name="folderPlus" size={14} /> Course from a folder
                 </button>
                 <button className="btn" disabled={creating} onClick={() => void create('links')} title="Videos, pages, PDFs or documents on the web" data-testid="welcome-links">
-                  <Icon name="link" size={14} /> Start from links
+                  <Icon name="link" size={14} /> Class from links
                 </button>
                 <button className="btn" disabled={creating} onClick={() => void create('course-empty')} data-testid="welcome-new-class">
-                  Start without materials
+                  Course without materials
                 </button>
               </div>
               <p className="muted small welcome-or">In a hurry? Skip the course.</p>
-              <div className="row" style={{ justifyContent: 'center' }}>
+              <div className="row wrap" style={{ justifyContent: 'center' }}>
                 <button
                   className="btn ghost"
                   disabled={creating}
@@ -141,7 +146,7 @@ export function App(): JSX.Element {
                   title="mint lists what is in your material and explains what you pick"
                   data-testid="welcome-simple"
                 >
-                  <Icon name="list" size={14} /> Explain a paper
+                  <Icon name="list" size={14} /> Simple class
                 </button>
                 <button
                   className="btn ghost"
@@ -150,7 +155,7 @@ export function App(): JSX.Element {
                   title="Describe what you want to learn; mint writes a short course to read"
                   data-testid="welcome-quick"
                 >
-                  <Icon name="bolt" size={14} /> Write me a quick course
+                  <Icon name="bolt" size={14} /> Quick course
                 </button>
               </div>
             </div>

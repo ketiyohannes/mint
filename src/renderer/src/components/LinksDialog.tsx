@@ -105,6 +105,7 @@ export function LinksDialog({ title, action, onSubmit, onClose, chooseMode }: Pr
                   key={m}
                   type="button"
                   className={mode === m ? 'on' : ''}
+                  aria-pressed={mode === m}
                   title={m === 'course' ? 'A plan of lessons with checks' : 'No lessons: a list of what is in your material, explained when you pick'}
                   onClick={() => setMode(m)}
                   data-testid={`links-mode-${m}`}

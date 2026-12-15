@@ -230,7 +230,7 @@ function CourseStatus({ course, written, onStop, onResume }: { course: QuickCour
   }
   return (
     <span className={`course-status ${course.status === 'failed' ? 'warn' : ''}`} title={course.error} data-testid="course-status">
-      {course.status === 'failed' ? 'The writing stopped on an error' : 'Stopped'}: {written} of {total} parts written
+      {course.status === 'failed' ? (course.error ? `The writing stopped: ${course.error}` : 'The writing stopped on an error') : 'Stopped'}: {written} of {total} parts written
       <button className="link-btn" onClick={onResume} data-testid="course-resume">
         <Icon name="play" size={11} /> Write the rest
       </button>

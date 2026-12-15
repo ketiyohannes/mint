@@ -150,7 +150,7 @@ export function ModelPicker(): JSX.Element | null {
                 </button>
               ))}
               {unlisted && (
-                <div className="model-row on" aria-checked>
+                <div className="model-row on" role="menuitemradio" aria-checked="true">
                   <span className="model-check">
                     <Icon name="check" size={12} />
                   </span>
