@@ -133,6 +133,7 @@ export const SHORTCUT_GROUPS: ShortcutGroup[] = [
       { keys: withMod('scroll'), label: 'Zoom a PDF' },
       { keys: shortcutLabel('saveSticky'), label: 'Save a sticky note' },
       { keys: `${shortcutLabel('bold')}, ${shortcutLabel('italic')}, ${shortcutLabel('underline')}`, label: 'Bold, italic and underline in a note' },
+      { keys: `${shortcutLabel('undo')}, ${shortcutLabel('redo')}`, label: 'Undo and redo in a note' },
       { keys: withMod('click'), label: 'Open a link in a note' }
     ]
   }

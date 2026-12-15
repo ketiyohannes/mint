@@ -51,11 +51,18 @@ import { MathNode } from './mathNode'
 export function NotesPanel({ bundle }: { bundle: ClassBundle }): JSX.Element {
   const [open, setOpen] = useState<string | null>(null)
   const [query, setQuery] = useState('')
+  const searchRef = useRef<HTMLInputElement>(null)
   const notes = useMemo(() => [...bundle.notes].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), [bundle.notes])
 
   if (open) {
     const note = open === NEW ? null : (notes.find((n) => n.id === open) ?? null)
     return <NoteEditor key={open} classId={bundle.meta.id} note={note} onClose={() => setOpen(null)} />
+  }
+
+  // The clear buttons unmount as the query empties; focus goes back to the box instead of the page.
+  const clearSearch = () => {
+    setQuery('')
+    searchRef.current?.focus()
   }
 
   const q = query.trim().toLowerCase()
@@ -64,9 +71,10 @@ export function NotesPanel({ bundle }: { bundle: ClassBundle }): JSX.Element {
   return (
     <div className="notes" data-testid="notes">
       <div className="notes-bar">
-        <label className="notes-search">
+        <div className="notes-search">
           <Icon name="search" size={13} />
           <input
+            ref={searchRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
@@ -81,11 +89,11 @@ export function NotesPanel({ bundle }: { bundle: ClassBundle }): JSX.Element {
             data-testid="notes-search"
           />
           {query && (
-            <button type="button" className="notes-search-clear" aria-label="Clear search" title="Clear search" onClick={() => setQuery('')} data-testid="notes-search-clear">
+            <button type="button" className="notes-search-clear" aria-label="Clear search" title="Clear search" onClick={clearSearch} data-testid="notes-search-clear">
               <Icon name="x" size={12} />
             </button>
           )}
-        </label>
+        </div>
         <button className="btn sm primary" onClick={() => setOpen(NEW)} data-testid="note-new">
           <Icon name="plus" size={13} /> New note
         </button>
@@ -114,7 +122,7 @@ export function NotesPanel({ bundle }: { bundle: ClassBundle }): JSX.Element {
         {notes.length > 0 && !shown.length && (
           <div className="notes-empty muted">
             <p>No notes match “{query}”.</p>
-            <button className="btn sm" onClick={() => setQuery('')} data-testid="notes-clear-search">
+            <button className="btn sm" onClick={clearSearch} data-testid="notes-clear-search">
               Clear search
             </button>
           </div>

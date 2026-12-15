@@ -404,13 +404,20 @@ describe('appearance registry', () => {
       const ratio = contrastRatio(tokens[fg], tokens[bg])
       if (ratio < min) failures.push(`${id}: ${fg} on ${bg} is ${ratio.toFixed(2)}, needs ${min}`)
     }
+    const surfaces = ['--bg', '--surface', '--surface-2', '--surface-3', '--bg-sidebar']
     for (const p of PALETTES) {
       const t: Record<string, string> = p.tokens
       for (const bg of ['--bg', '--surface', '--bg-sidebar']) expectContrast(p.id, '--fg', bg, 7, t)
-      for (const fg of ['--fg-2', '--muted', '--primary', '--accent', '--ok', '--warn', '--danger']) {
+      // Secondary text sits on every surface, cards and the sidebar included.
+      for (const fg of ['--fg-2', '--muted']) {
+        for (const bg of surfaces) expectContrast(p.id, fg, bg, 4.5, t)
+      }
+      if (contrastRatio(t['--fg-2'], t['--bg']) <= contrastRatio(t['--muted'], t['--bg'])) failures.push(`${p.id}: --fg-2 is not stronger than --muted`)
+      for (const fg of ['--primary', '--accent', '--ok', '--warn', '--danger']) {
         for (const bg of ['--bg', '--surface']) expectContrast(p.id, fg, bg, 4.5, t)
       }
-      expectContrast(p.id, '--primary-fg', '--primary', 4.5, t)
+      // Buttons, and the question and note pins in the reader gutter, carry --primary-fg on their fill.
+      for (const bg of ['--primary', '--thread-underline', '--note-color']) expectContrast(p.id, '--primary-fg', bg, 4.5, t)
       for (const fg of ['--code-keyword', '--code-string', '--code-number', '--code-type', '--code-name', '--code-atom', '--code-builtin']) {
         expectContrast(p.id, fg, '--surface-2', 4.5, t)
       }
@@ -425,10 +432,10 @@ describe('settings store themes', () => {
     const { tmpdir } = await import('node:os')
     const { join } = await import('node:path')
     const { SettingsStore } = await import('../../src/main/store/settingsStore')
-    const { DEFAULT_THEME } = await import('../../src/shared/appearance')
+    const { DEFAULT_THEME, PALETTES } = await import('../../src/shared/appearance')
     const dir = mkdtempSync(join(tmpdir(), 'mint-themes-'))
     const cipher = { available: () => true, encrypt: (p: string) => p, decrypt: (c: string) => c }
-    for (const theme of ['paper', 'rose', 'sand', 'midnight', 'plum', 'system'] as const) {
+    for (const theme of [...PALETTES.map((p) => p.id), 'system' as const]) {
       await new SettingsStore(dir, cipher).update({ theme })
       expect((await new SettingsStore(dir, cipher).get()).theme).toBe(theme)
     }
@@ -437,6 +444,34 @@ describe('settings store themes', () => {
       expect(saved.theme).toBe(DEFAULT_THEME)
       expect((await new SettingsStore(dir, cipher).get()).theme).toBe(DEFAULT_THEME)
     }
+  })
+})
+
+describe('stored theme at start-up', () => {
+  const storage = (entries: Record<string, string>) => ({ getItem: (key: string) => entries[key] ?? null })
+
+  it('reads a bare legacy polarity as System, so the first paint matches the native theme main already set', async () => {
+    const { resolveStoredTheme } = await import('../../src/renderer/src/lib/appearance')
+    const { resolvePalette } = await import('../../src/shared/appearance')
+    const legacyStores: Record<string, string>[] = [{ 'mint.theme': 'light' }, { 'mint.theme': 'dark' }, { 'mint.palette': 'light' }, { 'mint.palette': 'dark' }]
+    for (const legacy of legacyStores) {
+      const pref = resolveStoredTheme(storage(legacy))
+      expect(pref, JSON.stringify(legacy)).toBe('system')
+      expect(resolvePalette(pref, true).id).toBe('dark')
+      expect(resolvePalette(pref, false).id).toBe('light')
+    }
+  })
+
+  it('keeps a named legacy palette, lets the current key win, and defaults on a fresh install', async () => {
+    const { resolveStoredTheme } = await import('../../src/renderer/src/lib/appearance')
+    const { DEFAULT_THEME } = await import('../../src/shared/appearance')
+    expect(resolveStoredTheme(storage({ 'mint.palette': 'nord', 'mint.theme': 'dark' }))).toBe('nord')
+    expect(resolveStoredTheme(storage({ 'mint.themePref': 'system', 'mint.palette': 'nord', 'mint.theme': 'dark' }))).toBe('system')
+    expect(resolveStoredTheme(storage({ 'mint.themePref': 'plum', 'mint.palette': 'sepia', 'mint.theme': 'light' }))).toBe('plum')
+    expect(resolveStoredTheme(storage({ 'mint.themePref': 'bogus', 'mint.palette': 'forest' }))).toBe('forest')
+    expect(resolveStoredTheme(storage({ 'mint.palette': 'bogus' }))).toBe(DEFAULT_THEME)
+    expect(resolveStoredTheme(storage({}))).toBe(DEFAULT_THEME)
+    expect(DEFAULT_THEME).toBe('light')
   })
 })
 

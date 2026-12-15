@@ -70,12 +70,22 @@ export function applyAppearance(next: AppearanceSettings, systemDark = systemPre
   }
 }
 
-function storedTheme(): ThemePref {
-  const pref = localStorage.getItem(THEME_PREF_KEY)
-  if (pref !== null) return isThemePref(pref) ? pref : DEFAULT_THEME
-  const legacyPalette = localStorage.getItem(LEGACY_PALETTE_KEY)
-  if (isPaletteId(legacyPalette)) return legacyPalette
-  return localStorage.getItem(LEGACY_THEME_KEY) === 'dark' ? 'dark' : DEFAULT_THEME
+/**
+ * The preference to paint before Settings arrive. Earlier versions stored the
+ * resolved polarity ('light' or 'dark') rather than the choice, so a bare
+ * polarity cannot tell explicit Light from System. Main has already set the
+ * native theme source from the saved setting before the window opens, so
+ * following the system here matches what main resolved in every case.
+ */
+export function resolveStoredTheme(storage: Pick<Storage, 'getItem'>): ThemePref {
+  const pref = storage.getItem(THEME_PREF_KEY)
+  if (isThemePref(pref)) return pref
+  const legacyPalette = storage.getItem(LEGACY_PALETTE_KEY)
+  if (isPaletteId(legacyPalette) && legacyPalette !== 'light' && legacyPalette !== 'dark') return legacyPalette
+  const legacyTheme = storage.getItem(LEGACY_THEME_KEY)
+  const isPolarity = (value: string | null) => value === 'light' || value === 'dark'
+  if (isPolarity(legacyPalette) || isPolarity(legacyTheme)) return 'system'
+  return DEFAULT_THEME
 }
 
 /** Paint the last shown theme and fonts synchronously, before React mounts. */
@@ -87,7 +97,7 @@ export function paintStoredAppearance(): void {
     const mono = localStorage.getItem(MONO_FONT_KEY)
     const size = localStorage.getItem(FONT_SIZE_KEY)
     stored = {
-      theme: storedTheme(),
+      theme: resolveStoredTheme(localStorage),
       font: isFontId(font) ? font : DEFAULT_FONT,
       monoFont: isMonoFontId(mono) ? mono : DEFAULT_MONO_FONT,
       fontSize: isFontSize(size) ? size : DEFAULT_FONT_SIZE

@@ -182,6 +182,21 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
   const [panelW, setPanelW] = useState(() => Number(localStorage.getItem(PANEL_W_KEY)) || DEFAULT_PANEL)
   useEffect(() => localStorage.setItem(SWAP_KEY, swapped ? '1' : '0'), [swapped])
   useEffect(() => localStorage.setItem(PANEL_W_KEY, String(Math.round(panelW))), [panelW])
+  const workspaceRef = useRef<HTMLDivElement>(null)
+  const [workspaceW, setWorkspaceW] = useState(0)
+  useEffect(() => {
+    const el = workspaceRef.current
+    if (!el) return
+    setWorkspaceW(el.getBoundingClientRect().width)
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) setWorkspaceW(entry.contentRect.width)
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+  // The remembered width may be wider than this window allows; the separator reports what fits.
+  const maxPanel = Math.max(MIN_PANEL, Math.floor((workspaceW || window.innerWidth) - MIN_CHAT - 1))
+  const effectivePanelW = Math.round(Math.min(maxPanel, Math.max(MIN_PANEL, panelW)))
 
   /** Show a tab in one half of the panel; picking the tab the other half shows swaps them. */
   const setPaneTab = useCallback(
@@ -307,9 +322,9 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
     window.addEventListener('mouseup', up)
   }
 
-  // The splitters move with the arrow keys too, the same way they follow the mouse.
   const resizeByKey = (e: React.KeyboardEvent) => {
-    if (e.key === 'Home' || e.key === '0') {
+    if (e.metaKey || e.ctrlKey || e.altKey) return
+    if (e.key === 'Home') {
       e.preventDefault()
       setPanelW(DEFAULT_PANEL)
       return
@@ -318,14 +333,14 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
     e.preventDefault()
     const workspace = (e.currentTarget as HTMLElement).parentElement!
     const startW = workspace.querySelector(':scope > .side-panel')?.getBoundingClientRect().width ?? panelW
-    const maxPanel = Math.max(MIN_PANEL, workspace.getBoundingClientRect().width - MIN_CHAT - 1)
     // The panel sits right of the chat unless the sides are swapped.
     const dx = e.key === 'ArrowLeft' ? -PANEL_STEP : PANEL_STEP
     setPanelW(Math.max(MIN_PANEL, Math.min(maxPanel, swapped ? startW + dx : startW - dx)))
   }
 
   const resizeSplitByKey = (e: React.KeyboardEvent) => {
-    if (e.key === 'Home' || e.key === '0') {
+    if (e.metaKey || e.ctrlKey || e.altKey) return
+    if (e.key === 'Home') {
       e.preventDefault()
       setSplit((s) => ({ ...s, ratio: 0.5 }))
       return
@@ -858,6 +873,7 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
               aria-valuenow={Math.round(split.ratio * 100)}
               aria-valuemin={20}
               aria-valuemax={80}
+              data-testid="split-divider"
             />
           </>
         )}
@@ -1093,6 +1109,7 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
         the reader would lose its place, a streaming reply would be cut off).
       */}
       <div
+        ref={workspaceRef}
         className={`workspace ${isMain ? '' : 'popout-view'} ${swapped && isMain ? 'swapped' : ''} ${panelShown && isMain ? '' : 'no-panel'}`}
         style={{ ['--panel-w' as string]: `${panelW}px`, ['--panel-min' as string]: `${MIN_PANEL}px`, ['--chat-min' as string]: `${MIN_CHAT}px` }}
       >
@@ -1120,9 +1137,9 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
             role="separator"
             aria-orientation="vertical"
             aria-label="Resize"
-            aria-valuenow={Math.round(panelW)}
+            aria-valuenow={effectivePanelW}
             aria-valuemin={MIN_PANEL}
-            aria-valuemax={Math.max(MIN_PANEL, window.innerWidth - MIN_CHAT)}
+            aria-valuemax={maxPanel}
             title="Drag to resize, double-click to reset"
             data-testid="splitter"
           />

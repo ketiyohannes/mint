@@ -128,6 +128,13 @@ test('a learner opens a folder, talks to the tutor, and learns with lessons, qui
     await expect(page.getByTestId(`theme-${id}`)).toHaveCount(1)
   }
   await expect(page.getByTestId('reset-appearance')).toBeDisabled()
+  // System names the OS polarity only while it is the choice: any other theme pins the native one.
+  await page.getByTestId('theme-system').click()
+  await expect(page.getByTestId('theme-system')).toHaveAttribute('aria-checked', 'true')
+  await expect(page.getByTestId('theme-system-status')).toHaveText(/^Follows your system \(currently (Light|Dark)\)\.$/)
+  await page.getByTestId('theme-nord').click()
+  await expect(page.getByTestId('theme-nord')).toHaveAttribute('aria-checked', 'true')
+  await expect(page.getByTestId('theme-system-status')).toHaveText('Follows your system.')
   // Themes, reading fonts, code fonts and text size apply at once.
   await page.getByTestId('theme-sepia').scrollIntoViewIfNeeded()
   for (const [id, mode] of [
@@ -154,15 +161,15 @@ test('a learner opens a folder, talks to the tutor, and learns with lessons, qui
     await expect(html).toHaveAttribute('data-palette', id)
     await expect(html).toHaveAttribute('data-theme', 'dark')
   }
-  // The choices survive a reload.
+  // The choices survive a reload, painted from the start rather than once Settings open.
   await page.reload()
-  await page.getByTestId('nav-settings').click() // a reload starts at home
-  await expect(page.getByTestId('theme-plum')).toHaveAttribute('aria-checked', 'true')
   await expect(html).toHaveAttribute('data-palette', 'plum')
   await expect(html).toHaveAttribute('data-theme', 'dark')
   await expect(html).toHaveAttribute('data-font', 'newsreader')
   await expect(html).toHaveAttribute('data-mono-font', 'jetbrains-mono')
   await expect(html).toHaveAttribute('data-font-size', 'lg')
+  await page.getByTestId('nav-settings').click() // a reload starts at home
+  await expect(page.getByTestId('theme-plum')).toHaveAttribute('aria-checked', 'true')
   // Reset brings back the defaults, so the remaining flow screenshots stay consistent.
   await page.getByTestId('reset-appearance').click()
   await expect(html).toHaveAttribute('data-palette', 'light')
@@ -230,6 +237,16 @@ test('a learner opens a folder, talks to the tutor, and learns with lessons, qui
   await expect(page.getByTestId('chat-hero')).toContainText('What do you want to learn?')
   await expect(page.getByTestId('source-tab')).toHaveCount(2)
   await expect(page.getByTestId('model-picker')).toContainText('Demo')
+  // Moving focus out of the popover ("/" to the prompt box) closes it, so Escape then belongs to the box.
+  await page.getByTestId('quick-theme-trigger').click()
+  await expect(page.getByTestId('quick-theme-popover')).toBeVisible()
+  await page.keyboard.press('/')
+  await expect(page.getByTestId('quick-theme-popover')).toHaveCount(0)
+  await expect(page.getByTestId('slash-menu')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('slash-menu')).toHaveCount(0)
+  await expect(page.getByTestId('chat-hero')).toBeVisible()
+  await page.getByTestId('ask-input').last().fill('')
 
   // --- Intake as questions in the chat (like a coding agent asking before it plans) ------
   await say(page, 'I want to understand eigenvectors well enough for machine learning')
@@ -815,6 +832,14 @@ test('a learner opens a folder, talks to the tutor, and learns with lessons, qui
   await expect(page.getByTestId('note-row').first()).toContainText('only stretches')
   await expect(page.getByTestId('note-row').first()).toContainText('and done. Review on Friday')
   // Reopening keeps the formatting; search finds it.
+  await page.getByTestId('notes-search').fill('no such note')
+  await page.getByTestId('notes-clear-search').click()
+  await expect(page.getByTestId('notes-search')).toHaveValue('')
+  await expect(page.getByTestId('notes-search')).toBeFocused()
+  await page.getByTestId('notes-search').fill('stretches')
+  await page.getByTestId('notes-search-clear').click()
+  await expect(page.getByTestId('notes-search')).toHaveValue('')
+  await expect(page.getByTestId('notes-search')).toBeFocused()
   await page.getByTestId('notes-search').fill('stretches')
   await page.getByTestId('note-row').first().click()
   await expect(page.getByTestId('note-editor').locator('strong')).toHaveText('only stretches')
@@ -830,6 +855,20 @@ test('a learner opens a folder, talks to the tutor, and learns with lessons, qui
   await expect(page.getByTestId('page-notes')).toHaveClass(/slot-a/)
   await expect(page.getByTestId('page-browser')).toHaveClass(/slot-b/)
   expect((await box('page-browser')).x).toBeGreaterThan((await box('page-notes')).x + 100) // side by side
+  // The divider between the halves moves with the arrow keys along its axis; Home evens it out.
+  const splitDivider = page.getByTestId('split-divider')
+  await splitDivider.focus()
+  await page.keyboard.press('Home')
+  await expect(splitDivider).toHaveAttribute('aria-valuenow', '50')
+  await page.keyboard.press('ArrowRight')
+  await expect(splitDivider).toHaveAttribute('aria-valuenow', '55')
+  await page.keyboard.press('ArrowLeft')
+  await page.keyboard.press('ArrowLeft')
+  await expect(splitDivider).toHaveAttribute('aria-valuenow', '45')
+  await page.keyboard.press('ArrowDown') // the other axis does nothing side by side
+  await expect(splitDivider).toHaveAttribute('aria-valuenow', '45')
+  await page.keyboard.press('Home')
+  await expect(splitDivider).toHaveAttribute('aria-valuenow', '50')
   // Sources in the split, next to the notes; then stacked.
   await page.getByTestId('split-tab-sources').click()
   await expect(page.getByTestId('page-sources')).toHaveClass(/slot-b/)
@@ -887,6 +926,41 @@ test('a learner opens a folder, talks to the tutor, and learns with lessons, qui
   await expect.poll(async () => (await box('panel')).width).toBeGreaterThan(640)
   await page.getByTestId('splitter').dblclick()
   await expect.poll(async () => Math.round((await box('panel')).width)).toBe(560)
+  // The divider moves with the arrow keys too; Home resets it.
+  const splitter = page.getByTestId('splitter')
+  await splitter.focus()
+  await page.keyboard.press('ArrowLeft')
+  await expect(splitter).toHaveAttribute('aria-valuenow', '584')
+  await expect.poll(async () => Math.round((await box('panel')).width)).toBe(584)
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('ArrowRight')
+  await expect(splitter).toHaveAttribute('aria-valuenow', '536')
+  await page.keyboard.press('Home')
+  await expect(splitter).toHaveAttribute('aria-valuenow', '560')
+  // On a small window with the sidebar open, the width it reports stays within the range it reports.
+  const splitterRange = async () => {
+    const [now, min, max] = await Promise.all(['aria-valuenow', 'aria-valuemin', 'aria-valuemax'].map(async (a) => Number(await splitter.getAttribute(a))))
+    return { now, min, max }
+  }
+  await page.setViewportSize({ width: 1040, height: 680 })
+  await expect(page.getByTestId('sidebar')).toBeVisible()
+  await expect.poll(async () => (await splitterRange()).max).toBeLessThan(560)
+  for (const key of [null, 'ArrowLeft', 'ArrowRight', 'Home']) {
+    if (key) await page.keyboard.press(key)
+    const { now, min, max } = await splitterRange()
+    expect(min, `after ${key ?? 'resizing the window'}`).toBeLessThanOrEqual(now)
+    expect(now, `after ${key ?? 'resizing the window'}`).toBeLessThanOrEqual(max)
+  }
+  await page.keyboard.press('ArrowRight')
+  await expect
+    .poll(async () => {
+      const r = await splitterRange()
+      return r.max - r.now
+    })
+    .toBeGreaterThan(0)
+  await page.keyboard.press('Home')
+  await page.setViewportSize({ width: 1440, height: 920 })
+  await expect(splitter).toHaveAttribute('aria-valuenow', '560')
 
   // --- Focus timer: blocks and breaks in the learner's rhythm, kept across reloads ---------------
   const timer = page.getByTestId('focus-timer')

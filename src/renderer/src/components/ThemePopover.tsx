@@ -21,10 +21,13 @@ export function ThemePopover(): JSX.Element | null {
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.isComposing) return
-      // Consume Escape in capture phase so outer routes (like Settings) stay open when closing only the popover.
+      setOpen(false)
+      // Only an Escape meant for the popover is consumed (in capture phase, so Settings stays open); one
+      // pressed in a control the focus moved to by script still reaches that control.
+      const active = document.activeElement
+      if (active && active !== document.body && !ref.current?.contains(active)) return
       e.preventDefault()
       e.stopPropagation()
-      setOpen(false)
       triggerRef.current?.focus()
     }
     window.addEventListener('mousedown', onDown)
@@ -61,7 +64,14 @@ export function ThemePopover(): JSX.Element | null {
   }
 
   return (
-    <div ref={ref}>
+    <div
+      ref={ref}
+      onBlur={(e) => {
+        // Focus moving elsewhere (e.g. `/` to the composer) closes it. A null target is a click on a
+        // non-focusable spot or the window losing focus, which the outside-click handler covers.
+        if (open && e.relatedTarget instanceof Node && !ref.current?.contains(e.relatedTarget)) setOpen(false)
+      }}
+    >
       <button
         ref={triggerRef}
         type="button"

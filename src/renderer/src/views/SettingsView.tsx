@@ -305,7 +305,8 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
                     </span>
                   </button>
                   <span className="hint theme-system-note" data-testid="theme-system-status">
-                    Follows your system (currently {systemDark ? 'Dark' : 'Light'}).
+                    {/* Any other theme pins the native theme, so the media query no longer reports the OS. */}
+                    {systemActive ? `Follows your system (currently ${systemDark ? 'Dark' : 'Light'}).` : 'Follows your system.'}
                   </span>
                 </div>
                 <span className="theme-sublabel">Light</span>

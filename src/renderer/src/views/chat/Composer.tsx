@@ -149,12 +149,13 @@ export function Composer(props: Props): JSX.Element {
   return (
     <div className={`composer-box ${centered ? 'centered' : ''}`} data-testid="composer">
       {showSlash && (
-        <div className="slash-menu" id="composer-slash-menu" role="listbox" data-testid="slash-menu">
+        <div className="slash-menu" id="composer-slash-menu" role="listbox" aria-label="Tools" data-testid="slash-menu">
           {matches.map((c, i) => (
             <button
               key={c.command}
               id={`slash-opt-${c.command}`}
               role="option"
+              tabIndex={-1}
               aria-selected={i === slashIndex}
               className={`slash-item ${i === slashIndex ? 'on' : ''}`}
               onMouseEnter={() => setSlashIndex(i)}
@@ -201,9 +202,7 @@ export function Composer(props: Props): JSX.Element {
       <textarea
         ref={inputRef}
         rows={1}
-        role="combobox"
         aria-autocomplete="list"
-        aria-expanded={showSlash}
         aria-controls={showSlash ? 'composer-slash-menu' : undefined}
         aria-activedescendant={showSlash && matches[slashIndex] ? `slash-opt-${matches[slashIndex].command}` : undefined}
         placeholder={placeholder}
