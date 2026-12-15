@@ -123,7 +123,6 @@ export function SettingsView({ onBack }: { onBack?: () => void } = {}): JSX.Elem
     void update({ trustedDomains: [...settings.trustedDomains, clean] }).then(() => {
       setDomain('')
       setDomainError(null)
-      // Show the list so the learner sees the new domain land.
       setDomainsOpen(true)
     })
   }

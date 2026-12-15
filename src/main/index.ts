@@ -105,6 +105,8 @@ const WINDOW_CONTROLS_HEIGHT = 51
 let activeTheme: ThemePref = 'system'
 /** The palette it resolves to. Windows are painted in its background until the page has drawn itself, so dark or tinted themes never flash white. */
 let windowPalette: PaletteId = 'light'
+/** Set once the saved theme is applied. A window opened before that would draw in the wrong palette. */
+let themeReady = false
 
 function windowColors(id: PaletteId): { color: string; symbolColor: string } {
   const p = getPalette(id)
@@ -335,13 +337,14 @@ function start(): void {
     )
     .then((theme) => {
       applyWindowTheme(theme)
+      themeReady = true
       if (!mainWindow) createWindow()
       updater?.start()
     })
     .catch(failStart)
 
   app.on('activate', () => {
-    if (!mainWindow) createWindow()
+    if (themeReady && !mainWindow) createWindow()
   })
 }
 
@@ -365,7 +368,7 @@ app.whenReady().then(() => {
 app.on('second-instance', () => {
   if (!mainWindow) {
     // macOS, window closed: launching mint again brings one back.
-    if (core) createWindow()
+    if (themeReady) createWindow()
     return
   }
   if (mainWindow.isMinimized()) mainWindow.restore()

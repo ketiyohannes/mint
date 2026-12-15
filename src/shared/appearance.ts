@@ -58,8 +58,10 @@ interface PaletteDef {
  * text 7:1 or more on the canvas, cards and sidebar; secondary text 4.5:1 or
  * more on every surface; primary, accent and status colours 4.5:1 or more on
  * the canvas and cards; `--primary-fg` 4.5:1 or more on the primary fill and
- * on the question and note pins; syntax colours 4.5:1 or more on `--surface-2`,
- * where code sits.
+ * on the question and note pins; syntax colours, body and secondary text 4.5:1
+ * or more on `--surface-2` and on the editor's active line over it; status
+ * colours 4.5:1 or more on their soft tint over the canvas and both card
+ * surfaces.
  */
 export const PALETTES = [
   {
@@ -311,9 +313,9 @@ export const PALETTES = [
       '--selection': 'rgba(47, 111, 124, 0.2)',
       '--scroll-thumb': 'rgba(70, 65, 92, 0.17)',
       '--scroll-thumb-hover': 'rgba(70, 65, 92, 0.38)',
-      '--code-keyword': '#7a5a9e',
+      '--code-keyword': '#745299',
       '--code-string': '#286983',
-      '--code-number': '#945b18',
+      '--code-number': '#8e5514',
       '--code-type': '#2f6f7c',
       '--code-name': '#575279',
       '--code-atom': '#b43c5e',
@@ -355,8 +357,8 @@ export const PALETTES = [
       '--scroll-thumb': 'rgba(45, 60, 66, 0.17)',
       '--scroll-thumb-hover': 'rgba(45, 60, 66, 0.38)',
       '--code-keyword': '#b1306f',
-      '--code-string': '#28786e',
-      '--code-number': '#8c6100',
+      '--code-string': '#1e6e64',
+      '--code-number': '#825900',
       '--code-type': '#2268a8',
       '--code-name': '#4f5fa8',
       '--code-atom': '#bd2f2d',
@@ -513,12 +515,12 @@ export const PALETTES = [
       '--primary-fg': '#242933',
       '--accent': '#88c0d0',
       '--ring': 'rgba(136, 192, 208, 0.65)',
-      '--ok': '#a3be8c',
-      '--ok-soft': 'rgba(163, 190, 140, 0.12)',
+      '--ok': '#afc999',
+      '--ok-soft': 'rgba(175, 201, 153, 0.12)',
       '--warn': '#ebcb8b',
       '--warn-soft': 'rgba(235, 203, 139, 0.13)',
-      '--danger': '#ea8c95',
-      '--danger-soft': 'rgba(234, 140, 149, 0.14)',
+      '--danger': '#f4a3ab',
+      '--danger-soft': 'rgba(244, 163, 171, 0.12)',
       '--highlight': 'rgba(235, 203, 139, 0.22)',
       '--highlight-strong': 'rgba(235, 203, 139, 0.4)',
       '--thread-underline': '#ebcb8b',
@@ -526,12 +528,12 @@ export const PALETTES = [
       '--selection': 'rgba(129, 161, 193, 0.28)',
       '--scroll-thumb': 'rgba(229, 233, 240, 0.15)',
       '--scroll-thumb-hover': 'rgba(229, 233, 240, 0.34)',
-      '--code-keyword': '#c4a3bf',
+      '--code-keyword': '#cbaac6',
       '--code-string': '#a3be8c',
       '--code-number': '#ebcb8b',
       '--code-type': '#88c0d0',
       '--code-name': '#8fbcbb',
-      '--code-atom': '#e09a82',
+      '--code-atom': '#e6a48c',
       '--code-builtin': '#e5c687'
     }
   },
@@ -646,8 +648,8 @@ export const PALETTES = [
       '--ok-soft': 'rgba(156, 207, 216, 0.12)',
       '--warn': '#f6c177',
       '--warn-soft': 'rgba(246, 193, 119, 0.13)',
-      '--danger': '#f085a3',
-      '--danger-soft': 'rgba(240, 133, 163, 0.14)',
+      '--danger': '#f698b3',
+      '--danger-soft': 'rgba(246, 152, 179, 0.12)',
       '--highlight': 'rgba(246, 193, 119, 0.22)',
       '--highlight-strong': 'rgba(246, 193, 119, 0.4)',
       '--thread-underline': '#f6c177',

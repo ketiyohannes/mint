@@ -22,7 +22,6 @@ if (/Mac/.test(navigator.userAgent)) document.documentElement.dataset.platform =
 // Windows draws its window buttons over the app's top-right corner.
 else if (/Windows/.test(navigator.userAgent)) document.documentElement.dataset.platform = 'win'
 
-// Paint the theme and fonts the app last showed; Settings confirm them once they load.
 paintStoredAppearance()
 
 createRoot(document.getElementById('root')!).render(

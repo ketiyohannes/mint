@@ -323,7 +323,7 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
   }
 
   const resizeByKey = (e: React.KeyboardEvent) => {
-    if (e.metaKey || e.ctrlKey || e.altKey) return
+    if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
     if (e.key === 'Home') {
       e.preventDefault()
       setPanelW(DEFAULT_PANEL)
@@ -339,7 +339,7 @@ export function Workspace({ bundle, chatId, view = 'main' }: { bundle: ClassBund
   }
 
   const resizeSplitByKey = (e: React.KeyboardEvent) => {
-    if (e.metaKey || e.ctrlKey || e.altKey) return
+    if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return
     if (e.key === 'Home') {
       e.preventDefault()
       setSplit((s) => ({ ...s, ratio: 0.5 }))

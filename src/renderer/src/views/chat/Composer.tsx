@@ -252,14 +252,14 @@ export function Composer(props: Props): JSX.Element {
       />
       <div className="composer-bar">
         <div className="menu-anchor" ref={menuRef}>
-          <button className="icon-btn" aria-label="Actions" title="Actions" aria-haspopup="menu" aria-expanded={menu} onClick={() => setMenu((m) => !m)} data-testid="composer-actions">
+          <button className="icon-btn" aria-label="Actions" title="Actions" aria-haspopup="dialog" aria-expanded={menu} onClick={() => setMenu((m) => !m)} data-testid="composer-actions">
             <Icon name="plus" size={15} />
           </button>
           {menu && (
-            <div className="menu up" role="menu">
+            <div className="menu up" role="dialog" aria-label="Actions">
               <button
                 className="menu-item"
-                role="menuitem"
+
                 onClick={() => {
                   setMenu(false)
                   onAddMaterials()
@@ -271,7 +271,7 @@ export function Composer(props: Props): JSX.Element {
               {onAskLinks && (
                 <button
                   className="menu-item"
-                  role="menuitem"
+
                   onClick={() => {
                     setMenu(false)
                     onAskLinks()
@@ -282,17 +282,17 @@ export function Composer(props: Props): JSX.Element {
                 </button>
               )}
               {mode === 'course' && (
-                <button className="menu-item" role="menuitem" disabled={busy} onClick={() => action('/lesson')} data-testid="action-lesson">
+                <button className="menu-item" disabled={busy} onClick={() => action('/lesson')} data-testid="action-lesson">
                   <Icon name="lesson" size={14} /> Start the next lesson
                 </button>
               )}
-              <button className="menu-item" role="menuitem" disabled={busy} onClick={() => action('/quiz')} data-testid="action-quiz">
+              <button className="menu-item" disabled={busy} onClick={() => action('/quiz')} data-testid="action-quiz">
                 <Icon name="quiz" size={14} /> Quiz me
               </button>
-              <button className="menu-item" role="menuitem" disabled={busy} onClick={() => action('/code')} data-testid="action-code">
+              <button className="menu-item" disabled={busy} onClick={() => action('/code')} data-testid="action-code">
                 <Icon name="code" size={14} /> Code exercise
               </button>
-              <button className="menu-item" role="menuitem" onClick={() => action('/diagram ')} data-testid="action-diagram">
+              <button className="menu-item" onClick={() => action('/diagram ')} data-testid="action-diagram">
                 <Icon name="diagram" size={14} /> Diagram…
               </button>
             </div>

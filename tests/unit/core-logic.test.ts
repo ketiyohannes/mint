@@ -376,6 +376,39 @@ function contrastRatio(a: string, b: string): number {
   return (hi + 0.05) / (lo + 0.05)
 }
 
+interface Rgba {
+  readonly r: number
+  readonly g: number
+  readonly b: number
+  readonly a: number
+}
+
+/** Parses a 6-digit hex or `rgba(r, g, b, a)` token. Anything else fails loudly. */
+function rgba(color: string): Rgba {
+  const hex = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(color)
+  if (hex) return { r: parseInt(hex[1], 16), g: parseInt(hex[2], 16), b: parseInt(hex[3], 16), a: 1 }
+  const fn = /^rgba\((\d+), (\d+), (\d+), ([\d.]+)\)$/.exec(color)
+  if (fn) return { r: Number(fn[1]), g: Number(fn[2]), b: Number(fn[3]), a: Number(fn[4]) }
+  throw new Error(`Expected a hex or rgba() colour, got "${color}"`)
+}
+
+/**
+ * The opaque hex colour of `fg` drawn at `weight` over opaque `bg`, the way
+ * `color-mix(in srgb, fg weight, bg)` and alpha compositing both resolve.
+ * The foreground's own alpha scales the weight.
+ */
+function mix(fg: string, bg: string, weight: number): string {
+  const top = rgba(fg)
+  const base = rgba(bg)
+  if (base.a !== 1) throw new Error(`Expected an opaque background, got "${bg}"`)
+  const w = weight * top.a
+  const channel = (a: number, b: number) =>
+    Math.round(a * w + b * (1 - w))
+      .toString(16)
+      .padStart(2, '0')
+  return `#${channel(top.r, base.r)}${channel(top.g, base.g)}${channel(top.b, base.b)}`
+}
+
 describe('appearance registry', () => {
   it('lists seven light and seven dark palettes, each with every token', async () => {
     const { PALETTES, LIGHT_PALETTES, DARK_PALETTES, PALETTE_TOKEN_NAMES } = await import('../../src/shared/appearance')
@@ -397,6 +430,13 @@ describe('appearance registry', () => {
     expect(() => relativeLuminance('rgba(0, 0, 0, 0.5)')).toThrow(/6-digit hex/)
   })
 
+  it('composites colours the way the browser does', () => {
+    expect(mix('#ffffff', '#000000', 0.6)).toBe('#999999')
+    expect(mix('rgba(255, 255, 255, 0.5)', '#000000', 1)).toBe('#808080')
+    expect(mix('#123456', '#abcdef', 1)).toBe('#123456')
+    expect(() => mix('#000000', 'rgba(0, 0, 0, 0.5)', 1)).toThrow(/opaque/)
+  })
+
   it('meets WCAG AA contrast in every palette', async () => {
     const { PALETTES } = await import('../../src/shared/appearance')
     const failures: string[] = []
@@ -405,21 +445,34 @@ describe('appearance registry', () => {
       if (ratio < min) failures.push(`${id}: ${fg} on ${bg} is ${ratio.toFixed(2)}, needs ${min}`)
     }
     const surfaces = ['--bg', '--surface', '--surface-2', '--surface-3', '--bg-sidebar']
+    const codeTokens = ['--code-keyword', '--code-string', '--code-number', '--code-type', '--code-name', '--code-atom', '--code-builtin']
     for (const p of PALETTES) {
       const t: Record<string, string> = p.tokens
       for (const bg of ['--bg', '--surface', '--bg-sidebar']) expectContrast(p.id, '--fg', bg, 7, t)
       // Secondary text sits on every surface, cards and the sidebar included.
-      for (const fg of ['--fg-2', '--muted']) {
-        for (const bg of surfaces) expectContrast(p.id, fg, bg, 4.5, t)
+      for (const bg of surfaces) {
+        for (const fg of ['--fg-2', '--muted']) expectContrast(p.id, fg, bg, 4.5, t)
+        if (contrastRatio(t['--fg-2'], t[bg]) <= contrastRatio(t['--muted'], t[bg])) failures.push(`${p.id}: --fg-2 is not stronger than --muted on ${bg}`)
       }
-      if (contrastRatio(t['--fg-2'], t['--bg']) <= contrastRatio(t['--muted'], t['--bg'])) failures.push(`${p.id}: --fg-2 is not stronger than --muted`)
       for (const fg of ['--primary', '--accent', '--ok', '--warn', '--danger']) {
         for (const bg of ['--bg', '--surface']) expectContrast(p.id, fg, bg, 4.5, t)
       }
       // Buttons, and the question and note pins in the reader gutter, carry --primary-fg on their fill.
       for (const bg of ['--primary', '--thread-underline', '--note-color']) expectContrast(p.id, '--primary-fg', bg, 4.5, t)
-      for (const fg of ['--code-keyword', '--code-string', '--code-number', '--code-type', '--code-name', '--code-atom', '--code-builtin']) {
-        expectContrast(p.id, fg, '--surface-2', 4.5, t)
+      for (const fg of codeTokens) expectContrast(p.id, fg, '--surface-2', 4.5, t)
+      // The editor's active line paints 60% --surface-3 over --surface-2 behind code and gutter text.
+      const activeLine = mix(t['--surface-3'], t['--surface-2'], 0.6)
+      for (const fg of ['--fg', '--fg-2', '--muted', ...codeTokens]) {
+        const ratio = contrastRatio(t[fg], activeLine)
+        if (ratio < 4.5) failures.push(`${p.id}: ${fg} on the active line is ${ratio.toFixed(2)}, needs 4.5`)
+      }
+      // Status badges put the status colour on its translucent tint, which shows whatever surface is under it.
+      for (const status of ['--ok', '--warn', '--danger']) {
+        for (const bg of ['--surface', '--bg', '--surface-2']) {
+          const badge = mix(t[`${status}-soft`], t[bg], 1)
+          const ratio = contrastRatio(t[status], badge)
+          if (ratio < 4.5) failures.push(`${p.id}: ${status} on ${status}-soft over ${bg} is ${ratio.toFixed(2)}, needs 4.5`)
+        }
       }
     }
     expect(failures).toEqual([])

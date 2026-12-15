@@ -162,8 +162,37 @@ test('a learner opens a folder, talks to the tutor, and learns with lessons, qui
     await expect(html).toHaveAttribute('data-theme', 'dark')
   }
   // The choices survive a reload, painted from the start rather than once Settings open.
+  // A one-shot watcher, armed through sessionStorage, records every palette the reloaded page ever shows.
+  await page.addInitScript(() => {
+    try {
+      if (sessionStorage.getItem('mint-e2e-watch-palette') !== '1') return
+      sessionStorage.removeItem('mint-e2e-watch-palette')
+    } catch {
+      return
+    }
+    const w = window as unknown as { __seenPalettes: string[]; __firstPalette: string | null }
+    w.__seenPalettes = []
+    w.__firstPalette = null
+    const record = () => {
+      const palette = document.documentElement?.getAttribute('data-palette')
+      if (palette && palette !== w.__seenPalettes.at(-1)) w.__seenPalettes.push(palette)
+    }
+    new MutationObserver(record).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ['data-palette'] })
+    record()
+    document.addEventListener('DOMContentLoaded', () => {
+      w.__firstPalette = document.documentElement.getAttribute('data-palette')
+    })
+  })
+  await page.evaluate(() => sessionStorage.setItem('mint-e2e-watch-palette', '1'))
   await page.reload()
   await expect(html).toHaveAttribute('data-palette', 'plum')
+  const firstPaint = await page.evaluate(() => {
+    const w = window as unknown as { __seenPalettes?: string[]; __firstPalette?: string | null }
+    return { first: w.__firstPalette, seen: w.__seenPalettes }
+  })
+  expect(firstPaint.first).toBe('plum')
+  expect(firstPaint.seen).toContain('plum')
+  expect(firstPaint.seen).not.toContain('light')
   await expect(html).toHaveAttribute('data-theme', 'dark')
   await expect(html).toHaveAttribute('data-font', 'newsreader')
   await expect(html).toHaveAttribute('data-mono-font', 'jetbrains-mono')
@@ -1201,6 +1230,8 @@ test('a learner has their material explained in a simple class, and a quick cour
   await expect(page.getByTestId('slash-menu')).not.toContainText('/lesson')
   await page.getByTestId('ask-input').fill('')
   await page.getByTestId('composer-actions').click()
+  await expect(page.getByTestId('composer-actions')).toHaveAttribute('aria-haspopup', 'dialog')
+  await expect(page.getByRole('dialog', { name: 'Actions' })).toBeVisible()
   await expect(page.getByTestId('action-quiz')).toBeVisible()
   await expect(page.getByTestId('action-lesson')).toHaveCount(0)
   await page.keyboard.press('Escape')
