@@ -1,0 +1,107 @@
+/// Test-only host: renders the real `mint.draw` offscreen through Metal and writes a PNG. It is
+/// never linked into the shipping app, and it refuses to draw unless the host has no NSWindow.
+namespace testhost
+
+pub extern service Guard {
+    fn window_kind(host: u64) -> i32 = "mint_testhost_window_kind"
+}
+
+pub const READY_STEP: u64 = 3
+
+@derive(Copy, Eq, Show)
+pub enum Refusal { NoGpu, NotHeadless, ReadFailed, Blank }
+
+/// The app state shown for a tour step; `READY_STEP` is the screen after the tour.
+pub fn state_for(step: u64) -> Option<mint.State> {
+    if step < welcome.STEP_COUNT { return .Some(mint.State { welcome: welcome.State { step } }) }
+    if step == READY_STEP { return .Some(mint.State { welcome: welcome.State { step: welcome.STEP_COUNT - 1, started: true } }) }
+    .None
+}
+
+/// True when at least 1 pixel in 200 stands clearly apart from the corner background and some of
+/// them are light text, so an empty, all-black or all-white readback fails.
+pub fn looks_drawn(img: image.Image) -> bool {
+    let n = img.pixels.len() / 4
+    if n == 0 { return false }
+    let br = img.pixels[0].to_i64()
+    let bg = img.pixels[1].to_i64()
+    let bb = img.pixels[2].to_i64()
+    let ink: u64 = 0
+    let light: u64 = 0
+    for i in 0..n {
+        let o = i * 4
+        let r = img.pixels[o].to_i64()
+        let g = img.pixels[o + 1].to_i64()
+        let b = img.pixels[o + 2].to_i64()
+        if (r - br).abs() + (g - bg).abs() + (b - bb).abs() > 96 { ink += 1 }
+        if r > 200 && g > 200 && b > 200 { light += 1 }
+    }
+    ink * 200 >= n && light * 1000 >= n
+}
+
+priv fn bgra_to_rgba(px: buf<u8>, total: u64) -> Vec<u8> {
+    let rgba: Vec<u8> = Vec.with_capacity_u8(total)
+    for i in 0..total / 4 {
+        let o = i * 4
+        rgba.push(px.get(o + 2))
+        rgba.push(px.get(o + 1))
+        rgba.push(px.get(o))
+        rgba.push(255u8)
+    }
+    rgba
+}
+
+/// One offscreen frame of the app in state `s`, at 2x backing scale.
+pub fn render(s: mint.State) -> Result<image.Image, Refusal> needs { ui.WindowHost, Guard } {
+    let sh = ui.Window.open(mint.WIDTH, mint.HEIGHT, "Mint", ui.tokens.Theme.Dark, ui.SurfaceMode.Headless { scale: .Retina2x })
+    defer sh.close()
+    if !sh.is_open() { return .Err(.NoGpu) }
+    if Guard.window_kind(sh.host_handle()) != 1 { return .Err(.NotHeadless) }
+    let w = ui.Scene.open<mint.Msg>(64, mint.WIDTH, mint.HEIGHT)
+    w.prefer(.Instant)
+    let kind = w.step_host_with(s, mut sh, mint.draw)
+    let _ = sh.flush_offscreen(w.slab.v.decl.bytes.view_of(), kind, false)
+    let sz = sh.pixel_size()
+    let total = sz.byte_len()
+    if total == 0 { return .Err(.ReadFailed) }
+    let px: buf<u8> = std.buf.filled<u8>(total, 0u8)
+    let got = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut px, 0, total)
+        sh.read_pixels(mut dst)
+    }
+    if got != total { return .Err(.ReadFailed) }
+    let img = image.Image { w: sz.w, h: sz.h, pixels: bgra_to_rgba(px, total) }
+    if !looks_drawn(img) { return .Err(.Blank) }
+    .Ok(img)
+}
+
+/// `testhost OUT.png [STEP]`. Exit codes: 0 written, 64 usage, 10 no Metal device, 11 host has
+/// an NSWindow, 12 pixel readback failed, 13 frame looks blank, 14 PNG encode failed, 15 write failed.
+pub fn main() -> u8 { provide { std.sys.Host, ui.WindowHost, Guard } { run() } }
+
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, ui.WindowHost, Guard } {
+    let args = std.os.args()
+    let .Some(out) = args.get_view(0) else {
+        std.sys.Stdio.eprintln("usage: testhost OUT.png [STEP]  (STEP 0-2 is a tour step, 3 is the ready screen)")
+        return 64u8
+    }
+    let step = if args.get_view(1) is .Some(raw) { std.num.parse_u64(raw) ?? 99 } else { 0 }
+    let .Some(s) = state_for(step) else {
+        std.sys.Stdio.eprintln("testhost: STEP must be 0, 1, 2 or 3")
+        return 64u8
+    }
+    let img = match render(s) {
+        .Ok(img) => img
+        .Err(.NoGpu) => { std.sys.Stdio.eprintln("testhost: no Metal device; the offscreen window did not open"); return 10u8 }
+        .Err(.NotHeadless) => { std.sys.Stdio.eprintln("testhost: refusing to draw, the host has an NSWindow"); return 11u8 }
+        .Err(.ReadFailed) => { std.sys.Stdio.eprintln("testhost: pixel readback failed"); return 12u8 }
+        .Err(.Blank) => { std.sys.Stdio.eprintln("testhost: the frame looks blank"); return 13u8 }
+    }
+    let png = image.png_encode(img) ?? []
+    if png.is_empty() { std.sys.Stdio.eprintln("testhost: PNG encode failed"); return 14u8 }
+    if !(try std.sys.Fs.write(out, png)).is_ok() {
+        std.sys.Stdio.eprintln("testhost: could not write $out")
+        return 15u8
+    }
+    0u8
+}
