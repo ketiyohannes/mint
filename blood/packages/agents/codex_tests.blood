@@ -1,0 +1,378 @@
+/// Codex against its stand-in (testdata/fake-codex-app-server.mjs), over real processes through
+/// `agents.Turn.Local`. No test runs the real codex: the binary path is the stand-in itself, the
+/// search places are empty, and HOME is a temporary folder.
+namespace agents.codex_tests
+
+@derive(Eq, Show)
+priv struct Rig {
+    node: str
+    fake: str
+    proxy: str
+    folder: str
+}
+
+priv fn rig(folder: str) -> agents.codex_tests.Rig needs { std.sys.Env, std.sys.Fs, std.r#test.Asserts } {
+    agents.codex_tests.Rig { node: agents.testing.node(), fake: agents.testing.testdata("fake-codex-app-server.mjs"), proxy: agents.testing.testdata("rechunk-proxy.mjs"), folder: std.path.resolve(folder) ?? folder.clone() }
+}
+
+priv fn config(r: agents.codex_tests.Rig) -> agents.CodexConfig {
+    agents.CodexConfig { path: r.fake.clone(), places: .Some([]), vars: [("HOME", r.folder.clone()), ("PATH", "/usr/bin:/bin"), ("LANG", "en_US.UTF-8")], turn_ns: 20_000_000_000, request_ns: 10_000_000_000, init_ns: 10_000_000_000 }
+}
+
+/// Runs the stand-in where codex would run.
+priv fn direct(r: agents.codex_tests.Rig) -> agents.testing.Launcher { agents.testing.Launcher { wrap: [r.node.clone(), r.fake.clone()], replace_program: true } }
+
+/// Runs the stand-in behind a proxy that cuts every read inside a UTF-8 character.
+priv fn chunked(r: agents.codex_tests.Rig) -> agents.testing.Launcher { agents.testing.Launcher { wrap: [r.node.clone(), r.proxy.clone(), r.fake.clone()], replace_program: true } }
+
+priv fn request(r: agents.codex_tests.Rig, prompt: str) -> agents.Request {
+    agents.Request { purpose: "test", system: "You are a tutor.", prompt: prompt.clone(), model: "", folder: r.folder.clone(), limits: agents.Limits { files: .Nothing, web: .Nothing }, demo: "" }
+}
+
+priv fn run(cfg: agents.CodexConfig, launcher: agents.testing.Launcher, stop: agents.testing.StopAt, kill_on_stop: bool, req: agents.Request) -> (Result<agents.Answer, agents.AgentError>, agents.testing.Seen, u64) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let s = agents.testing.seen()
+    let t0 = std.sys.Clock.now()
+    let r = provide { agents.Turn.Local(s.share(), launcher.clone(), stop, kill_on_stop), agents.Agent.Codex(cfg.clone()) } {
+        try { agents.Agent.run(req)? }
+    }
+    let ms = (std.sys.Clock.now() - t0) / 1_000_000
+    (r, agents.testing.finish(move s), ms)
+}
+
+priv fn check_all_gone(seen: agents.testing.Seen) -> bool needs { std.sys.Process } {
+    if seen.starts.is_empty() { return false }
+    for st in seen.starts { if !agents.testing.gone(st.pid) { return false } }
+    true
+}
+
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
+
+priv fn at(v: std.json.Value, path: [str]) -> std.json.Value {
+    let cur = v.clone()
+    for k in path {
+        let next = match cur.get_view(k) {
+            .Some(x) => x.to_owned()
+            .None => std.json.Value.Null
+        }
+        cur = next
+    }
+    cur
+}
+
+test "[F-029.1] Codex runs over app-server JSON-RPC in ephemeral read-only threads" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let (hi, seen, _) = run(config(r), direct(r), .Never, false, request(r, "hi there"))
+        assert hi == .Ok(agents.Answer { text: "Hello from fake codex: hi there" })
+        assert seen.pieces.len() > 1 && seen.text() == "Hello from fake codex: hi there" && !seen.text().contains("SECRET_REASONING")
+        assert seen.starts.len() == 1 && seen.starts[0].argv == [r.node.clone(), r.fake.clone(), "app-server"] && seen.starts[0].cwd == r.folder
+        assert seen.ends == [std.sys.Exit.Code { code: 0 }]
+        assert check_all_gone(seen)
+
+        let req = request(r, "ECHO_PARAMS")
+        req.model = "gpt-test"
+        req.effort = .Some(agents.Effort.Low)
+        req.limits = agents.Limits { files: .ClassFolder, web: .Trusted { domains: ["en.wikipedia.org"] } }
+        let (echo, _, _) = run(config(r), direct(r), .Never, false, req)
+        let .Ok(answer) = echo else { assert false; return }
+        let sent = json(answer.text)
+        let thread = at(sent, ["thread"])
+        assert at(thread, ["ephemeral"]) == json("true") && at(thread, ["sandbox"]) == json("\"read-only\"") && at(thread, ["approvalPolicy"]) == json("\"never\"")
+        assert at(thread, ["cwd"]).as_str() == .Some(r.folder.clone()) && at(thread, ["model"]) == json("\"gpt-test\"")
+        assert at(thread, ["config"]) == json("{\"web_search\":\"live\",\"tools\":{\"web_search\":{\"allowed_domains\":[\"en.wikipedia.org\"]}}}")
+        let rules = at(thread, ["developerInstructions"]).as_str() ?? ""
+        assert rules.starts_with("You are a tutor.\n\n# Tool policy") && rules.contains("en.wikipedia.org") && rules.contains("read-only commands")
+        assert at(sent, ["turn", "input"]) == json("[{\"type\":\"text\",\"text\":\"ECHO_PARAMS\",\"text_elements\":[]}]") && at(sent, ["turn", "effort"]) == json("\"low\"")
+        assert at(sent, ["turn", "outputSchema"]) == std.json.Value.Null
+
+        let (plain, _, _) = run(config(r), direct(r), .Never, false, request(r, "ECHO_PARAMS"))
+        let .Ok(p) = plain else { assert false; return }
+        let t2 = at(json(p.text), ["thread"])
+        assert at(t2, ["config"]) == json("{\"web_search\":\"disabled\"}") && at(t2, ["model"]) == std.json.Value.Null && at(t2, ["ephemeral"]) == json("true") && at(t2, ["sandbox"]) == json("\"read-only\"")
+        assert (at(t2, ["developerInstructions"]).as_str() ?? "").contains("Do not run shell commands")
+    }
+}
+
+test "[F-029.2] Approval requests are declined" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let (all, seen, _) = run(config(r), direct(r), .Never, false, request(r, "ASK_ALL"))
+        let .Ok(answer) = all else { assert false; return }
+        let replies = json(answer.text)
+        let want: Vec<(str, str)> = [
+            ("item/commandExecution/requestApproval", "{\"decision\":\"decline\"}"),
+            ("item/fileChange/requestApproval", "{\"decision\":\"decline\"}"),
+            ("item/permissions/requestApproval", "{\"permissions\":{},\"scope\":\"turn\"}"),
+            ("execCommandApproval", "{\"decision\":{\"denied\":{\"rejection\":\"mint runs Codex read-only; this action is not allowed.\"}}}"),
+            ("applyPatchApproval", "{\"decision\":{\"denied\":{\"rejection\":\"mint runs Codex read-only; this action is not allowed.\"}}}"),
+            ("item/tool/call", "{\"contentItems\":[{\"type\":\"inputText\",\"text\":\"Tool not available\"}],\"success\":false}"),
+            ("mcpServer/elicitation/request", "{\"action\":\"decline\",\"content\":null,\"_meta\":null}"),
+            ("item/tool/requestUserInput", "{\"answers\":{}}"),
+        ]
+        assert replies.len() == 10
+        for i in 0..want.len() {
+            let reply = (replies.at_view(i) ?? std.json.Value.Null).to_owned()
+            assert at(reply, ["method"]).as_str() == .Some(want[i].0.clone())
+            assert at(reply, ["result"]) == json(want[i].1) && at(reply, ["error"]) == std.json.Value.Null
+        }
+        let time = (replies.at_view(8) ?? std.json.Value.Null).to_owned()
+        assert (at(time, ["result", "currentTimeAt"]).as_u64() ?? 0) > 1_700_000_000
+        let unknown = (replies.at_view(9) ?? std.json.Value.Null).to_owned()
+        assert at(unknown, ["error"]) == json("{\"code\":-32601,\"message\":\"Method not supported: made/up\"}")
+        assert check_all_gone(seen)
+        let (approval, _, _) = run(config(r), direct(r), .Never, false, request(r, "NEED_APPROVAL"))
+        assert approval == .Ok(agents.Answer { text: "Hello from fake codex: NEED_APPROVAL decision=decline" })
+    }
+}
+
+test "[F-029.3] Abort stops a turn and a timeout ends a stalled one" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let (stopped, a, ms) = run(config(r), direct(r), .AfterNs(500_000_000), false, request(r, "HANG"))
+        assert stopped == .Err(agents.AgentError.Stopped)
+        assert ms < 3_000 && a.starts.len() == 1
+        assert check_all_gone(a)
+        let cfg = config(r)
+        cfg.turn_ns = 600_000_000
+        let (late, b, took) = run(cfg, direct(r), .Never, false, request(r, "HANG"))
+        assert late == .Err(agents.AgentError.Failed { message: "Codex turn timed out after 1 s" })
+        assert took >= 600 && took < 5_000
+        assert check_all_gone(b)
+    }
+}
+
+test "[F-029.4] A crashed server is restarted for the next turn" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let s = agents.testing.seen()
+        let (crashed, again) = provide { agents.Turn.Local(s.share(), direct(r), .Never, false), agents.Agent.Codex(config(r)) } {
+            let first = try { agents.Agent.run(request(r, "CRASH"))? }
+            let second = try { agents.Agent.run(request(r, "back again"))? }
+            (first, second)
+        }
+        let seen = agents.testing.finish(move s)
+        assert crashed == .Err(agents.AgentError.Unavailable { message: "Codex app-server stopped unexpectedly: process exited with code 3\nERROR fake codex: simulated crash" })
+        assert again == .Ok(agents.Answer { text: "Hello from fake codex: back again" })
+        assert seen.starts.len() == 2 && seen.starts[0].pid != seen.starts[1].pid
+        assert seen.ends.len() == 2 && seen.ends[0] == std.sys.Exit.Code { code: 3 }
+        assert check_all_gone(seen)
+    }
+}
+
+test "[F-029.5] A missing binary reads as unavailable and a logged-out one as auth" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let missing = config(r)
+        missing.path = "/nonexistent/codex"
+        let none = config(r)
+        none.path = ""
+        none.vars = [("HOME", r.folder.clone()), ("PATH", "${r.folder}:/nonexistent")]
+        for cfg in [missing, none] {
+            let s = agents.testing.seen()
+            let (ran, checked, listed) = provide { agents.Turn.Local(s.share(), direct(r), .Never, false), agents.Agent.Codex(cfg.clone()) } {
+                (try { agents.Agent.run(request(r, "hi"))? }, agents.Agent.check(), try { agents.Agent.models()? })
+            }
+            let seen = agents.testing.finish(move s)
+            assert ran == .Err(agents.AgentError.Unavailable { message: agents.CODEX_MISSING })
+            assert checked == agents.Check { ok: false, message: agents.CODEX_MISSING }
+            assert listed == .Err(agents.AgentError.Unavailable { message: agents.CODEX_MISSING })
+            assert seen.starts.is_empty()
+        }
+        let out = direct(r)
+        out.env = [("FAKE_CODEX_LOGGED_OUT", "1")]
+        let s = agents.testing.seen()
+        let (ran, checked) = provide { agents.Turn.Local(s.share(), out, .Never, false), agents.Agent.Codex(config(r)) } {
+            (try { agents.Agent.run(request(r, "hello"))? }, agents.Agent.check())
+        }
+        let seen = agents.testing.finish(move s)
+        assert ran == .Err(agents.AgentError.Auth { message: agents.CODEX_LOGIN_HINT })
+        assert checked == agents.Check { ok: false, message: agents.CODEX_LOGIN_HINT }
+        assert check_all_gone(seen)
+        let (refused, _, _) = run(config(r), direct(r), .Never, false, request(r, "AUTHFAIL"))
+        assert refused == .Err(agents.AgentError.Auth { message: agents.CODEX_LOGIN_HINT })
+    }
+}
+
+test "commentary is set apart in the stream, and only the final answer is returned" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let (got, seen, _) = run(config(r), direct(r), .Never, false, request(r, "COMMENTARY please"))
+        assert got == .Ok(agents.Answer { text: "Hello from fake codex: COMMENTARY please" })
+        assert seen.text() == "Thinking out loud.\n\nHello from fake codex: COMMENTARY please"
+    }
+}
+
+test "structured output is read with or without a fence, and prose is invalid output" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let schema = "{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}},\"required\":[\"answer\"]}"
+        let plain = request(r, "plain")
+        plain.schema = .Some(schema.clone())
+        let (p, _, _) = run(config(r), direct(r), .Never, false, plain)
+        assert p == .Ok(agents.Answer { text: "{\"answer\":\"plain\"}" })
+        let fenced = request(r, "FENCED")
+        fenced.schema = .Some(schema)
+        let (f, _, _) = run(config(r), direct(r), .Never, false, fenced)
+        assert f == .Ok(agents.Answer { text: "{\"answer\":\"FENCED\"}" })
+        let bad = request(r, "BADJSON")
+        bad.schema = .Some("{\"type\":\"object\"}")
+        let (b, seen, _) = run(config(r), direct(r), .Never, false, bad)
+        assert b == .Err(agents.AgentError.InvalidOutput { message: "Codex returned invalid structured output: Sorry, here is prose." })
+        assert check_all_gone(seen)
+    }
+}
+
+test "a failed turn reads as failed with the turn's own words" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let (got, seen, _) = run(config(r), direct(r), .Never, false, request(r, "FAIL"))
+        assert got == .Err(agents.AgentError.Failed { message: "Codex turn failed: model exploded" })
+        assert check_all_gone(seen)
+    }
+}
+
+test "a check reports readiness and the login method, and a model list the server lacks fails in its words" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let s = agents.testing.seen()
+        let (checked, listed) = provide { agents.Turn.Local(s.share(), direct(r), .Never, false), agents.Agent.Codex(config(r)) } {
+            (agents.Agent.check(), try { agents.Agent.models()? })
+        }
+        let seen = agents.testing.finish(move s)
+        assert checked == agents.Check { ok: true, message: "Codex app-server ready (ChatGPT login)" }
+        assert listed == .Err(agents.AgentError.Failed { message: "Codex model/list failed: unknown method model/list" })
+        assert seen.starts.len() == 2 && seen.starts[0].cwd == "/"
+        assert check_all_gone(seen)
+    }
+}
+
+test "characters cut across reads, and a surrogate pair cut across deltas and lines, arrive whole" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let p = "héllo wörld мир ✓ 学习"
+        let (utf8, a, _) = run(config(r), chunked(r), .Never, false, request(r, p))
+        assert utf8 == .Ok(agents.Answer { text: "Hello from fake codex: $p" })
+        assert a.text() == "Hello from fake codex: $p"
+        let (pair, b, _) = run(config(r), chunked(r), .Never, false, request(r, "EMOJI_SPLIT"))
+        assert pair == .Ok(agents.Answer { text: "ab😀cd" })
+        assert b.pieces == ["ab", "😀cd"]
+        let (half, c, _) = run(config(r), chunked(r), .Never, false, request(r, "EMOJI_HALF"))
+        assert half == .Ok(agents.Answer { text: "cd" })
+        assert c.text() == "ab\u{fffd}\n\ncd"
+        assert check_all_gone(a) && check_all_gone(b) && check_all_gone(c)
+    }
+}
+
+test "Stop before the turn starts starts no server" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let (got, seen, _) = run(config(r), direct(r), .Now, false, request(r, "hi"))
+        assert got == .Err(agents.AgentError.Stopped)
+        assert seen.starts.is_empty() && seen.pieces.is_empty()
+    }
+}
+
+test "Stop during a burst of deltas, or by killing the server, ends the turn and leaves nothing behind" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let (burst, a, _) = run(config(r), chunked(r), .AfterPieces(100), false, request(r, "BURST"))
+        assert burst == .Err(agents.AgentError.Stopped)
+        assert a.pieces.len() >= 100 && a.pieces.len() < 3000
+        assert check_all_gone(a)
+        let (killed, b, ms) = run(config(r), direct(r), .AfterNs(500_000_000), true, request(r, "HANG"))
+        assert killed == .Err(agents.AgentError.Stopped)
+        assert ms < 3_000
+        assert check_all_gone(b)
+    }
+}
+
+test "a server that writes nothing is ended at the initialize deadline" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let cfg = config(r)
+        cfg.init_ns = 400_000_000
+        let mute = agents.testing.Launcher { wrap: ["/bin/sh", "-c", "exec sleep 30"], replace_program: true }
+        let (got, seen, ms) = run(cfg, mute, .Never, false, request(r, "hi"))
+        assert got == .Err(agents.AgentError.Unavailable { message: "Codex app-server did not respond (initialize): JSON-RPC request \"initialize\" timed out after 400 ms" })
+        assert ms >= 400 && ms < 3_000
+        assert check_all_gone(seen)
+    }
+}
+
+test "a server that floods stderr still answers" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let loud = agents.testing.Launcher { wrap: ["/bin/sh", "-c", "head -c 3000000 /dev/zero | tr '\\0' e >&2; exec \"$$0\" \"$$@\"", r.node.clone(), r.fake.clone()], replace_program: true }
+        let (got, seen, _) = run(config(r), loud, .Never, false, request(r, "hi there"))
+        assert got == .Ok(agents.Answer { text: "Hello from fake codex: hi there" })
+        assert seen.tails.len() == 1 && seen.tails[0].len() <= agents.STDERR_TAIL_BYTES
+        assert check_all_gone(seen)
+    }
+}
+
+test "a server that ignores SIGTERM is still ended, with every process in its group" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let stubborn = agents.testing.Launcher { wrap: ["/bin/sh", "-c", "trap '' TERM; \"$$0\" \"$$@\"; sleep 30", r.node.clone(), r.fake.clone()], replace_program: true }
+        let (got, seen, _) = run(config(r), stubborn, .AfterNs(500_000_000), false, request(r, "HANG"))
+        assert got == .Err(agents.AgentError.Stopped)
+        assert check_all_gone(seen)
+    }
+}
+
+test "only allowed variables reach the server, and it runs in the class folder" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-codex")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let cfg = config(r)
+        cfg.vars = [("HOME", r.folder.clone()), ("PATH", "/usr/bin:/bin"), ("LANG", "en_US.UTF-8"), ("LC_ALL", "en_US.UTF-8"), ("HTTPS_PROXY", "http://127.0.0.1:9"), ("CODEX_HOME", "${r.folder}/codex-home"), ("OPENAI_API_KEY", "sk-openai-test"), ("ANTHROPIC_API_KEY", "sk-ant-test-key"), ("MINT_PROFILE", "secret-profile"), ("ELECTRON_RUN_AS_NODE", "1"), ("NODE_OPTIONS", "--require /tmp/x.js")]
+        let (got, seen, _) = run(cfg, direct(r), .Never, false, request(r, "ECHO_ENV"))
+        let .Ok(answer) = got else { assert false; return }
+        let echoed = json(answer.text)
+        let env = at(echoed, ["env"])
+        let keys: Vec<str> = []
+        // macOS's CoreFoundation sets __CF_USER_TEXT_ENCODING inside any process that loads it;
+        // mint does not pass it, as the record of what was started shows.
+        if env is .Object { keys: k, .. } { for i in 0..k.len() { if k.get(i) != "__CF_USER_TEXT_ENCODING" { keys.push(k.get(i).clone()) } } }
+        keys.sort()
+        let passed: Vec<str> = []
+        for kv in seen.starts[0].env { passed.push(kv.0.clone()) }
+        passed.sort()
+        assert keys == ["CODEX_HOME", "HOME", "HTTPS_PROXY", "LANG", "LC_ALL", "OPENAI_API_KEY", "PATH"] && passed == keys
+        assert !answer.text.contains("sk-ant") && !answer.text.contains("secret-profile")
+        assert at(env, ["PATH"]).as_str() == .Some("/usr/bin:/bin:${std.path.parent(r.fake) ?? ""}:${r.folder}/.local/bin:/opt/homebrew/bin:/usr/local/bin")
+        assert at(echoed, ["cwd"]).as_str() == .Some(r.folder.clone())
+        assert !seen.starts[0].env.any({ kv => kv.0 == "ANTHROPIC_API_KEY" })
+    }
+}
