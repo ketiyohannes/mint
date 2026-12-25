@@ -1,0 +1,52 @@
+namespace settings.settings_tests
+
+priv fn step(mut s: settings.State, move m: settings.Msg, d: model.Desk) -> Vec<model.Command> {
+    let cmds = ui.Cmds.new<settings.Msg>()
+    let out = model.Outbox.new()
+    settings.update(mut s, move m, d, mut cmds, mut out)
+    out.take_commands()
+}
+
+priv fn asked(move op: model.Op) -> Vec<model.Command> { [model.Command.Ask { request: model.RequestId { raw: 1 }, op }] }
+
+test "each choice is a patch for the state thread, and a rhythm is sanitized first" {
+    let s = settings.State.new()
+    assert step(mut s, .Provider { provider: .Codex }, model.Desk {}) == asked(.Settings(.Update { patch: model.SettingsPatch { provider: .Some(.Codex) } }))
+    assert step(mut s, .Theme { theme: .Palette(.Dark) }, model.Desk {}) == asked(.Settings(.Update { patch: model.SettingsPatch { theme: .Some(.Palette(.Dark)) } }))
+    let rhythm = std.json.Value.parse("{\"focusMinutes\":500,\"rounds\":3.4,\"sound\":\"yes\"}")?
+    let want = model.FocusSpec { focus_minutes: 120, rounds: 3 }
+    assert step(mut s, .Focus { spec: rhythm }, model.Desk {}) == asked(.Settings(.Update { patch: model.SettingsPatch { focus: .Some(want) } }))
+}
+
+test "the connection test asks about the chosen tutor and shows only its own answer" {
+    let s = settings.State.new()
+    let d = model.Desk {}
+    d.settings.settings.provider = .Demo
+    assert step(mut s, .Test, d) == asked(.Settings(.TestProvider { provider: .Demo }))
+    settings.on_event(mut s, .Answer { request: model.RequestId { raw: 2 }, outcome: .Done { reply: .TestedProvider { ok: false, message: "other" } } })
+    assert s.tested == .None
+    settings.on_event(mut s, .Answer { request: model.RequestId { raw: 1 }, outcome: .Done { reply: .TestedProvider { ok: true, message: "Demo mode is offline and scripted." } } })
+    assert s.tested == .Some((true, "Demo mode is offline and scripted.")) && s.testing == .None
+}
+
+test "saving the key sends nothing: the root is told to take it from the secure field" {
+    let s = settings.State.new()
+    assert step(mut s, .SaveKey, model.Desk {}).is_empty() && !s.take_save_key()
+    let _ = step(mut s, .EnterKey, model.Desk {})
+    assert step(mut s, .SaveKey, model.Desk {}).is_empty()
+    assert s.take_save_key() && !s.take_save_key() && !s.entering_key
+    assert step(mut s, .ForgetKey, model.Desk {}) == asked(.Settings(.ForgetSecret { name: .Anthropic }))
+}
+
+priv fn draw_settings(s: settings.State, mut v: ui.View<settings.Msg>) { settings.draw(s, model.Desk {}, mut v) }
+
+test "the key field is a secure field place while a key is being entered" {
+    let s = settings.State.new()
+    s.entering_key = true
+    let w = ui.Scene.open<settings.Msg>(16, 400.0, 600.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_settings)
+    let shown = host.placements(w.surfaces())?
+    assert shown.len() == 1 && shown[0].slot == host.Slot.of(.Secret { name: .Anthropic })
+}
