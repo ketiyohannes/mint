@@ -1,10 +1,38 @@
-/// Test-only host: renders the real `mint.draw` offscreen through Metal and writes a PNG. It is
-/// never linked into the shipping app, and it refuses to draw unless the host has no NSWindow.
+/// Test-only host, never linked into the shipping app. `render` draws the real `mint.draw`
+/// offscreen through Metal and writes a PNG, refusing if the host has an NSWindow. `app` runs the
+/// app's own `mint.start` in a real window the guard keeps off screen, driven over descriptors 3
+/// and 4. Neither starts unless the guard vouches for the process (native/guard_mac.m).
 namespace testhost
 
 pub extern service Guard {
     fn window_kind(host: u64) -> i32 = "mint_testhost_window_kind"
+    fn token() -> u64 = "mint_testhost_token"
 }
+
+pub extern service Driver {
+    fn start() -> i32 = "mint_testhost_driver_start"
+}
+
+/// What the guard returns when every hook, the watchdog and the private home are in place; the
+/// same value as MINT_TESTHOST_TOKEN in native/testhost_mac.h.
+pub const TOKEN: u64 = 0x6d696e7467756172
+/// The exit code when the guard did not vouch for the process, so nothing opened.
+pub const REFUSED: u8 = 20u8
+/// The exit code when `app` has no driver: a hidden window nobody could drive or quit.
+pub const NO_DRIVER: u8 = 21u8
+pub const USAGE: u8 = 64u8
+
+@derive(Copy, Eq, Show)
+pub enum Mode { Render, App, Unknown }
+
+pub fn mode_of(word: str) -> Mode {
+    if word == "render" { return .Render }
+    if word == "app" { return .App }
+    .Unknown
+}
+
+/// Nothing opens unless the guard gave exactly its token.
+pub fn admitted(token: u64) -> bool { token == TOKEN }
 
 pub const READY_STEP: u64 = welcome.STEP_COUNT
 
@@ -75,20 +103,47 @@ pub fn render(s: mint.State) -> Result<image.Image, Refusal> needs { ui.WindowHo
     .Ok(img)
 }
 
-/// `testhost OUT.png [STEP]`. Exit codes: 0 written, 64 usage, 10 no Metal device, 11 host has
-/// an NSWindow, 12 pixel readback failed, 13 frame looks blank, 14 PNG encode failed, 15 write failed.
-pub fn main() -> u8 { provide { std.sys.Host, ui.WindowHost, Guard } { run() } }
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: mint-testhost render OUT.png [STEP]  (STEP 0-2 is a tour step, 3 is the ready screen)")
+    std.sys.Stdio.eprintln("       mint-testhost app  (driven over descriptors 3 and 4; see blood/scripts/lib/testhost.mjs)")
+    USAGE
+}
 
-pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, ui.WindowHost, Guard } {
-    let args = std.os.args()
-    let .Some(out) = args.get_view(0) else {
-        std.sys.Stdio.eprintln("usage: testhost OUT.png [STEP]  (STEP 0-2 is a tour step, 3 is the ready screen)")
-        return 64u8
+/// The app runs on the very layers it ships with, so what a test drives is what ships.
+pub fn main() -> u8 { provide { mint.Layers, Guard, Driver } { run() } }
+
+/// Exit codes: 20 the guard did not vouch for the process, 64 usage; `render` and `app` below.
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, ui.WindowHost, std.tasks.Tasks, mint.Pipe, services.Signal, store.Disk, store.SecretStore, services.Provider, host.Native, host.Sound, Guard, Driver } {
+    if !admitted(Guard.token()) {
+        std.sys.Stdio.eprintln("testhost: the guard did not vouch for this process, so nothing opens")
+        return REFUSED
     }
-    let step = if args.get_view(1) is .Some(raw) { std.num.parse_u64(raw) ?? 99 } else { 0 }
+    let args = std.os.args()
+    let mode: Mode = if args.get_view(0) is .Some(w) { mode_of(w) } else { .Unknown }
+    match mode {
+        .Render => render_main(args)
+        .App => app_main()
+        .Unknown => usage()
+    }
+}
+
+/// Exit 21 without the driver's descriptors; otherwise whatever the app's own `start` returns.
+priv fn app_main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ui.WindowHost, std.tasks.Tasks, mint.Pipe, services.Signal, store.Disk, store.SecretStore, services.Provider, host.Native, host.Sound, Driver } {
+    if Driver.start() != 1 {
+        std.sys.Stdio.eprintln("testhost: app needs the driver on descriptors 3 and 4")
+        return NO_DRIVER
+    }
+    mint.start()
+}
+
+/// `render OUT.png [STEP]`. Exit codes: 0 written, 64 usage, 10 no Metal device, 11 host has
+/// an NSWindow, 12 pixel readback failed, 13 frame looks blank, 14 PNG encode failed, 15 write failed.
+priv fn render_main(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, ui.WindowHost, Guard } {
+    let .Some(out) = args.get_view(1) else { return usage() }
+    let step = if args.get_view(2) is .Some(raw) { std.num.parse_u64(raw) ?? 99 } else { 0 }
     let .Some(s) = state_for(step) else {
         std.sys.Stdio.eprintln("testhost: STEP must be 0, 1, 2 or 3")
-        return 64u8
+        return USAGE
     }
     let img = match render(s) {
         .Ok(img) => img
