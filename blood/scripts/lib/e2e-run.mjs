@@ -106,7 +106,8 @@ async function runOne(t, limitS) {
     if (ctx.asserts === 0) Object.assign(result, { status: 'empty', detail: 'the test ended without asserting anything' })
   } catch (e) {
     if (e instanceof NoGpu) Object.assign(result, { status: 'no gpu', detail: e.message.split('\n')[0] })
-    else Object.assign(result, { status: 'failed', detail: e instanceof Failure ? e.message : (e?.stack ?? String(e)) })
+    // A library error says what went wrong in its message; anything else is a bug in the scenario.
+    else Object.assign(result, { status: 'failed', detail: e instanceof Failure || e?.constructor === Error ? e.message : (e?.stack ?? String(e)) })
   } finally {
     clearTimeout(timer)
   }

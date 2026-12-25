@@ -400,8 +400,9 @@ static void cmd_scroll(id rid, NSDictionary *d) {
     CGEventRef cg = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, (int32_t)lround(dy), (int32_t)lround(dx));
     if (!cg) { refuse(rid, @"could not make a scroll event"); return; }
     CGEventSetLocation(cg, CGPointMake(s.x, top - s.y));
-    CGEventSetIntegerValueField(cg, kCGMouseEventWindowUnderMousePointer, w.windowNumber);
-    CGEventSetIntegerValueField(cg, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, w.windowNumber);
+    // NSEvent takes its window from field 51, the one a mouse event made with windowNumber: carries;
+    // the public window-under-pointer fields do not give a scroll event a window.
+    CGEventSetIntegerValueField(cg, (CGEventField)51, w.windowNumber);
     NSEvent *e = [NSEvent eventWithCGEvent:cg];
     CFRelease(cg);
     if (!e) { refuse(rid, @"could not make a scroll event"); return; }

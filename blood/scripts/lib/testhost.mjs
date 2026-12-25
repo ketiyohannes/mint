@@ -43,7 +43,7 @@ async function within(promise, ms, late) {
 }
 
 export class App {
-  constructor({ bin = TESTHOST, args = ['app'], env = {}, home, readyMs = 30000 } = {}) {
+  constructor({ bin = TESTHOST, args = ['app'], env = {}, home, readyMs = 30000, driver = true } = {}) {
     this.home = home ?? freshHome()
     this.ownHome = !home
     this.stderr = ''
@@ -53,7 +53,10 @@ export class App {
     this.events = []
     this.exitCode = undefined
     this.signal = undefined
-    this.proc = spawn(bin, args, { cwd: this.home, env: homeEnv(this.home, env), stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'], detached: true })
+    const stdio = driver ? ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe']
+    // env may be a function of the home, for settings that live inside it.
+    const extra = typeof env === 'function' ? env(this.home) : env
+    this.proc = spawn(bin, args, { cwd: this.home, env: homeEnv(this.home, extra), stdio, detached: true })
     live.add(this)
     this.pid = this.proc.pid
     this.proc.stdout.on('data', (b) => (this.stdout += b))
@@ -69,9 +72,9 @@ export class App {
     )
     this.proc.on('error', (e) => (this.spawnError = e))
     this.input = this.proc.stdio[3]
-    this.input.on('error', () => {})
+    this.input?.on('error', () => {})
     let buf = ''
-    this.proc.stdio[4].on('data', (b) => {
+    this.proc.stdio[4]?.on('data', (b) => {
       buf += b
       for (let i; (i = buf.indexOf('\n')) >= 0; ) {
         const line = buf.slice(0, i)
@@ -98,6 +101,12 @@ export class App {
     if (m.event) {
       this.events.push(m)
       if (m.event === 'ready') this.onReady?.()
+      return
+    }
+    if (this.rawWaiter) {
+      const w = this.rawWaiter
+      this.rawWaiter = null
+      w(m)
       return
     }
     const p = this.pending.get(m.id)
@@ -136,18 +145,15 @@ export class App {
     }
   }
 
-  // A line exactly as given, for tests of the driver's own refusals.
+  // A line exactly as given, for tests of the driver's own refusals: the next answer, whatever
+  // its id. Send nothing else until it is answered.
   async raw(line, ms = 20000) {
     await this.ready
-    const before = this.events.length
-    const answer = new Promise((resolve, reject) => {
-      const id = 'raw'
-      this.pending.set(id, { resolve, reject: (e) => resolve({ error: e.driverError ?? e.message }), cmd: 'raw' })
-    })
+    const answer = new Promise((resolve) => (this.rawWaiter = resolve))
     this.input.write(line + '\n')
-    const t = await within(answer, ms, { error: 'no answer within ' + ms / 1000 + ' s' })
-    this.pending.delete('raw')
-    return { ...t, events: this.events.slice(before) }
+    const m = await within(answer, ms, { ok: false, error: 'no answer within ' + ms / 1000 + ' s' })
+    this.rawWaiter = null
+    return m.ok ? { result: m.result } : { error: m.error }
   }
 
   windows() { return this.send('windows') }
@@ -244,7 +250,8 @@ export function outline(windows) {
     lines.push('  '.repeat(depth + 1) + n.role + (nameOf(n) ? ' ' + JSON.stringify(nameOf(n)) : '') + (f ? ' @' + [f.x, f.y, f.w, f.h].map((v) => Math.round(v)).join(',') : '') + (n.focused ? ' focused' : ''))
     for (const c of n.children ?? []) walk(c, depth + 1)
   }
-  for (const w of windows ?? []) {
+  if (!windows?.length) return '(no Blood window)'
+  for (const w of windows) {
     lines.push('window ' + w.window + (w.nodes.length ? '' : ' (no accessibility nodes)'))
     for (const n of w.nodes) walk(n, 0)
   }
