@@ -1,0 +1,62 @@
+namespace mint.runtime_tests
+
+// The wake pipe never loses a wake. Each round sends two Pings at once with a varying number of
+// commands that change nothing between them, so across rounds the second Pong is sent at every
+// point of the UI thread taking the first one, and nothing follows it until the UI thread sees
+// it. The UI thread turns only on a wake: a lost one leaves the second Pong in the queue with no
+// byte in the pipe, and the round times out.
+
+priv const ROUNDS: u64 = 200_000
+
+priv fn rounds(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    // Asking again for this running request is the command that changes nothing.
+    let again = model.Command.Ask { class: class("algebra"), request: model.RequestId { raw: 1 }, prompt: "wait" }
+    let _ = link.send(rt, again.clone())
+    seen.clear()
+    let lost: u64 = 0
+    // Rounds whose second Pong came after a turn that took the first: the racy case.
+    let split: u64 = 0
+    let slowest: u64 = 0
+    let start = now()
+    for k in 0..ROUNDS {
+        let last = model.Event.Pong { seq: 2 * k + 1 }
+        let t0 = now()
+        let _ = link.send(rt, .Ping { seq: 2 * k })
+        for _i in 0..k % 61 { let _ = link.send(rt, again.clone()) }
+        let _ = link.send(rt, .Ping { seq: 2 * k + 1 })
+        let turns: u64 = 0
+        while !seen.contains(last) {
+            if !link.wait(rt, 2000i32) { break }
+            step(mut link, rt, mut seen)
+            turns += 1
+        }
+        if turns > 1 { split += 1 }
+        if !seen.contains(last) {
+            lost += 1
+            // Collect the stranded Pong so the next round starts clean.
+            step(mut link, rt, mut seen)
+            break
+        }
+        let t = now() - t0
+        if t > slowest { slowest = t }
+        seen.clear()
+    }
+    let _ = link.send(rt, .Stop { class: class("algebra"), request: model.RequestId { raw: 1 } })
+    assert await_event(mut link, rt, mut seen, .Stopped { class: class("algebra"), request: model.RequestId { raw: 1 }, kept: "" }, 5_000_000_000)
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    say("wake pipe: rounds=$ROUNDS split=$split lost=$lost slowest_round_us=${slowest / 1000} total_ms=${(now() - start) / 1_000_000}")
+    assert lost == 0
+}
+
+test "the UI thread is woken for every event, even one sent while it is taking the previous one" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, services.Signal, services.Disk.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-wake")?
+        let rt = mint.Runtime.open()
+        rt.serve(dir.path()) { mut link => rounds(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}
