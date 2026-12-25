@@ -1,0 +1,53 @@
+namespace notes.notes_tests
+
+priv fn class() -> model.Id<model.id.Class> { model.Id.of<model.id.Class>("algebra") }
+
+priv fn note(id: str, title: str, body: str) -> model.NoteDoc {
+    model.NoteDoc { id: model.Id.of<model.id.Note>(id), class_id: class(), kind: .Note, title: title.clone(), body: body.clone(), format: .Some(.Html), authored_by: .Learner, created_at: model.Stamp.from_unix_ms(0), updated_at: model.Stamp.from_unix_ms(0) }
+}
+
+priv fn desk() -> model.Desk {
+    let b = model.ClassBundle.new(model.ClassMeta.new(class(), "Linear algebra", model.Stamp.from_unix_ms(0), [], 0.0))
+    b.notes = [note("n1", "Week 1", "<p>eigen</p>"), note("n2", " ", "")]
+    model.Desk { class: .Some(b) }
+}
+
+priv fn step(mut s: notes.State, move m: notes.Msg) -> Vec<model.Command> {
+    let cmds = ui.Cmds.new<notes.Msg>()
+    let out = model.Outbox.new()
+    notes.update(mut s, move m, desk(), mut cmds, mut out)
+    out.take_commands()
+}
+
+test "opening a note shows it in the class's notes editor, and typing there saves it" {
+    let s = notes.State {}
+    assert step(mut s, .Open { note: model.Id.of<model.id.Note>("n1") }).is_empty()
+    let sent = s.editor.take_outgoing()
+    assert sent.len() == 1 && sent[0].0 == host.EditorPlace.Note { class: class() }
+    assert sent[0].1 == editor.ToView.Open { doc: notes.document(note("n1", "Week 1", "<p>eigen</p>")) }
+    let saved = step(mut s, .Editor(.Arrived { place: .Note { class: class() }, body: "{\"type\":\"changed\",\"doc\":\"note/algebra/n1\",\"version\":1,\"text\":\"<p>eigenvalues</p>\"}" }))
+    assert saved == [model.Command.Autosave { save: .Note { class: class(), note: model.Id.of<model.id.Note>("n1"), title: model.Text.make<model.limit.NoteTitle>("Week 1"), body: model.Text.make<model.limit.NoteBody>("<p>eigenvalues</p>"), format: .Some(.Html) } }]
+}
+
+test "a new note and a removed one go to the state thread, and a blank title lists as Untitled" {
+    let s = notes.State { open: .Some(model.Id.of<model.id.Note>("n2")) }
+    let created = step(mut s, .New)
+    assert created == [model.Command.Ask { request: model.RequestId { raw: 1 }, op: .Notebook(.CreateNote { class: class(), kind: .Note, title: model.Text.make<model.limit.NoteTitle>("Untitled"), body: model.Text.make<model.limit.NoteBody>(""), format: .Some(.Html) }) }]
+    let removed = step(mut s, .Remove { note: model.Id.of<model.id.Note>("n2") })
+    assert removed == [model.Command.Ask { request: model.RequestId { raw: 1 }, op: .Notebook(.RemoveNote { class: class(), note: model.Id.of<model.id.Note>("n2") }) }]
+    assert s.open == .None
+    assert notes.title(note("x", " ", "")) == "Untitled" && notes.title(note("x", "Week 1", "")) == "Week 1"
+}
+
+priv fn draw_notes(s: notes.State, mut v: ui.View<notes.Msg>) { notes.draw(s, desk(), mut v) }
+
+test "the open note's editor has a place in the panel" {
+    let s = notes.State {}
+    let _ = step(mut s, .Open { note: model.Id.of<model.id.Note>("n1") })
+    let w = ui.Scene.open<notes.Msg>(16, 400.0, 600.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_notes)
+    let shown = host.placements(w.surfaces())?
+    assert shown.len() == 1 && shown[0].slot == host.Slot.of(.Editor(.Note { class: class() }))
+}
