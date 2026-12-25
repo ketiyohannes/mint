@@ -76,7 +76,7 @@ export class App {
     let buf = ''
     this.proc.stdio[4]?.on('data', (b) => {
       buf += b
-      for (let i; (i = buf.indexOf('\n')) >= 0; ) {
+      for (let i; (i = buf.indexOf('\n')) >= 0;) {
         const line = buf.slice(0, i)
         buf = buf.slice(i + 1)
         if (line) this.receive(line)
@@ -156,18 +156,42 @@ export class App {
     return m.ok ? { result: m.result } : { error: m.error }
   }
 
-  windows() { return this.send('windows') }
-  views(window) { return this.send('views', window === undefined ? {} : { window }) }
-  async tree(window) { return (await this.send('tree', window === undefined ? {} : { window })).windows }
-  polls() { return this.send('polls') }
-  blocked() { return this.send('blocked') }
-  async clipboard() { return (await this.send('clipboard')).text }
-  memory() { return this.send('memory') }
-  js(code, view) { return this.send('js', view === undefined ? { code } : { code, view }) }
-  key(key, mods) { return this.send('key', mods ? { key, mods } : { key }) }
-  type(text) { return this.send('type', { text }) }
-  scroll(at, dx, dy) { return this.send('scroll', { ...this.pointOf(at), dx, dy }) }
-  drag(from, to, steps) { return this.send('drag', { from: this.pointOf(from), to: this.pointOf(to), ...(steps ? { steps } : {}) }) }
+  windows() {
+    return this.send('windows')
+  }
+  views(window) {
+    return this.send('views', window === undefined ? {} : { window })
+  }
+  async tree(window) {
+    return (await this.send('tree', window === undefined ? {} : { window })).windows
+  }
+  polls() {
+    return this.send('polls')
+  }
+  blocked() {
+    return this.send('blocked')
+  }
+  async clipboard() {
+    return (await this.send('clipboard')).text
+  }
+  memory() {
+    return this.send('memory')
+  }
+  js(code, view) {
+    return this.send('js', view === undefined ? { code } : { code, view })
+  }
+  key(key, mods) {
+    return this.send('key', mods ? { key, mods } : { key })
+  }
+  type(text) {
+    return this.send('type', { text })
+  }
+  scroll(at, dx, dy) {
+    return this.send('scroll', { ...this.pointOf(at), dx, dy })
+  }
+  drag(from, to, steps) {
+    return this.send('drag', { from: this.pointOf(from), to: this.pointOf(to), ...(steps ? { steps } : {}) })
+  }
 
   pointOf(at) {
     if (at && typeof at.x === 'number' && typeof at.y === 'number' && !at.frame) return { x: at.x, y: at.y }
@@ -218,7 +242,9 @@ export class App {
     return this.send('click', args)
   }
 
-  async rightClick(at) { return this.click(at, { button: 'right' }) }
+  async rightClick(at) {
+    return this.click(at, { button: 'right' })
+  }
 
   // Asks the app to quit as Cmd-Q would, and waits for its exit code.
   async quit(ms = 15000) {
@@ -247,7 +273,9 @@ export function outline(windows) {
   const lines = []
   const walk = (n, depth) => {
     const f = n.frame
-    lines.push('  '.repeat(depth + 1) + n.role + (nameOf(n) ? ' ' + JSON.stringify(nameOf(n)) : '') + (f ? ' @' + [f.x, f.y, f.w, f.h].map((v) => Math.round(v)).join(',') : '') + (n.focused ? ' focused' : ''))
+    lines.push(
+      '  '.repeat(depth + 1) + n.role + (nameOf(n) ? ' ' + JSON.stringify(nameOf(n)) : '') + (f ? ' @' + [f.x, f.y, f.w, f.h].map((v) => Math.round(v)).join(',') : '') + (n.focused ? ' focused' : '')
+    )
     for (const c of n.children ?? []) walk(c, depth + 1)
   }
   if (!windows?.length) return '(no Blood window)'

@@ -17,7 +17,7 @@ test('the test host refuses to start with one guard hook removed', async (t) => 
   await refusedBefore(t, run, /guard: refusing to start: -\[NSWindow orderFront:\] is not guarded/)
 })
 
-test('the test host refuses to start without the guard\'s token', async (t) => {
+test("the test host refuses to start without the guard's token", async (t) => {
   const run = await t.refused({ env: (home) => probeEnv(home, 'nothread') })
   await refusedBefore(t, run, /guard: refusing to start: the watchdog thread did not start/)
 })

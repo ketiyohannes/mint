@@ -42,6 +42,9 @@ test('[F-032.3] The test host runs a real window that is never shown', async (t)
   await hidden('on the study screen')
 
   const blocked = (await app.blocked()).calls.map((c) => c.call)
-  t.ok(blocked.some((c) => c.endsWith(' makeKeyAndOrderFront:]')), 'the app asked to show its window and the guard stopped it: ' + blocked.join(', '))
+  t.ok(
+    blocked.some((c) => c.endsWith(' makeKeyAndOrderFront:]')),
+    'the app asked to show its window and the guard stopped it: ' + blocked.join(', ')
+  )
   t.equal(await app.quit(), 0, 'the app quits by itself, saving what it holds')
 })

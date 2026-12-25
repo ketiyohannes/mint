@@ -99,10 +99,7 @@ async function runOne(t, limitS) {
   const limit = (t.timeout ?? limitS) * 1000
   let timer
   try {
-    await Promise.race([
-      Promise.resolve().then(() => t.fn(ctx)),
-      new Promise((_, reject) => (timer = setTimeout(() => reject(new Failure('timed out after ' + limit / 1000 + ' s')), limit)))
-    ])
+    await Promise.race([Promise.resolve().then(() => t.fn(ctx)), new Promise((_, reject) => (timer = setTimeout(() => reject(new Failure('timed out after ' + limit / 1000 + ' s')), limit)))])
     if (ctx.asserts === 0) Object.assign(result, { status: 'empty', detail: 'the test ended without asserting anything' })
   } catch (e) {
     if (e instanceof NoGpu) Object.assign(result, { status: 'no gpu', detail: e.message.split('\n')[0] })
@@ -159,7 +156,20 @@ export async function main(argv) {
     const r = await runOne(t, o.timeout)
     report.tests.push(r)
     const mark = r.status === 'passed' ? 'ok      ' : r.status === 'skipped' ? 'skip    ' : 'FAIL    '
-    console.log(mark + r.name + '  (' + r.file + ', ' + r.ms + ' ms, ' + r.asserts + ' assert' + (r.asserts === 1 ? '' : 's') + ')' + (r.status !== 'passed' ? '\n        ' + r.status + ': ' + r.detail.split('\n').join('\n        ') : ''))
+    console.log(
+      mark +
+        r.name +
+        '  (' +
+        r.file +
+        ', ' +
+        r.ms +
+        ' ms, ' +
+        r.asserts +
+        ' assert' +
+        (r.asserts === 1 ? '' : 's') +
+        ')' +
+        (r.status !== 'passed' ? '\n        ' + r.status + ': ' + r.detail.split('\n').join('\n        ') : '')
+    )
     if (r.evidence) console.log('        ' + r.evidence.split('\n').join('\n        '))
     for (const n of r.notes ?? []) console.log('        note: ' + n)
   }
@@ -167,7 +177,16 @@ export async function main(argv) {
   const count = (s) => report.tests.filter((r) => r.status === s).length
   const bad = count('failed') + count('empty') + report.refused.length
   const noGpu = count('no gpu')
-  console.log((bad || noGpu ? 'FAIL ' : 'ok ') + 'e2e: ' + count('passed') + ' passed, ' + bad + ' failed' + (count('skipped') ? ', ' + count('skipped') + ' skipped' : '') + (noGpu ? ', ' + noGpu + ' without a Metal device' : ''))
+  console.log(
+    (bad || noGpu ? 'FAIL ' : 'ok ') +
+      'e2e: ' +
+      count('passed') +
+      ' passed, ' +
+      bad +
+      ' failed' +
+      (count('skipped') ? ', ' + count('skipped') + ' skipped' : '') +
+      (noGpu ? ', ' + noGpu + ' without a Metal device' : '')
+  )
   if (bad) return 1
   if (noGpu) return 10
   return 0

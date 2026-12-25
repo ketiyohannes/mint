@@ -8,7 +8,7 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms))
 test('bad commands and arguments get an error and the test host keeps running', async (t) => {
   const app = await t.launch()
   await app.waitFor('the window', () => app.find('Next'))
-  t.equal((await app.send('ping')).pid, app.pid, 'ping answers with the test host\'s pid')
+  t.equal((await app.send('ping')).pid, app.pid, "ping answers with the test host's pid")
   const refusals = [
     ['not json', /each line must be one JSON object/],
     ['[1, 2]', /each line must be one JSON object/],
@@ -62,7 +62,7 @@ test('clicks and keys reach the app in its hidden window', async (t) => {
   await app.waitFor('two steps on from a double click', () => app.find('Keep what sticks'))
 })
 
-test('type, scroll, drag and right click are taken by the app\'s own window', async (t) => {
+test("type, scroll, drag and right click are taken by the app's own window", async (t) => {
   const app = await t.launch()
   await app.waitFor('the window', () => app.find('Next'))
   const typed = await app.type('Hi there')
@@ -99,7 +99,10 @@ test('the guard keeps what it blocked with its arguments, and the app writes onl
   })
   const open = blocked.calls.find((c) => c.call.endsWith(' openURL:]'))
   t.equal(open.arg, 'https://example.com/mint-guard-test?from=app', 'the blocked call keeps the address the app gave')
-  t.ok(blocked.calls.some((c) => c.call === '-[NSApplication setActivationPolicy:]' && c.arg === '0'), 'it keeps the policy the shell asked for (0, Regular)')
+  t.ok(
+    blocked.calls.some((c) => c.call === '-[NSApplication setActivationPolicy:]' && c.arg === '0'),
+    'it keeps the policy the shell asked for (0, Regular)'
+  )
   t.equal(blocked.total, blocked.calls.length, 'nothing was dropped from the list')
   t.equal(await app.waitFor('the pasteboard write', async () => (await app.clipboard()) || false), 'written by the app', 'clipboard reads what the app wrote')
   t.match(app.stderr, /probe: openURL: answered 0/, 'openURL: told the app it opened nothing')
@@ -112,14 +115,17 @@ test('windows, views and memory describe the test host and its window', async (t
   await app.waitFor('the window', () => app.find('Next'))
   const w = await app.windows()
   const main = w.windows.find((x) => x.blood)
-  t.equal(main.title, 'Mint', 'the window has the app\'s title')
+  t.equal(main.title, 'Mint', "the window has the app's title")
   t.equal(main.alpha, 0, 'the guard keeps the window transparent')
   const views = await app.views()
-  t.equal(views.window, main.number, 'views describes the app\'s window')
+  t.equal(views.window, main.number, "views describes the app's window")
   const names = []
   const walk = (v, depth) => (names.push(depth + ' ' + v.class), v.children.forEach((c) => walk(c, depth + 1)))
   walk(views.root, 0)
-  t.ok(names.some((n) => n.endsWith(' UiMetalView')), 'Blood\'s view is in the window: ' + names.join(', '))
+  t.ok(
+    names.some((n) => n.endsWith(' UiMetalView')),
+    "Blood's view is in the window: " + names.join(', ')
+  )
   const mem = await app.memory()
   const self = mem.processes.find((p) => p.pid === app.pid)
   t.ok(self && self.name === 'mint-testhost', 'memory names the test host itself')
@@ -127,7 +133,7 @@ test('windows, views and memory describe the test host and its window', async (t
   const nodes = await app.nodes()
   const next = nodes.find((n) => n.name === 'Next')
   t.equal(next.role, 'AXButton', 'the tree gives roles as a screen reader reads them')
-  t.ok(next.frame.x > 0 && next.frame.x + next.frame.w <= 960 && next.frame.y + next.frame.h <= 640, 'frames are in the window\'s points')
+  t.ok(next.frame.x > 0 && next.frame.x + next.frame.w <= 960 && next.frame.y + next.frame.h <= 640, "frames are in the window's points")
 })
 
 test('quit ends the app with its own exit code, and so does losing the runner', async (t) => {
