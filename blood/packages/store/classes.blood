@@ -1,5 +1,12 @@
-/// Class folders: `<root>/classes/<id>/class.json` and the state files beside it, laid out as
-/// Electron lays them out. S04 adds the profile lock, exports and crash-safe multi-file saves.
+/// Class folders, laid out as Electron lays them out:
+///
+/// ```text
+/// classes/<id>/class.json                 the class
+/// classes/<id>/state/<file>.json          its records, one `StateFile` each
+/// classes/<id>/sources/<sid>/doc.json     a source, written last
+/// classes/<id>/sources/<sid>/content.md   its text as the tutor reads it
+/// classes/<id>/sources/<sid>/original.*   the file it came from
+/// ```
 namespace store
 
 /// The files in a class's `state` folder, by the record each holds.
@@ -41,6 +48,9 @@ pub enum StateFile {
     IndependenceHistory
 }
 
+/// Every state file, in Electron's order.
+pub const STATE_FILES: [store.StateFile; 17] = [.Sources, .Proposals, .Diagnostic, .Curriculum, .CurriculumProposals, .Contents, .QuickCourse, .Progress, .Sessions, .Threads, .Annotations, .HelpEvents, .Records, .Glossary, .Notes, .Explorables, .IndependenceHistory]
+
 pub fn StateFile.file(f: store.StateFile) -> str {
     match f {
         .Sources => "sources.json"
@@ -63,9 +73,37 @@ pub fn StateFile.file(f: store.StateFile) -> str {
     }
 }
 
+/// A record kept in a state file, and the one file that holds it. `ClassStore.state` takes only
+/// these, and traps when asked for a file that holds another record.
+pub trait StateRecord {
+    fn state_file() -> store.StateFile;
+}
+
+impl store.StateRecord for Vec<model.SourceMeta> { fn state_file() -> store.StateFile { .Sources } }
+impl store.StateRecord for Vec<model.SourceProposal> { fn state_file() -> store.StateFile { .Proposals } }
+impl store.StateRecord for Option<model.Diagnostic> { fn state_file() -> store.StateFile { .Diagnostic } }
+impl store.StateRecord for Option<model.Curriculum> { fn state_file() -> store.StateFile { .Curriculum } }
+impl store.StateRecord for Vec<model.CurriculumProposal> { fn state_file() -> store.StateFile { .CurriculumProposals } }
+impl store.StateRecord for Option<model.Contents> { fn state_file() -> store.StateFile { .Contents } }
+impl store.StateRecord for Option<model.QuickCourse> { fn state_file() -> store.StateFile { .QuickCourse } }
+impl store.StateRecord for model.IdMap<model.id.Topic, model.TopicProgress> { fn state_file() -> store.StateFile { .Progress } }
+impl store.StateRecord for Vec<model.Session> { fn state_file() -> store.StateFile { .Sessions } }
+impl store.StateRecord for Vec<model.Thread> { fn state_file() -> store.StateFile { .Threads } }
+impl store.StateRecord for Vec<model.Annotation> { fn state_file() -> store.StateFile { .Annotations } }
+impl store.StateRecord for Vec<model.HelpEvent> { fn state_file() -> store.StateFile { .HelpEvents } }
+impl store.StateRecord for Vec<model.LearningRecord> { fn state_file() -> store.StateFile { .Records } }
+impl store.StateRecord for Vec<model.GlossaryTerm> { fn state_file() -> store.StateFile { .Glossary } }
+impl store.StateRecord for Vec<model.NoteDoc> { fn state_file() -> store.StateFile { .Notes } }
+impl store.StateRecord for Vec<model.Explorable> { fn state_file() -> store.StateFile { .Explorables } }
+impl store.StateRecord for Vec<model.ScorePoint> { fn state_file() -> store.StateFile { .IndependenceHistory } }
+
 /// A class named in a command has no folder, or its folder no `class.json`.
 @derive(Eq, Show)
 pub struct NoClass { pub class: model.Id<model.id.Class> }
+
+/// A class with that id has a `class.json` already.
+@derive(Eq, Show)
+pub struct ClassExists { pub class: model.Id<model.id.Class> }
 
 @derive(Eq, Show)
 pub struct ClassStore { priv root: str }
@@ -78,6 +116,10 @@ pub fn ClassStore.dir(cs: store.ClassStore, class: model.Id<model.id.Class>) -> 
 }
 
 priv fn ClassStore.meta_path(cs: store.ClassStore, class: model.Id<model.id.Class>) -> str { std.path.join(cs.dir(class), "class.json") }
+
+priv fn ClassStore.owner(cs: store.ClassStore, class: model.Id<model.id.Class>) -> Option<(model.Id<model.id.Class>, str)> {
+    .Some((class.clone(), cs.meta_path(class)))
+}
 
 /// True when the class has a `class.json`.
 pub fn ClassStore.has(cs: store.ClassStore, class: model.Id<model.id.Class>) -> bool needs { store.Disk } {
@@ -99,34 +141,120 @@ pub fn ClassStore.list(cs: store.ClassStore) -> Vec<model.Id<model.id.Class>> ne
     out
 }
 
-/// The class's `class.json`. It must name the class whose folder holds it.
+/// Every class that can be read, the one changed last first, as Electron lists them. A class
+/// whose `class.json` cannot be read is left out; one that is not JSON is set aside on the way.
+pub fn ClassStore.newest_first(cs: store.ClassStore) -> Vec<model.ClassMeta> needs { store.Disk } fails { store.DiskError } {
+    let out: Vec<model.ClassMeta> = []
+    for id in cs.list()? {
+        let r: Option<store.Doc<model.ClassMeta>> = try cs.meta(id)
+        if move r is .Some(d) { out.push(move d.value) }
+    }
+    out.sort_by { a, b => b.updated_at.cmp(a.updated_at) }
+    out
+}
+
+/// Makes the class's folder and its `class.json`. The one way a class folder comes to be.
+pub fn ClassStore.create(cs: store.ClassStore, move meta: model.ClassMeta) -> store.Doc<model.ClassMeta> needs { store.Disk } fails {
+    store.DiskError, store.ClassExists
+} {
+    let class = meta.id.clone()
+    if cs.has(class) { fail store.ClassExists { class } }
+    store.Disk.make_dir(cs.dir(class))?
+    let d = new_doc(cs.meta_path(class), cs.owner(class), move meta)
+    write_doc(mut d)?
+    d
+}
+
+/// The class's `class.json`. It must name the class whose folder holds it. One that is not JSON
+/// is set aside, and the class is then missing, as in Electron.
 pub fn ClassStore.meta(cs: store.ClassStore, class: model.Id<model.id.Class>) -> store.Doc<model.ClassMeta> needs { store.Disk } fails {
     store.DiskError, store.Corrupt, store.NoClass
 } {
     if !cs.has(class) { fail store.NoClass { class: class.clone() } }
     let path = cs.meta_path(class)
-    let fallback = model.ClassMeta.new(class, "", model.Stamp.from_unix_ms(0), [], 0.0)
-    let d = store.Doc.read(path, move fallback)?
+    let .Some(d) = read_doc<model.ClassMeta>(path, cs.owner(class))? else { fail store.NoClass { class: class.clone() } }
     if d.value.id != class { fail store.Corrupt { path, why: "it names another class" } }
     d
 }
 
-/// One state file of the class, or `fallback` while it does not exist. `T` must be the
-/// record its `StateFile` names.
-pub fn ClassStore.state<T: std.Json>(cs: store.ClassStore, class: model.Id<model.id.Class>, file: store.StateFile, move fallback: T) -> store.Doc<T> needs {
+/// One state file of the class, or `fallback` while it does not exist or after it was set aside.
+pub fn ClassStore.state<T: std.Json + store.StateRecord>(cs: store.ClassStore, class: model.Id<model.id.Class>, file: store.StateFile, move fallback: T) -> store.Doc<T> needs {
     store.Disk
-} fails { store.DiskError, store.Corrupt, store.NoClass } {
+} fails { store.DiskError, store.Corrupt, store.NoClass } requires file == store.StateRecord.state_file<T>() {
     if !cs.has(class) { fail store.NoClass { class: class.clone() } }
-    store.Doc.read(std.path.join(std.path.join(cs.dir(class), "state"), file.file()), move fallback)?
-}
-
-/// Saves a state file, making the `state` folder when the class has none yet.
-pub fn ClassStore.save_state<T: std.Json>(cs: store.ClassStore, class: model.Id<model.id.Class>, mut d: store.Doc<T>) needs { store.Disk } fails { store.DiskError } {
-    store.Disk.make_dir(std.path.join(cs.dir(class), "state"))?
-    d.save()?
+    read_or(std.path.join(std.path.join(cs.dir(class), "state"), file.file()), cs.owner(class), move fallback)?
 }
 
 /// Deletes the class's folder and everything in it.
 pub fn ClassStore.remove(cs: store.ClassStore, class: model.Id<model.id.Class>) needs { store.Disk } fails { store.DiskError } {
     store.Disk.remove_tree(cs.dir(class))?
+}
+
+/// The file a source was made from, as it was imported.
+pub struct Original {
+    pub bytes: Vec<u8>
+    /// Its extension, cleaned to ASCII letters and digits; `bin` when nothing is left.
+    pub ext: str
+}
+
+priv fn ClassStore.source_dir(cs: store.ClassStore, class: model.Id<model.id.Class>, source: model.Id<model.id.Source>) -> str {
+    let name: str = source.text().to_owned()
+    std.path.join(std.path.join(cs.dir(class), "sources"), name)
+}
+
+/// `ext` as Electron's `writeSource` cleans it: `replace(/[^a-z0-9]/gi, '') || 'bin'`.
+priv fn clean_ext(ext: str) -> str {
+    let out: str = ""
+    for i in 0..ext.len() {
+        let c = ext.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { out.push(ext[i..i + 1]) }
+    }
+    if out.is_empty() { "bin" } else { out }
+}
+
+/// Saves a source of the class `doc` names: its original, when given, as
+/// `original.<ext>` with `originalFile` pointing at it; `content`, its text as the tutor reads
+/// it, as `content.md`; then `doc.json`, keeping the keys an earlier `doc.json` had that mint
+/// does not know. `doc.json` is written last, so a crash never leaves one naming a file that is
+/// not there. Answers the document as stored.
+pub fn ClassStore.save_source(cs: store.ClassStore, move doc: model.SourceDoc, content: str, move original: Option<store.Original>) -> model.SourceDoc needs {
+    store.Disk
+} fails { store.DiskError, store.Corrupt, store.NoClass } {
+    let class = doc.meta.class_id.clone()
+    if !cs.has(class) { fail store.NoClass { class } }
+    let dir = cs.source_dir(class, doc.meta.id)
+    let path = std.path.join(dir, "doc.json")
+    let earlier = read_doc<model.SourceDoc>(path, cs.owner(class))?
+    store.Disk.make_dir(dir)?
+    if move original is .Some(o) {
+        let name = "original.${clean_ext(o.ext)}"
+        store.Disk.save(std.path.join(dir, name), o.bytes)?
+        doc.meta.original_file = .Some("sources/${doc.meta.id.text()}/$name")
+    }
+    store.Disk.save(std.path.join(dir, "content.md"), std.bytes.of_str(content))?
+    let d = match move earlier {
+        .Some(e) => {
+            e.value = move doc
+            e
+        }
+        .None => new_doc(path, cs.owner(class), move doc)
+    }
+    d.save()?
+    d.value
+}
+
+/// A source's `doc.json`, or `.None` when the source is missing or its file was set aside.
+pub fn ClassStore.source(cs: store.ClassStore, class: model.Id<model.id.Class>, source: model.Id<model.id.Source>) -> Option<model.SourceDoc> needs {
+    store.Disk
+} fails { store.DiskError, store.Corrupt, store.NoClass } {
+    if !cs.has(class) { fail store.NoClass { class: class.clone() } }
+    let .Some(d) = read_doc<model.SourceDoc>(std.path.join(cs.source_dir(class, source), "doc.json"), .None)? else { return .None }
+    .Some(d.value)
+}
+
+/// Deletes a source's folder: its `doc.json`, `content.md` and original.
+pub fn ClassStore.remove_source(cs: store.ClassStore, class: model.Id<model.id.Class>, source: model.Id<model.id.Source>) needs { store.Disk } fails {
+    store.DiskError
+} {
+    store.Disk.remove_tree(cs.source_dir(class, source))?
 }

@@ -1,0 +1,397 @@
+namespace store.classes_tests
+
+priv const ELECTRON: str = "packages/model/testdata/electron"
+
+priv fn class(name: str) -> model.Id<model.id.Class> { model.Id.of<model.id.Class>(name) }
+
+priv fn parse(t: str) -> std.json.Value { std.json.Value.parse(t) ?? std.json.Value.Null }
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "<missing>" }
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")? }
+    let _ = try { std.sys.write_text(path, text)? }
+}
+
+priv fn state_path(cs: store.ClassStore, id: model.Id<model.id.Class>, file: store.StateFile) -> str {
+    std.path.join(std.path.join(cs.dir(id), "state"), file.file())
+}
+
+/// The names in \`dir\` that start with \`prefix\`.
+priv fn named(dir: str, prefix: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.name.starts_with(prefix) { out.push(e.name.clone()) }
+    }
+    out
+}
+
+/// A class as \`ClassMeta.new\` makes it, saved through the store.
+priv fn made(cs: store.ClassStore, name: str) -> model.Id<model.id.Class> needs { store.Disk } fails { store.DiskError, store.ClassExists } {
+    let id = class(name)
+    let _ = cs.create(model.ClassMeta.new(id, "Class $name", model.Stamp.from_unix_ms(0), [], 0.0))?
+    id
+}
+
+/// Electron's course, its \`class.json\` and \`threads.json\` with a key mint does not know added at
+/// the top and inside each message.
+priv fn course(root: str) -> model.Id<model.id.Class> needs { std.sys.Fs } {
+    let meta = parse(read(std.path.join(ELECTRON, "course/class.json")))
+    let name: str = if meta.get_view("id") is .Some(v) { v.as_str() ?? "none" } else { "none" }
+    let id = class(name)
+    let dir = std.path.join(std.path.join(root, "classes"), id.text().to_owned())
+    let with_key = model.merge_objects(meta, parse("{\"futureField\":{\"kept\":true}}"))
+    write(std.path.join(dir, "class.json"), with_key.encode())
+    let threads = read(std.path.join(ELECTRON, "course/state/threads.json")).replace("\"role\":", "\"reaction\":\"thumbs-up\",\"role\":")
+    write(std.path.join(std.path.join(dir, "state"), "threads.json"), threads)
+    id
+}
+
+priv fn count(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+priv fn class_edit(root: str) needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.Corrupt, store.NoClass } {
+    let id = course(root)
+    write(std.path.join(std.path.join(std.path.join(root, "classes"), "not an id!"), "class.json"), "{}")
+    let cs = store.ClassStore.open(root)
+    assert cs.list()? == [id.clone()]
+    let meta = cs.meta(id)?
+    meta.value.title = "Renamed"
+    meta.save()?
+    let on_disk = parse(read(meta.path()))
+    assert on_disk.get_view("title") == .Some(std.json.Value.Str { value: "Renamed" })
+    assert on_disk.get_view("futureField") == .Some(parse("{\"kept\":true}"))
+    assert cs.meta(id)?.value.title == "Renamed"
+}
+
+test "a class is listed, its class.json edited and saved, and the keys mint does not know stay on disk" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-class")?
+        let r: Option<()> = try class_edit(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+priv fn state_edit(root: str) needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.Corrupt, store.NoClass, std.NotFound } {
+    let id = course(root)
+    let cs = store.ClassStore.open(root)
+    let threads = cs.state<Vec<model.Thread>>(id, .Threads, [])?
+    let before = count(read(threads.path()), "thumbs-up")
+    assert before > 1
+    let t = threads.value[0].clone()
+    let first = t.messages[0].clone()
+    threads.value[0].messages.insert(0, model.ThreadMessage { id: model.Id.of<model.id.Message>("new-first"), role: .User, text: "inserted", at: first.at.clone() })?
+    threads.value[0].messages[1].text = "edited"
+    threads.save()?
+    let again = cs.state<Vec<model.Thread>>(id, .Threads, [])?
+    assert again.value[0].messages[0].text == "inserted"
+    assert again.value[0].messages[1].text == "edited"
+    let text = read(again.path())
+    assert count(text, "thumbs-up") == before
+    let saved = parse(text)
+    let msgs = saved.at_view(0) ?? std.json.Value.Null
+    let list = msgs.get_view("messages") ?? std.json.Value.Null
+    assert (list.at_view(0) ?? std.json.Value.Null).get_view("reaction") is .None
+    assert (list.at_view(1) ?? std.json.Value.Null).get_view("reaction") is .Some(_)
+    let missing = cs.state<Vec<model.Annotation>>(id, .Annotations, [])?
+    assert !missing.exists() && missing.value.is_empty()
+}
+
+test "a state file edited and saved keeps each message's unknown key with its message" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-state")?
+        let r: Option<()> = try state_edit(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+/// The default each of the 17 state files starts from, by the name Electron gives it.
+priv fn saved<T: std.Json + store.StateRecord>(cs: store.ClassStore, id: model.Id<model.id.Class>, file: store.StateFile, move fallback: T, name: str, empty: str) -> bool needs {
+    std.sys.Fs, store.Disk
+} {
+    if store.StateRecord.state_file<T>() != file { return false }
+    let d: Option<store.Doc<T>> = try cs.state<T>(id, file, move fallback)
+    let .Some(doc) = move d else { return false }
+    if doc.exists() { return false }
+    let r: Option<()> = try doc.save()
+    let path = std.path.join(std.path.join(cs.dir(id), "state"), name)
+    r.is_some() && doc.path() == path && model.same_meaning(parse(read(path)), parse(empty))
+}
+
+priv fn source_doc(cs: store.ClassStore) -> model.SourceDoc needs { std.sys.Fs, store.Disk } fails { std.json.Bad, store.DiskError, store.ClassExists } {
+    let doc = std.json.decode<model.SourceDoc>(read(std.path.join(ELECTRON, "course/sources/src_3cbeb7bed200/doc.json")))?
+    let _ = cs.create(model.ClassMeta.new(doc.meta.class_id, "Course", model.Stamp.from_unix_ms(0), [], 0.0))?
+    doc
+}
+
+priv fn layout(root: str) needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.Corrupt, store.NoClass, store.ClassExists, std.json.Bad } {
+    let cs = store.ClassStore.open(root)
+    let id = made(cs, "layout")?
+    assert saved<Vec<model.SourceMeta>>(cs, id, .Sources, [], "sources.json", "[]")
+    assert saved<Vec<model.SourceProposal>>(cs, id, .Proposals, [], "proposals.json", "[]")
+    assert saved<Option<model.Diagnostic>>(cs, id, .Diagnostic, .None, "diagnostic.json", "null")
+    assert saved<Option<model.Curriculum>>(cs, id, .Curriculum, .None, "curriculum.json", "null")
+    assert saved<Vec<model.CurriculumProposal>>(cs, id, .CurriculumProposals, [], "curriculumProposals.json", "[]")
+    assert saved<Option<model.Contents>>(cs, id, .Contents, .None, "contents.json", "null")
+    assert saved<Option<model.QuickCourse>>(cs, id, .QuickCourse, .None, "quickCourse.json", "null")
+    assert saved<model.IdMap<model.id.Topic, model.TopicProgress>>(cs, id, .Progress, model.IdMap.new(), "progress.json", "{}")
+    assert saved<Vec<model.Session>>(cs, id, .Sessions, [], "sessions.json", "[]")
+    assert saved<Vec<model.Thread>>(cs, id, .Threads, [], "threads.json", "[]")
+    assert saved<Vec<model.Annotation>>(cs, id, .Annotations, [], "annotations.json", "[]")
+    assert saved<Vec<model.HelpEvent>>(cs, id, .HelpEvents, [], "helpEvents.json", "[]")
+    assert saved<Vec<model.LearningRecord>>(cs, id, .Records, [], "records.json", "[]")
+    assert saved<Vec<model.GlossaryTerm>>(cs, id, .Glossary, [], "glossary.json", "[]")
+    assert saved<Vec<model.NoteDoc>>(cs, id, .Notes, [], "notes.json", "[]")
+    assert saved<Vec<model.Explorable>>(cs, id, .Explorables, [], "explorables.json", "[]")
+    assert saved<Vec<model.ScorePoint>>(cs, id, .IndependenceHistory, [], "independenceHistory.json", "[]")
+    let files = std.sys.Fs.list(std.path.join(cs.dir(id), "state")) ?? []
+    assert files.len() == 17 && store.STATE_FILES.len() == 17
+    assert parse(read(std.path.join(cs.dir(id), "class.json"))).get_view("title") == .Some(std.json.Value.Str { value: "Class layout" })
+
+    let doc = source_doc(cs)?
+    let course = doc.meta.class_id.clone()
+    let sid = doc.meta.id.clone()
+    let dir = std.path.join(std.path.join(cs.dir(course), "sources"), sid.text().to_owned())
+    let original = store.Original { bytes: [37, 80, 68, 70], ext: ".P d-F!" }
+    let stored = cs.save_source(doc.clone(), "# Text\n", .Some(original))?
+    assert stored.meta.original_file == .Some("sources/${sid.text()}/original.PdF")
+    assert (std.sys.Fs.read(std.path.join(dir, "original.PdF")) ?? []) == [37u8, 80, 68, 70]
+    assert read(std.path.join(dir, "content.md")) == "# Text\n"
+    assert cs.source(course, sid)? == .Some(stored.clone())
+    let again = cs.save_source(stored.clone(), "# Text again\n", .Some(store.Original { bytes: [1], ext: "" }))?
+    assert again.meta.original_file == .Some("sources/${sid.text()}/original.bin")
+    let plain = cs.save_source(again.clone(), "# Plain\n", .None)?
+    assert plain == again
+    assert model.same_meaning(parse(read(std.path.join(dir, "doc.json"))), parse(std.json.encode(again)))
+    let names = std.sys.Fs.list(dir) ?? []
+    assert names.len() == 4
+    cs.remove_source(course, sid)?
+    assert !exists(dir)
+    assert cs.source(course, sid)? == .None
+}
+
+test "[F-020.1] a class is class.json, state/<key>.json for the 17 keys, and sources/<sid>/ with doc.json, content.md and the original" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-layout")?
+        let r: Option<()> = try layout(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+priv fn is_corrupt<T: std.Json + store.StateRecord>(cs: store.ClassStore, id: model.Id<model.id.Class>, file: store.StateFile, move fallback: T) -> bool needs { store.Disk } {
+    let _ = cs.state<T>(id, file, move fallback) catch { store.Corrupt { .. } => return true, store.DiskError { .. } | store.NoClass { .. } => return false }
+    false
+}
+
+priv fn no_class(cs: store.ClassStore, id: model.Id<model.id.Class>) -> bool needs { store.Disk } {
+    let _ = cs.meta(id) catch { store.NoClass { .. } => return true, store.DiskError { .. } | store.Corrupt { .. } => return false }
+    false
+}
+
+/// The one file `<name>.corrupt-<ms>` beside `name` holds `text`, and `name` is gone.
+priv fn kept_aside(dir: str, name: str, text: str) -> bool needs { std.sys.Fs } {
+    let kept = named(dir, "$name.corrupt-")
+    kept.len() == 1 && read(std.path.join(dir, kept[0])) == text && !exists(std.path.join(dir, name))
+}
+
+priv fn afresh(root: str) needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.Corrupt, store.NoClass, store.ClassExists, std.json.Bad } {
+    let cs = store.ClassStore.open(root)
+    let id = made(cs, "algebra")?
+    let state = std.path.join(cs.dir(id), "state")
+    write(std.path.join(state, "sessions.json"), "{\"not\": json")
+    let sessions = cs.state<Vec<model.Session>>(id, .Sessions, [])?
+    assert !sessions.exists() && sessions.value.is_empty()
+    assert kept_aside(state, "sessions.json", "{\"not\": json")
+    sessions.save()?
+    assert model.same_meaning(parse(read(std.path.join(state, "sessions.json"))), parse("[]"))
+
+    let doc = source_doc(cs)?
+    let course = doc.meta.class_id.clone()
+    let sid = doc.meta.id.clone()
+    let sdir = std.path.join(std.path.join(cs.dir(course), "sources"), sid.text().to_owned())
+    write(std.path.join(sdir, "doc.json"), "oops")
+    assert cs.source(course, sid)? == .None
+    assert kept_aside(sdir, "doc.json", "oops")
+    let _ = cs.save_source(doc, "# Again\n", .None)?
+    assert cs.source(course, sid)?.is_some()
+
+    write(std.path.join(root, "settings.json"), "[oops")
+    assert store.Settings.open(root)?.get() == model.Settings {}
+    assert kept_aside(root, "settings.json", "[oops")
+
+    let broken = made(cs, "broken")?
+    write(std.path.join(cs.dir(broken), "class.json"), "{\"id\":")
+    assert cs.list()?.contains(broken)
+    assert no_class(cs, broken)
+    assert kept_aside(cs.dir(broken), "class.json", "{\"id\":")
+    assert !cs.list()?.contains(broken)
+    assert cs.newest_first()?.len() == 2
+}
+
+test "[F-020.3] a file that is not JSON is set aside as .corrupt-<time> and mint starts it afresh; a class.json makes the class missing" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-afresh")?
+        let r: Option<()> = try afresh(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+priv fn meta_corrupt(cs: store.ClassStore, id: model.Id<model.id.Class>) -> bool needs { store.Disk } {
+    let _ = cs.meta(id) catch { store.Corrupt { .. } => return true, store.DiskError { .. } | store.NoClass { .. } => return false }
+    false
+}
+
+priv fn settings_corrupt(root: str) -> bool needs { store.Disk } {
+    let _ = store.Settings.open(root) catch { store.Corrupt { .. } => return true, store.DiskError { .. } => return false }
+    false
+}
+
+priv fn source_no_class(cs: store.ClassStore, move doc: model.SourceDoc) -> bool needs { store.Disk } {
+    let _ = cs.save_source(move doc, "# Late\n", .Some(store.Original { bytes: [1], ext: "pdf" })) catch {
+        store.NoClass { .. } => return true
+        store.DiskError { .. } | store.Corrupt { .. } => return false
+    }
+    false
+}
+
+priv fn exists_already(cs: store.ClassStore, move meta: model.ClassMeta) -> bool needs { store.Disk } {
+    let _ = cs.create(move meta) catch { store.ClassExists { .. } => return true, store.DiskError { .. } => return false }
+    false
+}
+
+priv fn unknown_shape(root: str) needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.ClassExists } {
+    let cs = store.ClassStore.open(root)
+    let id = made(cs, "algebra")?
+    let path = state_path(cs, id, .Sessions)
+    write(path, "{\"not\": \"a list\"}")
+    assert is_corrupt<Vec<model.Session>>(cs, id, .Sessions, [])
+    assert read(path) == "{\"not\": \"a list\"}"
+    write(std.path.join(cs.dir(id), "class.json"), "{\"id\": 7}")
+    assert meta_corrupt(cs, id)
+    assert read(std.path.join(cs.dir(id), "class.json")) == "{\"id\": 7}"
+    write(std.path.join(root, "settings.json"), "[1, 2]")
+    assert settings_corrupt(root)
+    assert read(std.path.join(root, "settings.json")) == "[1, 2]"
+    assert no_class(cs, class("nobody"))
+}
+
+test "JSON of a shape mint does not know is reported as corrupt and left as it was" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-shape")?
+        let r: Option<()> = try unknown_shape(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+/// The real disk, except that nothing can be set aside: a read-only folder, say.
+priv layer NoSetAside: store.Disk needs { store.Disk } {
+    fn set_aside(path: str) -> str fails { store.DiskError } { fail store.DiskError { path: path.clone() } }
+    ..
+}
+
+priv fn held(root: str) needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.ClassExists } {
+    let cs = store.ClassStore.open(root)
+    let id = made(cs, "algebra")?
+    let path = state_path(cs, id, .Threads)
+    write(path, "[{")
+    assert is_corrupt<Vec<model.Thread>>(cs, id, .Threads, [])
+    assert read(path) == "[{"
+    write(std.path.join(root, "settings.json"), "nope")
+    assert settings_corrupt(root)
+    assert read(std.path.join(root, "settings.json")) == "nope"
+}
+
+test "a file that is not JSON and cannot be set aside is reported as corrupt and never written over" {
+    provide { std.sys.Host, store.Disk.Live, NoSetAside } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-held")?
+        let r: Option<()> = try held(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+priv fn save_fails_no_class<T: std.Json>(mut d: store.Doc<T>) -> bool needs { store.Disk } {
+    let _ = d.save() catch { store.NoClass { .. } => return true, store.DiskError { .. } => return false }
+    false
+}
+
+priv fn late(root: str) needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.Corrupt, store.NoClass, store.ClassExists, std.json.Bad } {
+    let cs = store.ClassStore.open(root)
+    let doc = source_doc(cs)?
+    let id = doc.meta.class_id.clone()
+    let meta = cs.meta(id)?
+    let notes = cs.state<Vec<model.NoteDoc>>(id, .Notes, [])?
+    notes.save()?
+    let threads = cs.state<Vec<model.Thread>>(id, .Threads, [])?
+    cs.remove(id)?
+    assert !exists(cs.dir(id))
+    assert save_fails_no_class(mut threads)
+    assert save_fails_no_class(mut notes)
+    meta.value.title = "Late"
+    assert save_fails_no_class(mut meta)
+    assert source_no_class(cs, move doc)
+    assert !exists(cs.dir(id))
+    assert (std.sys.Fs.list(std.path.join(root, "classes")) ?? []).is_empty()
+
+    let aside = made(cs, "aside")?
+    let sessions = cs.state<Vec<model.Session>>(aside, .Sessions, [])?
+    write(std.path.join(cs.dir(aside), "class.json"), "garbled")
+    assert no_class(cs, aside)
+    assert save_fails_no_class(mut sessions)
+    assert !exists(std.path.join(cs.dir(aside), "state"))
+}
+
+test "[F-020.4] a deleted class folder is never recreated by a late write, nor a class whose class.json was set aside" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-late")?
+        let r: Option<()> = try late(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+priv fn meta_at(id: model.Id<model.id.Class>, ms: i64) -> model.ClassMeta {
+    let m = model.ClassMeta.new(id, "At $ms", model.Stamp.from_unix_ms(ms), [], 0.0)
+    m.updated_at = model.Stamp.from_unix_ms(ms)
+    m
+}
+
+priv fn listing(root: str) needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.ClassExists, store.Corrupt, store.NoClass } {
+    let cs = store.ClassStore.open(root)
+    assert cs.newest_first()?.is_empty()
+    for (name, ms) in [("b", 2000i64), ("a", 1000i64), ("c", 3000i64), ("d", -5i64)] { let _ = cs.create(meta_at(class(name), ms))? }
+    write(std.path.join(cs.dir(class("wrong")), "class.json"), "{\"id\":\"wrong\"}")
+    write(std.path.join(cs.dir(class("bad")), "class.json"), "not json")
+    write(std.path.join(std.path.join(root, "classes"), "notes.txt"), "a file")
+    let order: Vec<str> = []
+    for m in cs.newest_first()? { order.push(m.id.text().to_owned()) }
+    assert order == ["c", "b", "a", "d"]
+    assert exists_already(cs, meta_at(class("a"), 0))
+    assert cs.meta(class("a"))?.value.title == "At 1000"
+}
+
+test "classes are listed the one changed last first, leaving out those that cannot be read" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-list")?
+        let r: Option<()> = try listing(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+test "each state record names the file that holds it, and asking for another file traps" {
+    assert store.StateRecord.state_file<Vec<model.Thread>>() == store.StateFile.Threads
+    assert store.StateRecord.state_file<model.IdMap<model.id.Topic, model.TopicProgress>>() == store.StateFile.Progress
+    provide { std.sys.Host, std.os.Libc, std.r#test.TrapChild, store.Disk.Live } {
+        std.r#test.expect_trap_msg("requires_violation", { =>
+            let cs = store.ClassStore.open("/nowhere")
+            let _: Option<store.Doc<Vec<model.Session>>> = try cs.state<Vec<model.Session>>(class("x"), .Threads, [])
+        })
+    }
+}

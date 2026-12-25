@@ -1,0 +1,107 @@
+/// Which folder this copy of mint keeps its data in, and the lock that keeps a second copy out
+/// of it. The shipped app, a copy built from source and a folder named in the environment are
+/// each a profile of their own, with their own data and their own Keychain items.
+namespace store
+
+/// The app id. Never Electron mint's: the new app does not open Electron's data or keys.
+pub const APP_ID: str = "com.ketiyohannes.mint.blood"
+
+/// The file in the profile folder whose lock a running copy holds.
+pub const LOCK_FILE: str = "mint.lock"
+
+/// The profile folder and the data folder in it, both absolute, and the name the profile's
+/// Keychain items are kept under.
+@derive(Eq, Show)
+pub struct Profile {
+    priv folder: str
+    priv data: str
+    priv keychain: str
+}
+
+/// The profile this process uses, as Electron's `index.ts` picks it. The shipped app uses
+/// `~/Library/Application Support/mint-blood`, a source build `mint-blood-dev` beside it, and
+/// `MINT_DEV_PROFILE=0` gives a source build the shipped one. `MINT_USER_DATA` names the profile
+/// folder and `MINT_DATA_DIR` the data folder, which wins; each is made absolute, so two
+/// spellings of one folder are one profile. `.None` with no HOME and no `MINT_USER_DATA`: a
+/// shared folder such as /tmp would let anyone on the machine read or replace a learner's classes.
+pub fn Profile.pick(packaged: bool) -> Option<store.Profile> needs { std.sys.Env, std.sys.Fs } {
+    let user_data = std.sys.Env.var_non_empty("MINT_USER_DATA")
+    let data_dir = std.sys.Env.var_non_empty("MINT_DATA_DIR")
+    let dev = !packaged && user_data.is_none() && std.sys.Env.var("MINT_DEV_PROFILE") != .Some("0")
+    let folder = match user_data {
+        .Some(u) => absolute(u)
+        .None => {
+            let home = std.sys.Env.var_non_empty("HOME") ?? ""
+            if home.is_empty() { return .None }
+            let support = std.path.join(home, "Library/Application Support")
+            std.path.join(support, if dev { "mint-blood-dev" } else { "mint-blood" })
+        }
+    }
+    let data = match data_dir {
+        .Some(d) => absolute(d)
+        .None => std.path.join(folder, "data")
+    }
+    let keychain = if user_data.is_some() || data_dir.is_some() { "$APP_ID:$data" } else if dev { "$APP_ID.dev" } else { APP_ID }
+    .Some(store.Profile { folder, data, keychain })
+}
+
+/// `path` from the root, with `.`, `..` and symbolic links folded away.
+priv fn absolute(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) ?? std.path.normalize(path)
+}
+
+/// The profile folder, which holds the lock.
+pub fn Profile.folder(p: store.Profile) -> view str { p.folder }
+
+/// Where the classes, the settings and the interface state are kept.
+pub fn Profile.data(p: store.Profile) -> view str { p.data }
+
+/// The service name the profile's Keychain items are kept under: the app id alone for the
+/// shipped app, `.dev` after it for a source build, and the data folder after it for a folder
+/// named in the environment, so no two profiles ever read each other's key.
+pub fn Profile.keychain(p: store.Profile) -> view str { p.keychain }
+
+/// Another copy of mint holds the profile's lock.
+@derive(Eq, Show)
+pub struct InUse { pub path: str }
+
+/// The profile's lock, held until `release` or the end of the process. It has to be released:
+/// a lock dropped by mistake would not compile.
+pub linear struct Lock { priv fd: std.os.Fd }
+
+/// Makes the profile folder, readable by the learner alone when it is new, and takes the lock
+/// before anything else is written there. Fails `InUse` at once when another copy holds it, and
+/// `DiskError` when the folder cannot be made or a symbolic link stands where the lock file
+/// goes. The lock is not inherited by the processes mint starts.
+pub fn Profile.lock(p: store.Profile) -> store.Lock needs { std.sys.Fs } fails { store.InUse, store.DiskError } {
+    if !(std.sys.Fs.exists(p.folder) ?? false) {
+        let made = try {
+            std.sys.Fs.make_dir_all(std.path.parent(p.folder) ?? "/")?
+            std.sys.Fs.create_dir_mode(p.folder, 0o700)?
+        }
+        if made.is_err() && !(std.sys.Fs.exists(p.folder) ?? false) { fail store.DiskError { path: p.folder.clone() } }
+    }
+    let path = std.path.join(p.folder, LOCK_FILE)
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open(path, .ReadWriteCreateNoFollow)
+    let .Some(fd) = move opened else { fail store.DiskError { path } }
+    let taken = try {
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) { fail std.sys.io(.Invalid, path) }
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+    }
+    match taken {
+        .Ok(_) => store.Lock { fd }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            if e.kind is .WouldBlock { fail store.InUse { path } }
+            fail store.DiskError { path }
+        }
+    }
+}
+
+/// Gives the lock back. The lock file stays.
+pub fn Lock.release(move l: store.Lock) needs { std.sys.Fs } {
+    let store.Lock { fd } = move l
+    let _ = try std.sys.Fs.lock(fd, .Unlock)
+    std.sys.Fs.close_quiet(move fd)
+}

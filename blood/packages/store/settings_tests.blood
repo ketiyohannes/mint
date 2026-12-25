@@ -1,0 +1,153 @@
+namespace store.settings_tests
+
+priv const ELECTRON: str = "packages/model/testdata/electron"
+
+priv fn parse(t: str) -> std.json.Value { std.json.Value.parse(t) ?? std.json.Value.Null }
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "<missing>" }
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")? }
+    let _ = try { std.sys.write_text(path, text)? }
+}
+
+priv fn json_of(s: model.Settings) -> std.json.Value { parse(std.json.encode(s)) }
+
+priv fn settings_patch(root: str) needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.Corrupt } {
+    let fresh = store.Settings.open(root)?
+    assert fresh.get() == model.Settings {}
+    let path = std.path.join(root, "settings.json")
+    let raw = model.merge_objects(parse(read(std.path.join(ELECTRON, "settings.json"))), parse("{\"betaFeatures\":[\"x\"]}"))
+    write(path, raw.encode())
+    let s = store.Settings.open(root)?
+    assert s.get().theme == model.ThemePref.Palette(.Midnight)
+    s.patch(model.SettingsPatch { theme: .Some(.Palette(.Sepia)), trusted_domains: .Some(["https://www.Example.com/x", "bad"]) })?
+    let on_disk = parse(read(path))
+    assert on_disk.get_view("theme") == .Some(std.json.Value.Str { value: "sepia" })
+    assert on_disk.get_view("trustedDomains") == .Some(parse("[\"example.com\"]"))
+    assert on_disk.get_view("betaFeatures") == .Some(parse("[\"x\"]"))
+    assert store.Settings.open(root)?.get().theme == model.ThemePref.Palette(.Sepia)
+}
+
+test "settings are cleaned on read and patched in place, keeping keys mint does not know" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-settings")?
+        let r: Option<()> = try settings_patch(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+/// What Electron's `SettingsStore` answered, as blood/scripts/golden recorded it. Read here
+/// rather than through the test-only `replay` package, which the store's registry row does not
+/// list.
+priv fn recorded() -> std.json.Value needs { std.sys.Fs } {
+    let start = std.sys.Fs.resolve(".") ?? "."
+    loop (dir: str = start.clone()) {
+        let path = std.path.join(dir, "golden/answers/src/main/store/settingsStore.json")
+        if std.sys.Fs.exists(path) ?? false { return parse(read(path)) }
+        let up = std.path.parent(dir) ?? ""
+        if up.is_empty() || up == dir { return std.json.Value.Null }
+        continue(up)
+    }
+}
+
+/// `patch` written as the settings file, read through the store; then, when the store's typed
+/// patch can say it, laid over fresh settings and saved. Both must give `want`, in memory and
+/// read back from disk. Answers whether the typed path ran.
+priv fn replay_case(dir: str, patch: std.json.Value, want: std.json.Value) -> bool needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.Corrupt } {
+    let file_dir = std.path.join(dir, "file")
+    write(std.path.join(file_dir, "settings.json"), patch.encode())
+    let s = store.Settings.open(file_dir)?
+    assert model.same_meaning(json_of(s.get()), want)
+    s.patch(model.SettingsPatch {})?
+    let kept = parse(read(std.path.join(file_dir, "settings.json")))
+    for k in ["ttsRate", "speakReplies", "dataDir"] {
+        if patch.get_view(k) is .Some(v) { assert kept.get_view(k) == .Some(v.to_owned()) }
+    }
+    assert model.same_meaning(json_of(store.Settings.open(file_dir)?.get()), want)
+    let typed: Option<model.SettingsPatch> = try std.json.decode<model.SettingsPatch>(patch.encode())
+    let .Some(p) = move typed else { return false }
+    let patched_dir = std.path.join(dir, "patched")
+    let _ = try { std.sys.Fs.make_dir_all(patched_dir)? }
+    let t = store.Settings.open(patched_dir)?
+    t.patch(p)?
+    assert model.same_meaning(json_of(t.get()), want)
+    assert model.same_meaning(json_of(store.Settings.open(patched_dir)?.get()), want)
+    true
+}
+
+priv fn golden(root: str) needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.Corrupt } {
+    let file = recorded()
+    assert file.get_view("module") == .Some(std.json.Value.Str { value: "src/main/store/settingsStore.ts" })
+    let consts = file.get_view("constants") ?? std.json.Value.Null
+    let domains = parse(std.json.encode(model.default_trusted_domains()))
+    assert model.same_meaning(consts.get_view("DEFAULT_TRUSTED_DOMAINS") ?? std.json.Value.Null, domains)
+    let defaults = consts.get_view("DEFAULT_SETTINGS") ?? std.json.Value.Null
+    assert model.same_meaning(defaults, json_of(model.Settings {}))
+    assert model.same_meaning(defaults, json_of(store.Settings.open(root)?.get()))
+    let fns = file.get_view("functions") ?? std.json.Value.Null
+    let update = fns.get_view("SettingsStore.update") ?? std.json.Value.Null
+    let cases = update.get_view("cases") ?? std.json.Value.Null
+    assert cases.len() == 46
+    let typed: u64 = 0
+    for i in 0..cases.len() {
+        let c = cases.at_view(i) ?? std.json.Value.Null
+        let args = c.get_view("args") ?? std.json.Value.Null
+        let patch = args.at_view(0) ?? std.json.Value.Null
+        let want = c.get_view("returns") ?? std.json.Value.Null
+        assert args.len() == 1 && patch.is_object() && want.is_object()
+        if replay_case(std.path.join(root, "case-$i"), patch, want)? { typed += 1 }
+    }
+    assert typed >= 30
+}
+
+test "[F-023.1] settings keep only known keys and unknown themes and fonts fall back, as Electron's SettingsStore.update answers" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-golden")?
+        let r: Option<()> = try golden(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+/// The real disk, refusing any save whose text holds `refused-model`: a full disk at one moment.
+priv layer Refuses: store.Disk needs { store.Disk } {
+    fn save(path: str, bytes: [u8]) fails { store.DiskError } {
+        if std.text.from_utf8_lossy(bytes).contains("refused-model") { fail store.DiskError { path: path.clone() } }
+        store.Disk.save(path, bytes)?
+    }
+    ..
+}
+
+priv fn refused(mut s: store.Settings, move p: model.SettingsPatch) -> bool needs { store.Disk } {
+    let _ = s.patch(p) catch { store.DiskError { .. } => return true }
+    false
+}
+
+priv fn in_order(root: str) needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.Corrupt } {
+    let s = store.Settings.open(root)?
+    s.patch(model.SettingsPatch { claude_model: .Some("first") })?
+    s.patch(model.SettingsPatch { theme: .Some(.Palette(.Dusk)), claude_model: .Some("second") })?
+    assert refused(mut s, model.SettingsPatch { codex_model: .Some("refused-model"), theme: .Some(.Palette(.Rose)) })
+    assert s.get().codex_model == "" && s.get().theme == model.ThemePref.Palette(.Dusk)
+    s.patch(model.SettingsPatch { font_size: .Some(.Lg) })?
+    s.patch(model.SettingsPatch { claude_model: .Some("third") })?
+    let want = model.Settings { claude_model: "third", theme: .Palette(.Dusk), font_size: .Lg }
+    assert s.get() == want
+    assert store.Settings.open(root)?.get() == want
+    let again = store.Settings.open(root)?
+    again.patch(model.SettingsPatch { tutor_style: .Some(.Coach) })?
+    let fresh = store.Settings.open(root)?
+    fresh.patch(model.SettingsPatch { lesson_view: .Some(.Tab) })?
+    assert store.Settings.open(root)?.get() == model.Settings { tutor_style: .Coach, lesson_view: .Tab, ..want }
+}
+
+test "[F-023.2] overlapping settings updates apply in the order they were made, also when one in the middle fails" {
+    provide { std.sys.Host, store.Disk.Live, Refuses } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-order")?
+        let r: Option<()> = try in_order(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}

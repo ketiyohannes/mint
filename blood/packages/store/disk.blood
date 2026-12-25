@@ -2,26 +2,34 @@
 /// and the interface state goes through `Disk`, so a test can hold or fail a save.
 namespace store
 
-/// Saves are atomic: a reader sees the old file or the new one, never a mix.
+/// Saves are atomic and durable: after a crash at any step a reader sees the old file or the
+/// new one, whole.
 pub shareable service Disk {
     fn save(path: str, bytes: [u8]) fails { store.DiskError }
     fn make_dir(path: str) fails { store.DiskError }
     fn remove_tree(path: str) fails { store.DiskError }
     fn exists(path: str) -> bool
     fn read_text(path: str) -> str fails { store.DiskError }
+    /// The text of the file at `path`, or `.None` when there is no such file. Bytes that are not
+    /// UTF-8 read as U+FFFD, as Node's `readFile(path, 'utf8')` reads them.
+    fn lookup_text(path: str) -> Option<str> fails { store.DiskError }
     /// The names of the entries in a folder.
     fn list(path: str) -> Vec<str> fails { store.DiskError }
     fn rename(from: str, to: str) fails { store.DiskError }
+    /// Moves a file mint cannot read as JSON to `<path>.corrupt-<unix ms>`, as Electron's
+    /// `readJson` does, so mint can start it afresh and what was in it is kept. Answers the new name.
+    fn set_aside(path: str) -> str fails { store.DiskError }
 }
 
 /// A read or write that failed, naming the file.
 @derive(Eq, Show)
 pub struct DiskError { pub path: str }
 
-/// The real disk. `std.fs_ops.write_atomic` writes a sibling temp file, syncs it and renames it.
-pub layer Disk.Live: store.Disk needs { std.os.Libc, std.sys.Fs } {
+/// The real disk. A save is `std.sys.Fs.write_durable`: a sibling temp file, flushed, renamed
+/// over the old one, then the folder flushed.
+pub layer Disk.Live: store.Disk needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     fn save(path: str, bytes: [u8]) fails { store.DiskError } {
-        let r = try { std.fs_ops.write_atomic(path, bytes)? }
+        let r = try { std.sys.Fs.write_durable(path, bytes, .Stable)? }
         if r.is_err() { fail store.DiskError { path: path.clone() } }
     }
     fn make_dir(path: str) fails { store.DiskError } {
@@ -38,6 +46,13 @@ pub layer Disk.Live: store.Disk needs { std.os.Libc, std.sys.Fs } {
         let .Some(text) = move r else { fail store.DiskError { path: path.clone() } }
         text
     }
+    fn lookup_text(path: str) -> Option<str> fails { store.DiskError } {
+        let bytes = std.sys.Fs.read(path) catch {
+            std.sys.IoError { kind: .NotFound, .. } => return .None
+            std.sys.IoError { .. } => fail store.DiskError { path: path.clone() }
+        }
+        .Some(std.text.from_utf8_lossy(bytes))
+    }
     fn rename(from: str, to: str) fails { store.DiskError } {
         let r = try { std.sys.Fs.rename(from, to)? }
         if r.is_err() { fail store.DiskError { path: from.clone() } }
@@ -48,5 +63,12 @@ pub layer Disk.Live: store.Disk needs { std.os.Libc, std.sys.Fs } {
         let names: Vec<str> = []
         for e in entries { names.push(e.name.clone()) }
         names
+    }
+    fn set_aside(path: str) -> str fails { store.DiskError } {
+        let kept = "$path.corrupt-${std.sys.Clock.wall().ns / 1_000_000}"
+        let r = try { std.sys.Fs.rename(path, kept)? }
+        if r.is_err() { fail store.DiskError { path: path.clone() } }
+        std.sys.Stdio.eprintln("[mint] $path is not valid JSON, so mint starts it afresh; the old content is kept in $kept")
+        kept
     }
 }

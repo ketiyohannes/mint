@@ -4,20 +4,28 @@ namespace store
 
 pub struct Settings { priv doc: store.Doc<model.Settings> }
 
-/// Reads the settings, or the defaults while there is no file. A file that is not JSON is
-/// reported as corrupt and left alone.
+/// Reads the settings, or the defaults while there is no file. A file that is not JSON is set
+/// aside and the settings start from the defaults, as in Electron; JSON that is not an object
+/// is reported as corrupt and left alone.
 pub fn Settings.open(root: str) -> store.Settings needs { store.Disk } fails { store.DiskError, store.Corrupt } {
     let path = std.path.join(root, "settings.json")
-    let raw = read_json(path)?
-    let value = model.Settings.sanitize(raw ?? std.json.Value.Object { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() })
-    store.Settings { doc: doc_of(path, move raw, move value) }
+    let .Some((_, raw)) = read_json(path)? else { return store.Settings { doc: new_doc(path, .None, model.Settings {}) } }
+    if !raw.is_object() { fail store.Corrupt { path, why: "not a settings object" } }
+    let value = model.Settings.sanitize(raw)
+    let known = value_of(value)
+    store.Settings { doc: store.Doc { path, raw: .Some(raw), known, owner: .None, value } }
 }
 
 pub fn Settings.get(s: store.Settings) -> view model.Settings { s.doc.value }
 
-/// Lays `patch` over the settings, cleans them as Electron does and saves them. On a failed save
-/// the settings in memory keep the patch and the next patch writes both.
+/// Lays `patch` over the settings, cleans them as Electron does and saves them. When the save
+/// fails the settings stay as they are on disk, as Electron's do, so the next patch is laid over
+/// those and the failed one is gone.
 pub fn Settings.patch(mut s: store.Settings, patch: model.SettingsPatch) needs { store.Disk } fails { store.DiskError } {
-    s.doc.value = s.doc.value.patched(patch)
-    s.doc.save()?
+    let before = std.mem.replace(mut s.doc.value, s.doc.value.patched(patch))
+    let r = try { write_doc(mut s.doc)? }
+    if r.is_err() {
+        s.doc.value = move before
+        fail store.DiskError { path: s.doc.path.clone() }
+    }
 }
