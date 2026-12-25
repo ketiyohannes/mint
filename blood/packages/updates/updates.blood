@@ -5,45 +5,156 @@
 /// does not start.
 namespace updates
 
-/// A release version, \`major.minor.patch\`, as mint tags them (\`v2.1.0\`).
-@derive(Copy, Eq, Show)
+/// A release version read as semver 2.0, the way electron-updater reads mint's tags
+/// (\`v0.1.0-alpha.23\`). Build metadata is dropped: semver gives it no precedence.
+@derive(Eq, Show)
 pub struct Version {
-    pub major: u64
-    pub minor: u64
-    pub patch: u64
+    priv major: u64
+    priv minor: u64
+    priv patch: u64
+    priv pre: Vec<updates.Ident>
+}
+
+/// One dot-separated prerelease identifier.
+@derive(Eq, Show)
+pub enum Ident {
+    Number { n: u64 }
+    Word { w: str }
+}
+
+priv fn is_ident_byte(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' }
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    true
+}
+
+/// A number with no leading zero, short enough that JavaScript's semver reads it exactly.
+priv fn number(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 15 || !all_digits(s) || (s.len() > 1 && s.byte(0) == '0') { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() { v = v * 10 + (s.byte(i) - '0').to_u64() }
+    .Some(v)
+}
+
+priv fn identifiers_ok(s: str) -> bool {
+    for part in s.split(".") {
+        if part.is_empty() { return false }
+        for i in 0..part.len() { if !is_ident_byte(part.byte(i)) { return false } }
+    }
+    true
 }
 
 pub fn Version.parse(text: str) -> Option<updates.Version> {
     let t = if text.starts_with("v") { text[1..].clone() } else { text.clone() }
-    let parts = t.split(".")
-    if parts.len() != 3 { return .None }
-    let n: Vec<u64> = []
-    for p in parts {
-        if p.is_empty() || p.len() > 9 { return .None }
-        let v: u64 = 0
-        for i in 0..p.len() {
-            let c = p.byte(i)
-            if c < '0' || c > '9' { return .None }
-            v = v * 10 + (c - '0').to_u64()
-        }
-        n.push(v)
+    let core = t.clone()
+    let plus: Option<u64> = .None
+    for i in 0..t.len() { if plus.is_none() && t.byte(i) == '+' { plus = .Some(i) } }
+    if plus is .Some(at) {
+        if !identifiers_ok(t[at + 1..].clone()) { return .None }
+        core = t[0..at].clone()
     }
-    .Some(updates.Version { major: n[0], minor: n[1], patch: n[2] })
+    let dash: Option<u64> = .None
+    for i in 0..core.len() { if dash.is_none() && core.byte(i) == '-' { dash = .Some(i) } }
+    let numbers = core.clone()
+    let pre: Vec<updates.Ident> = []
+    if dash is .Some(at) {
+        let rest = core[at + 1..].clone()
+        if !identifiers_ok(rest) { return .None }
+        for part in rest.split(".") {
+            if all_digits(part) {
+                let .Some(n) = number(part) else { return .None }
+                pre.push(updates.Ident.Number { n })
+            } else {
+                pre.push(updates.Ident.Word { w: part.clone() })
+            }
+        }
+        numbers = core[0..at].clone()
+    }
+    let parts = numbers.split(".")
+    if parts.len() != 3 { return .None }
+    let .Some(major) = number(parts[0]) else { return .None }
+    let .Some(minor) = number(parts[1]) else { return .None }
+    let .Some(patch) = number(parts[2]) else { return .None }
+    .Some(updates.Version { major, minor, patch, pre })
 }
 
-pub fn Version.newer_than(a: updates.Version, b: updates.Version) -> bool {
-    if a.major != b.major { return a.major > b.major }
-    if a.minor != b.minor { return a.minor > b.minor }
-    a.patch > b.patch
+priv fn order(a: u64, b: u64) -> i64 { if a < b { -1 } else if a > b { 1 } else { 0 } }
+
+priv fn order_words(a: str, b: str) -> i64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let o = order(a.byte(i).to_u64(), b.byte(i).to_u64())
+        if o != 0 { return o }
+    }
+    order(a.len(), b.len())
 }
 
-pub fn Version.text(v: updates.Version) -> str { "${v.major}.${v.minor}.${v.patch}" }
+/// semver.org section 11: numbers compare as numbers and sort before words, and a longer list
+/// wins when every identifier before is equal.
+priv fn order_ident(a: updates.Ident, b: updates.Ident) -> i64 {
+    match (a, b) {
+        (.Number { n: x }, .Number { n: y }) => order(x, y)
+        (.Number { .. }, .Word { .. }) => -1
+        (.Word { .. }, .Number { .. }) => 1
+        (.Word { w: x }, .Word { w: y }) => order_words(x, y)
+    }
+}
+
+priv fn compare(a: updates.Version, b: updates.Version) -> i64 {
+    for o in [order(a.major, b.major), order(a.minor, b.minor), order(a.patch, b.patch)] { if o != 0 { return o } }
+    if a.pre.is_empty() || b.pre.is_empty() { return order(b.pre.len(), a.pre.len()) }
+    for i in 0..std.num.min(a.pre.len(), b.pre.len()) {
+        let o = order_ident(a.pre[i].clone(), b.pre[i].clone())
+        if o != 0 { return o }
+    }
+    order(a.pre.len(), b.pre.len())
+}
+
+pub fn Version.newer_than(a: updates.Version, b: updates.Version) -> bool { compare(a, b) > 0 }
+
+/// The release line: the first prerelease identifier (\`alpha\`), or \`stable\` for a release.
+pub fn Version.channel(v: updates.Version) -> str {
+    if v.pre.is_empty() { return "stable" }
+    match v.pre[0].clone() {
+        .Word { w } => w
+        .Number { n } => "$n"
+    }
+}
+
+/// Whether a mint at \`current\` takes this version, as electron-updater 6.8.11 decides: newer,
+/// and on a line it may move to. A prerelease mint allows prereleases; alpha moves to beta or
+/// stable, beta to stable but never back to alpha, any other line only along itself, and a
+/// stable mint takes stable releases only.
+pub fn Version.offered_to(next: updates.Version, current: updates.Version) -> bool {
+    if !next.newer_than(current) { return false }
+    let from = current.channel()
+    let to = next.channel()
+    if from == "stable" { return to == "stable" }
+    if from == "alpha" { return to == "stable" || to == "alpha" || to == "beta" }
+    if from == "beta" { return to == "stable" || to == "beta" }
+    to == from
+}
+
+pub fn Version.text(v: updates.Version) -> str {
+    let out = "${v.major}.${v.minor}.${v.patch}"
+    for i in 0..v.pre.len() {
+        out.push(if i == 0 { "-" } else { "." })
+        match v.pre[i].clone() {
+            .Number { n } => out.push("$n")
+            .Word { w } => out.push(w)
+        }
+    }
+    out
+}
 
 @derive(Eq)
 pub enum UpdateError {
     BadVersion { text: str }
     /// The feed offers a version that is not newer than this one.
     NotNewer { version: str }
+    /// The feed offers a release on a line this mint does not move to.
+    WrongChannel { channel: str }
     Refused { why: policy.Refused }
     Net { e: net.NetError }
 }
@@ -52,6 +163,7 @@ pub fn UpdateError.message(e: updates.UpdateError) -> str {
     match e {
         .BadVersion { text } => "The update feed gave a version mint cannot read: $text"
         .NotNewer { version } => "The update feed offers $version, which is not newer than this mint."
+        .WrongChannel { channel } => "The update feed offers a $channel release, which this mint does not take."
         .Refused { why } => why.message()
         .Net { e: failed } => failed.message()
     }
@@ -70,6 +182,7 @@ pub fn Offer.of(current: str, version: str, url: str, bytes: u64, sha256: str, n
     let .Some(now) = updates.Version.parse(current) else { fail updates.UpdateError.BadVersion { text: current.clone() } }
     let .Some(next) = updates.Version.parse(version) else { fail updates.UpdateError.BadVersion { text: version.clone() } }
     if !next.newer_than(now) { fail updates.UpdateError.NotNewer { version: next.text() } }
+    if !next.offered_to(now) { fail updates.UpdateError.WrongChannel { channel: next.channel() } }
     let download = match try { policy.ReleaseDownload.approve(url, bytes, sha256)? } {
         .Ok(d) => d
         .Err(why) => fail updates.UpdateError.Refused { why }
@@ -96,7 +209,7 @@ pub fn Verified.path(v: updates.Verified) -> str { v.file.path() }
 /// Downloads an offer to \`path\` on net's release path.
 pub fn download(o: updates.Offer, path: str) -> updates.Verified needs { net.Dns, net.Curl } fails { updates.UpdateError } {
     match try { net.download_release(o.download, path)? } {
-        .Ok(file) => updates.Verified { version: o.version, file }
+        .Ok(file) => updates.Verified { version: o.version.clone(), file }
         .Err(e) => fail updates.UpdateError.Net { e }
     }
 }
