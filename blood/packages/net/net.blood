@@ -1,0 +1,279 @@
+/// mint's two ways onto the web, both through macOS's own \`/usr/bin/curl\`, one hop at a time
+/// (plan section 2, proven by the curlcheck spike). [[net.import]] fetches what a learner or a
+/// document links to, under Electron's import limits; [[net.download_release]] fetches mint's own
+/// release or Claude's pinned build, known in advance by length and SHA-256. They take different
+/// types, \`policy.WebAddress\` and \`policy.ReleaseDownload\`, and neither converts to the other, so
+/// a link can never be downloaded as a release and a release is never held to the 25 MiB cap.
+///
+/// Every hop is checked here before curl sees it: the address by \`policy\`, every DNS answer, and
+/// the one address chosen is pinned with curl's \`resolve\`. curl follows no redirect itself; each
+/// \`Location\` starts again from the top. The address goes to curl on standard input, so it never
+/// shows in the process list. [[net.Dns]] and [[net.Curl]] are the only native parts; their live
+/// layers are S07's, which start curl with [[net.curl_argv]] in an empty environment.
+namespace net
+
+/// curl's fixed command line: no config file (\`-q\` first), no proxy, no URL patterns, http and
+/// https only, no redirects, and the rest of the request read from standard input.
+pub fn curl_argv() -> Vec<str> { ["/usr/bin/curl", "-q", "-sS", "--globoff", "--noproxy", "*", "--proto", "=http,https", "--max-redirs", "0", "--connect-timeout", "5", "-K", "-"] }
+
+/// Electron's user agent, so sites serve mint the page a browser gets.
+pub const USER_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+
+pub const ACCEPT: str = "text/html,application/xhtml+xml,application/pdf;q=0.9,text/plain;q=0.8,*/*;q=0.5"
+
+/// A release download that sends less than this many bytes a second for [[net.STALL_SECONDS]]
+/// is stopped. It has no total time limit: Claude's build is hundreds of megabytes, and a slow
+/// line is not a reason to fail.
+pub const STALL_BYTES_PER_SECOND: u64 = 1024
+pub const STALL_SECONDS: u64 = 30
+
+/// curl's exit codes that mean one of mint's limits stopped the transfer.
+pub const CURL_TIMED_OUT: u64 = 28
+pub const CURL_TOO_LARGE: u64 = 63
+
+/// One request curl makes: an address already admitted by \`policy\`, the address it must connect
+/// to, and the limits. Only this package makes one.
+pub struct Hop {
+    priv address: policy.WebAddress
+    priv pin: policy.IpAddress
+    priv max_bytes: u64
+    /// Time left for the server to answer, across every hop so far.
+    priv answer_ms: u64
+    /// Time for the whole hop; 0 means no limit but the stall limit.
+    priv total_ms: u64
+}
+
+pub fn Hop.address(h: net.Hop) -> policy.WebAddress { h.address.clone() }
+
+pub fn Hop.pin(h: net.Hop) -> policy.IpAddress { h.pin }
+
+pub fn Hop.max_bytes(h: net.Hop) -> u64 { h.max_bytes }
+
+pub fn Hop.answer_ms(h: net.Hop) -> u64 { h.answer_ms }
+
+/// What curl reads on standard input after [[net.curl_argv]]: the address, the pin and the limits
+/// for this hop. Every value is quoted, and none can hold a quote or a backslash
+/// (\`policy.SAFE_TEXT\`), so nothing in it can become an option. The live layer adds only where
+/// curl writes the page and its report.
+pub fn Hop.config(h: net.Hop) -> str {
+    let a = h.address
+    let out = "url = \"${a.text()}\"\n"
+    if a.host() is .Name { name } {
+        let ip = h.pin.text()
+        let at = if h.pin.is_v6() { "[$ip]" } else { ip }
+        out.push("resolve = \"$name:${a.port()}:$at\"\n")
+    }
+    out.push("max-filesize = ${h.max_bytes}\n")
+    if h.total_ms > 0 {
+        out.push("max-time = ${seconds(h.total_ms)}\n")
+    } else {
+        out.push("speed-limit = ${STALL_BYTES_PER_SECOND}\nspeed-time = ${STALL_SECONDS}\n")
+    }
+    out.push("user-agent = \"${USER_AGENT}\"\n")
+    out.push("header = \"Accept: ${ACCEPT}\"\n")
+    out.push("header = \"Accept-Language: en-US,en;q=0.9\"\n")
+    out
+}
+
+/// curl's \`max-time\` in whole seconds, rounded up so a limit is never cut short.
+priv fn seconds(ms: u64) -> u64 { (ms + 999) / 1000 }
+
+/// What curl reports for a hop it finished, whatever the status.
+@derive(Eq, Show)
+pub struct Reply {
+    pub status: u64
+    /// The address curl connected to, as it writes it.
+    pub remote_ip: str
+    /// The \`Location\` header; empty when there is none.
+    pub location: str = ""
+    pub content_type: str = ""
+    /// The raw \`Content-Disposition\` header, for the file name S07 reads from it.
+    pub disposition: str = ""
+    /// How long the server took to answer.
+    pub answered_ms: u64
+    pub body: Vec<u8> = []
+}
+
+/// What curl reports for a release hop it finished, the body written to a file.
+@derive(Eq, Show)
+pub struct Saved {
+    pub status: u64
+    pub remote_ip: str
+    pub location: str = ""
+    pub length: u64
+    pub sha256: Vec<u8>
+}
+
+/// curl ended without finishing: its exit code and error text, and whether the server had
+/// answered, which decides which time limit ran out.
+@derive(Eq, Show)
+pub struct Ended {
+    pub code: u64
+    pub message: str
+    pub answered: bool
+}
+
+/// The system resolver: every address for a name, in its order.
+pub shareable service Dns {
+    fn lookup(name: str) -> Vec<policy.IpAddress> fails { net.Ended };
+}
+
+pub shareable service Curl {
+    /// Runs one import hop, the page kept in memory.
+    fn fetch(h: net.Hop) -> net.Reply fails { net.Ended };
+    /// Runs one release hop, the body written to \`path\` and hashed as it arrives.
+    fn save(h: net.Hop, path: str) -> net.Saved fails { net.Ended };
+}
+
+/// Why a fetch failed. [[net.NetError.message]] is what the learner reads, in Electron's words.
+@derive(Eq)
+pub enum NetError {
+    Refused { why: policy.Refused }
+    /// The resolver failed, as opposed to answering nothing (\`policy.Refused.NotFound\`).
+    LookupFailed { host: str }
+    Unreachable { host: str, message: str }
+    Status { host: str, status: u64 }
+    TooLarge { max: u64 }
+    TimedOut { host: str, ms: u64 }
+    /// curl connected to an address other than the pinned one. Stricter than Electron, which
+    /// cannot tell.
+    PinIgnored { host: str }
+    /// The release that arrived is not the approved one.
+    NotTheRelease
+}
+
+pub fn NetError.message(e: net.NetError) -> str {
+    match e {
+        .Refused { why } => why.message(),
+        .LookupFailed { host } => "Could not find $host. Check the link and your internet connection.",
+        .Unreachable { host, message } => "Could not reach $host: $message",
+        .Status { host, status } => "$host answered HTTP $status.",
+        .TooLarge { max } => "Page is larger than ${size(max)}",
+        .TimedOut { host, ms } => "Timed out after ${duration(ms)} waiting for $host.",
+        .PinIgnored { host } => "Could not reach $host: the connection went to another address.",
+        .NotTheRelease => "The download does not match the release mint expected.",
+    }
+}
+
+/// Electron's \`formatSize\`.
+priv fn size(bytes: u64) -> str {
+    let mib: u64 = 1024 * 1024
+    if bytes >= mib {
+        if bytes % mib == 0 { return "${bytes / mib} MB" }
+        let tenths = (bytes * 10 + mib / 2) / mib
+        return "${tenths / 10}.${tenths % 10} MB"
+    }
+    "${std.num.max(1, (bytes + 512) / 1024)} KB"
+}
+
+/// Electron's \`formatDuration\`.
+priv fn duration(ms: u64) -> str { if ms >= 1000 { "${(ms + 500) / 1000} s" } else { "$ms ms" } }
+
+/// An imported page: where the last redirect led, and what came back.
+@derive(Eq)
+pub struct Page {
+    pub address: policy.WebAddress
+    pub content_type: str
+    pub disposition: str
+    pub bytes: Vec<u8>
+}
+
+/// A release on disk whose length and SHA-256 matched the approved ones. Only
+/// [[net.download_release]] makes one.
+@derive(Eq, Show)
+pub struct ReleaseFile {
+    priv path: str
+    priv length: u64
+}
+
+pub fn ReleaseFile.path(f: net.ReleaseFile) -> str { f.path.clone() }
+
+pub fn ReleaseFile.length(f: net.ReleaseFile) -> u64 { f.length }
+
+priv fn is_redirect(status: u64) -> bool { status == 301 || status == 302 || status == 303 || status == 307 || status == 308 }
+
+/// The address to connect to: the one written in the link, or the first DNS answer when every
+/// answer is public.
+priv fn pin(at: policy.WebAddress) -> policy.IpAddress needs { net.Dns } fails { net.NetError } {
+    let answers: Vec<policy.IpAddress> = match at.host() {
+        .Ip { ip } => [ip]
+        .Name { name } => match try { net.Dns.lookup(name)? } {
+            .Ok(found) => found
+            .Err(_) => fail net.NetError.LookupFailed { host: at.bare_host() }
+        }
+    }
+    match try { policy.pick_address(at, answers.view_of())? } {
+        .Ok(ip) => ip
+        .Err(why) => fail net.NetError.Refused { why }
+    }
+}
+
+/// curl's failure, in the learner's words.
+priv fn ended(at: policy.WebAddress, e: net.Ended, max_bytes: u64, answer_ms: u64) -> net.NetError {
+    let host = at.bare_host()
+    if e.code == CURL_TOO_LARGE { return .TooLarge { max: max_bytes } }
+    if e.code == CURL_TIMED_OUT {
+        let ms = if e.answered { policy.DOWNLOAD_TIMEOUT_MS } else { answer_ms }
+        return .TimedOut { host, ms }
+    }
+    .Unreachable { host, message: e.message.clone() }
+}
+
+priv fn connected_to(remote_ip: str, pin: policy.IpAddress) -> bool { policy.IpAddress.parse(remote_ip) == .Some(pin) }
+
+/// Fetches a page a learner or a document links to, under Electron's limits: 5 redirects,
+/// 25 MiB, 20 s for an answer across every hop and 120 s for the page. sources (S07) imports
+/// links with it, and YouTube's native requests go through it too.
+pub fn import(address: policy.WebAddress) -> net.Page needs { net.Dns, net.Curl } fails { net.NetError } {
+    let at = address.clone()
+    let used_ms: u64 = 0
+    loop {
+        let ip = pin(at)?
+        let left = policy.ANSWER_TIMEOUT_MS - std.num.min(used_ms, policy.ANSWER_TIMEOUT_MS)
+        if left == 0 { fail net.NetError.TimedOut { host: at.bare_host(), ms: policy.ANSWER_TIMEOUT_MS } }
+        let hop = net.Hop { address: at.clone(), pin: ip, max_bytes: policy.MAX_IMPORT_BYTES, answer_ms: left, total_ms: left + policy.DOWNLOAD_TIMEOUT_MS }
+        let reply = match try { net.Curl.fetch(hop)? } {
+            .Ok(r) => r
+            .Err(e) => fail ended(at, e, policy.MAX_IMPORT_BYTES, policy.ANSWER_TIMEOUT_MS)
+        }
+        if !connected_to(reply.remote_ip, ip) { fail net.NetError.PinIgnored { host: at.bare_host() } }
+        used_ms += reply.answered_ms
+        if is_redirect(reply.status) {
+            at = match try { at.resolve_redirect(reply.location)? } {
+                .Ok(next) => next
+                .Err(why) => fail net.NetError.Refused { why }
+            }
+            continue
+        }
+        if reply.status < 200 || reply.status > 299 { fail net.NetError.Status { host: at.bare_host(), status: reply.status } }
+        if reply.body.len() > policy.MAX_IMPORT_BYTES { fail net.NetError.TooLarge { max: policy.MAX_IMPORT_BYTES } }
+        return net.Page { address: at, content_type: reply.content_type.clone(), disposition: reply.disposition.clone(), bytes: reply.body.clone() }
+    }
+}
+
+/// Downloads an approved release to \`path\`, following only redirects to approved release sites,
+/// and returns it only if its length and SHA-256 are the approved ones. updates (S19) installs
+/// mint's releases and Claude's pinned build with it.
+pub fn download_release(d: policy.ReleaseDownload, path: str) -> net.ReleaseFile needs { net.Dns, net.Curl } fails { net.NetError } {
+    let at = d.clone()
+    loop {
+        let address = at.address()
+        let ip = pin(address)?
+        let hop = net.Hop { address: address.clone(), pin: ip, max_bytes: at.length(), answer_ms: policy.ANSWER_TIMEOUT_MS, total_ms: 0 }
+        let saved = match try { net.Curl.save(hop, path)? } {
+            .Ok(s) => s
+            .Err(e) => fail ended(address, e, at.length(), policy.ANSWER_TIMEOUT_MS)
+        }
+        if !connected_to(saved.remote_ip, ip) { fail net.NetError.PinIgnored { host: address.bare_host() } }
+        if is_redirect(saved.status) {
+            at = match try { at.follow(saved.location)? } {
+                .Ok(next) => next
+                .Err(why) => fail net.NetError.Refused { why }
+            }
+            continue
+        }
+        if saved.status != 200 { fail net.NetError.Status { host: address.bare_host(), status: saved.status } }
+        if !at.matches(saved.length, saved.sha256.view_of()) { fail net.NetError.NotTheRelease }
+        return net.ReleaseFile { path: path.clone(), length: saved.length }
+    }
+}
