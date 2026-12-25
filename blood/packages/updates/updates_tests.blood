@@ -1,0 +1,71 @@
+namespace updates.updates_tests
+
+const URL: str = "https://github.com/ketiyohannes/mint/releases/download/v2.1.0/mint-arm64.zip"
+
+priv fn hex(b: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for x in b { out.push(digits[(x >> 4).to_u64()..(x >> 4).to_u64() + 1].clone()); out.push(digits[(x & 15).to_u64()..(x & 15).to_u64() + 1].clone()) }
+    out
+}
+
+priv fn digest() -> Vec<u8> {
+    let d: Vec<u8> = []
+    for i in 0..32u64 { d.push(i.to_u8()) }
+    d
+}
+
+priv fn offer(current: str, version: str, url: str) -> Result<updates.Offer, updates.UpdateError> {
+    let d = digest()
+    try { updates.Offer.of(current, version, url, 1_000_000, hex(d.view_of()), "<p>Faster &amp; calmer</p>")? }
+}
+
+priv fn fetch(o: updates.Offer, move script: net.Script) -> Result<updates.Verified, updates.UpdateError> {
+    let s = std.sync.Shared.new_mutex(move script)
+    let dns: Vec<(str, Vec<str>)> = [("github.com", ["140.82.112.3"]), ("objects.githubusercontent.com", ["185.199.108.133"])]
+    let r = provide { net.Dns.Table(dns), net.Curl.Scripted(s.share()) } {
+        try { updates.download(o, "/tmp/mint-2.1.0.zip")? }
+    }
+    std.sync.Shared.release_mutex(move s)
+    r
+}
+
+test "releaseNotes: every recorded answer" {
+    provide { std.sys.Host } {
+        let cs = replay.cases("src/main/updater.ts", "releaseNotes")
+        assert cs.len() == 4
+        for c in cs {
+            let html = match c.args[0].get_view("releaseNotes") { .Some(n) => n.as_str() ?? "", .None => "" }
+            let back = c.returns ?? .Null
+            let want: Option<str> = if replay.tag(back) == .Some("undefined") { .None } else { back.as_str() }
+            assert updates.release_notes(html) == want
+        }
+    }
+}
+
+test "only a newer version from an approved release site becomes an offer" {
+    let got = offer("v2.0.3", "v2.1.0", URL)
+    assert got is .Ok(o) && o.version() == "2.1.0" && o.notes() == .Some("Faster & calmer")
+    assert offer("2.1.0", "v2.1.0", URL) is .Err(.NotNewer { version: "2.1.0" })
+    assert offer("2.1.0", "2.0.9", URL) is .Err(.NotNewer { .. })
+    assert offer("10.0.0", "9.9.9", URL) is .Err(.NotNewer { .. })
+    assert offer("2.1.0", "2.0.9", URL) is .Err(e) && e.message() == "The update feed offers 2.0.9, which is not newer than this mint."
+    assert offer("2.1.0", "2.1", URL) is .Err(.BadVersion { text: "2.1" })
+    assert offer("2.1.0", "2.1.x", URL) is .Err(.BadVersion { .. })
+    assert offer("2.0.0", "2.1.0", "https://example.com/mint.zip") is .Err(.Refused { why: .NotARelease { .. } })
+}
+
+test "versions compare by number, not as text" {
+    assert updates.Version.parse("v2.10.0") is .Some(a) && updates.Version.parse("2.9.99") is .Some(b) && a.newer_than(b) && !b.newer_than(a) && !a.newer_than(a) && a.text() == "2.10.0"
+    assert updates.Version.parse("") == .None && updates.Version.parse("1..2") == .None
+}
+
+test "a download becomes Verified only when its length and SHA-256 match the feed" {
+    let file = net.Saved { status: 200, remote_ip: "140.82.112.3", length: 1_000_000, sha256: digest() }
+    let got = fetch(offer("2.0.0", "2.1.0", URL)?, net.Script { saves: [.Ok(file)] })
+    assert got is .Ok(v) && v.version() == "2.1.0" && v.path() == "/tmp/mint-2.1.0.zip"
+    let wrong = digest()
+    wrong[0] = 99
+    let bad = net.Saved { status: 200, remote_ip: "140.82.112.3", length: 1_000_000, sha256: wrong }
+    assert fetch(offer("2.0.0", "2.1.0", URL)?, net.Script { saves: [.Ok(bad)] }) is .Err(.Net { e: .NotTheRelease })
+}
