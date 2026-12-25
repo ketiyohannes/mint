@@ -24,3 +24,44 @@ test "quit saves what the last turn left in the outbox" {
         dir.close()?
     }
 }
+
+/// Holds the registry's lock for `ms`, setting `held` once it has it.
+priv fn hold_children(rt: mint.Runtime, held: std.sync.Atomic<bool>, ms: u64) needs { std.tasks.Tasks } {
+    std.sync.Shared.with_mutex(rt.children) { _reg =>
+        held.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.sleep(std.time.millis(ms.to_i64())) catch { std.tasks.Cancelled {} => return }
+    }
+}
+
+priv fn lock_held(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, services.Signal, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    let held = std.sync.Atomic.new(false)
+    scope {
+        // Another thread sits on the registry's lock for longer than quit may take.
+        let holder = fork { hold_children(rt, held, 3000) }
+        while !held.load(std.sync.Ordering.Acquire) {
+            let _ = std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled {} => break }
+        }
+        let start = now()
+        let out = model.Outbox.new()
+        let report = link.quit(rt, mut out, start + 1_000_000_000, mut seen)
+        let took = now() - start
+        holder.join_ok()
+        say("quit with the children's lock held for 3 s: deadline_ms=1000 took_ms=${took / 1_000_000} children_ended=${report.children_ended}")
+        assert took < 1_100_000_000
+        assert !report.children_ended
+        assert !report.complete()
+    }
+}
+
+test "quit keeps its deadline while another thread holds the children's lock" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, services.Signal, services.Disk.Live, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-quit-lock")?
+        let rt = mint.Runtime.open()
+        rt.serve(dir.path()) { mut link => lock_held(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}
