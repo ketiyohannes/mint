@@ -123,3 +123,42 @@ test "deleting one class leaves another class's running request alone" {
         dir.close()?
     }
 }
+
+priv fn delete_fails(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fixtures.Gate) needs { mint.Pipe, std.sys.Clock, std.sys.Fs } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "doomed")
+    assert load(mut link, rt, mut seen, "doomed")
+    let gate = new_pipe()
+    let k = key("doomed", 1)
+    let _ = link.send(rt, .Ask { class: class("doomed"), request: k.request, prompt: "say:early;fd:${gate.r};say:late" })
+    assert await_event(mut link, rt, mut seen, .Reply { class: class("doomed"), request: k.request, text: "early" }, 5_000_000_000)
+    disk.fail_removes("doomed")
+    let _ = link.send(rt, .DeleteClass { class: class("doomed") })
+    let refused = await_event(mut link, rt, mut seen, .Refused { what: .DiskFailed, class: class("doomed") }, 5_000_000_000)
+    // A Pong after the delete means every event the delete produced has arrived.
+    let after = ping(mut link, rt, mut seen, 1, 5_000_000_000).is_some()
+    write_bytes(gate.w, 1)
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    close_pipe(gate)
+    assert refused
+    assert after
+    assert !seen.contains(.ClassDeleted { class: class("doomed") })
+    assert exists(dir_of(root, "doomed"))
+    // Its request was still cancelled, and what the job sent after the delete was dropped.
+    assert replies(seen, k) == "early"
+    assert !seen.any({ e => e == model.Event.ReplyDone { class: k.class.clone(), request: k.request } || e == model.Event.ReplyFailed { class: k.class.clone(), request: k.request } })
+}
+
+test "a delete whose folder removal fails is refused, does not claim the class is gone, and still drops its results" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, services.Signal, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-delete-fails")?
+        let gate = fixtures.Gate.new()
+        provide { services.Disk.Live, fixtures.SlowDisk(gate.share()) } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => delete_fails(mut link, rt, dir.path(), gate) }
+            rt.close()
+        }
+        gate.close()
+        dir.close()?
+    }
+}

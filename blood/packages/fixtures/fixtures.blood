@@ -74,6 +74,8 @@ priv struct GateState {
     only: str = ""
     /// The pids `HeldSpawner` started, in order.
     pids: Vec<u32> = []
+    /// Folder removals whose path contains this fail, when it is not empty.
+    failing_removes: str = ""
 }
 
 /// Holds or delays the saves of `SlowDisk`. Every handle shares one state.
@@ -98,6 +100,11 @@ pub fn Gate.release(g: fixtures.Gate) { std.sync.Shared.with_mutex(g.state) { mu
 /// Makes every later save whose path contains `only` take at least `ns`.
 pub fn Gate.delay(g: fixtures.Gate, only: str, ns: u64) {
     std.sync.Shared.with_mutex(g.state) { mut s => { s.delay_ns = ns; s.only = only.clone() } }
+}
+
+/// Makes every later folder removal whose path contains `only` fail.
+pub fn Gate.fail_removes(g: fixtures.Gate, only: str) {
+    std.sync.Shared.with_mutex(g.state) { mut s => s.failing_removes = only.clone() }
 }
 
 /// Every pid `HeldSpawner` has started.
@@ -154,7 +161,7 @@ pub layer HeldSpawner(move gate: fixtures.Gate): services.Spawner needs { servic
     }
 }
 
-/// The real disk, with saves a `Gate` can hold or slow down.
+/// The real disk, with saves a `Gate` can hold or slow down and folder removals it can fail.
 pub layer SlowDisk(move gate: fixtures.Gate): services.Disk needs { services.Disk, std.tasks.Tasks, std.sys.Clock } {
     defer fixtures.Gate.close(move gate)
     fn save(path: str, bytes: [u8]) fails { services.DiskError } {
@@ -162,6 +169,11 @@ pub layer SlowDisk(move gate: fixtures.Gate): services.Disk needs { services.Dis
         let r = try { services.Disk.save(path, bytes)? }
         passed(gate)
         if r.is_err() { fail services.DiskError { path: path.clone() } }
+    }
+    fn remove_tree(path: str) fails { services.DiskError } {
+        let refuse = std.sync.Shared.with_mutex(gate.state) { mut s => !s.failing_removes.is_empty() && path.contains(s.failing_removes) }
+        if refuse { fail services.DiskError { path: path.clone() } }
+        services.Disk.remove_tree(path)?
     }
     ..
 }
