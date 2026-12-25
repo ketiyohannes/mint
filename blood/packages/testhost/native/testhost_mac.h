@@ -11,4 +11,3 @@ NSDictionary *mint_testhost_blocked(void);
 NSString *mint_testhost_clipboard(void);
 int mint_testhost_tree(pid_t *out, int cap);
 int32_t mint_testhost_onscreen(void);
-int32_t mint_testhost_hooks(void);

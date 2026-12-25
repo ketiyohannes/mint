@@ -505,7 +505,6 @@ uint64_t mint_testhost_token(void) {
     return MINT_TESTHOST_TOKEN;
 }
 
-int32_t mint_testhost_hooks(void) { return g_hook_n; }
 
 // 0: no host, 1: offscreen host with no NSWindow, 2: host backed by an NSWindow, -1: unknown object.
 int32_t mint_testhost_window_kind(uint64_t host) {
