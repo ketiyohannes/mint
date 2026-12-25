@@ -1,0 +1,157 @@
+/// Test-only: the answers today's TypeScript gives, recorded by blood/scripts/golden under
+/// blood/golden/answers, so a Blood test can replay them. Never linked into the app.
+///
+/// A test provides the file system: `provide { std.sys.Host } { replay.cases(..) }`. Blood
+/// refuses `provide` of a host service inside a helper, so replay cannot do it for you.
+///
+/// Values arrive exactly as recorded (blood/golden/serialize.mjs). JSON has no undefined, NaN,
+/// dates or errors, so such a value stays an object whose `$` member names it:
+/// `{"$":"undefined"}`, `{"$":"number","v":"NaN"}`, `{"$":"error","name":..,"message":..}`,
+/// `{"$":"date","v":..}`, `{"$":"map","v":..}`, `{"$":"function"}`, `{"$":"signal",..}`,
+/// `{"$":"instance","of":..}`. A plain object that had its own `$` key is wrapped as
+/// `{"$":"object","v":..}`. Nothing is unwrapped, so a tagged value is never mistaken for plain
+/// data and `undefined` never for `null`; [[replay.tag]] names the tag.
+namespace replay
+
+/// One recorded call. `returns` holds what it returned and `throws` what it threw
+/// (`{"name":..,"message":..}`); exactly one is set. A schema's `safeParse` answer is
+/// `{"accepts":..}` or `{"refuses":..}` in `returns`, as the recorder computed it. `requests`
+/// is what a job sent to the model on the way, set only for jobs.
+pub struct Case {
+    pub args: Vec<std.json.Value>
+    pub returns: Option<std.json.Value>
+    pub throws: Option<std.json.Value>
+    pub requests: Option<std.json.Value>
+}
+
+/// Every recorded call of `function` in `module` (`"src/shared/focus.ts"`), in the recorded
+/// order. Fails the test, naming both, when the module or function is unknown or has no cases,
+/// so a test can never pass by replaying nothing.
+pub fn cases(module: str, function: str) -> Vec<replay.Case> needs { std.sys.Fs, std.r#test.Asserts } {
+    let file = load(module)
+    let at = "$module#$function"
+    let .Some(fns) = file.get_view("functions") else {
+        std.r#test.fail_msg("replay: $module records no functions")
+        return []
+    }
+    let .Some(f) = fns.get_view(function) else {
+        std.r#test.fail_msg("replay: $module records no function $function")
+        return []
+    }
+    let .Some(list) = f.get_view("cases") else {
+        std.r#test.fail_msg("replay: $at has no cases list")
+        return []
+    }
+    let out: Vec<replay.Case> = []
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(c) { out.push(case_of(c, "$at case ${i + 1}")) }
+    }
+    if out.is_empty() { std.r#test.fail_msg("replay: $at has no recorded cases; the unit tests never call it") }
+    out
+}
+
+/// The recorded value of the exported constant `name` in `module`. Fails the test, naming
+/// both, when it was not recorded.
+pub fn constant(module: str, name: str) -> std.json.Value needs { std.sys.Fs, std.r#test.Asserts } {
+    let file = load(module)
+    if file.get_view("constants") is .Some(consts) {
+        if consts.get_view(name) is .Some(v) { return v.to_owned() }
+    }
+    std.r#test.fail_msg("replay: $module records no constant $name")
+    .Null
+}
+
+/// The tag of a tagged value (`"undefined"`, `"error"`, ...), or `.None` for plain data.
+pub fn tag(v: std.json.Value) -> Option<str> {
+    if !v.is_object() { return .None }
+    let .Some(t) = v.get_view("$") else { return .None }
+    t.as_str()
+}
+
+priv fn known(k: str) -> bool {
+    k == "args" || k == "returns" || k == "throws" || k == "accepts" || k == "refuses" || k == "requests"
+}
+
+priv fn case_of(c: std.json.Value, at: str) -> replay.Case needs { std.r#test.Asserts } {
+    let none = replay.Case { args: [], returns: .None, throws: .None, requests: .None }
+    let .Object { keys, .. } = c else {
+        std.r#test.fail_msg("replay: $at is not an object")
+        return none
+    }
+    for k in keys.view_of() {
+        if !known(k) {
+            std.r#test.fail_msg("replay: $at has a field $k that replay.Case does not carry")
+            return none
+        }
+    }
+    let answers: u64 = 0
+    let returns: Option<std.json.Value> = .None
+    let throws: Option<std.json.Value> = .None
+    let requests: Option<std.json.Value> = .None
+    if c.get_view("returns") is .Some(r) {
+        returns = .Some(r.to_owned())
+        answers += 1
+    }
+    for k in ["accepts", "refuses"] {
+        if c.get_view(k) is .Some(r) {
+            let o = std.json.object()
+            o.push(k, r.to_owned())
+            returns = .Some(o.finish())
+            answers += 1
+        }
+    }
+    if c.get_view("throws") is .Some(t) {
+        throws = .Some(t.to_owned())
+        answers += 1
+    }
+    if c.get_view("requests") is .Some(q) { requests = .Some(q.to_owned()) }
+    let args: Vec<std.json.Value> = []
+    let listed = if c.get_view("args") is .Some(a) { a.is_array() } else { false }
+    if listed {
+        if c.get_view("args") is .Some(a) {
+            for j in 0..a.len() {
+                if a.at_view(j) is .Some(x) { args.push(x.to_owned()) }
+            }
+        }
+    }
+    if !listed || answers != 1 {
+        std.r#test.fail_msg("replay: $at needs a list of args and exactly one of returns, throws, accepts and refuses")
+        return none
+    }
+    replay.Case { args, returns, throws, requests }
+}
+
+priv fn load(module: str) -> std.json.Value needs { std.sys.Fs, std.r#test.Asserts } {
+    let tsx = module.ends_with(".tsx")
+    if !module.starts_with("src/") || !(tsx || module.ends_with(".ts")) || module.contains("..") {
+        std.r#test.fail_msg("replay: $module is not a module path like src/shared/focus.ts")
+        return .Null
+    }
+    let cut: u64 = if tsx { 4 } else { 3 }
+    let stem = module[..module.len() - cut]
+    let path = std.path.join(answers(), "$stem.json")
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let file = std.json.Value.parse(text) ?? std.json.Value.Null
+    let named = if file.get_view("module") is .Some(m) { m.as_str() ?? "" } else { "" }
+    if named != module {
+        std.r#test.fail_msg("replay: no recorded answers for $module at $path")
+        return .Null
+    }
+    file
+}
+
+/// blood/golden/answers, found from the working directory up: `blood test` runs where it is
+/// started, which is blood/ in CI and blood/ or a folder under it by hand.
+priv fn answers() -> str needs { std.sys.Fs, std.r#test.Asserts } {
+    let start = std.path.resolve(".") ?? "."
+    loop (dir: str = start.clone()) {
+        let a = std.path.join(dir, "golden/answers")
+        if std.sys.Fs.exists(std.path.join(a, "index.json")) ?? false { return a }
+        let up = std.path.parent(dir) ?? ""
+        if up.is_empty() {
+            std.r#test.fail_msg("replay: no golden/answers in $start or any folder above it")
+            return ""
+        }
+        continue(up)
+    }
+}

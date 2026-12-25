@@ -35,6 +35,7 @@ packages/lessons/   the lessons feature
 packages/services/  the store (disk), jobs, children and the provider
 packages/welcome/   the in-memory welcome tour
 packages/fixtures/  test-only: a scripted provider and a disk whose saves can be held
+packages/replay/    test-only: the answers today's TypeScript recorded in golden/answers
 packages/probe/     test-only binary behind scripts/roundtrip and scripts/quit
 packages/testhost/  test-only: offscreen PNG render of mint.draw and the window guard
 scripts/            check, render, roundtrip and quit
