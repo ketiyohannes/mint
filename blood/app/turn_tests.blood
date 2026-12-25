@@ -69,3 +69,60 @@ test "commands left unsent by a burst reach the state thread with no further inp
         dir.close()?
     }
 }
+
+// An intent end to end through the real runtime: the chat raises it, the root holds it and asks
+// for the class, the state thread loads the class from disk, and the turn delivers the event
+// that releases the intent to the lessons feature, once.
+
+/// Turns as the app does, delivering into `s` through `mint.update`, until `done` holds.
+priv fn turn_until(mut link: mint.Link, rt: mint.Runtime, mut s: mint.State, timeout_ns: u64, done: mint.State -> bool) -> bool needs {
+    mint.Pipe, std.sys.Clock
+} {
+    let until = now() + timeout_ns
+    while !done(s) {
+        if now() > until { return false }
+        let _ = link.wait(rt, 20i32)
+        link.turn(rt, mut s) { st, move m => {
+            let cmds = ui.Cmds.new<mint.Msg>()
+            mint.update(mut st, move m, mut cmds)
+        } }
+    }
+    true
+}
+
+priv fn intent_through_runtime(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, std.sys.Clock, std.sys.Fs } {
+    make_class(root, "geometry")
+    let s = mint.State { screen: .Study, chat: chat.State { class: .Some(class("geometry")) } }
+    let cmds = ui.Cmds.new<mint.Msg>()
+    mint.update(mut s, .Chat { m: .ShowLesson { lesson: 1 } }, mut cmds)
+    assert s.intents.held_count() == 1
+    assert s.lessons == lessons.State {}
+    assert turn_until(mut link, rt, mut s, 5_000_000_000, { st => st.lessons.reveals > 0 })
+    assert s.lessons == lessons.State { class: .Some(class("geometry")), lesson: 1, reveals: 1 }
+    assert s.intents.held_count() == 0
+    // A round trip later nothing more has arrived for it.
+    s.out.send(.Ping { seq: 31 })
+    let seen: Vec<model.Event> = []
+    let until = now() + 5_000_000_000
+    while !seen.contains(.Pong { seq: 31 }) && now() < until {
+        let _ = link.wait(rt, 20i32)
+        link.turn(rt, mut s) { st, move m => {
+            if m is .Event { e } { seen.push(e.clone()) }
+            let c = ui.Cmds.new<mint.Msg>()
+            mint.update(mut st, move m, mut c)
+        } }
+    }
+    assert seen.contains(.Pong { seq: 31 })
+    assert s.lessons.reveals == 1
+    assert !seen.any({ e => e is .ClassLoadFailed { .. } })
+}
+
+test "an intent raised in the chat reaches lessons once, after the state thread loads its class from disk" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, services.Signal, services.Disk.Live, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-intent")?
+        let rt = mint.Runtime.open()
+        rt.serve(dir.path()) { mut link => intent_through_runtime(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}

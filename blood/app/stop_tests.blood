@@ -145,3 +145,49 @@ test "Stop answers at once while more jobs than threads read from children that 
         dir.close()?
     }
 }
+
+// Stop while a save is in progress. The state thread owns the disk, so Stop waits for the save
+// it is in; this measures how long.
+
+priv const SAVE_NS: u64 = 600_000_000
+priv const STOP_TRIALS: u64 = 5
+
+priv fn stop_during_save(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fixtures.Gate) needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    disk.delay("docs", SAVE_NS)
+    let times: Vec<u64> = []
+    for t in 1..=STOP_TRIALS {
+        let k = key("algebra", t)
+        let _ = link.send(rt, .Ask { class: k.class.clone(), request: k.request, prompt: "say:partial;wait" })
+        assert await_event(mut link, rt, mut seen, .Reply { class: k.class.clone(), request: k.request, text: "partial" }, 5_000_000_000)
+        let entered = disk.entered()
+        let _ = link.send(rt, .SaveText { doc: doc("algebra", "draft"), text: "rev $t" })
+        assert disk.wait_entered(entered + 1, 5_000_000_000)
+        let start = now()
+        let _ = link.send(rt, .Stop { class: k.class.clone(), request: k.request })
+        assert await_stopped(mut link, rt, mut seen, k, 5_000_000_000)
+        times.push(now() - start)
+    }
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    let s = sorted(move times)
+    say("stop during a ${SAVE_NS / 1_000_000} ms save: trials=$STOP_TRIALS min_ms=${s[0] / 1_000_000} median_ms=${s[STOP_TRIALS / 2] / 1_000_000} max_ms=${s[STOP_TRIALS - 1] / 1_000_000}")
+    assert s[STOP_TRIALS - 1] < SAVE_NS + 500_000_000
+}
+
+test "Stop during a slow save is answered once that save ends" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, services.Signal, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-stop-save")?
+        let gate = fixtures.Gate.new()
+        provide { services.Disk.Live, fixtures.SlowDisk(gate.share()) } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => stop_during_save(mut link, rt, dir.path(), gate) }
+            rt.close()
+        }
+        gate.close()
+        dir.close()?
+    }
+}
