@@ -1,0 +1,238 @@
+namespace store.electron_tests
+
+// Class folders Electron wrote, with keys mint does not know planted at every depth, opened
+// and edited through the store: what was not edited means the same afterwards, and the planted
+// keys are all still there.
+
+priv const ELECTRON: str = "packages/model/testdata/electron"
+
+priv fn parse(t: str) -> std.json.Value { std.json.Value.parse(t) ?? std.json.Value.Null }
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "<missing>" }
+
+priv fn write(path: str, v: std.json.Value) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")? }
+    let _ = try { std.sys.write_text(path, v.encode())? }
+}
+
+priv fn txt(s: str) -> std.json.Value { std.json.Value.Str { value: s.clone() } }
+
+/// `v` with a key a newer mint might write added to every object at every depth. An object
+/// that is a map (`progress.json` at the top, a widget's `answers`) gets none there: a key in
+/// it is an entry, not a field.
+priv fn plant(v: std.json.Value, depth: u64, keyed: bool) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let ks: Vec<str> = []
+            let vs: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                ks.push(keys[i].clone())
+                vs.push(plant(values[i], depth + 1, keys[i] == "answers"))
+            }
+            if !keyed {
+                ks.push("mintNext")
+                vs.push(parse("{\"depth\":$depth,\"kept\":[true,{\"n\":1.50}]}"))
+            }
+            model.object_of(move ks, move vs)
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(plant(items[i], depth + 1, false)) }
+            std.json.Value.List { items: out }
+        }
+        _ => v.clone()
+    }
+}
+
+/// How many planted keys `v` holds.
+priv fn planted(v: std.json.Value) -> u64 {
+    match v {
+        .Object { keys, values } => {
+            let n: u64 = 0
+            for i in 0..keys.len() {
+                if keys[i] == "mintNext" { n += 1 }
+                n += planted(values[i])
+            }
+            n
+        }
+        .List { items } => {
+            let n: u64 = 0
+            for i in 0..items.len() { n += planted(items[i]) }
+            n
+        }
+        _ => 0
+    }
+}
+
+priv fn set_key(o: std.json.Value, key: str, to: std.json.Value) -> std.json.Value {
+    let b = std.json.object()
+    b.push(key, to)
+    model.merge_objects(o, b.finish())
+}
+
+priv fn drop_key(o: std.json.Value, key: str) -> std.json.Value {
+    let .Object { keys, values } = o else { return o.clone() }
+    let ks: Vec<str> = []
+    let vs: Vec<std.json.Value> = []
+    for i in 0..keys.len() {
+        if keys[i] != key {
+            ks.push(keys[i].clone())
+            vs.push(values[i].clone())
+        }
+    }
+    model.object_of(move ks, move vs)
+}
+
+priv fn set_first(list: std.json.Value, key: str, to: std.json.Value) -> std.json.Value {
+    let .List { items } = list else { return list.clone() }
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { out.push(if i == 0 { set_key(items[i], key, to) } else { items[i].clone() }) }
+    std.json.Value.List { items: out }
+}
+
+/// The list without its last element, when it has two or more.
+priv fn drop_last(list: std.json.Value) -> std.json.Value {
+    let .List { items } = list else { return list.clone() }
+    if items.len() < 2 { return list.clone() }
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..items.len() - 1 { out.push(items[i].clone()) }
+    std.json.Value.List { items: out }
+}
+
+priv fn push_to(o: std.json.Value, key: str, x: std.json.Value) -> std.json.Value {
+    let .Some(.List { items }) = o.get_view(key) else { return o.clone() }
+    let out = std.buf.new<std.json.Value>()
+    for i in 0..items.len() { out.push(items[i].clone()) }
+    out.push(x.clone())
+    set_key(o, key, std.json.Value.List { items: out })
+}
+
+priv fn drop_last_of<E>(mut v: Vec<E>) {
+    if v.len() >= 2 { let _: Option<E> = try v.pop() }
+}
+
+priv fn diagnostic(mut v: Option<model.Diagnostic>) {
+    let .Some(d) = std.mem.replace(mut v, .None) else { return }
+    d.answers.push("Edited")
+    v = .Some(d)
+}
+
+priv fn curriculum(mut v: Option<model.Curriculum>) {
+    let .Some(c) = std.mem.replace(mut v, .None) else { return }
+    c.summary = "Edited"
+    v = .Some(c)
+}
+
+priv fn contents(mut v: Option<model.Contents>) {
+    let .Some(c) = std.mem.replace(mut v, .None) else { return }
+    c.summary = "Edited"
+    v = .Some(c)
+}
+
+priv fn quick(mut v: Option<model.QuickCourse>) {
+    let .Some(q) = std.mem.replace(mut v, .None) else { return }
+    q.title = "Edited"
+    v = .Some(q)
+}
+
+/// Edits one state file through the store and checks the file means what `mirror` makes of
+/// it as it was: the edit, and nothing else changed.
+priv fn edited<T: std.Json + store.StateRecord>(cs: store.ClassStore, id: model.Id<model.id.Class>, move fallback: T, edit: (mut T) -> (), mirror: std.json.Value -> std.json.Value) -> bool needs {
+    std.sys.Fs, std.sys.Stdio, store.Disk
+} {
+    let file = store.StateRecord.state_file<T>()
+    let path = std.path.join(std.path.join(cs.dir(id), "state"), file.file())
+    let before = parse(read(path))
+    let r: Option<store.Doc<T>> = try cs.state<T>(id, file, move fallback)
+    let .Some(d) = move r else { std.sys.Stdio.eprintln("unreadable: $path"); return false }
+    if !d.exists() { return false }
+    edit(mut d.value)
+    let saved: Option<()> = try d.save()
+    if saved.is_none() { return false }
+    let after = parse(read(path))
+    let same = model.same_meaning(after, mirror(before)) && planted(after) > 0
+    if !same { std.sys.Stdio.eprintln("changed: $path") }
+    same
+}
+
+priv fn edit_file(cs: store.ClassStore, id: model.Id<model.id.Class>, name: str) -> bool needs { std.sys.Fs, std.sys.Stdio, store.Disk } {
+    let at = model.Stamp.from_unix_ms(0)
+    match name {
+        "sources.json" => edited<Vec<model.SourceMeta>>(cs, id, [], { mut v => v[0].title = "Edited" }, { v => set_first(v, "title", txt("Edited")) })
+        "proposals.json" => edited<Vec<model.SourceProposal>>(cs, id, [], { mut v => { v[0].title = "Edited"; drop_last_of(mut v) } }, { v => drop_last(set_first(v, "title", txt("Edited"))) })
+        "diagnostic.json" => edited<Option<model.Diagnostic>>(cs, id, .None, { mut v => diagnostic(mut v) }, { v => push_to(v, "answers", txt("Edited")) })
+        "curriculum.json" => edited<Option<model.Curriculum>>(cs, id, .None, { mut v => curriculum(mut v) }, { v => set_key(v, "summary", txt("Edited")) })
+        "curriculumProposals.json" => edited<Vec<model.CurriculumProposal>>(cs, id, [], { mut v => { v[0].reason = "Edited"; drop_last_of(mut v) } }, { v => drop_last(set_first(v, "reason", txt("Edited"))) })
+        "contents.json" => edited<Option<model.Contents>>(cs, id, .None, { mut v => contents(mut v) }, { v => set_key(v, "summary", txt("Edited")) })
+        "quickCourse.json" => edited<Option<model.QuickCourse>>(cs, id, .None, { mut v => quick(mut v) }, { v => set_key(v, "title", txt("Edited")) })
+        "progress.json" => edited<model.IdMap<model.id.Topic, model.TopicProgress>>(cs, id, model.IdMap.new(), { mut v => { let _ = v.remove(model.Id.of<model.id.Topic>("why-they-matter")) } }, { v => drop_key(v, "why-they-matter") })
+        "sessions.json" => edited<Vec<model.Session>>(cs, id, [], { mut v => v[0].started_at = at.clone() }, { v => set_first(v, "startedAt", txt(at.text().to_owned())) })
+        "threads.json" => edited<Vec<model.Thread>>(cs, id, [], { mut v => { v[0].title = "Edited"; drop_last_of(mut v) } }, { v => drop_last(set_first(v, "title", txt("Edited"))) })
+        "annotations.json" => edited<Vec<model.Annotation>>(cs, id, [], { mut v => { v[0].text = .Some("Edited"); drop_last_of(mut v) } }, { v => drop_last(set_first(v, "text", txt("Edited"))) })
+        "helpEvents.json" => edited<Vec<model.HelpEvent>>(cs, id, [], { mut v => { v[0].escalated = true; drop_last_of(mut v) } }, { v => drop_last(set_first(v, "escalated", std.json.Value.Bool { value: true })) })
+        "records.json" => edited<Vec<model.LearningRecord>>(cs, id, [], { mut v => v[0].title = "Edited" }, { v => set_first(v, "title", txt("Edited")) })
+        "glossary.json" => edited<Vec<model.GlossaryTerm>>(cs, id, [], { mut v => { v[0].definition = "Edited"; drop_last_of(mut v) } }, { v => drop_last(set_first(v, "definition", txt("Edited"))) })
+        "notes.json" => edited<Vec<model.NoteDoc>>(cs, id, [], { mut v => { v[0].title = "Edited"; drop_last_of(mut v) } }, { v => drop_last(set_first(v, "title", txt("Edited"))) })
+        "explorables.json" => edited<Vec<model.Explorable>>(cs, id, [], { mut v => v[0].prompt = "Edited" }, { v => set_first(v, "prompt", txt("Edited")) })
+        "independenceHistory.json" => edited<Vec<model.ScorePoint>>(cs, id, [], { mut v => v[0].score = 0.5 }, { v => set_first(v, "score", std.json.Value.from_f64(0.5)) })
+        _ => { std.sys.Stdio.eprintln("no record for $name"); false }
+    }
+}
+
+/// Copies Electron's class `name` into `root` with keys planted, then edits its class.json,
+/// every state file and every source through the store. Answers the state files it edited.
+priv fn class_round_trip(root: str, name: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio, store.Disk } fails { store.DiskError, store.Corrupt, store.NoClass, std.json.Bad } {
+    let from = std.path.join(ELECTRON, name)
+    let meta = plant(parse(read(std.path.join(from, "class.json"))), 0, false)
+    let raw_id = (meta.get_view("id") ?? std.json.Value.Null).as_str() ?? "missing"
+    let id = model.Id.of<model.id.Class>(raw_id)
+    let cs = store.ClassStore.open(root)
+    let dir = cs.dir(id)
+    write(std.path.join(dir, "class.json"), meta)
+    let names: Vec<str> = []
+    for f in std.sys.Fs.list(std.path.join(from, "state")) ?? [] { names.push(f.name.clone()) }
+    for n in names {
+        let v = parse(read(std.path.join(std.path.join(from, "state"), n)))
+        write(std.path.join(std.path.join(dir, "state"), n), plant(v, 0, n == "progress.json"))
+    }
+    let sources: Vec<str> = []
+    for s in std.sys.Fs.list(std.path.join(from, "sources")) ?? [] { sources.push(s.name.clone()) }
+    for s in sources {
+        let doc = plant(parse(read(std.path.join(from, "sources/$s/doc.json"))), 0, false)
+        write(std.path.join(dir, "sources/$s/doc.json"), doc)
+    }
+
+    let m = cs.meta(id)?
+    m.value.title = "Edited"
+    m.save()?
+    assert model.same_meaning(parse(read(std.path.join(dir, "class.json"))), set_key(meta, "title", txt("Edited")))
+
+    for n in names { assert edit_file(cs, id, n) }
+
+    for s in sources {
+        let path = std.path.join(dir, "sources/$s/doc.json")
+        let before = parse(read(path))
+        let sid = model.Id.of<model.id.Source>(s)
+        let .Some(doc) = cs.source(id, sid)? else { assert false; continue }
+        doc.meta.title = "Edited"
+        let _ = cs.save_source(doc, "# Edited\n", .None)?
+        let after = parse(read(path))
+        assert model.same_meaning(after, set_key(before, "title", txt("Edited")))
+        assert planted(after) == planted(before) && planted(after) > 2
+    }
+    names
+}
+
+test "[F-020.5] a class folder written by Electron opens, is edited, and keeps its meaning and the keys mint does not know" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-electron")?
+        let kinds: Vec<str> = []
+        for name in ["course", "bare", "simple", "quick", "older"] {
+            let r: Option<Vec<str>> = try class_round_trip(dir.path(), name)
+            assert r.is_some()
+            for n in r ?? [] { if !kinds.contains(n) { kinds.push(n.clone()) } }
+        }
+        dir.close()?
+        assert kinds.len() == 17
+    }
+}
