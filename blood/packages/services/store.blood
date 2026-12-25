@@ -45,6 +45,9 @@ pub struct Store {
     /// Documents that could not be read and could not be kept aside either: never written in
     /// this run, so what is in them is not lost.
     priv held: Vec<model.UiDoc> = []
+    /// Held documents changed in this run: they are lost at quit, which reports it. Each is
+    /// reported once, not on every flush.
+    priv lost: Vec<model.UiDoc> = []
 }
 
 pub fn Store.open(root: str) -> services.Store { services.Store { root: root.clone(), classes: store.ClassStore.open(root) } }
@@ -71,7 +74,9 @@ pub fn Store.live_keys(st: services.Store) -> Vec<services.JobKey> {
     out
 }
 
-pub fn Store.has_dirty(st: services.Store) -> bool { !st.dirty.is_empty() }
+/// Whether something the learner changed is not on disk: a document whose save failed and will be
+/// tried again, or a held one, which this run never writes.
+pub fn Store.has_unsaved(st: services.Store) -> bool { !st.dirty.is_empty() || !st.lost.is_empty() }
 
 pub fn Store.ui(st: services.Store) -> view model.Ui { st.ui }
 
@@ -527,13 +532,20 @@ pub fn Store.start(mut st: services.Store, now: model.Stamp) -> services.Step ne
 }
 
 /// Writes every interface document that changed since the last flush. One whose save fails
-/// stays dirty, so the next flush tries again; only failures are reported.
+/// stays dirty, so the next flush tries again; only failures are reported. A held document is
+/// never written: the first change to it is reported, and it counts as unsaved from then on.
 pub fn Store.flush(mut st: services.Store) -> Vec<model.Event> needs { store.Disk } {
     let out: Vec<model.Event> = []
     let failed: Vec<model.UiDoc> = []
     for d in move std.mem.take(mut st.dirty) {
-        if st.held.contains(d) { continue }
         let path = st.ui_path(d)
+        if st.held.contains(d) {
+            if !st.lost.contains(d) {
+                st.lost.push(d)
+                out.push(.SaveFailed { key: d.file(), failure: .Internal { cause: "$path could not be read at start, so it is not written in this run" } })
+            }
+            continue
+        }
         let r = try {
             store.Disk.make_dir(std.path.join(st.root, "interface"))?
             store.Disk.save(path, std.bytes.of_str(st.ui.encode(d)))?

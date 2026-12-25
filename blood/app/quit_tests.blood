@@ -65,3 +65,49 @@ test "quit keeps its deadline while another thread holds the children's lock" {
         dir.close()?
     }
 }
+
+/// The real disk, except that nothing can be renamed, so a garbled document can be neither read
+/// nor kept aside.
+priv layer NoRename: store.Disk needs { store.Disk } {
+    fn rename(from: str, to: str) fails { store.DiskError } {
+        let _ = to
+        fail store.DiskError { path: from.clone() }
+    }
+    ..
+}
+
+priv fn held_drafts(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, services.Signal, std.sys.Clock, std.sys.Fs } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    // Several passes of the state loop, each with a draft to save.
+    for i in 0..5u64 {
+        let _ = link.send(rt, draft("algebra", "draft", "typed $i"))
+        let _ = link.send(rt, .Ping { seq: i + 1 })
+        assert await_event(mut link, rt, mut seen, .Pong { seq: i + 1 }, 5_000_000_000)
+    }
+    let s = mint.State { screen: .Study }
+    let report = link.quit(rt, mut s.out, now() + mint.QUIT_DEADLINE_NS, mut seen)
+    assert report.confirmed && !report.saved && !report.complete()
+    let failures: u64 = 0
+    for e in seen { if e is .SaveFailed { key, .. } && key == "drafts.json" { failures += 1 } }
+    assert failures == 1
+    assert (std.sys.Fs.read_text(std.path.join(std.path.join(root, "interface"), "drafts.json")) ?? "") == "{\"chat\": oops"
+}
+
+test "drafts that cannot be saved this run are reported once, never written, and quit says it is incomplete" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-quit-held")?
+        let ui_dir = std.path.join(dir.path(), "interface")
+        let _ = try {
+            std.sys.Fs.make_dir_all(ui_dir)?
+            std.sys.write_text(std.path.join(ui_dir, "drafts.json"), "{\"chat\": oops")?
+        }
+        provide { store.Disk.Live, NoRename } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => held_drafts(mut link, rt, dir.path()) }
+            rt.close()
+        }
+        dir.close()?
+    }
+}
