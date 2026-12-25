@@ -1,0 +1,202 @@
+/// The root's native side, on the UI thread: after every turn it empties each feature's seam into
+/// `host`, and turns what the host reports into feature messages. The features never touch the
+/// host. Until S02 writes the live layers the app runs on `host.Native.Unavailable` and
+/// `host.Sound.Silent`, and a feature that needs one is told to the learner as a `Missing`.
+namespace mint
+
+/// What a feature asked of the host that this build cannot do.
+@derive(Copy, Eq, Show)
+pub enum Missing { WebPages, Sound, SecureField }
+
+pub fn Missing.key(m: mint.Missing) -> str {
+    match m {
+        .WebPages => "web"
+        .Sound => "sound"
+        .SecureField => "secure"
+    }
+}
+
+pub fn Missing.text(m: mint.Missing) -> str {
+    match m {
+        .WebPages => "This build cannot show web pages yet, so the browser, editors and diagrams stay empty."
+        .Sound => "This build cannot play sounds yet, so the focus timer ends without a chime."
+        .SecureField => "This build has no secure field yet, so a key cannot be typed or saved."
+    }
+}
+
+/// How many host events one turn takes, so a flood from a page cannot hold the UI thread.
+pub const HOST_EVENTS_PER_TURN: u64 = 64
+
+/// The views the root has open. Their handles are linear, and Blood keeps no linear value in a
+/// `Vec`, so the root holds one view of each kind and opens it again for another place.
+pub linear struct Views {
+    priv browser_class: Option<model.Id<model.id.Class>> = .None
+    priv browser: Option<host.WebView<host.kind.Browser>> = .None
+    priv editor_place: Option<host.EditorPlace> = .None
+    priv editor: Option<host.WebView<host.kind.Editor>> = .None
+    priv editor_inbox: Option<host.Inbox<host.kind.Editor>> = .None
+    priv diagram_message: Option<model.Id<model.id.Message>> = .None
+    priv diagram: Option<host.WebView<host.kind.Diagram>> = .None
+    priv diagram_inbox: Option<host.Inbox<host.kind.Diagram>> = .None
+    priv secure: Option<host.SecureField> = .None
+}
+
+pub fn Views.new() -> mint.Views { mint.Views {} }
+
+/// Destroys every view still open.
+pub fn Views.close(move v: mint.Views) needs { host.Native } {
+    let mint.Views { browser, editor, diagram, secure, .. } = move v
+    if move browser is .Some(w) { w.destroy() }
+    if move editor is .Some(w) { w.destroy() }
+    if move diagram is .Some(w) { w.destroy() }
+    if move secure is .Some(f) { f.destroy() }
+}
+
+priv fn browser_for(mut v: mint.Views, class: model.Id<model.id.Class>) needs { host.Native } {
+    if v.browser_class == .Some(class.clone()) && v.browser.is_some() { return }
+    let fresh = host.WebView.browser(class)
+    if move std.mem.replace(mut v.browser, .Some(fresh)) is .Some(old) { old.destroy() }
+    v.browser_class = .Some(class.clone())
+}
+
+priv fn editor_for(mut v: mint.Views, place: host.EditorPlace) needs { host.Native } {
+    if v.editor_place == .Some(place.clone()) && v.editor.is_some() { return }
+    let w = host.WebView.editor(place)
+    v.editor_inbox = .Some(host.Inbox.of(w))
+    if move std.mem.replace(mut v.editor, .Some(w)) is .Some(old) { old.destroy() }
+    v.editor_place = .Some(place.clone())
+}
+
+priv fn diagram_for(mut v: mint.Views, message: model.Id<model.id.Message>) needs { host.Native } {
+    if v.diagram_message == .Some(message.clone()) && v.diagram.is_some() { return }
+    let w = host.WebView.diagram(message)
+    v.diagram_inbox = .Some(host.Inbox.of(w))
+    if move std.mem.replace(mut v.diagram, .Some(w)) is .Some(old) { old.destroy() }
+    v.diagram_message = .Some(message.clone())
+}
+
+priv fn view_id<K>(w: Option<host.WebView<K>>) -> u64 {
+    match w {
+        .Some(x) => x.id()
+        .None => 0
+    }
+}
+
+/// Empties every seam into the host and returns the messages the host's events make, for the
+/// window loop to deliver. Nothing is kept for later: what the host cannot do is dropped and
+/// said once, so no queue grows.
+pub fn serve_host(mut s: mint.State, mut v: mint.Views) -> Vec<mint.Msg> needs { host.Native, host.Sound } {
+    let out: Vec<mint.Msg> = []
+    let web = host.Native.available()
+    let actions = s.browser.take_actions()
+    let editing = s.editor.take_outgoing()
+    for o in move s.notes.editor.take_outgoing() { editing.push(o) }
+    let drawing = s.sandbox.take_outgoing()
+    if !web && (!actions.is_empty() || !editing.is_empty() || !drawing.is_empty()) { out.push(.Missing { what: .WebPages }) }
+    if web {
+        if s.desk.class_id() is .Some(class) {
+            for a in actions {
+                browser_for(mut v, class)
+                if v.browser is .Some(w) {
+                    match a {
+                        .Navigate { url } => w.navigate(url)
+                        .Go { nav } => w.go(nav)
+                        .ReadPage => w.read_page()
+                    }
+                }
+            }
+        }
+        for (place, to) in editing {
+            editor_for(mut v, place)
+            if v.editor is .Some(w) { w.send(.None, to.encode()) }
+        }
+        for (message, to) in drawing {
+            diagram_for(mut v, message)
+            if v.diagram is .Some(w) { w.send(.None, to.encode()) }
+        }
+    }
+    // Diagram clicks open a side chat anchored to the element (S11); no feature takes them yet.
+    let _ = s.sandbox.take_clicks()
+    for ended in s.timer.take_ended() {
+        out.push(.Say { text: ended.message.clone() })
+        if !ended.late && s.desk.settings.settings.focus.sound {
+            if host.Sound.available() { host.Sound.chime() } else { out.push(.Missing { what: .Sound }) }
+        }
+    }
+    let n: u64 = 0
+    while n < HOST_EVENTS_PER_TURN {
+        let .Some(e) = host.Native.next() else { break }
+        n += 1
+        if move from_host(mut v, move e) is .Some(m) { out.push(m) }
+    }
+    out
+}
+
+/// The feature message a host event makes, after its inbox checks a page's message.
+priv fn from_host(mut v: mint.Views, move e: host.Event) -> Option<mint.Msg> {
+    match move e {
+        .Navigated { view, url, title, loading, back, forward } => {
+            if view != view_id(v.browser) { return .None }
+            .Some(.Browser { m: .Navigated { url, title, loading, back, forward } })
+        }
+        .PageRead { view, html } => {
+            if view != view_id(v.browser) { return .None }
+            .Some(.Browser { m: .PageRead { html } })
+        }
+        .Loaded { view, page } => {
+            if view == view_id(v.editor) && v.editor_inbox is .Some(held) {
+                let i = held
+                i.navigated(page)
+                v.editor_inbox = .Some(i)
+            }
+            if view == view_id(v.diagram) && v.diagram_inbox is .Some(held) {
+                let i = held
+                i.navigated(page)
+                v.diagram_inbox = .Some(i)
+            }
+            .None
+        }
+        .Message(a) => {
+            let view = a.view()
+            if view != 0 && view == view_id(v.editor) {
+                let .Some(i) = v.editor_inbox else { return .None }
+                let .Some(place) = v.editor_place.clone() else { return .None }
+                let checked = i.check(move a)
+                v.editor_inbox = .Some(i)
+                let .Some(c) = checked else { return .None }
+                let arrived = editor.Msg.Arrived { place: place.clone(), body: c.body().to_owned() }
+                if place is .Note { .. } { return .Some(.Notes { m: .Editor(arrived) }) }
+                return .Some(.Editor { m: arrived })
+            }
+            if view != 0 && view == view_id(v.diagram) {
+                let .Some(i) = v.diagram_inbox else { return .None }
+                let .Some(message) = v.diagram_message.clone() else { return .None }
+                let checked = i.check(move a)
+                v.diagram_inbox = .Some(i)
+                let .Some(c) = checked else { return .None }
+                return .Some(.Sandbox { m: .Arrived { message, body: c.body().to_owned() } })
+            }
+            .None
+        }
+        .Ended { .. } | .PdfPage { .. } | .Dropped { .. } => .None
+    }
+}
+
+/// When Save was pressed in settings, takes the key from the secure field and hands it to the
+/// state thread; neither settings nor any message holds it. `.Some` with the request it is
+/// answered under, `.None` when nothing was saved, with the reason in the returned message.
+pub fn save_typed_key(mut s: mint.State, mut v: mint.Views, mut link: mint.Link, rt: mint.Runtime) -> Option<mint.Msg> needs { host.Native } {
+    if !s.settings.take_save_key() { return .None }
+    if !host.Native.available() { return .Some(.Missing { what: .SecureField }) }
+    if v.secure.is_none() {
+        let field = host.SecureField.open(.Anthropic)
+        if move std.mem.replace(mut v.secure, .Some(field)) is .Some(old) { old.destroy() }
+    }
+    let typed: Option<model.Secret> = match v.secure {
+        .Some(f) => f.take()
+        .None => .None
+    }
+    let .Some(secret) = move typed else { return .None }
+    let _ = mint.save_secret(mut s, mut link, rt, .Anthropic, move secret)
+    .None
+}
