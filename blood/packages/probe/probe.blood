@@ -275,11 +275,129 @@ pub fn pool(rt: mint.Runtime, mut link: mint.Link, root: str) -> u8 needs { mint
     OK
 }
 
-/// `probe roundtrip DIR N`, `probe quit DIR slow|stuck|spawning` or `probe pool DIR -`.
+/// Every rendering a secret could hide in, by channel, as `probe secret` collects them.
+priv struct Seen {
+    commands: Vec<str> = []
+    events: Vec<str> = []
+    msgs: Vec<str> = []
+    states: Vec<str> = []
+    views: Vec<str> = []
+    /// Every event, for the waits.
+    all: Vec<model.Event> = []
+}
+
+/// One turn of the root as the window loop runs it, rendering with `Show` every command the
+/// root is about to send, every event and message it gets, every settings view and the root
+/// state after the turn.
+priv fn root_turn(mut link: mint.Link, rt: mint.Runtime, mut s: mint.State, mut seen: probe.Seen) needs { mint.Pipe } {
+    seen.commands.push("${s.out}")
+    link.turn(rt, mut s) { st, move m => {
+        seen.msgs.push("$m")
+        if m is .Event { e } {
+            seen.events.push("$e")
+            if e is .Settings { view } { seen.views.push("$view") }
+            if e is .Answer { outcome: .Done { reply: .Settings(view) }, .. } { seen.views.push("$view") }
+            seen.all.push(e.clone())
+        }
+        let c = ui.Cmds.new<mint.Msg>()
+        mint.update(mut st, move m, mut c)
+    } }
+    seen.states.push("$s")
+}
+
+/// A message the window itself would deliver, such as a click, rendered like the runtime's.
+priv fn root_send(mut s: mint.State, mut seen: probe.Seen, move m: mint.Msg) {
+    seen.msgs.push("$m")
+    let c = ui.Cmds.new<mint.Msg>()
+    mint.update(mut s, move m, mut c)
+    seen.states.push("$s")
+}
+
+priv fn root_until(mut link: mint.Link, rt: mint.Runtime, mut s: mint.State, mut seen: probe.Seen, done: |Vec<model.Event>| -> bool) -> bool needs {
+    mint.Pipe, std.sys.Clock
+} {
+    let until = std.sys.Clock.now() + 10_000_000_000
+    loop {
+        if done(seen.all) { return true }
+        if std.sys.Clock.now() > until { return false }
+        let _ = link.wait(rt, 20i32)
+        root_turn(mut link, rt, mut s, mut seen)
+    }
+}
+
+priv fn answered(seen: Vec<model.Event>, request: model.RequestId) -> Option<model.Outcome> {
+    for e in seen { if e is .Answer { request: r, outcome } && r == request { return .Some(outcome.clone()) } }
+    .None
+}
+
+priv fn all_answered(seen: Vec<model.Event>, asked: [model.RequestId]) -> bool {
+    for r in asked { if answered(seen, r).is_none() { return false } }
+    true
+}
+
+/// Says how many renderings of `channel` there were and how many hold `marker`. A channel with
+/// none was never exercised, which proves nothing, so it fails too.
+priv fn check_channel(channel: str, renderings: Vec<str>, marker: str) -> bool needs { std.sys.Stdio } {
+    let leaks: u64 = 0
+    for r in renderings { if r.contains(marker) { leaks += 1 } }
+    say("channel ${channel}: renderings=${renderings.len()} leaks=$leaks")
+    leaks == 0 && renderings.len() > 0
+}
+
+/// The secure field's side of saving a key, run as the app does: the root saves `marker` as the
+/// Anthropic key, reads the settings before and after, changes a setting, borrows the key in a
+/// job, asks in the chat, and quits. Then it checks every command, event, message, root state and settings view
+/// it rendered for `marker`, and that the store got exactly `marker`. It never prints `marker`:
+/// scripts/secrets looks for it in this process's output and in the files under `root`.
+pub fn secret(rt: mint.Runtime, mut link: mint.Link, root: str, marker: str) -> u8 needs {
+    mint.Pipe, services.Signal, std.sys.Clock, std.sys.Stdio, std.sys.Fs, store.SecretStore
+} {
+    let seen = probe.Seen {}
+    if !make_class(root, "algebra") { say("secret: could not create the class"); return FAILED }
+    let s = mint.State { screen: .Study, chat: chat.State { class: .Some(algebra()) } }
+    s.out.send(load_algebra())
+    if !root_until(mut link, rt, mut s, mut seen, { e => e.any({ x => is_loaded(x) }) }) { say("secret: the class did not load"); return FAILED }
+    let before = s.out.ask(.Settings(.Get))
+    let field: Vec<u8> = []
+    for i in 0..marker.len() { field.push(marker.byte(i)) }
+    let saved = mint.save_secret(mut s, mut link, rt, .Anthropic, model.Secret.take(mut field))
+    let patched = s.out.ask(.Settings(.Update { patch: model.SettingsPatch { claude_model: .Some("claude-probe") } }))
+    let after = s.out.ask(.Settings(.Get))
+    let job = model.RequestId { raw: LOAD_REQUEST + 1 }
+    s.out.send(ask(job.raw, "key"))
+    root_send(mut s, mut seen, .Chat { m: .Ask })
+    let asked = [before, saved, patched, after, job]
+    let all_in = root_until(mut link, rt, mut s, mut seen, { e => all_answered(e, asked) })
+    if !all_in { say("secret: not every request was answered"); return FAILED }
+    let save_ok = answered(seen.all, saved) == .Some(model.Outcome.Done { reply: .Nothing })
+    let key_after = seen.all.any({ e => e is .Answer { request, outcome: .Done { reply: .Settings(view) } } && request == after && view.has_anthropic_key })
+    let borrowed = seen.all.any({ e => e is .Stream { request, piece: .Delta(t) } && request == job && t == "key:yes" })
+    say("secret: saved=${save_ok} settings_say_key=${key_after} job_borrowed_key=${borrowed}")
+    let exact = match store.SecretStore.lend(.Anthropic) {
+        .Some(k) => k.consume({ b =>
+            let same = b.len() == marker.len()
+            for i in 0..b.len() { if same && b[i] != marker.byte(i) { same = false } }
+            same
+        })
+        .None => false
+    }
+    say("store: received_exactly_the_field=${exact}")
+    let out = model.Outbox.new()
+    let report = link.quit(rt, mut out, std.sys.Clock.now() + mint.QUIT_DEADLINE_NS, mut seen.all)
+    say("quit: complete=${report.complete()}")
+    let clean = check_channel("command", seen.commands, marker)
+    clean = check_channel("event", seen.events, marker) && clean
+    clean = check_channel("msg", seen.msgs, marker) && clean
+    clean = check_channel("state", seen.states, marker) && clean
+    clean = check_channel("settings", seen.views, marker) && clean
+    if save_ok && key_after && borrowed && exact && report.complete() && clean { OK } else { FAILED }
+}
+
+/// `probe roundtrip DIR N`, `probe quit DIR slow|stuck|spawning` `probe pool DIR -` or `probe secret DIR MARKER`.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks, mint.Pipe, services.Signal, fixtures.Raw, store.SecretStore.Memory } {
         let a = std.os.args()
-        if a.len() < 3 { say("usage: probe roundtrip DIR N | probe quit DIR slow|stuck|spawning | probe pool DIR -"); return USAGE }
+        if a.len() < 3 { say("usage: probe roundtrip DIR N | probe quit DIR slow|stuck|spawning | probe pool DIR - | probe secret DIR MARKER"); return USAGE }
         let root = a[1].clone()
         if a[0] == "roundtrip" {
             let n = std.num.parse_u64(a[2]) ?? 0
@@ -308,6 +426,15 @@ pub fn main() -> u8 {
             provide { store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider } {
                 let rt = mint.Runtime.open()
                 rt.serve(root) { mut link => { code = pool(rt, mut link, root) } }
+                rt.close()
+            }
+            return code
+        }
+        if a[0] == "secret" {
+            let code = FAILED
+            provide { store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider } {
+                let rt = mint.Runtime.open()
+                rt.serve(root) { mut link => { code = secret(rt, mut link, root, a[2]) } }
                 rt.close()
             }
             return code
