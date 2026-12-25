@@ -36,11 +36,16 @@ pub fn clear_zone() needs { fixtures.Zone } {
     fixtures.Zone.tzset()
 }
 
-/// A program that ignores SIGTERM and writes nothing until it is killed. It gives up after five
-/// minutes, so a test that fails before killing it does not leave it behind for long.
+/// A program that ignores SIGTERM, says `ready` once it does, and then writes nothing until it is
+/// killed. Before `ready` it may not have set its handler yet, and SIGTERM would end it. It gives
+/// up after five minutes, so a test that fails before killing it does not leave it behind for long.
 pub fn stubborn_child() -> Vec<str> {
-    ["/usr/bin/perl", "-e", "$$SIG{TERM} = 'IGNORE'; $$| = 1; sleep 300"]
+    ["/usr/bin/perl", "-e", "$$SIG{TERM} = 'IGNORE'; $$| = 1; print qq(ready\n); sleep 300"]
 }
+
+/// What [[fixtures.stubborn_child]] writes once it ignores SIGTERM, and what the `child` step
+/// reports then.
+pub const CHILD_READY: str = "ready"
 
 /// A program that prints the folder it runs in, then every variable of its environment, sorted.
 pub fn env_child() -> Vec<str> { ["/usr/bin/perl", "-e", "use Cwd; print getcwd(), qq(\n); print qq($$_=$$ENV{$$_}\n) for sort keys %ENV"] }
@@ -51,8 +56,10 @@ pub fn quick_child() -> Vec<str> { ["/usr/bin/perl", "-e", "print qq(done\n)"] }
 /// Answers by running the steps in the prompt, separated by `;`:
 /// - `say:TEXT` reports TEXT;
 /// - `fd:N` blocks in libc `read` on descriptor N until a byte arrives, ignoring cancellation;
-/// - `child` starts `stubborn_child` and blocks reading its output until it dies; `child:MARK`
-///   adds MARK to its arguments, so a `Gate` can pick its spawn out;
+/// - `child` starts `stubborn_child`, reports [[fixtures.CHILD_READY]] once the child ignores
+///   SIGTERM, and blocks reading its output until it dies; `child:MARK` adds MARK to its
+///   arguments, so a `Gate` can pick its spawn out. Until that report, a test cannot tell a
+///   stubborn child from one SIGTERM still ends;
 /// - `quick` starts `quick_child`, reads its output until it exits, and ends it;
 /// - `env:DIR` starts `env_child` in DIR with only `MINT_GIVEN` set, and reports what it printed;
 /// - `flood:N` reports N pieces of text as fast as the queue takes them;
@@ -75,9 +82,14 @@ pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Pro
                 if step != "child" { argv.push(step[6..].clone()) }
                 let child = ctx.spawn(argv, services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
                 let out = std.bytes.Bytes.new()
+                let ready = false
                 loop {
                     let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
                     if n == 0 { break }
+                    if !ready && (out.to_str() ?? "").contains("$CHILD_READY\n") {
+                        ready = true
+                        ctx.say(CHILD_READY)
+                    }
                 }
                 ctx.end_child(move child)
             } else if step == "quick" {
