@@ -132,13 +132,20 @@ pub fn Stamp.parse(s: str) -> Option<model.Stamp> {
 
 pub fn Stamp.text(t: model.Stamp) -> view str { t.raw }
 
-/// The moment `ms` milliseconds after 1970-01-01T00:00:00Z, written as `Date.toISOString` does.
-pub fn Stamp.from_unix_ms(ms: u64) -> model.Stamp {
-    let days = ms / 86_400_000
-    let rest = ms % 86_400_000
-    // Howard Hinnant's days-to-civil, over unsigned numbers from 0000-03-01.
+/// The first and last moments a stamp can hold: Electron writes four-digit years.
+pub const FIRST_STAMP_MS: i64 = -62_167_219_200_000
+pub const LAST_STAMP_MS: i64 = 253_402_300_799_999
+
+/// The moment `ms` milliseconds from 1970-01-01T00:00:00Z, negative before it, written as
+/// `Date.toISOString` does. Outside years 0000 to 9999, where `toISOString` writes six-digit
+/// years no stamp holds, it is the nearest moment inside them.
+pub fn Stamp.from_unix_ms(ms: i64) -> model.Stamp {
+    let at = if ms < model.FIRST_STAMP_MS { model.FIRST_STAMP_MS } else if ms > model.LAST_STAMP_MS { model.LAST_STAMP_MS } else { ms }
+    let days = floor_div(at, 86_400_000)
+    let rest = (at - days * 86_400_000).to_u64()
+    // Howard Hinnant's days-to-civil.
     let z = days + 719_468
-    let era = z / 146_097
+    let era = floor_div(z, 146_097)
     let doe = z - era * 146_097
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
@@ -147,11 +154,11 @@ pub fn Stamp.from_unix_ms(ms: u64) -> model.Stamp {
     let m = if mp < 10 { mp + 3 } else { mp - 9 }
     let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
     let s: str = ""
-    pad(mut s, y, 4)
+    pad(mut s, y.to_u64(), 4)
     s.push("-")
-    pad(mut s, m, 2)
+    pad(mut s, m.to_u64(), 2)
     s.push("-")
-    pad(mut s, d, 2)
+    pad(mut s, d.to_u64(), 2)
     s.push("T")
     pad(mut s, rest / 3_600_000, 2)
     s.push(":")
@@ -162,6 +169,57 @@ pub fn Stamp.from_unix_ms(ms: u64) -> model.Stamp {
     pad(mut s, rest % 1000, 3)
     s.push("Z")
     model.Stamp { raw: s }
+}
+
+/// Milliseconds from 1970-01-01T00:00:00Z, negative before it, as `Date.parse` reads the text:
+/// an offset is taken off (`12:30+03:00` is `09:30Z`), missing seconds are zero, and a fraction
+/// counts to the millisecond, any further digits dropped. The inverse of `from_unix_ms`.
+pub fn Stamp.unix_ms(t: model.Stamp) -> i64 {
+    let s = t.raw
+    let sec: i64 = 0
+    let ms: i64 = 0
+    let i: u64 = 16
+    if s.byte(i) == ':' {
+        sec = num(s, 17, 2)
+        i = 19
+        if s.byte(i) == '.' {
+            i += 1
+            let scale: i64 = 100
+            while s.byte(i) >= '0' && s.byte(i) <= '9' {
+                ms += (s.byte(i) - '0').to_i64() * scale
+                scale /= 10
+                i += 1
+            }
+        }
+    }
+    let offset_min: i64 = if s.byte(i) == 'Z' { 0 } else {
+        let m = num(s, i + 1, 2) * 60 + num(s, i + 4, 2)
+        if s.byte(i) == '-' { -m } else { m }
+    }
+    let days = days_from_civil(num(s, 0, 4), num(s, 5, 2), num(s, 8, 2))
+    days * 86_400_000 + num(s, 11, 2) * 3_600_000 + num(s, 14, 2) * 60_000 + sec * 1000 + ms - offset_min * 60_000
+}
+
+priv fn num(s: str, from: u64, n: u64) -> i64 {
+    let v: i64 = 0
+    for i in from..from + n { v = v * 10 + (s.byte(i) - '0').to_i64() }
+    v
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && a < 0 { q - 1 } else { q }
+}
+
+/// Days from 1970-01-01 to a date of the proleptic Gregorian calendar (Hinnant's days-from-civil).
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
 }
 
 priv fn pad(mut s: str, n: u64, width: u64) {
