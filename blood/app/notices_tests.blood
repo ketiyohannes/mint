@@ -1,0 +1,65 @@
+namespace mint.regions_tests
+
+// Notices: what the window shows for a request the state thread refused or that failed.
+
+priv fn notice(id: u64, part: str) -> ui.Id { at(["notices", "notice-$id", part.clone()]) }
+
+priv fn redraw(mut w: ui.Scene<mint.Msg>, s: mint.State) {
+    w.invalidate()
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, mint.draw)
+}
+
+priv fn answer(request: u64, outcome: model.Outcome) -> mint.Msg { .Event { e: .Answer { request: model.RequestId { raw: request }, outcome: outcome.clone() } } }
+
+/// The events the state thread sends for a chat message to a class that does not exist.
+priv fn refused_for_real(root: str) -> Vec<model.Event> needs { store.Disk, store.SecretStore } {
+    let st = services.Store.open(root)
+    let send = model.ChatOp.Send { class: model.Id.of<model.id.Class>("ghost"), thread: .None, message: model.Text.make("hello"), study: .None, minutes: .None }
+    st.apply(.Ask { request: model.RequestId { raw: 7 }, op: .Chat(send) }, model.Stamp.from_unix_ms(0)).events
+}
+
+priv fn shows_notices(events: Vec<model.Event>) {
+    let s = study()
+    let w = open(mut s)
+    assert w.rect_of(at(["notices"])).is_none()
+    for e in events { let _ = on(mut s, .Event { e: e.clone() }, ui.Cmds.new<mint.Msg>()) }
+    redraw(mut w, s)
+    assert text_of(w, notice(1, "text")) == "That class no longer exists."
+    // The same answer again, and more frames, add nothing.
+    for e in events { let _ = on(mut s, .Event { e: e.clone() }, ui.Cmds.new<mint.Msg>()) }
+    redraw(mut w, s)
+    redraw(mut w, s)
+    assert s.notices.len() == 1
+    assert w.rect_of(notice(2, "text")).is_none()
+    // Another refusal gets a notice of its own after the first; a request that succeeds or is
+    // stopped gets none.
+    let _ = on(mut s, answer(8, .Refused { refusal: .EmptyChatMessage }), ui.Cmds.new<mint.Msg>())
+    let _ = on(mut s, answer(9, .Done { reply: .Nothing }), ui.Cmds.new<mint.Msg>())
+    let _ = on(mut s, answer(10, .Stopped), ui.Cmds.new<mint.Msg>())
+    redraw(mut w, s)
+    assert s.notices.len() == 2
+    assert text_of(w, notice(1, "text")) == "That class no longer exists."
+    assert text_of(w, notice(2, "text")) == "Type (or say) your message first."
+    // Dismissing one leaves the other.
+    assert click(mut w, mut s, notice(1, "dismiss"))
+    assert w.rect_of(notice(1, "text")).is_none()
+    assert text_of(w, notice(2, "text")) == "Type (or say) your message first."
+    assert s.notices.len() == 1
+}
+
+test "[F-027.3] a refused command is shown in the window as a notice, once, until the learner dismisses it" {
+    provide { std.sys.Host, std.os.Libc, store.Disk.Live, store.SecretStore.Memory } {
+        let dir = std.r#test.TempDir.with_prefix("mint-notices")?
+        let events = refused_for_real(dir.path())
+        dir.close()?
+        assert events == [model.Event.Answer { request: model.RequestId { raw: 7 }, outcome: .Refused { refusal: .ClassGone } }]
+        shows_notices(events)
+    }
+    // One that arrives before the study screen opens waits for it.
+    let early = mint.State {}
+    let _ = on(mut early, answer(11, .Refused { refusal: .SourceGone }), ui.Cmds.new<mint.Msg>())
+    early.screen = .Study
+    let w = open(mut early)
+    assert text_of(w, notice(1, "text")) == "That source is missing. It may have been removed."
+}
