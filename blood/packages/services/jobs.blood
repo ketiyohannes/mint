@@ -30,12 +30,12 @@ pub fn Children.new() -> services.Children { services.Children {} }
 
 pub fn Children.len(c: services.Children) -> u64 { c.entries.len() }
 
-pub fn Children.add(mut c: services.Children, job: u64, move key: model.RequestKey, pgid: u32) {
+priv fn Children.add(mut c: services.Children, job: u64, move key: model.RequestKey, pgid: u32) {
     c.entries.push(services.ChildEntry { job, pgid })
     c.keys.push(key)
 }
 
-pub fn Children.remove(mut c: services.Children, pgid: u32) {
+priv fn Children.remove(mut c: services.Children, pgid: u32) {
     let i: u64 = 0
     while i < c.entries.len() {
         if c.entries[i].pgid == pgid {
@@ -117,15 +117,40 @@ pub fn JobCtx.pause(c: services.JobCtx, ns: u64) -> bool needs { std.tasks.Tasks
     std.tasks.CancelToken.wait_timeout(c.cancel.token(), ns)
 }
 
+/// A child process a job started, in a process group of its own. The group stays registered,
+/// so Stop and quit can signal it while the job is blocked on it, until `JobCtx.end_child`
+/// unregisters it and then reaps it. That is the only way to end one, so nothing signals a
+/// group after its id is free for the system to reuse.
+pub linear struct Child {
+    priv io: std.sys.IoChild
+    priv pgid: u32
+}
+
+pub fn Child.pid(c: services.Child) -> u32 { c.pgid }
+
+/// Reads what the child wrote to stdout, waiting until something arrives; 0 once it closed it.
+pub fn Child.read_stdout_some(mut c: services.Child, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+    c.io.read_stdout_some(mut into)?
+}
+
 /// Starts a child process in its own process group and registers it, so Stop and quit can
 /// signal it while this job is blocked reading from it.
-pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>) -> services.Child needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.command(argv[0])
     for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
-    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
-    let pgid = child.pid()
+    let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let pgid = io.pid()
     std.sync.Shared.with_mutex(c.children) { mut reg => reg.add(c.id, c.key.clone(), pgid) }
-    child
+    services.Child { io, pgid }
+}
+
+/// Ends a child, whether it exited or not: unregisters its group, then kills what is left of the
+/// group and reaps it. Until the reap the group id cannot be reused, so unregistering first
+/// leaves no moment when a registered id could name another process.
+pub fn JobCtx.end_child(c: services.JobCtx, move child: services.Child) needs { std.sys.Process } {
+    let services.Child { io, pgid } = move child
+    std.sync.Shared.with_mutex(c.children) { mut reg => reg.remove(pgid) }
+    std.sys.IoChild.abort(move io)
 }
 
 /// Ends the job: kills any child it left running, unregisters its children and frees its
