@@ -1,0 +1,94 @@
+#!/bin/sh
+# Renders one frame of the real app offscreen through Metal and checks the PNG. The test host
+# opens only a headless surface and refuses to draw if the host has an NSWindow.
+set -eu
+
+usage() {
+    cat <<'TXT'
+usage: blood/scripts/render [--out PATH] [--step N] [--timeout SEC] [--allow-no-gpu] [--no-build]
+
+  --out PATH      where to write the PNG (default: blood/out/welcome.png)
+  --step N        0-2 is a tour step, 3 the ready screen (default: 0)
+  --timeout SEC   kill the render after SEC seconds (default: 60)
+  --allow-no-gpu  exit 0 with a warning when there is no Metal device (CI runners)
+  --no-build      reuse blood/out/mint-testhost
+
+Exit: 0 PNG written and checked, 1 render or check failed, 2 usage,
+      10 no Metal device (without --allow-no-gpu), 124 timed out.
+TXT
+}
+
+here=$(cd "$(dirname "$0")/.." && pwd)
+out="$here/out/welcome.png"
+step=0
+limit=60
+allow_no_gpu=0
+build=1
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h | --help) usage; exit 0 ;;
+        --out) [ $# -ge 2 ] || { usage >&2; exit 2; }; out=$2; shift 2 ;;
+        --step) [ $# -ge 2 ] || { usage >&2; exit 2; }; step=$2; shift 2 ;;
+        --timeout) [ $# -ge 2 ] || { usage >&2; exit 2; }; limit=$2; shift 2 ;;
+        --allow-no-gpu) allow_no_gpu=1; shift ;;
+        --no-build) build=0; shift ;;
+        *) echo "render: unknown argument '$1'" >&2; usage >&2; exit 2 ;;
+    esac
+done
+case "$step" in 0 | 1 | 2 | 3) ;; *) echo "render: --step must be 0, 1, 2 or 3" >&2; exit 2 ;; esac
+case "$limit" in '' | *[!0-9]* | 0* | ??????????*) echo "render: --timeout must be 1-9 digits with no leading zero" >&2; exit 2 ;; esac
+case "$out" in '' | */ | . | .. | */. | */..) echo "render: --out must name a file, got '$out'" >&2; exit 2 ;; esac
+[ ! -d "$out" ] || { echo "render: --out '$out' is a directory; name a file" >&2; exit 2; }
+[ "$(uname -s)" = Darwin ] || { echo "render: needs macOS (Metal)" >&2; exit 2; }
+
+case "$out" in /*) ;; *) out="$(pwd)/$out" ;; esac
+cd "$here"
+
+if [ "$build" -eq 1 ]; then
+    blood=${BLOOD:-}
+    if [ -z "$blood" ]; then
+        if command -v blood >/dev/null 2>&1; then blood=blood
+        elif [ -x "$HOME/.blood/bin/blood" ]; then blood="$HOME/.blood/bin/blood"
+        else echo "render: blood not found; install 0.0.22 or set BLOOD" >&2; exit 2
+        fi
+    fi
+    mkdir -p out
+    "$blood" build testhost.main -o out/mint-testhost
+fi
+[ -x out/mint-testhost ] || { echo "render: out/mint-testhost is missing; drop --no-build" >&2; exit 1; }
+
+mkdir -p "$(dirname "$out")"
+tmp="$out.tmp.$$"
+trap 'rm -f "$tmp"' EXIT
+
+# perl's alarm survives exec, so the render is killed with SIGALRM after $limit seconds.
+set +e
+perl -e 'alarm shift; exec @ARGV or exit 127' "$limit" out/mint-testhost "$tmp" "$step"
+code=$?
+set -e
+case "$code" in
+    0) ;;
+    10)
+        if [ "$allow_no_gpu" -eq 1 ]; then
+            echo "::warning::render skipped: no Metal device on this machine"
+            exit 0
+        fi
+        echo "render: no Metal device" >&2
+        exit 10 ;;
+    142) echo "render: timed out after ${limit}s" >&2; exit 124 ;;
+    *) echo "render: test host exited $code" >&2; exit 1 ;;
+esac
+
+sig=$(od -An -tx1 -N8 "$tmp" | tr -d ' \n')
+[ "$sig" = 89504e470d0a1a0a ] || { echo "render: output is not a PNG" >&2; exit 1; }
+w=$(od -An -tu1 -j16 -N4 "$tmp" | awk 'NF {print $1*16777216 + $2*65536 + $3*256 + $4}')
+h=$(od -An -tu1 -j20 -N4 "$tmp" | awk 'NF {print $1*16777216 + $2*65536 + $3*256 + $4}')
+[ "$w" -eq 1920 ] && [ "$h" -eq 1280 ] || { echo "render: expected 1920x1280, got ${w}x${h}" >&2; exit 1; }
+size=$(wc -c < "$tmp" | tr -d ' ')
+[ "$size" -gt 8192 ] || { echo "render: PNG is only $size bytes" >&2; exit 1; }
+
+chmod 644 "$tmp"
+mv "$tmp" "$out"
+trap - EXIT
+echo "ok: $out ${w}x${h}, $size bytes, step $step"

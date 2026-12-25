@@ -1,0 +1,70 @@
+# Checks the Blood rewrite under blood/ on pushes to main and blood/next, and on every pull
+# request that touches it, whatever its base branch. GitHub's macOS runners may have no GPU,
+# so the gates in scripts/check need none and the Metal render is only probed; on a real Mac,
+# blood/scripts/render must write the PNG.
+name: Blood
+
+on:
+  push:
+    branches: [main, blood/next]
+    paths: ['blood/**', '.github/workflows/blood.yml']
+  pull_request:
+    paths: ['blood/**', '.github/workflows/blood.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_TOOLCHAIN_AUTO: '0'
+  BLOOD_VERSION: 0.0.22
+  BLOOD_ARCHIVE: blood-0.0.22-macos-arm64.tar.gz
+  BLOOD_SHA256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+
+jobs:
+  blood:
+    name: Blood check, tests and build
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Require arm64 and Clang 16 or newer
+        run: |
+          test "$(uname -m)" = arm64
+          clang --version
+          major=$(clang --version | sed -n 's/.*clang version \([0-9][0-9]*\).*/\1/p' | head -n 1)
+          test "${major:-0}" -ge 16
+
+      # The pinned release archive, checked against its SHA-256; blood and its std-store stay
+      # together in one directory. Nothing under .blood/ is cached between runs.
+      - name: Install Blood
+        run: |
+          dir="$RUNNER_TEMP/blood"
+          mkdir -p "$dir"
+          curl -fsSL -o "$RUNNER_TEMP/$BLOOD_ARCHIVE" \
+            "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$BLOOD_ARCHIVE"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/$BLOOD_ARCHIVE" | shasum -a 256 -c -
+          tar -xzf "$RUNNER_TEMP/$BLOOD_ARCHIVE" -C "$dir"
+          test -x "$dir/blood" && test -s "$dir/std-store/sysroot.k2"
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Locked packages, check, tests, lint and build
+        run: |
+          blood --version
+          blood/scripts/check
+
+      - name: Probe the Metal render
+        continue-on-error: true
+        run: blood/scripts/render --no-build --allow-no-gpu --timeout 120
+
+      - name: Keep the render
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blood-render
+          path: blood/out/welcome.png
+          if-no-files-found: ignore
