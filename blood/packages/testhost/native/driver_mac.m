@@ -14,6 +14,7 @@
 #include <libproc.h>
 #include <sys/resource.h>
 #import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include "testhost_mac.h"
@@ -483,9 +484,9 @@ static NSDictionary *window_info(NSWindow *w) {
     double u = ui_scale(mv);
     NSSize c = w.contentView.bounds.size;
     return @{ @"number": @(w.windowNumber), @"class": NSStringFromClass([w class]), @"title": w.title ?: @"", @"frame": rect(w.frame),
-              @"content": @{ @"w": @(c.width / u), @"h": @(c.height / u) }, @"visible": @(w.isVisible), @"onscreen": @(w.isOnActiveSpace && w.isVisible),
-              @"alpha": @(w.alphaValue), @"key": @(w.isKeyWindow), @"blood": @(mv != nil), @"scale": @(u),
-              @"occluded": @((w.occlusionState & NSWindowOcclusionStateVisible) == 0) };
+              @"content": @{ @"w": @(c.width / u), @"h": @(c.height / u) }, @"visible": @(w.isVisible), @"onscreen": @((bool)(w.isOnActiveSpace && w.isVisible)),
+              @"alpha": @(w.alphaValue), @"key": @(w.isKeyWindow), @"blood": @((bool)(mv != nil)), @"scale": @(u),
+              @"occluded": @((bool)((w.occlusionState & NSWindowOcclusionStateVisible) == 0)) };
 }
 
 static void cmd_windows(id rid) {
@@ -493,7 +494,7 @@ static void cmd_windows(id rid) {
     for (NSWindow *w in NSApp.windows) [list addObject:window_info(w)];
     NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
     answer(rid, @{ @"windows": list, @"onscreen": @(mint_testhost_onscreen()), @"active": @(NSApp.isActive),
-                   @"frontmost": @(front && front.processIdentifier == getpid()), @"policy": @((long)NSApp.activationPolicy),
+                   @"frontmost": @((bool)(front && front.processIdentifier == getpid())), @"policy": @((long)NSApp.activationPolicy),
                    @"ls_policy": @((long)NSRunningApplication.currentApplication.activationPolicy) });
 }
 
@@ -618,7 +619,7 @@ static NSDictionary *memory(void) {
 }
 
 static NSDictionary *polls(void) {
-    return @{ @"polls": @(atomic_load(&g_polls)), @"waits": @(atomic_load(&g_waits)), @"waiting": @(atomic_load(&g_waiting) > 0) };
+    return @{ @"polls": @(atomic_load(&g_polls)), @"waits": @(atomic_load(&g_waits)), @"waiting": @((bool)(atomic_load(&g_waiting) > 0)) };
 }
 
 static NSString *const COMMANDS = @"ping, windows, views, tree, click, right_click, key, type, scroll, drag, js, polls, blocked, clipboard, memory, quit";
@@ -684,6 +685,14 @@ static void *reader(void *arg) {
     fprintf(stderr, "driver: the test runner closed the command pipe; ending the test host\n");
     _exit(70);
     return NULL;
+}
+
+// 1 when this Mac has a Metal device, without which Blood cannot draw a window.
+int32_t mint_testhost_has_metal(void) {
+    @autoreleasepool {
+        id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+        return d ? 1 : 0;
+    }
 }
 
 // 1: the driver runs; 0: there are no driver descriptors; -1: it could not start.
