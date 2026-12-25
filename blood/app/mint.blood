@@ -24,6 +24,8 @@ pub enum Msg {
     Wake
     /// The runtime refused `count` commands because its backlog was full.
     Refused { count: u64 }
+    /// The learner dismissed a notice.
+    Dismiss { notice: u64 }
 }
 
 @derive(Eq, Show)
@@ -40,6 +42,8 @@ pub struct State {
     pub out: model.Outbox = model.Outbox.new()
     /// Commands the runtime refused, so the learner knows those actions did not happen.
     pub refused: u64 = 0
+    /// Requests the state thread refused or that failed, until the learner dismisses them.
+    pub notices: mint.Notices = mint.Notices {}
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
@@ -55,6 +59,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                 v.col("shell", shell.frame()) { mut v =>
                     v.scope("shell", |move m: shell.Msg| -> Msg { .Shell { m } }, |mut c| { shell.draw_bar(s.shell, mut c) })
                     if s.refused > 0 { v.text("refused", "Mint is busy: ${s.refused} actions did not go through. Try again.", ui.StyleId.none()) }
+                    draw_notices(s.notices, mut v)
                     v.row("regions", shell.frame()) { mut v =>
                         for r in shell.regions(s.shell) {
                             v.col(r.key(), r.frame()) { mut v =>
@@ -82,7 +87,9 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Lessons { m } => enter_lessons(mut s, move m, mut cmds)
         .Wake => {}
         .Refused { count } => s.refused += count
+        .Dismiss { notice } => s.notices.dismiss(notice)
         .Event { e } => {
+            if e is .Answer { request, outcome } { s.notices.answer(request, outcome) }
             chat.on_event(mut s.chat, e)
             let released = s.intents.on_event(e)
             s.desk.apply(move e)
@@ -90,6 +97,22 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         }
     }
     route(mut s, mut cmds)
+    // Every feature sees a change of interface state in the same turn it was made.
+    for c in move s.out.new_changes() { s.desk.change(move c) }
+}
+
+/// One row per notice, keyed by its id, so a notice keeps its place while others come and go.
+/// Plain text and a Dismiss button, as Electron's toast; the shell restyles them (S09).
+priv fn draw_notices(n: mint.Notices, mut v: ui.View<Msg>) {
+    if n.len() == 0 { return }
+    v.col("notices", ui.Box { gap: 4.0 }) { mut v =>
+        for item in n.items() {
+            v.row("notice-${item.id}", ui.Box { gap: 8.0 }) { mut v =>
+                v.text("text", item.text, ui.StyleId.none())
+                v.button("dismiss", "Dismiss", .Dismiss { notice: item.id })
+            }
+        }
+    }
 }
 
 // A feature's commands are mapped by hand rather than with `Cmds.scope`: Blood refuses a
@@ -118,14 +141,23 @@ priv fn enter_welcome(mut s: State, m: welcome.Msg, mut cmds: ui.Cmds<Msg>) {
     c.drain { move e => cmds.push(e.map(|move m: welcome.Msg| -> Msg { .Welcome { m } })) }
 }
 
-/// Moves every intent out of the outbox: delivered now when its class is loaded, otherwise held
-/// by the router, which asks for the load once. A delivery can raise more intents, so it repeats.
+/// Saves a secret from the secure field, answered under the id this returns. The id comes from
+/// the root's outbox so it never repeats one `ask` handed out. A secret the runtime refuses is
+/// wiped there and counts as a refused action, so the learner sees it did not happen.
+pub fn save_secret(mut s: State, mut link: mint.Link, rt: mint.Runtime, name: model.SecretName, move secret: model.Secret) -> model.RequestId {
+    let request = s.out.reserve()
+    if link.save_secret(rt, request, name, move secret) is .Refused { s.refused += 1 }
+    request
+}
+
+/// Moves every intent out of the outbox: delivered now when its class is the open one, otherwise
+/// held by the router, which asks for the load once. A delivery can raise more intents, so it repeats.
 priv fn route(mut s: State, mut cmds: ui.Cmds<Msg>) {
     loop {
         let pending = s.out.take_intents()
         if pending.is_empty() { break }
         for i in move pending {
-            if s.intents.take(move i, mut s.out) is .Some(now) { deliver(mut s, now, mut cmds) }
+            if s.intents.take(move i, s.desk.class_id(), mut s.out) is .Some(now) { deliver(mut s, now, mut cmds) }
         }
     }
 }

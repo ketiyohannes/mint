@@ -8,12 +8,15 @@ blood/scripts/check      # locked packages, check, tests, lint, both binaries; n
 blood/scripts/render     # one offscreen frame of the app as blood/out/welcome.png; needs Metal
 blood/scripts/roundtrip  # command and event round trips under Runner.open_headless; needs Metal
 blood/scripts/quit       # worst-case quit, timed from outside the process; no window
+blood/scripts/secrets    # a saved key reaches only the secret store, checked from outside; --breaks plants a leak per channel
+blood/scripts/refuses    # every way to leak a model.Secret, and an unanswered op, fails to compile
+blood/scripts/verify SNN # runs the tests the parity registry lists for a slice; --breaks proves each one catches its break
 ```
 
 Every script takes `--help`. None opens a window: `check` never runs the app, `render` runs
 only the test host, which draws to a headless surface and refuses if the host has an
 `NSWindow`, and `roundtrip` and `quit` run the test-only probe. Never run `out/mint` or
-`blood run` to check a change.
+`blood run` to check a change. `secrets` runs the probe too.
 
 Run `blood check` and `blood test` from `blood/` while working; CI needs both because a test can
 pass while `check` fails.
@@ -24,23 +27,28 @@ pass while `check` fails.
 workspace.blood     members app and packages/*, toolchain 0.0.22
 package.lock        one lock for the workspace; commit it, never .blood/ or out/
 app/                package mint, entry mint.main
-  mint.blood        root State, Msg, WindowId, draw, update
+  mint.blood        root State, Msg, WindowId, draw, update, and saving a secret from the root
+  notices.blood     refused and failed requests, shown until the learner dismisses them
   router.blood      holds intents until their class has loaded
   runtime.blood     the state thread, the job host, the bounded queues and the wake pipe
   main.blood        the shell: declares windows, runs ui.app.Runner and quits by the deadline
 packages/model/     commands, events, intents and the outbox; uses nothing
 packages/policy/    which web addresses may be fetched: parsing, private addresses, redirects, DNS
-                    answers, trusted sites, import limits and release downloads; uses nothing
+                    answers, trusted sites, import limits and release downloads, and finding links
+                    in typed text; uses model
 packages/shell/     the shell's bar and its main and side regions
 packages/chat/      the chat feature
 packages/lessons/   the lessons feature
-packages/services/  the store (disk), jobs, children and the provider
+packages/store/     the disk, documents that keep fields they do not know, class folders, settings
+                    and the secret store
+packages/services/  the state the state thread owns, every request's answer, jobs, children and
+                    the provider
 packages/welcome/   the in-memory welcome tour
 packages/fixtures/  test-only: a scripted provider and a disk whose saves can be held
 packages/replay/    test-only: the answers today's TypeScript recorded in golden/answers
-packages/probe/     test-only binary behind scripts/roundtrip and scripts/quit
+packages/probe/     test-only binary behind scripts/roundtrip, scripts/quit and scripts/secrets
 packages/testhost/  test-only: offscreen PNG render of mint.draw and the window guard
-scripts/            check, render, roundtrip and quit
+scripts/            check, render, roundtrip, quit, secrets, refuses, verify and golden
 ```
 
 A feature is a package under `packages/<name>/` that exports `State`, `Msg`,
@@ -71,18 +79,44 @@ Directories later slices will add, none of which exist yet:
 - Workers get copied inputs and send results back as messages. They never own or hold app
   state.
 
+## What the store does not do yet
+
+The store here is what S01 needs; S04 completes it. Not yet built: the Keychain layer of the
+secret store (the app has `SecretStore.Unavailable`, so saving a key is refused with Electron's
+message), the profile lock, exports, recovery tested by a crash at every step of a save, and the
+store's golden results against Electron. A corrupt class or settings file is reported as
+`store.Corrupt` and left where it is, where Electron renames it to `.corrupt-<time>` and starts
+again; an unreadable interface document is renamed that way when the state thread starts.
+
 ## Tests
 
 | Where | What |
 | --- | --- |
+| `packages/model/command_tests.blood` | request ids, coalescing, failure and refusal words, free text cut where Electron cuts it |
+| `packages/model/desk_tests.blood` | the desk follows events, `Started` and early changes; progress and ready PDF pages survive opening a class |
+| `packages/model/unknown_tests.blood` | fields a newer version wrote survive a save, also when list elements move |
+| `packages/model/{golden,ids,interface,records}_tests.blood` | model types against Electron's recorded answers, ids and stamps both ways, interface state, records |
+| `packages/policy/links_tests.blood` | finding links as Electron's links.ts does, replayed from its recorded answers |
+| `packages/policy/*_tests.blood` | web address policy: golden, hostile, oracle and parity cases |
+| `packages/store/store_tests.blood` | disk, documents, class folders, settings and the in-memory secret store |
+| `packages/services/jobs_tests.blood` | job keys and reports |
+| `packages/services/answers_tests.blood` | every request answered exactly once over random command sequences (seeded) |
+| `packages/services/refusals_tests.blood` | a command naming nothing known is refused with its reason and changes nothing |
+| `packages/services/start_tests.blood` | an interface document that can be neither read nor kept aside is never written over |
 | `packages/welcome/welcome_tests.blood` | `update` transitions, labels, copy |
+| `packages/{chat,lessons,shell}/*_tests.blood` | each feature's own state and drawing |
 | `app/app_tests.blood` | clicks through `ui.FakeShell` reach only the welcome state, keyed layout, the shell's window |
 | `app/regions_tests.blood` | features in shell regions get their own clicks; the busy notice |
-| `app/intents_tests.blood` | intents wait for their class to load and arrive once, in order |
+| `app/notices_tests.blood` | a refused request shows one notice until it is dismissed; a draft reaches the desk in the same turn |
+| `app/intents_tests.blood` | intents wait for their own class to load and arrive once, in order |
 | `app/roundtrip_tests.blood` | commands and events over real threads and the wake pipe |
 | `app/stop_tests.blood` | Stop while more jobs than threads are stalled |
-| `app/delete_tests.blood` | a deleted class's late and queued results are dropped |
+| `app/delete_tests.blood` | deleting a class answers its live requests and drops their late results |
 | `app/burst_tests.blood` | edits during a stalled save stay bounded and keep the last text; a full backlog refuses |
+| `app/{turn,wake,child,quit,data}_tests.blood` | the UI turn, waking, children, quit by the deadline, data folder |
+| `app/secret_tests.blood` | a secret from the root reaches the store; refused, stopped, queued at quit or with no room |
+| `app/hooks_tests.blood` | the scripted provider, the held disk save, what a failed job shows, a child's environment and folder |
+| `app/started_tests.blood` | interface state from one run is on the desk in the next; an unreadable document is kept aside |
 | `packages/testhost/testhost_tests.blood` | step mapping, blank-frame detection, guard on a null host |
 
 CI (`.github/workflows/blood.yml`) installs the pinned release archive, verifies its SHA-256,

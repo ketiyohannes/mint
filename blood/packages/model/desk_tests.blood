@@ -151,12 +151,38 @@ test "a whole thread part adds a chat, and parts for another class change nothin
 test "deleting the open class empties the desk and forgets its interface state" {
     let c = model.Id.of<model.id.Class>("algebra")
     let d = model.Desk { class: .Some(model.ClassBundle.new(model.ClassMeta.new(c, "Algebra", model.Stamp.from_unix_ms(0), [], 0.0))) }
-    let save = d.change(.ChatDraft { class: c.clone(), thread: .None, text: "half a question" })
+    let change: model.UiChange = .ChatDraft { class: c.clone(), thread: .None, text: "half a question" }
+    let save: model.Command = .Ui { change: change.clone() }
     assert save.coalesce_key() == .Some("ui/chat/algebra/")
+    d.change(change)
     assert d.ui.drafts.chat_text(c, .None) == "half a question"
     d.apply(.ClassDeleted { class: c.clone() })
     assert d.class is .None
     assert d.ui.drafts.chat_text(c, .None) == ""
+}
+
+test "until Started the desk shows defaults, and a change made before it is laid over what it brings" {
+    let c = model.Id.of<model.id.Class>("algebra")
+    let d = model.Desk {}
+    assert d.ui == model.Ui {} && !d.started
+    d.change(.PanelWidth { width: 700 })
+    d.change(.ChatDraft { class: c.clone(), thread: .None, text: "typed early" })
+    assert d.ui.layout.panel_width == 700
+    let saved = model.Ui {}
+    saved.apply(.Sidebar { shown: false })
+    saved.apply(.PanelWidth { width: 600 })
+    saved.apply(.ChatDraft { class: c.clone(), thread: .None, text: "from last time" })
+    saved.apply(.ChatDraft { class: c.clone(), thread: .Some(model.Id.of<model.id.Thread>("t1")), text: "kept" })
+    let view = model.SettingsView { data_dir: "/profile" }
+    d.apply(.Started { settings: view.clone(), classes: [], ui: saved })
+    assert d.started && d.settings == view
+    assert d.ui.layout.panel_width == 700 && !d.ui.layout.sidebar
+    assert d.ui.drafts.chat_text(c, .None) == "typed early"
+    assert d.ui.drafts.chat_text(c, .Some(model.Id.of<model.id.Thread>("t1"))) == "kept"
+    assert d.early.is_empty()
+    // Once started, changes are not kept for later.
+    d.change(.PanelWidth { width: 800 })
+    assert d.early.is_empty() && d.ui.layout.panel_width == 800
 }
 
 test "background progress is kept while it runs, and a failure only when nobody awaits it" {
@@ -169,6 +195,45 @@ test "background progress is kept while it runs, and a failure only when nobody 
     assert d.progress.is_empty()
     d.apply(.Progress { progress: model.Progress { class: c.clone(), job, label: "Importing", state: .Error { failure: .Learner { message: "No readable text was found in that source." } }, notice: true } })
     assert d.progress.len() == 1
+}
+
+test "opening a class while its import runs keeps the import's progress" {
+    let c = model.Id.of<model.id.Class>("algebra")
+    let other = model.Id.of<model.id.Class>("geometry")
+    let d = model.Desk {}
+    let importing = model.Progress { class: c.clone(), job: model.JobId { raw: 3 }, label: "Importing", state: .Running, notice: false }
+    let planning = model.Progress { class: other.clone(), job: model.JobId { raw: 4 }, label: "Planning", state: .Running, notice: false }
+    d.apply(.Progress { progress: importing.clone() })
+    d.apply(.Progress { progress: planning.clone() })
+    d.apply(.ClassLoaded { bundle: model.ClassBundle.new(model.ClassMeta.new(c, "Algebra", model.Stamp.from_unix_ms(0), [], 0.0)) })
+    assert d.progress == [importing.clone(), planning.clone()]
+    d.apply(.ClassLoaded { bundle: model.ClassBundle.new(model.ClassMeta.new(other, "Geometry", model.Stamp.from_unix_ms(0), [], 0.0)) })
+    assert d.progress == [importing, planning]
+}
+
+priv fn pages_at(c: model.Id<model.id.Class>, job: model.JobId, pdf: model.Id<model.id.Source>, pages: u64) -> model.Progress {
+    model.Progress { class: c.clone(), job, label: "Importing", state: .PagesReady { source: pdf.clone(), pages, of: .Some(40) }, notice: false }
+}
+
+test "a PDF whose first pages are ready can be opened before its import ends, and the desk says how far it got" {
+    let c = model.Id.of<model.id.Class>("algebra")
+    let pdf = model.Id.of<model.id.Source>("s-pdf")
+    let job = model.JobId { raw: 9 }
+    let d = model.Desk {}
+    assert d.pages_ready(c, pdf) is .None
+    d.apply(.Progress { progress: model.Progress { class: c.clone(), job, label: "Importing", state: .Running, notice: false } })
+    assert d.pages_ready(c, pdf) is .None
+    d.apply(.Progress { progress: pages_at(c, job, pdf, 3) })
+    assert d.pages_ready(c, pdf) == .Some(model.PagesReady { pages: 3, of: .Some(40) })
+    d.apply(.Progress { progress: pages_at(c, job, pdf, 12) })
+    assert d.progress.len() == 1
+    assert d.pages_ready(c, pdf) == .Some(model.PagesReady { pages: 12, of: .Some(40) })
+    // Opening the class keeps it, as it keeps a running import.
+    d.apply(.ClassLoaded { bundle: model.ClassBundle.new(model.ClassMeta.new(c, "Algebra", model.Stamp.from_unix_ms(0), [], 0.0)) })
+    assert d.pages_ready(c, pdf) == .Some(model.PagesReady { pages: 12, of: .Some(40) })
+    assert d.pages_ready(c, model.Id.of<model.id.Source>("s-other")) is .None
+    d.apply(.Progress { progress: model.Progress { class: c.clone(), job, label: "Importing", state: .Done, notice: false } })
+    assert d.pages_ready(c, pdf) is .None && d.progress.is_empty()
 }
 
 test "a quick-course part being written streams by class and part and leaves the desk alone" {

@@ -1,6 +1,10 @@
 /// The one copy of what the interface shows, kept by the root and lent to every feature's
 /// `draw` and `update`. It changes only through `Desk.apply`, from the state thread's events,
 /// and through `Desk.change` for interface state, so every feature sees the same thing.
+///
+/// Until `Event.Started` arrives it holds defaults: no settings read yet, no classes, empty
+/// drafts and the default layout. A change of interface state made before then shows at once
+/// and is laid again over what `Started` brings, as the state thread lays it over the files.
 namespace model
 
 @derive(Eq, Show)
@@ -13,6 +17,10 @@ pub struct Desk {
     pub update: Option<model.UpdateStatus> = .None
     /// Background jobs still running, and failures not yet shown.
     pub progress: Vec<model.Progress> = []
+    /// `Event.Started` has arrived.
+    pub started: bool = false
+    /// Changes of interface state made before `Started`, laid again over what it brings.
+    pub early: Vec<model.UiChange> = []
 }
 
 pub fn Desk.class_id(d: model.Desk) -> Option<model.Id<model.id.Class>> {
@@ -24,10 +32,15 @@ pub fn Desk.class_id(d: model.Desk) -> Option<model.Id<model.id.Class>> {
 /// feature that asked reads them itself.
 pub fn Desk.apply(mut d: model.Desk, move e: model.Event) {
     match move e {
-        .ClassLoaded { bundle } => {
-            d.progress.retain { p => p.class != bundle.meta.id }
-            d.class = .Some(bundle)
+        .Started { settings, classes, ui } => {
+            d.settings = settings
+            d.classes = classes
+            d.ui = ui
+            for c in move std.mem.take(mut d.early) { d.ui.apply(c) }
+            d.started = true
         }
+        // Progress stays: a class opened while its import runs still shows the import.
+        .ClassLoaded { bundle } => d.class = .Some(bundle)
         .ClassPart { class, part } => {
             if !(d.class is .Some(b) && b.meta.id == class) { return }
             let taken = std.mem.replace(mut d.class, .None)
@@ -47,7 +60,7 @@ pub fn Desk.apply(mut d: model.Desk, move e: model.Event) {
         .Progress { progress } => {
             d.progress.retain { p => !(p.class == progress.class && p.job == progress.job) }
             let keep = match progress.state {
-                .Running => true
+                .Running | .PagesReady { .. } => true
                 .Done => false
                 .Error { .. } => progress.notice
             }
@@ -57,9 +70,18 @@ pub fn Desk.apply(mut d: model.Desk, move e: model.Event) {
     }
 }
 
+/// How much of `source`, a PDF still being imported into `class`, can be shown already; `.None`
+/// when no import of it has said so, or once it has ended and the source is whole.
+pub fn Desk.pages_ready(d: model.Desk, class: model.Id<model.id.Class>, source: model.Id<model.id.Source>) -> Option<model.PagesReady> {
+    for p in d.progress {
+        if p.class == class && p.state is .PagesReady { source: s, pages, of } && s == source { return .Some(model.PagesReady { pages, of }) }
+    }
+    .None
+}
+
 /// Applies a change of interface state here at once, so the interface does not wait for the
-/// state thread, and returns the command that saves it.
-pub fn Desk.change(mut d: model.Desk, move c: model.UiChange) -> model.Command {
+/// state thread. The root calls it for every change a feature puts in the outbox.
+pub fn Desk.change(mut d: model.Desk, move c: model.UiChange) {
     d.ui.apply(c)
-    .Ui { change: c }
+    if !d.started { d.early.push(move c) }
 }

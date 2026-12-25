@@ -330,9 +330,34 @@ const trusted = [
   ['https://[2606:4700::1111]/', '[2606:4700::1111]']
 ]
 
-function electronPath() {
-  const at = process.argv.indexOf('--electron')
-  if (at > 0) return process.argv[at + 1]
+const usage = `usage: node blood/packages/policy/oracle.mjs [--electron PATH] [--check]
+
+Runs Electron's own Node (no window) on src/main/sources/net.ts and writes what it answers for
+each case to blood/packages/policy/oracle_tests.blood.
+
+--electron PATH  the Electron binary (default: $ELECTRON, then node_modules/electron in this
+                 checkout or the main one)
+--check          write nothing; exit 1 when oracle_tests.blood differs from what Electron answers
+-h, --help       print this and exit
+
+Exit: 0 written (or no difference), 1 Electron failed or a difference, 2 usage.
+`
+
+// Reads the arguments before anything runs, so a typo or --help never rewrites the file.
+function options(argv) {
+  const o = { electron: undefined, check: false }
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]
+    if (a === '-h' || a === '--help') return { help: true }
+    if (a === '--check') o.check = true
+    else if (a === '--electron' && argv[i + 1] !== undefined && !argv[i + 1].startsWith('--')) o.electron = argv[++i]
+    else return { error: a === '--electron' ? '--electron needs a path' : 'unknown argument ' + a }
+  }
+  return o
+}
+
+function electronPath(given) {
+  if (given) return given
   if (process.env.ELECTRON) return process.env.ELECTRON
   const tail = 'node_modules/electron/dist/Electron.app/Contents/MacOS/Electron'
   const common = spawnSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: REPO, encoding: 'utf8' }).stdout.trim()
@@ -401,13 +426,26 @@ ${rows('trusted', 'A link, one trusted-list entry, and whether isDomainAllowed l
 if (process.env.ELECTRON_RUN_AS_NODE) {
   process.stdout.write(JSON.stringify(await record()))
 } else {
-  const r = spawnSync(electronPath(), [fileURLToPath(import.meta.url)], { env: { PATH: process.env.PATH, HOME: process.env.HOME, ELECTRON_RUN_AS_NODE: '1' }, encoding: 'utf8', timeout: 60_000 })
+  const o = options(process.argv.slice(2))
+  if (o.help) {
+    process.stdout.write(usage)
+    process.exit(0)
+  }
+  if (o.error) {
+    process.stderr.write('oracle: ' + o.error + '\n' + usage)
+    process.exit(2)
+  }
+  const r = spawnSync(electronPath(o.electron), [fileURLToPath(import.meta.url)], {
+    env: { PATH: process.env.PATH, HOME: process.env.HOME, ELECTRON_RUN_AS_NODE: '1' },
+    encoding: 'utf8',
+    timeout: 60_000
+  })
   if (r.status !== 0) {
     process.stderr.write(r.stderr)
     process.exit(1)
   }
   const text = blood(JSON.parse(r.stdout))
-  if (process.argv.includes('--check')) {
+  if (o.check) {
     const same = fs.existsSync(OUT) && fs.readFileSync(OUT, 'utf8') === text
     console.log(same ? 'oracle: no difference' : 'oracle: oracle_tests.blood differs from what Electron answers now; rerun without --check')
     process.exit(same ? 0 : 1)

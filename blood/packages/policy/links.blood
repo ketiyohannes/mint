@@ -1,0 +1,136 @@
+/// Finding web links in what a learner types or pastes: Electron's `links.ts`, on policy's own
+/// URL parser. These only find links; whether one may be fetched is `WebAddress.parse`'s call
+/// when it is imported, so a link to a private address is found here and refused there with a
+/// message, as in Electron.
+///
+/// The parser has no IDNA tables, so a host with letters outside ASCII is kept as written rather
+/// than turned into punycode. The dots IDNA maps to `.` (`。`, `．`, `｡`) count as dots here, as
+/// they do for Electron. What differs: a host Electron's URL parser refuses for a code point
+/// IDNA disallows is found here, and is refused when it is imported (`NonAsciiHost`).
+namespace policy
+
+/// The most links one request takes, as Electron's `MAX_LINKS`: a pasted page of text must not
+/// start hundreds of imports. Callers take the first ones and say so.
+pub const MAX_LINKS: u64 = 25
+
+/// The web links in a piece of text, in order and without repeats: pasted one per line,
+/// separated by spaces or commas, or in the middle of a sentence. Each comes back as written,
+/// without the punctuation around it.
+pub fn links_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let .Some(body) = after_scheme(text, i) else { i += 1; continue }
+        let end = body
+        while end < n && space_at(text, end, n) == 0 && !ends_link(text.byte(end)) { end += 1 }
+        if end == body { i += 1; continue }
+        if clean(text[i..end].clone()) is .Some(link) && !out.contains(link) { out.push(link) }
+        i = end
+    }
+    out
+}
+
+/// What a learner typed into a field for links. A lone address without its scheme
+/// (`arxiv.org/abs/1706.03762`) counts too: that is how people type one.
+pub fn links_from_input(text: str) -> Vec<str> {
+    let found = policy.links_in(text)
+    if !found.is_empty() { return found }
+    let bare = js_trim(text)
+    if bare.is_empty() || has_space(bare) || !bare_link(bare) { return [] }
+    match clean("https://$bare") {
+        .Some(link) => [link]
+        .None => []
+    }
+}
+
+/// Where the rest of a link starts when `https?://` begins at `i`, in any case. Reads bytes, so
+/// `i` may fall inside a character.
+priv fn after_scheme(text: str, i: u64) -> Option<u64> {
+    let n = text.len()
+    if i + 4 > n || !lower_is(text, i, "http") { return .None }
+    let j = i + 4
+    if j < n && (text.byte(j) == 's' || text.byte(j) == 'S') { j += 1 }
+    if j + 3 > n || !lower_is(text, j, "://") { return .None }
+    .Some(j + 3)
+}
+
+/// Whether the bytes of `text` at `at`, lowercased, are `want`.
+priv fn lower_is(text: str, at: u64, want: str) -> bool {
+    for k in 0..want.len() {
+        let c = text.byte(at + k)
+        let l = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if l != want.byte(k) { return false }
+    }
+    true
+}
+
+/// `<`, `>`, quotes, a backtick and a comma end a link, as white space does.
+priv fn ends_link(c: u8) -> bool { c == '<' || c == '>' || c == '"' || c == '\'' || c == '`' || c == ',' }
+
+priv fn has_space(text: str) -> bool {
+    for i in 0..text.len() { if space_at(text, i, text.len()) > 0 { return true } }
+    false
+}
+
+/// Punctuation that ends a sentence or wraps a link, not the link itself.
+priv const TRAILING: [str; 14] = [".", ",", ";", ":", "!", "?", "'", "\"", "\u{bb}", "\u{201d}", "\u{2019}", ">", "]", "}"]
+
+priv fn drop_trailing(link: str) -> str {
+    let out = link.clone()
+    loop {
+        let cut = false
+        for t in TRAILING {
+            if out.ends_with(t) {
+                out = out[..out.len() - t.len()].clone()
+                cut = true
+            }
+        }
+        if !cut { break }
+    }
+    out
+}
+
+/// A closing bracket belongs to the link only when the link opens one (`…/Rust_(language)`).
+priv fn trim_bracket(link: str) -> str {
+    let out = link.clone()
+    while out.ends_with(")") && count_byte(out, '(') < count_byte(out, ')') { out = out[..out.len() - 1].clone() }
+    out
+}
+
+priv fn count_byte(s: str, c: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if s.byte(i) == c { n += 1 } }
+    n
+}
+
+/// The link without the punctuation around it, when it is an http or https URL whose host has
+/// a dot.
+priv fn clean(raw: str) -> Option<str> {
+    let link = raw.clone()
+    loop {
+        let next = trim_bracket(drop_trailing(link))
+        if next == link { break }
+        link = next
+    }
+    let .Some(p) = whatwg(link, .None) else { return .None }
+    let dotted = p.host.contains(".") || p.host.contains("\u{3002}") || p.host.contains("\u{ff0e}") || p.host.contains("\u{ff61}")
+    if (p.scheme == "http" || p.scheme == "https") && dotted { .Some(link) } else { .None }
+}
+
+/// `^[\w-]+(\.[\w-]+)+([/?#].*)?$`: a dotted host, then a path, query or fragment or nothing.
+priv fn bare_link(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    let labels: u64 = 0
+    loop {
+        let start = i
+        while i < n && word_or_dash(s.byte(i)) { i += 1 }
+        if i == start { return false }
+        labels += 1
+        if i < n && s.byte(i) == '.' { i += 1 } else { break }
+    }
+    labels >= 2 && (i == n || s.byte(i) == '/' || s.byte(i) == '?' || s.byte(i) == '#')
+}
+
+priv fn word_or_dash(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' }
