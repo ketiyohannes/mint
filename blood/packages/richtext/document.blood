@@ -1,0 +1,132 @@
+/// Tutor text as the reader sees it: paragraphs of plain runs and directive chips. S05 replaces
+/// the paragraph rule with mint's whole Markdown, math and citations, keeping these types.
+///
+/// A document is plain data with no ui state, so a long chat's documents can be parsed off the
+/// main thread, on services' pool (S08), and handed over whole; only layout and drawing need the
+/// main thread. Offsets are UTF-16 units, as JavaScript counts them, so a quote or anchor saved
+/// by Electron lands on the same characters.
+namespace richtext
+
+@derive(Eq, Show)
+pub struct Block {
+    pub segments: Vec<richtext.Segment>
+}
+
+/// The text a block shows, directives left out and each run of spaces drawn as one, as a
+/// browser draws a paragraph. Where a directive sat between two spaces, one space remains, so a
+/// copy never reads "Set the slider  and watch".
+pub fn Block.plain(b: richtext.Block) -> str {
+    let out: str = ""
+    for s in b.segments {
+        if s is .Text { text } { out.push(text) }
+    }
+    single_spaces(out)
+}
+
+@derive(Eq, Show)
+pub struct Document {
+    priv source: str
+    priv blocks: Vec<richtext.Block>
+    /// Where the last paragraph starts in \`source\`: the only part a streamed piece can change.
+    priv open_from: u64
+}
+
+/// Byte offsets of the paragraphs in \`text\`, split at blank lines: \`(start, end)\` each, empty
+/// ones left out.
+priv fn paragraphs(text: str, from: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start = from
+    let i = from
+    while i < text.len() {
+        if text.byte(i) != '\n' { i += 1; continue }
+        let k = i + 1
+        while k < text.len() && (text.byte(k) == ' ' || text.byte(k) == '\t' || text.byte(k) == '\r') { k += 1 }
+        if k < text.len() && text.byte(k) == '\n' {
+            if !model.js_trim(text[start..i].clone()).is_empty() { out.push((start, i)) }
+            while k < text.len() && (text.byte(k) == '\n' || text.byte(k) == ' ' || text.byte(k) == '\t' || text.byte(k) == '\r') { k += 1 }
+            start = k
+            i = k
+        } else {
+            i += 1
+        }
+    }
+    if start < text.len() && !model.js_trim(text[start..].clone()).is_empty() { out.push((start, text.len())) }
+    out
+}
+
+priv fn block_of(text: str, start: u64, end: u64) -> richtext.Block { richtext.Block { segments: split_directives(model.js_trim(text[start..end].clone())) } }
+
+/// chat (S11), lessons and reader parse a finished message or passage with it.
+pub fn Document.parse(text: str) -> richtext.Document {
+    let d = richtext.Document { source: "", blocks: [], open_from: 0 }
+    d.push(text)
+    d
+}
+
+/// Adds a streamed piece. Paragraphs already closed by a blank line are kept as they are; only
+/// the open last one is parsed again, so streaming costs the length of one paragraph, not the
+/// whole reply. The result is always what [[richtext.Document.parse]] gives for the whole text.
+pub fn Document.push(mut d: richtext.Document, piece: str) {
+    d.source.push(piece)
+    if !d.blocks.is_empty() { let _ = d.blocks.pop() catch { NotFound {} => richtext.Block { segments: [] } } }
+    for (start, end) in paragraphs(d.source, d.open_from) {
+        d.blocks.push(block_of(d.source, start, end))
+        d.open_from = start
+    }
+}
+
+pub fn Document.blocks(d: richtext.Document) -> Vec<richtext.Block> { d.blocks.clone() }
+
+pub fn Document.source(d: richtext.Document) -> str { d.source.clone() }
+
+/// A place in a document: a block, and a UTF-16 offset into its plain text.
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub block: u64
+    pub offset: u64
+}
+
+/// The byte where UTF-16 offset \`units\` falls in \`s\`, never inside a character.
+priv fn byte_at(s: str, units: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && n < units {
+        let d = std.text.decode_char(s, i)
+        n += if d.c >= 0x10000 { 2 } else { 1 }
+        i += d.len
+    }
+    i
+}
+
+/// The text between two points, in reading order, paragraphs joined by a blank line, as a copy
+/// gives it.
+pub fn Document.copied(d: richtext.Document, a: richtext.Point, b: richtext.Point) -> str {
+    let (from, to) = if a.block < b.block || (a.block == b.block && a.offset <= b.offset) { (a, b) } else { (b, a) }
+    let out: str = ""
+    if from.block >= d.blocks.len() { return out }
+    for k in from.block..std.num.min(to.block + 1, d.blocks.len()) {
+        let plain = d.blocks[k].plain()
+        let start = if k == from.block { byte_at(plain, from.offset) } else { 0 }
+        let end = if k == to.block { byte_at(plain, to.offset) } else { plain.len() }
+        if k > from.block { out.push("\n\n") }
+        if start < end { out.push(plain[start..end]) }
+    }
+    out
+}
+
+/// Each run of spaces cut to one.
+priv fn single_spaces(s: str) -> str {
+    let out: str = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == ' ' && i + 1 < s.len() && s.byte(i + 1) == ' ' {
+            out.push(s[from..i])
+            while i + 1 < s.len() && s.byte(i + 1) == ' ' { i += 1 }
+            from = i
+        }
+        i += 1
+    }
+    out.push(s[from..])
+    out
+}
