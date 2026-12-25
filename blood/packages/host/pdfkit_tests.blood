@@ -84,3 +84,204 @@ test "PDFKit reads eigen.pdf and the owner-only fixture page by page as today's 
         }
     }
 }
+
+priv shareable extern service Process {
+    fn is_main_thread() -> i32 = "pthread_main_np"
+    /// malloc_zone_statistics over every zone: a malloc_statistics_t, read as 4 words.
+    fn malloc_stats(zone: u64, @ptr mut stats: [u64]) = "malloc_zone_statistics"
+}
+
+/// Bytes malloc has handed out and not had back. PDFKit's memory is malloc's; Blood's own heap
+/// is not, so strings the test keeps do not count.
+priv fn in_use() -> u64 needs { host.pdfkit_tests.Process } {
+    let stats: Vec<u64> = Vec.filled(4, 0u64)
+    host.pdfkit_tests.Process.malloc_stats(0, mut stats)
+    stats[1]
+}
+
+priv fn pad10(n: u64) -> str {
+    let s = "$n"
+    let out: str = ""
+    for _i in s.len()..10 { out.push("0") }
+    out.push(s)
+    out
+}
+
+/// A PDF of pages of plain ASCII lines in Helvetica, one text object per page, written here so
+/// the test knows every word on it. Lines must not hold parentheses or backslashes.
+priv fn pdf_of(pages: Vec<Vec<str>>, size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let at: Vec<u64> = []
+    out.push_str("%PDF-1.4\n")
+    let kids: str = ""
+    for i in 0..pages.len() { kids.push("${4 + 2 * i} 0 R ") }
+    at.push(out.len())
+    out.push_str("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    at.push(out.len())
+    out.push_str("2 0 obj\n<< /Type /Pages /Kids [$kids] /Count ${pages.len()} >>\nendobj\n")
+    at.push(out.len())
+    out.push_str("3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+    for i in 0..pages.len() {
+        let body: str = "BT /F1 $size Tf ${size + 1} TL 36 770 Td\n"
+        for line in pages[i] { body.push("($line) Tj T*\n") }
+        body.push("ET\n")
+        at.push(out.len())
+        out.push_str("${4 + 2 * i} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${5 + 2 * i} 0 R >>\nendobj\n")
+        at.push(out.len())
+        out.push_str("${5 + 2 * i} 0 obj\n<< /Length ${body.len()} >>\nstream\n$body\nendstream\nendobj\n")
+    }
+    let xref = out.len()
+    out.push_str("xref\n0 ${at.len() + 1}\n0000000000 65535 f \n")
+    for a in at { out.push_str("${pad10(a)} 00000 n \n") }
+    out.push_str("trailer\n<< /Size ${at.len() + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn line(page: u64, n: u64) -> str { "Page $page line $n: eigenvalues stretch their eigenvectors along one line" }
+
+/// `count` pages of 45 lines each.
+priv fn book(count: u64) -> Vec<Vec<str>> {
+    let pages: Vec<Vec<str>> = []
+    for p in 1..count + 1 {
+        let lines: Vec<str> = []
+        for n in 0..45 { lines.push(line(p, n)) }
+        pages.push(lines)
+    }
+    pages
+}
+
+test "PDFKit reads a 300-page document in bounded memory, and gives it back on close" {
+    provide { std.sys.Host, host.PdfKitSys, host.PdfKit.Live, host.pdfkit_tests.Process } {
+        let dir = std.r#test.TempDir.with_prefix("mint-pdfkit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("book.pdf")?
+        std.sys.Fs.write(path, pdf_of(book(300), 10))?
+        let before = in_use()
+        let most: u64 = 0
+        let doc = host.PdfDoc.open(path)?
+        assert doc.pages() == 300
+        for p in 1..301 {
+            let t = doc.text(p)
+            assert t.contains(line(p, 0)) && t.contains(line(p, 44))
+            most = std.num.max(most, in_use())
+        }
+        host.PdfDoc.close(move doc)
+        let after = in_use()
+        let _ = dbg("malloc in use, MiB: before ${before >> 20}, most while reading ${most >> 20}, after close ${after >> 20}")
+        // Without a fresh reader every 25 pages PDFKit would hold about 130 MiB by the end.
+        assert most < before + (40 << 20)
+        assert after < before + (4 << 20)
+        assert host.PdfKitSys.open_count() == 0
+    }
+}
+
+priv struct ReadBack {
+    pages: Vec<str>
+    on_main: bool
+    /// Whether every reader had its document open before this one read a page.
+    together: bool
+}
+
+/// Opens `path`, counts itself in `arrived`, and reads only once all `want` readers have their
+/// document open, waiting at most five seconds. No reader closes before then, so when `arrived`
+/// reaches `want`, `want` documents are open at once.
+priv fn read_together(path: str, arrived: std.sync.Atomic<u64>, want: u64) -> host.pdfkit_tests.ReadBack needs { host.PdfKit, host.pdfkit_tests.Process, std.sys.Clock } {
+    let none = host.pdfkit_tests.ReadBack { pages: [], on_main: true, together: false }
+    let doc = try { host.PdfDoc.open(path)? } catch { _ => return none }
+    let _ = arrived.fetch_add(1, .SeqCst)
+    let start = std.sys.Clock.now()
+    while arrived.load(.SeqCst) < want && std.sys.Clock.now() - start < 5_000_000_000 { std.sys.Clock.sleep(std.time.millis(2)) }
+    let together = arrived.load(.SeqCst) == want
+    let pages: Vec<str> = []
+    for p in 1..doc.pages() + 1 { pages.push(doc.text(p)) }
+    host.PdfDoc.close(move doc)
+    host.pdfkit_tests.ReadBack { pages, on_main: host.pdfkit_tests.Process.is_main_thread() != 0, together }
+}
+
+test "several documents open and read at once, on job threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, host.PdfKitSys, host.PdfKit.Live, host.pdfkit_tests.Process } {
+        let want = find(recorded(), "eigen.pdf")
+        let path = repo_path(want.file)
+        let n = std.num.min(4u64, std.tasks.Tasks.width())
+        assert n >= 2
+        let readers: Vec<u64> = []
+        for i in 0..n { readers.push(i) }
+        let arrived = std.sync.Atomic.new(0u64)
+        let got = std.tasks.par_map(readers.view_of()) { _i => read_together(path, arrived, n) }
+        assert got.len() == n
+        // par_map runs one reader on the calling thread, which in a test is the main thread.
+        let off_main: u64 = 0
+        for r in got {
+            assert r.together && r.pages == want.pages
+            if !r.on_main { off_main += 1 }
+        }
+        assert off_main >= n - 1 && off_main >= 2
+        assert host.PdfKitSys.open_count() == 0
+    }
+}
+
+test "PDFKit refuses what today's importer refuses: not a PDF, a password, no text" {
+    provide { std.sys.Host, host.PdfKitSys, host.PdfKit.Live } {
+        let all = recorded()
+        let locked = find(all, "locked.pdf")
+        assert locked.throws && locked.password
+        let scan = find(all, "scan.pdf")
+        assert !scan.throws && scan.pages.all({ p => p.trim().is_empty() })
+        let dir = std.r#test.TempDir.with_prefix("mint-pdfkit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let text = dir.join("notes.pdf")?
+        std.sys.Fs.write(text, std.bytes.of_str("# Notes\n\nThis is Markdown with a .pdf name.\n"))?
+        let empty = dir.join("empty.pdf")?
+        std.sys.Fs.write(empty, [])?
+        let cases: Vec<(str, host.PdfRefused)> = [
+            (repo_path(locked.file), host.PdfRefused.Password),
+            (repo_path(scan.file), .NoText),
+            (text, .NotAPdf),
+            (empty, .NotAPdf),
+            (dir.join("missing.pdf")?, .NotAPdf),
+        ]
+        for (path, why) in cases {
+            let got = try { host.PdfKit.open(path)? }
+            std.r#test.assert_eq(path, got.err(), .Some(why))
+        }
+        assert host.PdfKitSys.open_count() == 0
+    }
+}
+
+test "closing twice, and reading after close, are safe and read as nothing" {
+    provide { std.sys.Host, host.PdfKitSys, host.PdfKit.Live } {
+        let owner = find(recorded(), "owner-only.pdf")
+        let a = host.PdfKit.open(repo_path(owner.file))?
+        let b = host.PdfKit.open(repo_path(owner.file))?
+        assert a != b && host.PdfKitSys.open_count() == 2
+        host.PdfKit.close(a)
+        host.PdfKit.close(a)
+        assert host.PdfKit.page_count(a) == 0 && host.PdfKit.page_text(a, 1) == "" && host.PdfKit.info(a) == host.PdfInfo {}
+        assert host.PdfKit.page_text(b, 1) == owner.pages[0]
+        assert host.PdfKit.page_text(b, 0) == "" && host.PdfKit.page_text(b, 2) == ""
+        assert host.PdfKit.page_count(987_654) == 0 && host.PdfKit.page_text(987_654, 1) == ""
+        host.PdfKit.close(987_654)
+        host.PdfKit.close(b)
+        assert host.PdfKitSys.open_count() == 0
+        let c = host.PdfKit.open(repo_path(owner.file))?
+        assert c != a && c != b && host.PdfKit.page_count(a) == 0
+        host.PdfKit.close(c)
+    }
+}
+
+test "a page with more text than one call carries arrives whole" {
+    provide { std.sys.Host, host.PdfKitSys, host.PdfKit.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-pdfkit")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let lines: Vec<str> = []
+        for n in 0..240 { lines.push("${line(1, n)} and the long page goes on past what fits") }
+        let path = dir.join("long.pdf")?
+        std.sys.Fs.write(path, pdf_of([lines.clone(), ["A short last page"]], 2))?
+        let doc = host.PdfDoc.open(path)?
+        let t = doc.text(1)
+        assert t.len() > 20_000
+        for n in [0u64, 1, 120, 238, 239] { assert t.contains(lines[n]) }
+        assert doc.text(2).contains("A short last page")
+        host.PdfDoc.close(move doc)
+    }
+}
