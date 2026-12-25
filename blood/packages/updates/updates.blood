@@ -1,8 +1,9 @@
 /// Updating mint itself. A release can be installed only as a [[updates.Verified]], and the only
-/// way to get one is [[updates.download]]: from an approved release site, newer than this mint,
-/// with the length and SHA-256 the feed gave before the first byte. S19 adds the feed, the
-/// signature and app id checks (plan choice 5), the swap and the rollback when the new version
-/// does not start.
+/// way to get one is [[updates.download]] of an [[updates.Offer]], which needs release details
+/// signed by the key built into this app: for this app and processor, on a line this mint takes,
+/// newer, from an approved release site, with the length and SHA-256 known before the first byte.
+/// S19 adds the feed, the live signature check (plan choice 5), the swap, and the rollback when
+/// the new version does not start.
 namespace updates
 
 /// A release version read as semver 2.0, the way electron-updater reads mint's tags
@@ -151,9 +152,16 @@ pub fn Version.text(v: updates.Version) -> str {
 @derive(Eq)
 pub enum UpdateError {
     BadVersion { text: str }
+    /// The release details are not signed by the key built into this app, or a field could be
+    /// read two ways.
+    Unsigned
+    /// Signed for another app, such as the Electron mint, which has its own feed.
+    WrongApp { app_id: str }
+    WrongProcessor { processor: str }
     /// The feed offers a version that is not newer than this one.
     NotNewer { version: str }
-    /// The feed offers a release on a line this mint does not move to.
+    /// The release is on a line this mint does not move to, or its signed line is not its
+    /// version's.
     WrongChannel { channel: str }
     Refused { why: policy.Refused }
     Net { e: net.NetError }
@@ -162,6 +170,9 @@ pub enum UpdateError {
 pub fn UpdateError.message(e: updates.UpdateError) -> str {
     match e {
         .BadVersion { text } => "The update feed gave a version mint cannot read: $text"
+        .Unsigned => "The update is not signed by mint's key, so mint will not install it."
+        .WrongApp { app_id } => "The update is for another app ($app_id), so mint will not install it."
+        .WrongProcessor { processor } => "The update is built for $processor, not this Mac."
         .NotNewer { version } => "The update feed offers $version, which is not newer than this mint."
         .WrongChannel { channel } => "The update feed offers a $channel release, which this mint does not take."
         .Refused { why } => why.message()
@@ -169,47 +180,142 @@ pub fn UpdateError.message(e: updates.UpdateError) -> str {
     }
 }
 
-/// A release the feed offers that is newer than this mint, approved for download.
-pub struct Offer {
+/// The processor a build runs on.
+@derive(Copy, Eq, Show)
+pub enum Processor {
+    Arm64
+    X64
+}
+
+/// The name release details use for it.
+pub fn Processor.name(p: updates.Processor) -> str {
+    match p {
+        .Arm64 => "arm64"
+        .X64 => "x64"
+    }
+}
+
+/// What this mint is: S19 reads it from the running app's bundle.
+pub struct Installed {
+    pub app_id: str
+    pub version: str
+    pub processor: updates.Processor
+}
+
+/// A release as the feed describes it, before its signature is checked. Every field is signed
+/// (plan, section 2 "Updates"), so a feed can change none of them, the length and address
+/// included.
+@derive(Eq, Show)
+pub struct ReleaseDetails {
+    pub channel: str
+    pub app_id: str
+    pub version: str
+    pub processor: str
+    /// The zip's SHA-256, lowercase hex.
+    pub sha256: str
+    pub bytes: u64
+    pub url: str
+}
+
+/// The exact text mint's key signs. S19's release script signs this and nothing else, so the
+/// two must change together.
+pub fn ReleaseDetails.signed_text(d: updates.ReleaseDetails) -> str {
+    "mint release 1\nchannel: ${d.channel}\napp: ${d.app_id}\nversion: ${d.version}\nprocessor: ${d.processor}\nsha256: ${d.sha256}\nbytes: ${d.bytes}\nurl: ${d.url}\n"
+}
+
+/// One field per line: a field holding a control character could move text into the next field
+/// and still match the signature.
+priv fn one_line(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < 0x20 || s.byte(i) == 0x7f { return false } }
+    true
+}
+
+/// Checks a signature over [[updates.ReleaseDetails.signed_text]] with the public key built into
+/// this app. S19's live layer has macOS do the cryptography; tests use `Signature.Known`.
+pub service Signature {
+    fn valid(text: str, signature: str) -> bool;
+}
+
+/// Release details whose signature was checked. Only [[updates.SignedRelease.check]] makes one,
+/// and an [[updates.Offer]] can be made only from one.
+@derive(Eq)
+pub struct SignedRelease {
+    priv details: updates.ReleaseDetails
     priv version: updates.Version
+}
+
+pub fn SignedRelease.check(d: updates.ReleaseDetails, signature: str) -> updates.SignedRelease needs { updates.Signature } fails { updates.UpdateError } {
+    for field in [d.channel.clone(), d.app_id.clone(), d.version.clone(), d.processor.clone(), d.sha256.clone(), d.url.clone()] {
+        if !one_line(field) { fail updates.UpdateError.Unsigned }
+    }
+    if !updates.Signature.valid(d.signed_text(), signature) { fail updates.UpdateError.Unsigned }
+    let .Some(version) = updates.Version.parse(d.version) else { fail updates.UpdateError.BadVersion { text: d.version.clone() } }
+    updates.SignedRelease { details: d.clone(), version }
+}
+
+pub fn SignedRelease.channel(s: updates.SignedRelease) -> str { s.details.channel.clone() }
+
+pub fn SignedRelease.app_id(s: updates.SignedRelease) -> str { s.details.app_id.clone() }
+
+pub fn SignedRelease.version(s: updates.SignedRelease) -> str { s.version.text() }
+
+pub fn SignedRelease.processor(s: updates.SignedRelease) -> str { s.details.processor.clone() }
+
+pub fn SignedRelease.sha256(s: updates.SignedRelease) -> str { s.details.sha256.clone() }
+
+pub fn SignedRelease.bytes(s: updates.SignedRelease) -> u64 { s.details.bytes }
+
+pub fn SignedRelease.url(s: updates.SignedRelease) -> str { s.details.url.clone() }
+
+/// A signed release this mint takes, approved for download.
+pub struct Offer {
+    priv release: updates.SignedRelease
     priv download: policy.ReleaseDownload
     priv notes: Option<str>
 }
 
-/// The feed's release, if it is newer than \`current\`: its version, its download (an approved
-/// release site, its length and SHA-256), and its notes as HTML.
-pub fn Offer.of(current: str, version: str, url: str, bytes: u64, sha256: str, notes_html: str) -> updates.Offer fails { updates.UpdateError } {
-    let .Some(now) = updates.Version.parse(current) else { fail updates.UpdateError.BadVersion { text: current.clone() } }
-    let .Some(next) = updates.Version.parse(version) else { fail updates.UpdateError.BadVersion { text: version.clone() } }
+/// The signed release, if this mint takes it: for this app and processor, on a line this
+/// mint moves to, newer, and from an approved release site. Its notes come unsigned, as HTML,
+/// and are only shown.
+pub fn Offer.of(current: updates.Installed, release: updates.SignedRelease, notes_html: str) -> updates.Offer fails { updates.UpdateError } {
+    let .Some(now) = updates.Version.parse(current.version) else { fail updates.UpdateError.BadVersion { text: current.version.clone() } }
+    let next = release.version.clone()
+    if release.details.app_id != current.app_id { fail updates.UpdateError.WrongApp { app_id: release.details.app_id.clone() } }
+    if release.details.processor != current.processor.name() { fail updates.UpdateError.WrongProcessor { processor: release.details.processor.clone() } }
+    if release.details.channel != next.channel() { fail updates.UpdateError.WrongChannel { channel: release.details.channel.clone() } }
     if !next.newer_than(now) { fail updates.UpdateError.NotNewer { version: next.text() } }
     if !next.offered_to(now) { fail updates.UpdateError.WrongChannel { channel: next.channel() } }
-    let download = match try { policy.ReleaseDownload.approve(url, bytes, sha256)? } {
+    let download = match try { policy.ReleaseDownload.approve(release.details.url, release.details.bytes, release.details.sha256)? } {
         .Ok(d) => d
         .Err(why) => fail updates.UpdateError.Refused { why }
     }
-    updates.Offer { version: next, download, notes: release_notes(notes_html) }
+    updates.Offer { release: release.clone(), download, notes: release_notes(notes_html) }
 }
 
-pub fn Offer.version(o: updates.Offer) -> str { o.version.text() }
+pub fn Offer.version(o: updates.Offer) -> str { o.release.version() }
+
+pub fn Offer.release(o: updates.Offer) -> updates.SignedRelease { o.release.clone() }
 
 pub fn Offer.notes(o: updates.Offer) -> Option<str> { o.notes.clone() }
 
-/// A downloaded release whose length and SHA-256 matched the feed's. S19's installer takes only
-/// this.
+/// A downloaded release whose length and SHA-256 matched its signed details. S19's installer
+/// takes only this, and checks the unpacked app's id and version against [[updates.Verified.release]].
 @derive(Eq)
 pub struct Verified {
-    priv version: updates.Version
+    priv release: updates.SignedRelease
     priv file: net.ReleaseFile
 }
 
-pub fn Verified.version(v: updates.Verified) -> str { v.version.text() }
+pub fn Verified.version(v: updates.Verified) -> str { v.release.version() }
+
+pub fn Verified.release(v: updates.Verified) -> updates.SignedRelease { v.release.clone() }
 
 pub fn Verified.path(v: updates.Verified) -> str { v.file.path() }
 
 /// Downloads an offer to \`path\` on net's release path.
 pub fn download(o: updates.Offer, path: str) -> updates.Verified needs { net.Dns, net.Curl } fails { updates.UpdateError } {
     match try { net.download_release(o.download, path)? } {
-        .Ok(file) => updates.Verified { version: o.version.clone(), file }
+        .Ok(file) => updates.Verified { release: o.release.clone(), file }
         .Err(e) => fail updates.UpdateError.Net { e }
     }
 }

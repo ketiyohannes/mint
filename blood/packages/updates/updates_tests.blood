@@ -15,10 +15,29 @@ priv fn digest() -> Vec<u8> {
     d
 }
 
-priv fn offer(current: str, version: str, url: str) -> Result<updates.Offer, updates.UpdateError> {
+const APP: str = "com.ketiyohannes.mint.blood"
+
+priv fn details(version: str, url: str) -> updates.ReleaseDetails {
     let d = digest()
-    try { updates.Offer.of(current, version, url, 1_000_000, hex(d.view_of()), "<p>Faster &amp; calmer</p>")? }
+    let channel = match updates.Version.parse(version) { .Some(v) => v.channel(), .None => "stable" }
+    updates.ReleaseDetails { channel, app_id: APP, version: version.clone(), processor: "arm64", sha256: hex(d.view_of()), bytes: 1_000_000, url: url.clone() }
 }
+
+priv fn installed(version: str) -> updates.Installed { updates.Installed { app_id: APP, version: version.clone(), processor: .Arm64 } }
+
+/// Checks `d` against a key that signed exactly `signed` as "sig".
+priv fn check(d: updates.ReleaseDetails, signed: updates.ReleaseDetails) -> Result<updates.SignedRelease, updates.UpdateError> {
+    provide { updates.Signature.Known([(signed.signed_text(), "sig")]) } {
+        try { updates.SignedRelease.check(d, "sig")? }
+    }
+}
+
+priv fn offer_of(current: updates.Installed, d: updates.ReleaseDetails) -> Result<updates.Offer, updates.UpdateError> {
+    let signed = check(d, d)
+    try { updates.Offer.of(current, signed?, "<p>Faster &amp; calmer</p>")? }
+}
+
+priv fn offer(current: str, version: str, url: str) -> Result<updates.Offer, updates.UpdateError> { offer_of(installed(current), details(version, url)) }
 
 priv fn fetch(o: updates.Offer, move script: net.Script) -> Result<updates.Verified, updates.UpdateError> {
     let s = std.sync.Shared.new_mutex(move script)
@@ -55,6 +74,44 @@ test "only a newer version from an approved release site becomes an offer" {
     assert offer("2.0.0", "2.1.0", "https://example.com/mint.zip") is .Err(.Refused { why: .NotARelease { .. } })
     assert offer("v0.1.0-alpha.22", "v0.1.0-alpha.23", URL) is .Ok(next) && next.version() == "0.1.0-alpha.23"
     assert offer("0.1.0-beta.1", "0.2.0-alpha.1", URL) is .Err(.WrongChannel { channel: "alpha" })
+}
+
+test "release details count only once mint's key signed every field" {
+    let d = details("0.1.0-alpha.24", URL)
+    assert d.signed_text() == "mint release 1\nchannel: alpha\napp: com.ketiyohannes.mint.blood\nversion: 0.1.0-alpha.24\nprocessor: arm64\nsha256: ${d.sha256}\nbytes: 1000000\nurl: $URL\n"
+    assert check(d, d) is .Ok(s) && s.channel() == "alpha" && s.app_id() == APP && s.version() == "0.1.0-alpha.24" && s.processor() == "arm64" && s.sha256() == d.sha256 && s.bytes() == 1_000_000 && s.url() == URL
+    let changed: Vec<updates.ReleaseDetails> = []
+    for _ in 0..7u64 { changed.push(d.clone()) }
+    changed[0].channel = "beta"
+    changed[1].app_id = "com.example.other"
+    changed[2].version = "0.1.0-alpha.25"
+    changed[3].processor = "x64"
+    changed[4].sha256 = "ff${d.sha256[2..]}"
+    changed[5].bytes = 999_999
+    changed[6].url = "https://github.com/ketiyohannes/mint/releases/download/v0.1.0-alpha.24/other.zip"
+    for c in changed { assert check(c, d) is .Err(.Unsigned) }
+    let wrong_key = provide { updates.Signature.Known([(d.signed_text(), "sig")]) } { try { updates.SignedRelease.check(d, "forged")? } }
+    assert wrong_key is .Err(e) && e == .Unsigned && e.message() == "The update is not signed by mint's key, so mint will not install it."
+    let split = d.clone()
+    split.channel = "alpha\napp: com.ketiyohannes.mint.blood"
+    split.app_id = ""
+    assert check(split, split) is .Err(.Unsigned)
+    let unreadable = details("0.1", URL)
+    assert check(unreadable, unreadable) is .Err(.BadVersion { text: "0.1" })
+}
+
+test "an offer needs this app's id and processor, and a line this mint takes" {
+    let other_app = details("0.1.0-alpha.24", URL)
+    other_app.app_id = "com.ketiyohannes.mint"
+    assert offer_of(installed("0.1.0-alpha.23"), other_app) is .Err(.WrongApp { app_id: "com.ketiyohannes.mint" })
+    let intel = details("0.1.0-alpha.24", URL)
+    intel.processor = "x64"
+    assert offer_of(installed("0.1.0-alpha.23"), intel) is .Err(.WrongProcessor { processor: "x64" })
+    assert offer_of(updates.Installed { app_id: APP, version: "0.1.0-alpha.23", processor: .X64 }, intel) is .Ok(_)
+    let relabelled = details("0.1.0-alpha.24", URL)
+    relabelled.channel = "stable"
+    assert offer_of(installed("0.1.0-alpha.23"), relabelled) is .Err(.WrongChannel { channel: "stable" })
+    assert offer("0.1.0-alpha.23", "0.1.0-alpha.24", URL) is .Ok(o) && o.release().version() == "0.1.0-alpha.24"
 }
 
 priv fn newer(a: str, b: str) -> bool {
@@ -100,7 +157,7 @@ test "only the versions Electron's updater offers are offered" {
 test "a download becomes Verified only when its length and SHA-256 match the feed" {
     let file = net.Saved { status: 200, remote_ip: "140.82.112.3", length: 1_000_000, sha256: digest() }
     let got = fetch(offer("2.0.0", "2.1.0", URL)?, net.Script { saves: [.Ok(file)] })
-    assert got is .Ok(v) && v.version() == "2.1.0" && v.path() == "/tmp/mint-2.1.0.zip"
+    assert got is .Ok(v) && v.version() == "2.1.0" && v.path() == "/tmp/mint-2.1.0.zip" && v.release().app_id() == APP
     let wrong = digest()
     wrong[0] = 99
     let bad = net.Saved { status: 200, remote_ip: "140.82.112.3", length: 1_000_000, sha256: wrong }
