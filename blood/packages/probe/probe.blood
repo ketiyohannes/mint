@@ -24,17 +24,18 @@ priv fn make_class(root: str, name: str) -> bool needs { std.sys.Fs } {
     r.is_ok()
 }
 
-/// One Runner turn with the wake pipe declared, then every event that arrived goes through
-/// `Runner.send` into the root state. Answers the events, for the caller to look at.
+/// One Runner turn with the wake pipe declared, then the app's own `Link.turn`, delivering
+/// through `Runner.send`. Answers the events, for the caller to look at.
 priv fn turn(mut r: ui.app.Runner<mint.WindowId, mint.Msg>, mut s: mint.State, mut link: mint.Link, rt: mint.Runtime) -> Vec<model.Event> needs {
     ui.WindowHost, mint.Pipe
 } {
     let wake = rt.wake_fd()
     let _ = r.next(mut s, { st, mut sh => { mint.windows(st, mut sh); sh.fd(wake, .Wake) } }, mint.draw_window, mint.update)
     let got: Vec<model.Event> = []
-    link.drain(rt, mut got)
-    for e in got { let _ = r.send(mut s, .Main, .Event { e: e.clone() }, mint.update) }
-    let _ = link.send_all(rt, mut s.out)
+    link.turn(rt, mut s) { st, move m => {
+        if m is .Event { e } { got.push(e.clone()) }
+        let _ = r.send(mut st, .Main, move m, mint.update)
+    } }
     got
 }
 
@@ -73,15 +74,13 @@ pub fn roundtrip(rt: mint.Runtime, mut link: mint.Link, root: str, n: u64) -> u8
 
     if !make_class(root, "algebra") { r.close(); say("roundtrip: could not create the class"); return FAILED }
     let _ = link.send(rt, .LoadClass { class: model.ClassId.of("algebra") })
-    let cmds = ui.Cmds.new<mint.Msg>()
     let asked = false
     let done = false
     let start = std.sys.Clock.now()
     while !done && std.sys.Clock.now() - start < 10_000_000_000 {
         for e in turn(mut r, mut s, mut link, rt) {
             if e is .ClassLoaded { .. } && !asked {
-                mint.update(mut s, .Chat { m: .Ask }, mut cmds)
-                let _ = link.send_all(rt, mut s.out)
+                let _ = r.send(mut s, .Main, .Chat { m: .Ask }, mint.update)
                 asked = true
             }
             if e is .ReplyDone { .. } { done = true }
@@ -108,8 +107,9 @@ priv fn wait_for(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Even
     loop {
         if done(seen) { return true }
         if std.sys.Clock.now() > until { return false }
-        link.pump(rt)
-        if link.wait(rt, 20i32) { link.drain(rt, mut seen) }
+        let _ = link.wait(rt, 20i32)
+        let s = mint.State {}
+        link.turn(rt, mut s) { _st, move m => { if m is .Event { e } { seen.push(e.clone()) } } }
     }
 }
 

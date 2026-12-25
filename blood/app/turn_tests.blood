@@ -1,0 +1,71 @@
+namespace mint.runtime_tests
+
+// The UI turn the app runs (`Link.turn`): after a burst fills the command queue, what stayed
+// unsent reaches the state thread with no further input, woken only by the runtime.
+
+/// Turns only when the wake pipe says so, like a window with no input, until `want` arrives.
+priv fn turn_on_wakes(mut link: mint.Link, rt: mint.Runtime, mut s: mint.State, mut seen: Vec<model.Event>, want: model.Event, timeout_ns: u64) -> bool needs {
+    mint.Pipe, std.sys.Clock
+} {
+    let until = now() + timeout_ns
+    while !seen.contains(want) {
+        if now() > until { return false }
+        if link.wait(rt, 50i32) {
+            link.turn(rt, mut s) { st, move m => {
+                if m is .Event { e } { seen.push(e.clone()) }
+                let cmds = ui.Cmds.new<mint.Msg>()
+                mint.update(mut st, move m, mut cmds)
+            } }
+        }
+    }
+    true
+}
+
+priv fn unsent_after_burst(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fixtures.Gate) needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    // Hold the state thread inside a save, so the burst below fills the command queue.
+    disk.hold("docs")
+    let entered = disk.entered()
+    let _ = link.send(rt, .SaveText { doc: doc("algebra", "draft"), text: "first" })
+    assert disk.wait_entered(entered + 1, 5_000_000_000)
+    // One update queues more than two queues' worth of commands. Asking again for a running
+    // request changes nothing, so none of them makes the state thread send an event.
+    let s = mint.State { screen: .Study }
+    let burst = mint.CMD_CAP * 2 + 50
+    for _i in 0..burst {
+        s.out.send(.Ask { class: class("algebra"), request: model.RequestId { raw: 1 }, prompt: "wait" })
+    }
+    s.out.send(.Ping { seq: 4242 })
+    link.turn(rt, mut s) { _st, move _m => {} }
+    assert rt.in_flight() == mint.CMD_CAP
+    assert link.pending() == burst + 1 - mint.CMD_CAP
+    // The learner does nothing more. The save finishes and every turn is a wake.
+    disk.release()
+    let back = turn_on_wakes(mut link, rt, mut s, mut seen, .Pong { seq: 4242 }, 10_000_000_000)
+    let unsent = link.pending()
+    // Checked after the job is stopped, so a failure leaves nothing running.
+    let _ = link.send(rt, .Stop { class: class("algebra"), request: model.RequestId { raw: 1 } })
+    let stopped = await_event(mut link, rt, mut seen, .Stopped { class: class("algebra"), request: model.RequestId { raw: 1 }, kept: "" }, 10_000_000_000)
+    assert stopped
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    assert back
+    assert unsent == 0
+}
+
+test "commands left unsent by a burst reach the state thread with no further input" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, services.Signal, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-unsent")?
+        let gate = fixtures.Gate.new()
+        provide { services.Disk.Live, fixtures.SlowDisk(gate.share()) } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => unsent_after_burst(mut link, rt, dir.path(), gate) }
+            rt.close()
+        }
+        gate.close()
+        dir.close()?
+    }
+}

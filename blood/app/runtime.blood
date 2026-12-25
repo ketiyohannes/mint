@@ -85,6 +85,10 @@ pub struct Runtime {
     priv wake_w: i32
     /// True while a wake byte is unread, so the pipe never holds more than one.
     priv armed: std.sync.Atomic<bool>
+    /// Set by the UI thread while it holds commands the queue had no room for. The state thread
+    /// clears it when it makes room and wakes the UI thread, so they are sent even when nothing
+    /// else would wake it.
+    priv unsent: std.sync.Atomic<bool>
     priv children: std.sync.Shared<std.sync.Mutex<services.Children>>
     /// Jobs forked and not yet joined.
     priv jobs: std.sync.Atomic<u64>
@@ -105,6 +109,7 @@ pub fn Runtime.open() -> mint.Runtime needs { mint.Pipe } {
         wake_r: fds.r
         wake_w: fds.w
         armed: std.sync.Atomic.new(false)
+        unsent: std.sync.Atomic.new(false)
         children: std.sync.Shared.new_mutex(services.Children.new())
         jobs: std.sync.Atomic.new(0u64)
         quitting: std.sync.Atomic.new(false)
@@ -135,7 +140,7 @@ pub fn Runtime.child_groups(rt: mint.Runtime) -> Vec<u32> {
 }
 
 pub fn Runtime.close(move rt: mint.Runtime) needs { mint.Pipe } {
-    let mint.Runtime { cmd, reports, ev, bell, launch, wake_r, wake_w, armed: _, children, jobs: _, quitting: _ } = move rt
+    let mint.Runtime { cmd, reports, ev, bell, launch, wake_r, wake_w, armed: _, unsent: _, children, jobs: _, quitting: _ } = move rt
     std.sync.Channel.close_drain(move cmd) { move _i => {} }
     std.sync.Channel.close_drain(move reports) { move _r => {} }
     std.sync.Channel.close_drain(move ev) { move _e => {} }
@@ -198,6 +203,8 @@ priv fn state_main(rt: mint.Runtime, root: str) needs {
                 .Quit => { quit = true; break }
             }
         }
+        // A read-modify-write, so it cannot miss the UI thread's announcement: see `Link.pump`.
+        if n > 0 && rt.unsent.swap(false, std.sync.Ordering.AcqRel) { wake_ui(rt) }
         let m: u64 = 0
         while m < BATCH && !quit {
             let r = match rt.reports.try_recv() {
@@ -281,6 +288,11 @@ priv fn emit(rt: mint.Runtime, move o: model.Event) needs { mint.Pipe } { send_o
 
 priv fn send_out(rt: mint.Runtime, move o: mint.Outgoing) needs { mint.Pipe } {
     let _ = rt.ev.send(move o)
+    wake_ui(rt)
+}
+
+/// Leaves one wake byte in the pipe unless one is already unread.
+priv fn wake_ui(rt: mint.Runtime) needs { mint.Pipe } {
     if !rt.armed.swap(true, std.sync.Ordering.AcqRel) {
         let one: [u8; 1] = [1u8]
         let _ = mint.Pipe.write(rt.wake_w, one)
@@ -481,7 +493,7 @@ pub fn Link.send(mut l: mint.Link, rt: mint.Runtime, move c: model.Command) -> m
 }
 
 /// Sends every root command waiting in `out`. Answers how many were refused.
-pub fn Link.send_all(mut l: mint.Link, rt: mint.Runtime, mut out: model.Outbox) -> u64 {
+priv fn Link.send_all(mut l: mint.Link, rt: mint.Runtime, mut out: model.Outbox) -> u64 {
     let refused: u64 = 0
     for c in move out.take_commands() {
         if l.send(rt, move c) == .Refused { refused += 1 }
@@ -489,9 +501,28 @@ pub fn Link.send_all(mut l: mint.Link, rt: mint.Runtime, mut out: model.Outbox) 
     refused
 }
 
+/// One turn of the UI thread, run after every return of the window loop: hands each event that
+/// arrived to `deliver`, sends what the root put in its outbox, retries the commands still waiting
+/// for room, and tells `deliver` how many were refused. The app, the probe and the tests all run
+/// this one turn. While commands wait, the state thread wakes the UI thread when it makes room.
+pub fn Link.turn(mut l: mint.Link, rt: mint.Runtime, mut s: mint.State, deliver: (mut mint.State, move mint.Msg) -> ()) needs { mint.Pipe } {
+    let events: Vec<model.Event> = []
+    l.drain(rt, mut events)
+    for e in move events { deliver(mut s, .Event { e }) }
+    loop {
+        let refused = l.send_all(rt, mut s.out)
+        l.pump(rt)
+        if refused == 0 { break }
+        deliver(mut s, .Refused { count: refused })
+    }
+}
+
 /// Moves pending commands into the command queue, oldest first, until it is full.
-pub fn Link.pump(mut l: mint.Link, rt: mint.Runtime) {
+priv fn Link.pump(mut l: mint.Link, rt: mint.Runtime) {
     if l.pending.is_empty() { return }
+    // Announced before trying, as a read-modify-write: if the state thread makes room after a
+    // send below finds the queue full, its own swap of `unsent` sees this one and wakes us.
+    let _ = rt.unsent.swap(true, std.sync.Ordering.AcqRel)
     let sent: u64 = 0
     let rest: Vec<model.Command> = []
     let full = false
@@ -525,7 +556,7 @@ pub fn Link.wait(l: mint.Link, rt: mint.Runtime, timeout_ms: i32) -> bool needs 
 }
 
 /// Takes every event that has arrived, in order, after a wake.
-pub fn Link.drain(mut l: mint.Link, rt: mint.Runtime, mut into: Vec<model.Event>) needs { mint.Pipe } {
+priv fn Link.drain(mut l: mint.Link, rt: mint.Runtime, mut into: Vec<model.Event>) needs { mint.Pipe } {
     let _ = drain_out(mut l, rt, mut into)
 }
 
