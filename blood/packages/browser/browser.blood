@@ -1,0 +1,144 @@
+/// The Browser tab: a small browser in a class's Browser view for research, with back, forward,
+/// reload and stop, and Add to class, which imports the page as the learner sees it. The view's
+/// own rules (\`host.WebKind.Browser\`) keep it away from mint; this package only says where to go.
+/// S16 adds the address field, search requests from chat, opening a page outside mint and the
+/// permission checks.
+namespace browser
+
+/// Where a new tab starts, as in Electron.
+pub const HOME: str = "https://www.google.com/"
+
+priv fn is_web(t: str) -> bool {
+    let low = model.ascii_lower(t)
+    low.starts_with("http://") || low.starts_with("https://")
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' }
+
+/// \`/^[\\w-]+(\\.[\\w-]+)+(\\/\\S*)?$/\` on text with no white space: a bare site name.
+priv fn site_like(t: str) -> bool {
+    let i: u64 = 0
+    let labels: u64 = 0
+    loop {
+        let start = i
+        while i < t.len() && is_word(t.byte(i)) { i += 1 }
+        if i == start { return false }
+        labels += 1
+        if i < t.len() && t.byte(i) == '.' { i += 1; continue }
+        break
+    }
+    if labels < 2 { return false }
+    if i == t.len() { return true }
+    if t.byte(i) != '/' { return false }
+    for k in i..t.len() { if model.is_js_space(t.byte(k).to_u32()) { return false } }
+    true
+}
+
+/// JavaScript's \`encodeURIComponent\`.
+priv fn encode_component(s: str) -> str {
+    let hex = "0123456789ABCDEF"
+    let out: str = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let keep = is_word(c) || c == '.' || c == '!' || c == '~' || c == '*' || c == '\'' || c == '(' || c == ')'
+        if keep {
+            out.push(s[i..i + 1])
+        } else {
+            out.push("%")
+            out.push(hex[(c >> 4).to_u64()..(c >> 4).to_u64() + 1])
+            out.push(hex[(c & 15).to_u64()..(c & 15).to_u64() + 1])
+        }
+    }
+    out
+}
+
+/// What was typed, as an address: a web address as it is, a bare site name over https, anything
+/// else a Google search. Electron's \`toUrl\`.
+pub fn to_url(input: str) -> str {
+    let t = model.js_trim(input)
+    if t.is_empty() { return HOME }
+    if is_web(t) { return t }
+    if site_like(t) { return "https://$t" }
+    "https://www.google.com/search?q=${encode_component(t)}"
+}
+
+/// What the root does to the class's Browser view.
+@derive(Eq, Show)
+pub enum Action {
+    Navigate { url: str }
+    Go { nav: host.Nav }
+    /// Read the page as shown, for Add to class; the root answers with [[browser.Msg.PageRead]].
+    ReadPage
+}
+
+@derive(Eq, Show)
+pub struct State {
+    pub address: str = ""
+    pub url: str = ""
+    pub title: str = ""
+    pub loading: bool = false
+    pub back: bool = false
+    pub forward: bool = false
+    pub adding: bool = false
+    priv actions: Vec<browser.Action> = []
+}
+
+pub fn State.new() -> browser.State { browser.State {} }
+
+/// What to do to the Browser view, oldest first.
+pub fn State.take_actions(mut s: browser.State) -> Vec<browser.Action> { std.mem.take(mut s.actions) }
+
+@derive(Eq, Show)
+pub enum Msg {
+    Typed { text: str }
+    Go
+    Nav { nav: host.Nav }
+    /// The view moved (\`host.Event.Navigated\`), routed here by the root.
+    Navigated { url: str, title: str, loading: bool, back: bool, forward: bool }
+    Add
+    /// The page's HTML as shown (\`host.Event.PageRead\`).
+    PageRead { html: str }
+}
+
+pub fn update(mut s: browser.State, move m: browser.Msg, d: model.Desk, mut _cmds: ui.Cmds<browser.Msg>, mut out: model.Outbox) {
+    let .Some(class) = d.class_id() else { return }
+    match move m {
+        .Typed { text } => s.address = text
+        .Go => s.actions.push(.Navigate { url: to_url(s.address) })
+        .Nav { nav } => s.actions.push(.Go { nav })
+        .Navigated { url, title, loading, back, forward } => {
+            if url != s.url && is_web(url) { out.change(.BrowserPage { class, url: .Some(url.clone()) }) }
+            s.address = url.clone()
+            s.url = url
+            s.title = title
+            s.loading = loading
+            s.back = back
+            s.forward = forward
+        }
+        .Add => {
+            if s.adding || !is_web(s.url) { return }
+            s.adding = true
+            s.actions.push(.ReadPage)
+        }
+        .PageRead { html } => {
+            if !s.adding { return }
+            s.adding = false
+            let _ = out.ask(.Sources(.AddPage { class, url: s.url.clone(), html }))
+        }
+    }
+}
+
+pub fn draw(s: browser.State, d: model.Desk, mut v: ui.View<browser.Msg>) {
+    let .Some(class) = d.class_id() else { return }
+    v.col("browser", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+        v.row("browser-bar", ui.Box { gap: 6.0 }) { mut v =>
+            if s.back { v.button("browser-back", "Back", .Nav { nav: .Back }) }
+            if s.forward { v.button("browser-forward", "Forward", .Nav { nav: .Forward }) }
+            v.button("browser-reload", if s.loading { "Stop" } else { "Reload" }, .Nav { nav: if s.loading { .Stop } else { .Reload } })
+            v.text("browser-address", s.address, ui.StyleId.none())
+            v.button("browser-go", "Go", .Go)
+            v.button("browser-add", if s.adding { "Adding" } else { "Add to class" }, .Add)
+        }
+        host.put(mut v, "browser-view", .Browser { class }, .Fill, .Fill)
+    }
+}
