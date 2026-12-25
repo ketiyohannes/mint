@@ -18,6 +18,20 @@ pub enum Msg {
     Shell { m: shell.Msg }
     Chat { m: chat.Msg }
     Lessons { m: lessons.Msg }
+    Browser { m: browser.Msg }
+    Editor { m: editor.Msg }
+    Modes { m: modes.Msg }
+    Notes { m: notes.Msg }
+    Reader { m: reader.Msg }
+    Sandbox { m: sandbox.Msg }
+    Settings { m: settings.Msg }
+    Timer { m: timer.Msg }
+    /// A second passed while a focus block runs.
+    Tick
+    /// Something to tell the learner that answers no request: a focus block ended, say.
+    Say { text: str }
+    /// A feature needed something of the host that this build cannot do.
+    Missing { what: mint.Missing }
     /// Something the state thread reported.
     Event { e: model.Event }
     /// The wake pipe is readable; the loop drains it after the turn.
@@ -35,6 +49,26 @@ pub struct State {
     pub shell: shell.State = shell.State {}
     pub chat: chat.State = chat.State {}
     pub lessons: lessons.State = lessons.State {}
+    pub browser: browser.State = browser.State.new()
+    /// The larger editor; a feature that edits keeps its own editor state.
+    pub editor: editor.State = editor.State.new()
+    pub modes: modes.State = modes.State {}
+    pub notes: notes.State = notes.State {}
+    pub reader: reader.State = reader.State {}
+    pub sandbox: sandbox.State = sandbox.State.new()
+    pub settings: settings.State = settings.State.new()
+    pub timer: timer.State = timer.State.new()
+    /// The colours the root is drawn in. Light until S03 turns a chosen theme into a palette
+    /// (`kit.Shipped.of`); then the root sets it from the desk's settings.
+    pub palette: model.Palette = mint.first_palette()
+    /// The UI thread's clock when the message being handled arrived, in Unix milliseconds, and
+    /// that day's date. `run_ui` sets them before every message; features read no clock.
+    pub now_ms: f64 = 0.0
+    pub day: str = ""
+    /// A `Tick` is on its way.
+    pub ticking: bool = false
+    /// What features asked of the host that this build cannot do, each said once.
+    pub missing: Vec<mint.Missing> = []
     pub desk: model.Desk = model.Desk {}
     pub intents: mint.Router = mint.Router.new()
     /// Commands waiting for the runtime to hand them to the state thread. Kept for the life of
@@ -47,7 +81,7 @@ pub struct State {
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
-    let bg = v.style(ui.Style { bg: .Some(ui.Color.srgb(16u8, 18u8, 21u8, 1.0)) })
+    let bg = v.style(ui.Style { bg: .Some(kit.theme(s.palette).bg) })
     match s.screen {
         .Welcome => {
             v.col("root", ui.Box { style: bg, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
@@ -58,6 +92,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
             v.col("root", ui.Box { style: bg, w: .Fill, h: .Fill, pad: ui.Insets.all(16.0) }) { mut v =>
                 v.col("shell", shell.frame()) { mut v =>
                     v.scope("shell", |move m: shell.Msg| -> Msg { .Shell { m } }, |mut c| { shell.draw_bar(s.shell, mut c) })
+                    v.scope("timer", |move m: timer.Msg| -> Msg { .Timer { m } }, |mut c| { timer.draw(s.timer, s.desk, mut c) })
+                    for m in s.missing { v.text("missing-${m.key()}", m.text(), ui.StyleId.none()) }
                     if s.refused > 0 { v.text("refused", "Mint is busy: ${s.refused} actions did not go through. Try again.", ui.StyleId.none()) }
                     draw_notices(s.notices, mut v)
                     v.row("regions", shell.frame()) { mut v =>
@@ -65,7 +101,7 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                             v.col(r.key(), r.frame()) { mut v =>
                                 match r {
                                     .Main => v.scope("chat", |move m: chat.Msg| -> Msg { .Chat { m } }, |mut c| { chat.draw(s.chat, s.desk, mut c) })
-                                    .Side => v.scope("lessons", |move m: lessons.Msg| -> Msg { .Lessons { m } }, |mut c| { lessons.draw(s.lessons, s.desk, mut c) })
+                                    .Side => draw_side(s, mut v)
                                 }
                             }
                         }
@@ -85,12 +121,29 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Shell { m } => enter_shell(mut s, m, mut cmds)
         .Chat { m } => enter_chat(mut s, move m, mut cmds)
         .Lessons { m } => enter_lessons(mut s, move m, mut cmds)
+        .Browser { m } => enter_browser(mut s, move m, mut cmds)
+        .Editor { m } => enter_editor(mut s, move m, mut cmds)
+        .Modes { m } => enter_modes(mut s, move m, mut cmds)
+        .Notes { m } => enter_notes(mut s, move m, mut cmds)
+        .Reader { m } => enter_reader(mut s, move m, mut cmds)
+        .Sandbox { m } => enter_sandbox(mut s, move m, mut cmds)
+        .Settings { m } => enter_settings(mut s, move m, mut cmds)
+        .Timer { m } => enter_timer(mut s, move m, mut cmds)
+        .Tick => {
+            s.ticking = false
+            if focus_running(s) { enter_timer(mut s, .Tick { now: s.now_ms, day: s.day.clone() }, mut cmds) }
+        }
+        .Say { text } => s.notices.say(text)
+        .Missing { what } => if !s.missing.contains(what) { s.missing.push(what) }
         .Wake => {}
         .Refused { count } => s.refused += count
         .Dismiss { notice } => s.notices.dismiss(notice)
         .Event { e } => {
             if e is .Answer { request, outcome } { s.notices.answer(request, outcome) }
             chat.on_event(mut s.chat, e)
+            modes.on_event(mut s.modes, e, s.desk)
+            reader.on_event(mut s.reader, e)
+            settings.on_event(mut s.settings, e)
             let released = s.intents.on_event(e)
             s.desk.apply(move e)
             for i in move released { deliver(mut s, move i, mut cmds) }
@@ -99,6 +152,34 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     route(mut s, mut cmds)
     // Every feature sees a change of interface state in the same turn it was made.
     for c in move s.out.new_changes() { s.desk.change(move c) }
+    // A running block is checked once a second; one tick at a time, so none pile up.
+    if focus_running(s) && !s.ticking {
+        s.ticking = true
+        cmds.after(std.time.seconds(1), .Tick)
+    }
+}
+
+priv fn focus_running(s: State) -> bool { s.desk.ui.focus.state.ends_at.is_some() }
+
+/// Sets the clock the next message is handled at. `run_ui` calls it before every message, from
+/// the UI thread's clock; tests set the time they need.
+pub fn State.stamp(mut s: State, now_ms: f64, day: str) {
+    s.now_ms = now_ms
+    s.day = day.clone()
+}
+
+/// The pane the shell chose, each in a scope keyed by the pane, so a feature's keys stay its own.
+priv fn draw_side(s: State, mut v: ui.View<Msg>) {
+    match s.shell.pane {
+        .Lessons => v.scope("lessons", |move m: lessons.Msg| -> Msg { .Lessons { m } }, |mut c| { lessons.draw(s.lessons, s.desk, mut c) })
+        .Browser => v.scope("browser", |move m: browser.Msg| -> Msg { .Browser { m } }, |mut c| { browser.draw(s.browser, s.desk, mut c) })
+        .Notes => v.scope("notes", |move m: notes.Msg| -> Msg { .Notes { m } }, |mut c| { notes.draw(s.notes, s.desk, mut c) })
+        .Reader => v.scope("reader", |move m: reader.Msg| -> Msg { .Reader { m } }, |mut c| { reader.draw(s.reader, s.desk, mut c) })
+        .Modes => v.scope("modes", |move m: modes.Msg| -> Msg { .Modes { m } }, |mut c| { modes.draw(s.modes, s.desk, mut c) })
+        .Settings => v.scope("settings", |move m: settings.Msg| -> Msg { .Settings { m } }, |mut c| { settings.draw(s.settings, s.desk, mut c) })
+        .Editor => v.scope("editor", |move m: editor.Msg| -> Msg { .Editor { m } }, |mut c| { editor.draw(s.editor, s.desk, mut c) })
+        .Sandbox => v.scope("sandbox", |move m: sandbox.Msg| -> Msg { .Sandbox { m } }, |mut c| { sandbox.draw(s.sandbox, s.desk, mut c) })
+    }
 }
 
 /// One row per notice, keyed by its id, so a notice keeps its place while others come and go.
@@ -133,6 +214,56 @@ priv fn enter_lessons(mut s: State, move m: lessons.Msg, mut cmds: ui.Cmds<Msg>)
     let c = ui.Cmds.new<lessons.Msg>()
     lessons.update(mut s.lessons, move m, s.desk, mut c, mut s.out)
     c.drain { move e => cmds.push(e.map(|move m: lessons.Msg| -> Msg { .Lessons { m } })) }
+}
+
+priv fn enter_browser(mut s: State, move m: browser.Msg, mut cmds: ui.Cmds<Msg>) {
+    let c = ui.Cmds.new<browser.Msg>()
+    browser.update(mut s.browser, move m, s.desk, mut c, mut s.out)
+    c.drain { move e => cmds.push(e.map(|move m: browser.Msg| -> Msg { .Browser { m } })) }
+}
+
+priv fn enter_editor(mut s: State, move m: editor.Msg, mut cmds: ui.Cmds<Msg>) {
+    let c = ui.Cmds.new<editor.Msg>()
+    editor.update(mut s.editor, move m, s.desk, mut c, mut s.out)
+    c.drain { move e => cmds.push(e.map(|move m: editor.Msg| -> Msg { .Editor { m } })) }
+}
+
+priv fn enter_modes(mut s: State, move m: modes.Msg, mut cmds: ui.Cmds<Msg>) {
+    let c = ui.Cmds.new<modes.Msg>()
+    modes.update(mut s.modes, move m, s.desk, mut c, mut s.out)
+    c.drain { move e => cmds.push(e.map(|move m: modes.Msg| -> Msg { .Modes { m } })) }
+}
+
+priv fn enter_notes(mut s: State, move m: notes.Msg, mut cmds: ui.Cmds<Msg>) {
+    let c = ui.Cmds.new<notes.Msg>()
+    notes.update(mut s.notes, move m, s.desk, mut c, mut s.out)
+    c.drain { move e => cmds.push(e.map(|move m: notes.Msg| -> Msg { .Notes { m } })) }
+}
+
+priv fn enter_reader(mut s: State, move m: reader.Msg, mut cmds: ui.Cmds<Msg>) {
+    let c = ui.Cmds.new<reader.Msg>()
+    reader.update(mut s.reader, move m, s.desk, mut c, mut s.out)
+    c.drain { move e => cmds.push(e.map(|move m: reader.Msg| -> Msg { .Reader { m } })) }
+}
+
+priv fn enter_sandbox(mut s: State, move m: sandbox.Msg, mut cmds: ui.Cmds<Msg>) {
+    let c = ui.Cmds.new<sandbox.Msg>()
+    sandbox.update(mut s.sandbox, move m, s.desk, mut c, mut s.out)
+    c.drain { move e => cmds.push(e.map(|move m: sandbox.Msg| -> Msg { .Sandbox { m } })) }
+}
+
+priv fn enter_settings(mut s: State, move m: settings.Msg, mut cmds: ui.Cmds<Msg>) {
+    let c = ui.Cmds.new<settings.Msg>()
+    settings.update(mut s.settings, move m, s.desk, mut c, mut s.out)
+    c.drain { move e => cmds.push(e.map(|move m: settings.Msg| -> Msg { .Settings { m } })) }
+}
+
+/// The timer reads the root's clock for every message: a press is timed as it arrives.
+priv fn enter_timer(mut s: State, move m: timer.Msg, mut cmds: ui.Cmds<Msg>) {
+    s.timer.now = s.now_ms
+    let c = ui.Cmds.new<timer.Msg>()
+    timer.update(mut s.timer, move m, s.desk, mut c, mut s.out)
+    c.drain { move e => cmds.push(e.map(|move m: timer.Msg| -> Msg { .Timer { m } })) }
 }
 
 priv fn enter_welcome(mut s: State, m: welcome.Msg, mut cmds: ui.Cmds<Msg>) {
@@ -170,3 +301,6 @@ priv fn deliver(mut s: State, move i: model.Intent, mut cmds: ui.Cmds<Msg>) {
         .OpenSource { .. } | .ShowTab { .. } | .RunTool { .. } | .Quote { .. } => {}
     }
 }
+
+/// The palette the root starts in: kit's first shipped one.
+pub fn first_palette() -> model.Palette { kit.Shipped.Light.palette() }

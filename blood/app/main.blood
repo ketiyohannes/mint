@@ -36,7 +36,7 @@ pub fn data_root() -> Option<str> needs { std.sys.Env } {
 /// quit could not confirm that everything was saved. Exit 4, before anything opens, without a
 /// HOME.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks, mint.Pipe, services.Signal, store.Disk.Live, services.Provider.Demo, store.SecretStore.Unavailable } {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks, mint.Pipe, services.Signal, store.Disk.Live, services.Provider.Demo, store.SecretStore.Unavailable, host.Native.Unavailable, host.Sound.Silent } {
         let .Some(root) = data_root() else {
             std.sys.Stdio.eprintln("mint: HOME is not set, so there is no folder to keep your classes in")
             return NO_HOME
@@ -49,21 +49,46 @@ pub fn main() -> u8 {
     }
 }
 
-/// The UI thread: the window loop, the events the state thread sends, and quit. Never returns
-/// while the process lives: quit ends in `Process.exit`.
-pub fn run_ui(rt: mint.Runtime, mut link: mint.Link) needs { ui.WindowHost, mint.Pipe, services.Signal, std.sys.Clock, std.sys.Process } {
+/// The UI thread's clock, as the root reads it before every message: Unix milliseconds and the
+/// learner's local date.
+priv fn stamp_now(mut s: State) needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    s.stamp((t.ns / 1_000_000).to_f64(), local_day(t))
+}
+
+/// The learner's date at `t` (`2026-12-25`), in the zone the system reads, daylight saving
+/// included, as Electron's `new Date()` gives it. A zone that cannot answer reads as UTC, so the
+/// tally still has a day.
+pub fn local_day(t: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let offset_s = std.sys.Clock.zone_offset(t) ?? 0
+    let at = model.Stamp.from_unix_ms(t.ns / 1_000_000 + offset_s * 1000)
+    let text = at.text()
+    if text.len() >= 10 { text[0..10].clone() } else { "" }
+}
+
+/// `update` at the moment the message arrives.
+pub fn update_now(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    stamp_now(mut s)
+    update(mut s, move msg, mut cmds)
+}
+
+/// The UI thread: the window loop, the events the state thread sends, the host's side of each
+/// feature, and quit. Never returns while the process lives: quit ends in `Process.exit`.
+pub fn run_ui(rt: mint.Runtime, mut link: mint.Link) needs { ui.WindowHost, mint.Pipe, services.Signal, std.sys.Clock, std.sys.Process, host.Native, host.Sound } {
     let r = ui.app.Runner.open<WindowId, Msg>()
     let s = State {}
+    let views = mint.Views.new()
     let wake = rt.wake_fd()
     let events: Vec<model.Event> = []
     r.wake_now()
-    let running = r.next(mut s, { st, mut sh => { windows(st, mut sh); sh.fd(wake, .Wake) } }, draw_window, update)
+    let running = r.next(mut s, { st, mut sh => { windows(st, mut sh); sh.fd(wake, .Wake) } }, draw_window, { st, move m, mut c => update_now(mut st, move m, mut c) })
     let code: u8 = if r.has_open_error(.Main) { 2u8 } else { 0u8 }
     while running && code == 0u8 {
-        link.turn(rt, mut s) { st, move m => { let _ = r.send(mut st, .Main, move m, update) } }
-        running = r.next(mut s, { st, mut sh => { windows(st, mut sh); sh.fd(wake, .Wake) } }, draw_window, update)
+        let _ = mint.serve_turn(mut s, mut views, mut link, rt) { st, move m => { let _ = r.send(mut st, .Main, move m, { st2, move m2, mut c => update_now(mut st2, move m2, mut c) }) } }
+        running = r.next(mut s, { st, mut sh => { windows(st, mut sh); sh.fd(wake, .Wake) } }, draw_window, { st, move m, mut c => update_now(mut st, move m, mut c) })
     }
     r.close()
+    views.close()
     let report = link.quit(rt, mut s.out, std.sys.Clock.now() + QUIT_DEADLINE_NS, mut events)
     if code == 0u8 && !report.complete() { code = QUIT_INCOMPLETE }
     std.sys.Process.exit(code)

@@ -84,7 +84,7 @@ test "placements follow the slots drawn, one view per place" {
 }
 
 test "every view opened is destroyed explicitly, and the Browser tab reports what it shows" {
-    provide { host.Native.Memory("") } {
+    provide { host.Native.Memory } {
         let b = host.WebView.browser(class("algebra"))
         let v = host.WebView.video(model.Id.of<model.id.Source>("v1"))
         let e = host.WebView.editor(.Larger)
@@ -113,9 +113,11 @@ test "every view opened is destroyed explicitly, and the Browser tab reports wha
     }
 }
 
-test "the secure field gives what was typed as a secret, once" {
-    provide { host.Native.Memory("sk-ant-marker") } {
+test "the secure field gives what was typed into it as a secret, once, and closing it wipes what it held" {
+    provide { host.Native.Memory } {
+        assert !host.Native.MemoryControl.type_text("typed too early")
         let f = host.SecureField.open(.Anthropic)
+        assert host.Native.MemoryControl.type_text("sk-ant-marker")
         let .Some(s) = f.take() else { assert false; return }
         let typed = s.consume { b => std.text.from_utf8_slice(b) ?? "" }
         assert typed == "sk-ant-marker"
@@ -123,7 +125,40 @@ test "the secure field gives what was typed as a secret, once" {
             .Some(again) => { again.discard(); assert false }
             .None => {}
         }
+        assert host.Native.MemoryControl.type_text("never taken")
         host.SecureField.destroy(move f)
+        let g = host.SecureField.open(.Anthropic)
+        match move g.take() {
+            .Some(left) => { left.discard(); assert false }
+            .None => {}
+        }
+        host.SecureField.destroy(move g)
+    }
+}
+
+test "a test reports host events and page messages through the memory host, and sees what each view was sent" {
+    provide { host.Native.Memory } {
+        let e = host.WebView.editor(.Larger)
+        let d = host.WebView.diagram(message("m1"))
+        assert host.Native.MemoryControl.view_on(.Editor(.Larger)) == e.id()
+        assert host.Native.MemoryControl.view_on(.Diagram { message: message("m1") }) == d.id()
+        assert host.Native.MemoryControl.view_on(.Diagram { message: message("m2") }) == 0
+        e.send(.None, "{\"type\":\"open\"}")
+        d.send(.None, "{\"type\":\"load\"}")
+        assert host.Native.MemoryControl.sent_to(e.id()) == ["{\"type\":\"open\"}"]
+        assert host.Native.MemoryControl.sent_to(d.id()) == ["{\"type\":\"load\"}"]
+        host.Native.MemoryControl.report(.Loaded { view: e.id(), page: 2 })
+        host.Native.MemoryControl.page_says(e.id(), 2, 0, "{\"type\":\"ready\"}")
+        let .Some(.Loaded { view, page }) = host.Native.next() else { assert false; return }
+        assert view == e.id() && page == 2
+        let .Some(.Message(a)) = host.Native.next() else { assert false; return }
+        let inbox = host.Inbox.of(e)
+        inbox.navigated(2)
+        let .Some(c) = inbox.check(a) else { assert false; return }
+        assert c.body() == "{\"type\":\"ready\"}" && host.Native.next() is .None
+        host.WebView.destroy(move e)
+        host.WebView.destroy(move d)
+        assert host.Native.MemoryControl.view_on(.Editor(.Larger)) == 0
     }
 }
 
@@ -158,5 +193,42 @@ test "spelling, menus and sound answer through their services" {
     provide { host.Sound.Count() } {
         host.Sound.chime()
         assert host.Sound.chimes() == 1
+    }
+}
+
+test "until the live layers land, the app's host opens nothing, sounds nothing, and says it cannot" {
+    provide { host.Native.Unavailable, host.Sound.Silent } {
+        assert !host.Native.available() && !host.Sound.available()
+        let w = host.WebView.browser(model.Id.of<model.id.Class>("algebra"))
+        w.navigate("https://example.com/")
+        w.read_page()
+        assert host.Native.next() is .None && host.Native.open_count() == 0
+        w.destroy()
+        let f = host.SecureField.open(.Anthropic)
+        match f.take() {
+            .Some(secret) => { secret.discard(); assert false }
+            .None => {}
+        }
+        f.destroy()
+        host.Sound.chime()
+        assert host.Sound.chimes() == 0
+    }
+    provide { host.Native.Memory, host.Sound.Count() } {
+        assert host.Native.available() && host.Sound.available()
+    }
+}
+
+test "a field holding only spaces gives nothing, as Electron's Save ignores a blank key" {
+    provide { host.Native.Memory } {
+        let f = host.SecureField.open(.Anthropic)
+        assert host.Native.MemoryControl.type_text("  \t ")
+        match move f.take() {
+            .Some(s) => { s.discard(); assert false }
+            .None => {}
+        }
+        assert host.Native.MemoryControl.type_text(" sk-ant-x ")
+        let .Some(s) = f.take() else { assert false; return }
+        assert s.consume { b => std.text.from_utf8_slice(b) ?? "" } == " sk-ant-x "
+        host.SecureField.destroy(move f)
     }
 }

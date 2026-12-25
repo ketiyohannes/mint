@@ -5,21 +5,23 @@ namespace host
 priv struct MemoryView {
     id: u64
     kind: str
-    url: str
+    slot: Option<host.Slot>
+    url: str = ""
+    /// What was typed into a secure field, until it is taken or the field is destroyed.
+    typed: str = ""
 }
 
 priv struct MemoryState {
     next: u64 = 1
     views: Vec<host.MemoryView> = []
-    sent: Vec<str> = []
+    sent: Vec<(u64, str)> = []
     events: Vec<host.Event> = []
-    typed_taken: bool = false
 }
 
-priv fn memory_open(mut m: host.MemoryState, kind: str) -> u64 {
+priv fn memory_open(mut m: host.MemoryState, kind: str, slot: Option<host.Slot>) -> u64 {
     let id = m.next
     m.next += 1
-    m.views.push(host.MemoryView { id, kind: kind.clone(), url: "" })
+    m.views.push(host.MemoryView { id, kind: kind.clone(), slot })
     id
 }
 
@@ -42,38 +44,87 @@ priv fn memory_next(mut m: host.MemoryState) -> Option<host.Event> {
     .Some(e)
 }
 
-/// Views in memory. `typed` is what the secure field holds until it is first taken. A Browser view
-/// reports each navigation at once, and reads back a page naming its address.
-pub layer host.Native.Memory(move typed: str): host.Native {
+priv fn memory_type(mut m: host.MemoryState, text: str) -> bool {
+    for v in mut m.views {
+        if v.kind == "secure" {
+            v.typed.push(text)
+            return true
+        }
+    }
+    false
+}
+
+priv fn memory_take(mut m: host.MemoryState, field: u64) -> str {
+    for v in mut m.views { if v.id == field { return std.mem.take(mut v.typed) } }
+    ""
+}
+
+priv fn memory_view_on(m: host.MemoryState, slot: host.Slot) -> u64 {
+    for v in m.views { if v.slot == .Some(slot) { return v.id } }
+    0
+}
+
+priv fn memory_sent_to(m: host.MemoryState, view: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for (v, body) in m.sent { if v == view { out.push(body.clone()) } }
+    out
+}
+
+/// What a test does in place of the learner and the native side, on `host.Native.Memory`.
+pub service host.Native.MemoryControl {
+    /// Types `text` into the open secure field, as the learner would; false when none is open.
+    fn type_text(text: str) -> bool;
+    /// Queues an event as if the native side had reported it.
+    fn report(e: host.Event);
+    /// Queues a message from the main frame of `view`'s page `page`, for run `run` (0 for none).
+    fn page_says(view: u64, page: u64, run: u64, body: str);
+    /// The view open on `place`'s slot; 0 when there is none.
+    fn view_on(place: host.Place) -> u64;
+    /// What was sent to `view`, oldest first.
+    fn sent_to(view: u64) -> Vec<str>;
+}
+
+/// Views in memory, for tests that run without a window. A Browser view reports each navigation
+/// at once and reads back a page naming its address; a secure field starts empty and holds only
+/// what a test types into it while it is open. Every other event is one a test reports.
+pub layer host.Native.Memory: host.Native, host.Native.MemoryControl {
     let state: std.sync.Shared<std.sync.Mutex<host.MemoryState>> = std.sync.Shared.new_mutex(host.MemoryState {})
     fn open_web(kind: host.WebKind, slot: Option<host.Slot>) -> u64 {
-        let _ = slot
-        std.sync.Shared.with_mutex(state) { mut m => memory_open(mut m, std.text.show(kind)) }
+        std.sync.Shared.with_mutex(state) { mut m => memory_open(mut m, std.text.show(kind), slot) }
     }
     fn open_pdf(path: str, slot: host.Slot) -> u64 {
-        let _ = slot
-        std.sync.Shared.with_mutex(state) { mut m => memory_open(mut m, "pdf:$path") }
+        std.sync.Shared.with_mutex(state) { mut m => memory_open(mut m, "pdf:$path", .Some(slot)) }
     }
     fn open_secure(slot: host.Slot) -> u64 {
-        let _ = slot
-        std.sync.Shared.with_mutex(state) { mut m => memory_open(mut m, "secure") }
+        std.sync.Shared.with_mutex(state) { mut m => memory_open(mut m, "secure", .Some(slot)) }
     }
     fn place(view: u64, at: host.Placement) { let _ = view; let _ = at }
     fn hide(view: u64) { let _ = view }
-    fn send(view: u64, run: u64, body: str) { std.sync.Shared.with_mutex(state) { mut m => m.sent.push("$view/$run:$body") } }
+    fn send(view: u64, run: u64, body: str) {
+        let _ = run
+        std.sync.Shared.with_mutex(state) { mut m => m.sent.push((view, body.clone())) }
+    }
     fn navigate(view: u64, url: str) { std.sync.Shared.with_mutex(state) { mut m => memory_navigate(mut m, view, url) } }
     fn go(view: u64, nav: host.Nav) { let _ = view; let _ = nav }
     fn read_page(view: u64) { std.sync.Shared.with_mutex(state) { mut m => memory_read(mut m, view) } }
-    fn seek(view: u64, seconds: f64) { std.sync.Shared.with_mutex(state) { mut m => m.sent.push("$view/seek:$seconds") } }
+    fn seek(view: u64, seconds: f64) { std.sync.Shared.with_mutex(state) { mut m => m.sent.push((view, "seek:$seconds")) } }
     fn show_page(view: u64, page: u64) { std.sync.Shared.with_mutex(state) { mut m => m.events.push(.PdfPage { view, page }) } }
     fn take_typed(field: u64, mut into: Vec<u8>) {
-        let _ = field
-        let taken_before = std.sync.Shared.with_mutex(state) { mut m => std.mem.replace(mut m.typed_taken, true) }
-        if !taken_before { into = std.bytes.of_str(typed) }
+        let typed = std.sync.Shared.with_mutex(state) { mut m => memory_take(mut m, field) }
+        into = std.bytes.of_str(typed)
     }
     fn destroy(view: u64) { std.sync.Shared.with_mutex(state) { mut m => memory_destroy(mut m, view) } }
     fn next() -> Option<host.Event> { std.sync.Shared.with_mutex(state) { mut m => memory_next(mut m) } }
     fn open_count() -> u64 { std.sync.Shared.with_mutex(state) { mut m => m.views.len() } }
+    fn available() -> bool { true }
+    fn type_text(text: str) -> bool { std.sync.Shared.with_mutex(state) { mut m => memory_type(mut m, text) } }
+    fn report(e: host.Event) { std.sync.Shared.with_mutex(state) { mut m => m.events.push(e.clone()) } }
+    fn page_says(view: u64, page: u64, run: u64, body: str) {
+        let a = host.Arrival { view, main_frame: true, page, run, at_ms: 0, body: body.clone() }
+        std.sync.Shared.with_mutex(state) { mut m => m.events.push(.Message(a.clone())) }
+    }
+    fn view_on(place: host.Place) -> u64 { std.sync.Shared.with_mutex(state) { mut m => memory_view_on(m, host.Slot.of(place)) } }
+    fn sent_to(view: u64) -> Vec<str> { std.sync.Shared.with_mutex(state) { mut m => memory_sent_to(m, view) } }
 }
 
 /// PDF text from pages given as text. A path that does not end in `.pdf` is not a PDF, and a
@@ -140,6 +191,35 @@ pub layer host.Menus.Pick(move pick: Option<u64>): host.Menus {
 /// Counts chimes and sounds none.
 pub layer host.Sound.Count(): host.Sound {
     let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+    fn available() -> bool { true }
     fn chime() { std.sync.Shared.with_mutex(count) { mut n => n += 1 } }
     fn chimes() -> u64 { std.sync.Shared.with_mutex(count) { mut n => n } }
+}
+
+/// The app's host until S02 writes the live layers: no view opens, nothing is sent or shown,
+/// nothing is typed, and `available` says so, so the app tells the learner what it cannot do.
+pub layer host.Native.Unavailable: host.Native {
+    fn open_web(kind: host.WebKind, slot: Option<host.Slot>) -> u64 { let _ = kind; let _ = slot; 0 }
+    fn open_pdf(path: str, slot: host.Slot) -> u64 { let _ = path; let _ = slot; 0 }
+    fn open_secure(slot: host.Slot) -> u64 { let _ = slot; 0 }
+    fn place(view: u64, at: host.Placement) { let _ = view; let _ = at }
+    fn hide(view: u64) { let _ = view }
+    fn send(view: u64, run: u64, body: str) { let _ = view; let _ = run; let _ = body }
+    fn navigate(view: u64, url: str) { let _ = view; let _ = url }
+    fn go(view: u64, nav: host.Nav) { let _ = view; let _ = nav }
+    fn read_page(view: u64) { let _ = view }
+    fn seek(view: u64, seconds: f64) { let _ = view; let _ = seconds }
+    fn show_page(view: u64, page: u64) { let _ = view; let _ = page }
+    fn take_typed(field: u64, mut into: Vec<u8>) { let _ = field; let _ = into }
+    fn destroy(view: u64) { let _ = view }
+    fn next() -> Option<host.Event> { .None }
+    fn open_count() -> u64 { 0 }
+    fn available() -> bool { false }
+}
+
+/// The app's sound until S02: no chime, and `available` says so.
+pub layer host.Sound.Silent: host.Sound {
+    fn available() -> bool { false }
+    fn chime() {}
+    fn chimes() -> u64 { 0 }
 }
