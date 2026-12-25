@@ -2,7 +2,8 @@ namespace mint.runtime_tests
 
 // Proof 5: deleting a class drops its late results. Nothing reaches the UI and nothing
 // reappears on disk, even for a result already queued when the delete is applied, while a
-// request of another class still gets its result.
+// request of another class still gets its result. Every request the delete stops is answered
+// `Stopped` exactly once, before the delete's own answer, whether or not the folder went.
 
 priv fn dir_of(root: str, name: str) -> str { std.path.join(std.path.join(root, "classes"), name) }
 
@@ -14,18 +15,19 @@ priv fn late_after_delete(mut link: mint.Link, rt: mint.Runtime, root: str) need
     let k = key("doomed", 1)
     let _ = link.send(rt, ask(k, "say:early;fd:${gate.r};say:late"))
     assert await_event(mut link, rt, mut seen, delta(k, "early"), 5_000_000_000)
-    let _ = delete(mut link, rt, "doomed")
+    let del = delete(mut link, rt, "doomed")
     assert await_event(mut link, rt, mut seen, deleted("doomed"), 5_000_000_000)
     assert !exists(dir_of(root, "doomed"))
     write_bytes(gate.w, 1)
     assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
     assert !anything_after_delete(seen, class("doomed"), [k.request])
+    assert stopped_before(seen, k, del)
     assert replies(seen, k) == "early"
     assert !exists(dir_of(root, "doomed"))
     close_pipe(gate)
 }
 
-test "a job that finishes after its class is deleted reaches neither the UI nor the disk" {
+test "a job that finishes after its class is deleted is answered Stopped once and reaches neither the UI nor the disk" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, services.Signal, services.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
         let dir = std.r#test.TempDir.with_prefix("mint-delete")?
         let rt = mint.Runtime.open()
@@ -59,19 +61,19 @@ priv fn queued_before_delete(mut link: mint.Link, rt: mint.Runtime, root: str, d
     }
     assert rt.reports_waiting() == 3
     // The delete is queued behind the save; commands are applied before queued reports.
-    let _ = delete(mut link, rt, "doomed")
+    let del = delete(mut link, rt, "doomed")
     disk.release()
     assert await_event(mut link, rt, mut seen, deleted("doomed"), 5_000_000_000)
     assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
     assert count_replies(seen, k) == 0
     assert !anything_after_delete(seen, class("doomed"), [k.request])
-    assert !seen.any({ e => e is .Answer { request, .. } && request == k.request })
+    assert stopped_before(seen, k, del)
     assert !exists(dir_of(root, "doomed"))
     assert saved_draft(root, "other", "draft") == "hello"
     close_pipe(gate)
 }
 
-test "a result already queued when the delete is applied is dropped too" {
+test "a result already queued when the delete is applied is dropped too, and its request is answered Stopped once" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, services.Signal, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
         let dir = std.r#test.TempDir.with_prefix("mint-delete-queued")?
         let gate = fixtures.Gate.new()
@@ -99,7 +101,7 @@ priv fn other_class_survives(mut link: mint.Link, rt: mint.Runtime, root: str) n
     let _ = link.send(rt, ask(live, "say:a;fd:${g2.r};say:b"))
     assert await_event(mut link, rt, mut seen, delta(gone, "a"), 5_000_000_000)
     assert await_event(mut link, rt, mut seen, delta(live, "a"), 5_000_000_000)
-    let _ = delete(mut link, rt, "doomed")
+    let del = delete(mut link, rt, "doomed")
     assert await_event(mut link, rt, mut seen, deleted("doomed"), 5_000_000_000)
     write_bytes(g1.w, 1)
     write_bytes(g2.w, 1)
@@ -109,6 +111,7 @@ priv fn other_class_survives(mut link: mint.Link, rt: mint.Runtime, root: str) n
     assert reply_file(root, live) == "ab"
     assert replies(seen, gone) == "a"
     assert !anything_after_delete(seen, class("doomed"), [gone.request])
+    assert stopped_before(seen, gone, del)
     assert !exists(dir_of(root, "doomed"))
     close_pipe(g1)
     close_pipe(g2)
@@ -144,12 +147,14 @@ priv fn delete_fails(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fix
     assert after
     assert !seen.contains(deleted("doomed"))
     assert exists(dir_of(root, "doomed"))
-    // Its request was still cancelled, and what the job sent after the delete was dropped.
+    // Its request was still stopped, keeping what it had produced, and what the job sent after
+    // the delete was dropped.
     assert replies(seen, k) == "early"
-    assert !seen.any({ e => e is .Answer { request, .. } && request == k.request })
+    assert stopped_before(seen, k, delete_request("doomed"))
+    assert stopped_kept(seen, k) == .Some("early")
 }
 
-test "a delete whose folder removal fails is answered as failed, does not claim the class is gone, and still drops its results" {
+test "a delete whose folder removal fails is answered as failed, does not claim the class is gone, and still stops its requests with one answer each" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, services.Signal, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
         let dir = std.r#test.TempDir.with_prefix("mint-delete-fails")?
         let gate = fixtures.Gate.new()
@@ -161,4 +166,27 @@ test "a delete whose folder removal fails is answered as failed, does not claim 
         gate.close()
         dir.close()?
     }
+}
+
+/// `k` was answered exactly once, `Stopped`, before its class's `ClassDeleted` (when there is
+/// one) and before the answer to `del`, and nothing named it after that answer.
+priv fn stopped_before(seen: Vec<model.Event>, k: Key, del: model.RequestId) -> bool {
+    let end = seen.len()
+    let answers: u64 = 0
+    let stopped_at = end
+    let deleted_at = end
+    let del_at = end
+    for i in 0..end {
+        let e = seen[i]
+        if e is .Answer { request, outcome } && request == k.request {
+            answers += 1
+            if outcome is .Stopped { stopped_at = i }
+        }
+        if e is .ClassDeleted { class } && class == k.class && deleted_at == end { deleted_at = i }
+        if e is .Answer { request, .. } && request == del && del_at == end { del_at = i }
+    }
+    if answers != 1 || stopped_at == end || del_at == end { return false }
+    if stopped_at > del_at || (deleted_at < end && stopped_at > deleted_at) { return false }
+    for i in stopped_at + 1..end { if names_request(seen[i], k.request) { return false } }
+    true
 }

@@ -135,17 +135,12 @@ priv fn reply_part(class: model.Id<model.id.Class>, request: model.RequestId, te
 pub fn Store.apply(mut st: services.Store, move cmd: model.Command, now: model.Stamp) -> services.Step needs { services.Disk } {
     let step = services.Step {}
     match move cmd {
-        .Ask { request, op } => ask(mut st, mut step, request, move op),
+        .Ask { request, op } => ask(mut st, mut step, request, move op, now),
         .Stop { request } => {
+            // A request that is not live was answered already, or never asked: it gets nothing more.
             let .Some(l) = take_live(mut st, request) else { return step }
             step.cancel.push(l.key())
-            let saved = save_reply(st, l.class, request, l.text)
-            if saved {
-                step.events.push(reply_part(l.class, request, l.text, now))
-                answer(mut step, request, .Stopped)
-            } else {
-                answer(mut step, request, .Failed { failure: .Internal { cause: "could not save ${st.reply_path(l.class, request)}" } })
-            }
+            stop_keeping(st, mut step, l, now)
         }
         .Ui { change } => {
             if change.class() is .Some(c) && !st.loaded.contains(c) { return step }
@@ -161,7 +156,7 @@ pub fn Store.apply(mut st: services.Store, move cmd: model.Command, now: model.S
     step
 }
 
-priv fn ask(mut st: services.Store, mut step: services.Step, request: model.RequestId, move op: model.Op) needs { services.Disk } {
+priv fn ask(mut st: services.Store, mut step: services.Step, request: model.RequestId, move op: model.Op, now: model.Stamp) needs { services.Disk } {
     match move op {
         .Classes(.Load { class }) => {
             let file = std.path.join(st.class_dir(class), "class.json")
@@ -182,6 +177,7 @@ priv fn ask(mut st: services.Store, mut step: services.Step, request: model.Requ
         }
         .Classes(.Remove { class }) => {
             // Its requests stop whether or not the folder goes: the learner asked to be rid of it.
+            // Each is answered here, before the delete's own answer, so none waits for ever.
             let gone: Vec<services.Live> = []
             let kept: Vec<services.Live> = []
             for l in move std.mem.take(mut st.live) {
@@ -193,9 +189,11 @@ priv fn ask(mut st: services.Store, mut step: services.Step, request: model.Requ
             let removed = try { services.Disk.remove_tree(dir)? }
             if removed.is_err() {
                 // The class is still on disk and comes back at the next start, so it stays
-                // loaded and nothing claims it was deleted.
+                // loaded, nothing claims it was deleted, and its stopped requests keep their text.
+                for l in move gone { stop_keeping(st, mut step, l, now) }
                 answer(mut step, request, .Failed { failure: .Internal { cause: "could not remove $dir" } })
             } else {
+                for l in gone { answer(mut step, l.request, .Stopped) }
                 st.loaded.retain { c => c != class }
                 st.ui.forget_class(class)
                 for d in model.UI_DOCS { mark_dirty(mut st, d) }
@@ -215,6 +213,17 @@ priv fn ask(mut st: services.Store, mut step: services.Step, request: model.Requ
             }
         }
         _ => answer(mut step, request, .Failed { failure: .Internal { cause: "this build does not handle that request" } })
+    }
+}
+
+/// Answers a request that was live and is stopped, keeping the text it produced: `Stopped` once
+/// the text is saved, `Failed` when it cannot be.
+priv fn stop_keeping(st: services.Store, mut step: services.Step, l: services.Live, now: model.Stamp) needs { services.Disk } {
+    if save_reply(st, l.class, l.request, l.text) {
+        step.events.push(reply_part(l.class, l.request, l.text, now))
+        answer(mut step, l.request, .Stopped)
+    } else {
+        answer(mut step, l.request, .Failed { failure: .Internal { cause: "could not save ${st.reply_path(l.class, l.request)}" } })
     }
 }
 
