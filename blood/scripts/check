@@ -8,7 +8,8 @@ usage() {
 usage: blood/scripts/check [--help]
 
 Runs, from the blood/ workspace:
-  1. blood pkg fetch, failing if the manifests drift from package.lock or it changes
+  1. blood pkg fetch and blood pkg lock --offline, failing if package.lock does not match the
+     manifests; package.lock is left as it was
   2. blood check
   3. blood test --engine native
   4. blood lint, failing on advice in this workspace's own code
@@ -47,12 +48,27 @@ fi
 step() { printf '\n== %s\n' "$*"; }
 fail() { echo "check: $*" >&2; exit 1; }
 
-# --frozen refuses on a machine with no package cache yet, so drift is caught by fetch failing
-# on an unlocked edge and by the checksum of the lock.
+# --frozen refuses on a machine with no package cache yet. fetch fails on a dependency the lock
+# lacks but keeps one a manifest dropped, so relock from the fetched packages and compare. The
+# committed lock is put back on every exit, interrupts included, so check never edits it.
 step "blood pkg fetch"
-before=$(cksum < package.lock)
+saved=$(mktemp "${TMPDIR:-/tmp}/mint-package-lock.XXXXXX")
+cp -p package.lock "$saved"
+trap 'cp -p "$saved" package.lock; rm -f "$saved"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+drift() {
+    diff -u -L "package.lock (committed)" -L "package.lock ($1)" "$saved" package.lock | head -n 40 >&2
+    fail "package.lock does not match the manifests; run 'blood pkg lock' and commit it"
+}
 "$blood" pkg fetch || fail "package.lock does not match the manifests; run 'blood pkg lock' and commit it"
-[ "$(cksum < package.lock)" = "$before" ] || fail "blood pkg fetch rewrote package.lock; commit the new lock"
+cmp -s "$saved" package.lock || drift "after blood pkg fetch"
+"$blood" pkg lock --offline >/dev/null || fail "blood pkg lock --offline failed"
+cmp -s "$saved" package.lock || drift "from the manifests"
+cp -p "$saved" package.lock
+rm -f "$saved"
+trap - EXIT HUP INT TERM
 
 step "blood check"
 "$blood" check || fail "blood check failed"
@@ -62,7 +78,14 @@ step "blood test --engine native"
 
 step "blood lint"
 lint=$("$blood" lint 2>&1) || { printf '%s\n' "$lint"; fail "blood lint failed"; }
-own=$(printf '%s\n' "$lint" | grep -E '^(app/|packages/|(mint|welcome|testhost)[.:])' || true)
+members=$(sed -n 's/.*members: \[\([^]]*\)\].*/\1/p' workspace.blood | tr -d '",')
+names=$(for m in $members; do
+    for f in $m/package.blood; do
+        [ ! -f "$f" ] || sed -n 's/^[[:space:]]*\(Package {[[:space:]]*\)\{0,1\}name: "\([^"]*\)".*/\2/p' "$f" | head -n 1
+    done
+done | sed 's/\./\\./g' | paste -sd '|' -)
+[ -n "$names" ] || fail "found no package names in the workspace manifests"
+own=$(printf '%s\n' "$lint" | grep -E "^(app/|packages/|($names)[.:])" || true)
 if [ -n "$own" ]; then
     printf '%s\n' "$own"
     fail "lint advice in this workspace"
