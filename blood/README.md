@@ -29,6 +29,8 @@ app/                package mint, entry mint.main
   runtime.blood     the state thread, the job host, the bounded queues and the wake pipe
   main.blood        the shell: declares windows, runs ui.app.Runner and quits by the deadline
 packages/model/     commands, events, intents and the outbox; uses nothing
+packages/policy/    which web addresses may be fetched: parsing, private addresses, redirects, DNS
+                    answers, trusted sites, import limits and release downloads; uses nothing
 packages/shell/     the shell's bar and its main and side regions
 packages/chat/      the chat feature
 packages/lessons/   the lessons feature

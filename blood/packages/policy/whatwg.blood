@@ -1,0 +1,407 @@
+namespace policy
+
+/// A URL as the WHATWG URL standard reads it (Node's `new URL`, so Electron's), before mint's
+/// own rules. Only what those rules and the address's text need is kept.
+priv struct Parts {
+    scheme: str
+    /// http, https, ws, wss and ftp: the schemes whose host is a domain or an IP address.
+    special: bool
+    /// The authority had an `@`, even with nothing before it.
+    userinfo: bool
+    /// Serialized: a lowercase name, dotted IPv4, or bracketed IPv6.
+    host: str
+    ip: Option<IpAddress>
+    /// The host's percent-decoded bytes were all ASCII.
+    ascii: bool
+    /// Written and not the scheme's default.
+    port: Option<u64>
+    path: str
+    query: Option<str>
+    fragment: Option<str>
+}
+
+/// `new URL(input, base)`, or `.None` where it throws. A backslash in a query or fragment is
+/// written `%5C`, so the text is plain data in a curl config (see [[policy.SAFE_TEXT]]).
+priv fn whatwg(input: str, move base: Option<Parts>) -> Option<Parts> {
+    let raw = std.bytes.of_str(input)
+    let from: u64 = 0
+    let to = raw.len()
+    while from < to && raw[from] <= ' ' { from += 1 }
+    while to > from && raw[to - 1] <= ' ' { to -= 1 }
+    let s: Vec<u8> = []
+    for i in from..to {
+        let c = raw[i]
+        if c != '\t' && c != '\n' && c != '\r' { s.push(c) }
+    }
+    let n = s.len()
+    let colon: u64 = 0
+    if n > 0 && is_alpha(s[0]) {
+        let j: u64 = 1
+        while j < n && (is_alnum(s[j]) || s[j] == '+' || s[j] == '-' || s[j] == '.') { j += 1 }
+        if j < n && s[j] == ':' { colon = j }
+    }
+    if colon == 0 {
+        let .Some(b) = base else { return .None }
+        return relative(s, 0, b)
+    }
+    let scheme = lower(s.view_of()[..colon])
+    let p = colon + 1
+    if scheme == "file" { return file_url(s, p, scheme) }
+    if !is_special(scheme) { return opaque(s, p, scheme) }
+    if base is .Some(b) {
+        if b.scheme == scheme && !(p + 1 < n && s[p] == '/' && s[p + 1] == '/') { return relative(s, p, b) }
+    }
+    while p < n && (s[p] == '/' || s[p] == '\\') { p += 1 }
+    authority(s, p, scheme)
+}
+
+priv fn is_special(scheme: str) -> bool {
+    scheme == "http" || scheme == "https" || scheme == "ws" || scheme == "wss" || scheme == "ftp"
+}
+
+priv fn default_port(scheme: str) -> u64 {
+    if scheme == "http" || scheme == "ws" { return 80 }
+    if scheme == "https" || scheme == "wss" { return 443 }
+    if scheme == "ftp" { return 21 }
+    0
+}
+
+/// The relative state: `input` read against an http(s) base.
+priv fn relative(s: Vec<u8>, p: u64, move base: Parts) -> Option<Parts> {
+    let n = s.len()
+    let out = Parts { query: .None, fragment: .None, userinfo: false, ..base.clone() }
+    if p < n && (s[p] == '/' || s[p] == '\\') {
+        if p + 1 < n && (s[p + 1] == '/' || s[p + 1] == '\\') {
+            let q = p + 1
+            while q < n && (s[q] == '/' || s[q] == '\\') { q += 1 }
+            return authority(s, q, out.scheme.clone())
+        }
+        return path_state(s, p + 1, out, [])
+    }
+    let segs = segments(out.path)
+    if p >= n {
+        return .Some(Parts { query: base.query.clone(), ..out })
+    }
+    if s[p] == '?' { return query_state(s, p + 1, out) }
+    if s[p] == '#' { return fragment_state(s, p + 1, Parts { query: base.query.clone(), ..out }) }
+    let _ = segs.pop() ?? ""
+    path_state(s, p, out, segs)
+}
+
+priv fn segments(path: str) -> Vec<str> {
+    if path.len() < 2 { return [""] }
+    let rest: str = path[1..].clone()
+    rest.split("/")
+}
+
+/// The authority of a special URL: user info, host and port, up to the path.
+priv fn authority(s: Vec<u8>, p: u64, move scheme: str) -> Option<Parts> {
+    let n = s.len()
+    let end = p
+    while end < n && s[end] != '/' && s[end] != '\\' && s[end] != '?' && s[end] != '#' { end += 1 }
+    let start = p
+    let userinfo = false
+    for i in p..end {
+        if s[i] == '@' {
+            userinfo = true
+            start = i + 1
+        }
+    }
+    if userinfo && start == end { return .None }
+    let split = end
+    let inside = false
+    for i in start..end {
+        if s[i] == '[' { inside = true }
+        if s[i] == ']' { inside = false }
+        if s[i] == ':' && !inside {
+            split = i
+            break
+        }
+    }
+    if split == start { return .None }
+    let port: Option<u64> = .None
+    if split < end && split + 1 < end {
+        let v: u64 = 0
+        for i in split + 1..end {
+            if s[i] < '0' || s[i] > '9' { return .None }
+            v = v * 10 + (s[i] - '0').to_u64()
+            if v > 65535 { return .None }
+        }
+        if v != default_port(scheme) { port = .Some(v) }
+    }
+    let .Some(h) = host(s.view_of()[start..split]) else { return .None }
+    let out = Parts {
+        scheme, special: true, userinfo, host: h.host, ip: h.ip, ascii: h.ascii, port,
+        path: "/", query: .None, fragment: .None
+    }
+    if end < n && (s[end] == '/' || s[end] == '\\') { return path_state(s, end + 1, out, []) }
+    path_state(s, end, out, [])
+}
+
+priv struct HostText {
+    host: str
+    ip: Option<IpAddress>
+    ascii: bool
+}
+
+/// The host parser for special URLs: IPv6 in brackets, else percent-decoded, lowercased and
+/// read as IPv4 when its last label is a number. Non-ASCII stops short of IDNA, which mint
+/// does not do (see [[policy.Refused.NonAsciiHost]]).
+priv fn host(h: [u8]) -> Option<HostText> {
+    let n = h.len()
+    if n == 0 { return .None }
+    if h[0] == '[' {
+        if h[n - 1] != ']' || n < 2 { return .None }
+        let .Some(ip) = parse_v6(h[1..n - 1]) else { return .None }
+        return .Some(HostText { host: "[${ip.text()}]", ip: .Some(ip), ascii: true })
+    }
+    let d: Vec<u8> = []
+    let i: u64 = 0
+    while i < n {
+        if h[i] == '%' && i + 2 < n && hex_value(h[i + 1]) < 16 && hex_value(h[i + 2]) < 16 {
+            d.push((hex_value(h[i + 1]) * 16 + hex_value(h[i + 2])).to_u8())
+            i += 3
+        } else {
+            d.push(h[i])
+            i += 1
+        }
+    }
+    for c in d {
+        if c >= 0x80 {
+            let shown = std.text.from_utf8_lossy(d.view_of())
+            return .Some(HostText { host: shown, ip: .None, ascii: false })
+        }
+    }
+    let name = lower(d.view_of())
+    for k in 0..name.len() {
+        if forbidden_domain(name.byte(k)) { return .None }
+    }
+    if ends_in_number(name) {
+        let .Some(ip) = parse_v4_host(name) else { return .None }
+        return .Some(HostText { host: ip.text(), ip: .Some(ip), ascii: true })
+    }
+    .Some(HostText { host: name, ip: .None, ascii: true })
+}
+
+priv fn forbidden_domain(c: u8) -> bool {
+    c <= ' ' || c == '#' || c == '%' || c == '/' || c == ':' || c == '<' || c == '>' || c == '?' || c == '@'
+        || c == '[' || c == '\\' || c == ']' || c == '^' || c == '|' || c == 0x7f
+}
+
+priv fn ends_in_number(name: str) -> bool {
+    let parts = name.split(".")
+    if parts.len() > 1 && parts[parts.len() - 1].is_empty() { let _ = parts.pop() ?? "" }
+    let last = parts[parts.len() - 1].clone()
+    if last.is_empty() { return false }
+    let digits = true
+    for i in 0..last.len() {
+        if last.byte(i) < '0' || last.byte(i) > '9' { digits = false }
+    }
+    digits || v4_number(last) is .Some(_)
+}
+
+/// The WHATWG IPv4 parser: one to four parts, each decimal, octal (leading 0) or hex (0x).
+priv fn parse_v4_host(name: str) -> Option<IpAddress> {
+    let parts = name.split(".")
+    if parts.len() > 1 && parts[parts.len() - 1].is_empty() { let _ = parts.pop() ?? "" }
+    if parts.len() > 4 { return .None }
+    let nums: Vec<u64> = []
+    for part in parts {
+        let .Some(v) = v4_number(part) else { return .None }
+        nums.push(v)
+    }
+    let count = nums.len()
+    for k in 0..count - 1 {
+        if nums[k] > 255 { return .None }
+    }
+    let last = nums[count - 1]
+    if last >= (1u64 << (8 * (5 - count))) { return .None }
+    let bits = last
+    for k in 0..count - 1 { bits += nums[k] << (8 * (3 - k)) }
+    IpAddress.from_bytes([(bits >> 24).to_u8(), (bits >> 16).to_u8(), (bits >> 8).to_u8(), bits.to_u8()])
+}
+
+/// One IPv4 part, or `.None`. Values past 2^32 are kept as 2^32, which every caller refuses.
+priv fn v4_number(part: str) -> Option<u64> {
+    if part.is_empty() { return .None }
+    let radix: u64 = 10
+    let from: u64 = 0
+    if part.len() >= 2 && part.byte(0) == '0' && (part.byte(1) == 'x' || part.byte(1) == 'X') {
+        radix = 16
+        from = 2
+    } else if part.len() >= 2 && part.byte(0) == '0' {
+        radix = 8
+        from = 1
+    }
+    let v: u64 = 0
+    for i in from..part.len() {
+        let d = hex_value(part.byte(i))
+        if d >= radix { return .None }
+        v = std.num.min(v * radix + d, 1u64 << 32)
+    }
+    .Some(v)
+}
+
+/// The path state of a special URL, then its query and fragment.
+priv fn path_state(s: Vec<u8>, p: u64, move out: Parts, move segs: Vec<str>) -> Option<Parts> {
+    let n = s.len()
+    let buf = std.bytes.Bytes.new()
+    let i = p
+    loop {
+        let c: u8 = if i < n { s[i] } else { 0 }
+        let delim = i >= n || c == '/' || c == '\\' || c == '?' || c == '#'
+        if delim {
+            let seg = buf.to_str() ?? ""
+            let slash = i < n && (c == '/' || c == '\\')
+            if double_dot(seg) {
+                let _ = segs.pop() ?? ""
+                if !slash { segs.push("") }
+            } else if single_dot(seg) {
+                if !slash { segs.push("") }
+            } else {
+                segs.push(seg)
+            }
+            buf.clear()
+            if !slash { break }
+        } else {
+            encode(mut buf, c, 0)
+        }
+        i += 1
+    }
+    let path = ""
+    for seg in segs {
+        path.push("/")
+        path.push(seg)
+    }
+    if path.is_empty() { path = "/" }
+    let next = Parts { path, ..out }
+    if i < n && s[i] == '?' { return query_state(s, i + 1, next) }
+    if i < n && s[i] == '#' { return fragment_state(s, i + 1, next) }
+    .Some(next)
+}
+
+priv fn query_state(s: Vec<u8>, p: u64, move out: Parts) -> Option<Parts> {
+    let n = s.len()
+    let buf = std.bytes.Bytes.new()
+    let i = p
+    while i < n && s[i] != '#' {
+        encode(mut buf, s[i], 1)
+        i += 1
+    }
+    let next = Parts { query: .Some(buf.to_str() ?? ""), ..out }
+    if i < n { return fragment_state(s, i + 1, next) }
+    .Some(next)
+}
+
+priv fn fragment_state(s: Vec<u8>, p: u64, move out: Parts) -> Option<Parts> {
+    let buf = std.bytes.Bytes.new()
+    for i in p..s.len() { encode(mut buf, s[i], 2) }
+    .Some(Parts { fragment: .Some(buf.to_str() ?? ""), ..out })
+}
+
+/// Percent-encodes one byte of a path (0), query (1) or fragment (2) as the standard does for
+/// special URLs, and a backslash in a query or fragment as well.
+priv fn encode(mut buf: std.bytes.Bytes, c: u8, set: u64) {
+    let always = c < 0x20 || c == ' ' || c == '"' || c == '<' || c == '>' || c > 0x7e
+    let more = if set == 0 {
+        c == '#' || c == '?' || c == '`' || c == '{' || c == '}' || c == '^'
+    } else if set == 1 {
+        c == '#' || c == '\'' || c == '\\'
+    } else {
+        c == '`' || c == '\\'
+    }
+    if always || more {
+        let digits = "0123456789ABCDEF"
+        buf.push_byte('%')
+        buf.push_byte(digits.byte((c >> 4).to_u64()))
+        buf.push_byte(digits.byte((c & 0xf).to_u64()))
+    } else {
+        buf.push_byte(c)
+    }
+}
+
+priv fn double_dot(seg: str) -> bool {
+    let l = lower(std.bytes.of_str(seg).view_of())
+    l == ".." || l == ".%2e" || l == "%2e." || l == "%2e%2e"
+}
+
+priv fn single_dot(seg: str) -> bool { seg == "." || seg == "%2e" || seg == "%2E" }
+
+/// A scheme without a host of its own kind: only whether `new URL` accepts it matters, since
+/// mint refuses it either way.
+priv fn opaque(s: Vec<u8>, p: u64, move scheme: str) -> Option<Parts> {
+    let n = s.len()
+    let none = Parts {
+        scheme, special: false, userinfo: false, host: "", ip: .None, ascii: true, port: .None,
+        path: "", query: .None, fragment: .None
+    }
+    if !(p + 1 < n && s[p] == '/' && s[p + 1] == '/') { return .Some(none) }
+    let end = p + 2
+    while end < n && s[end] != '/' && s[end] != '?' && s[end] != '#' { end += 1 }
+    let start = p + 2
+    let at = false
+    for i in start..end {
+        if s[i] == '@' {
+            at = true
+            start = i + 1
+        }
+    }
+    if at && start == end { return .None }
+    let split = end
+    let inside = false
+    for i in start..end {
+        if s[i] == '[' { inside = true }
+        if s[i] == ']' { inside = false }
+        if s[i] == ':' && !inside {
+            split = i
+            break
+        }
+    }
+    if split < end {
+        if split == start { return .None }
+        let v: u64 = 0
+        for i in split + 1..end {
+            if s[i] < '0' || s[i] > '9' { return .None }
+            v = v * 10 + (s[i] - '0').to_u64()
+            if v > 65535 { return .None }
+        }
+    }
+    if split > start && s[start] == '[' {
+        if s[split - 1] != ']' { return .None }
+        if parse_v6(s.view_of()[start + 1..split - 1]) is .None { return .None }
+        return .Some(none)
+    }
+    for i in start..split {
+        let c = s[i]
+        if c == 0 || c == ' ' || c == '#' || c == '/' || c == ':' || c == '<' || c == '>' || c == '?' || c == '@'
+            || c == '[' || c == '\\' || c == ']' || c == '^' || c == '|' {
+            return .None
+        }
+    }
+    .Some(none)
+}
+
+/// A file URL: only whether `new URL` accepts it matters, since mint refuses it either way.
+priv fn file_url(s: Vec<u8>, p: u64, move scheme: str) -> Option<Parts> {
+    let n = s.len()
+    let none = Parts {
+        scheme, special: true, userinfo: false, host: "", ip: .None, ascii: true, port: .None,
+        path: "", query: .None, fragment: .None
+    }
+    if !(p + 1 < n && (s[p] == '/' || s[p] == '\\') && (s[p + 1] == '/' || s[p + 1] == '\\')) { return .Some(none) }
+    let end = p + 2
+    while end < n && s[end] != '/' && s[end] != '\\' && s[end] != '?' && s[end] != '#' { end += 1 }
+    let h = s.view_of()[p + 2..end]
+    if h.len() == 0 { return .Some(none) }
+    if h.len() == 2 && is_alpha(h[0]) && (h[1] == ':' || h[1] == '|') { return .Some(none) }
+    if host(h) is .Some(_) { return .Some(none) }
+    .None
+}
+
+priv fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn lower(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in b { out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    out.to_str() ?? std.text.from_utf8_lossy(b)
+}

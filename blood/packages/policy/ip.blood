@@ -1,0 +1,262 @@
+namespace policy
+
+/// An IPv4 or IPv6 address, as a DNS answer or a link's host gives it. Any value is a real
+/// address, so the only ways in are parsing text and reading bytes.
+@derive(Copy, Eq)
+pub struct IpAddress {
+    priv v6: bool
+    priv hi: u64
+    priv lo: u64
+}
+
+/// Dotted decimal IPv4 (no leading zeros, as Node's `isIP` reads it) or any IPv6 form, with
+/// an optional `%zone` on IPv6, which is dropped: a zone only scopes a link-local address.
+pub fn IpAddress.parse(text: str) -> Option<IpAddress> {
+    let b = std.bytes.of_str(text)
+    if b.contains(':') {
+        let end = b.len()
+        for i in 0..b.len() {
+            if b[i] == '%' {
+                end = i
+                break
+            }
+        }
+        if end < b.len() {
+            if end + 1 == b.len() { return .None }
+            for i in end + 1..b.len() {
+                if !(is_alnum(b[i]) || b[i] == '-' || b[i] == '.' || b[i] == ':') { return .None }
+            }
+        }
+        return parse_v6(b.view_of()[..end])
+    }
+    let parts = text.split(".")
+    if parts.len() != 4 { return .None }
+    let bits: u64 = 0
+    for p in parts {
+        if p.is_empty() || p.len() > 3 || (p.len() > 1 && p.byte(0) == '0') { return .None }
+        let n: u64 = 0
+        for i in 0..p.len() {
+            let c = p.byte(i)
+            if c < '0' || c > '9' { return .None }
+            n = n * 10 + (c - '0').to_u64()
+        }
+        if n > 255 { return .None }
+        bits = bits * 256 + n
+    }
+    .Some(IpAddress.v4(bits))
+}
+
+/// Network-order bytes: 4 for IPv4, 16 for IPv6, as `getaddrinfo` hands them over.
+pub fn IpAddress.from_bytes(b: [u8]) -> Option<IpAddress> {
+    if b.len() == 4 {
+        let bits: u64 = 0
+        for i in 0..4u64 { bits = bits * 256 + b[i].to_u64() }
+        return .Some(IpAddress.v4(bits))
+    }
+    if b.len() != 16 { return .None }
+    let hi: u64 = 0
+    let lo: u64 = 0
+    for i in 0..8u64 { hi = (hi << 8) | b[i].to_u64() }
+    for i in 8..16u64 { lo = (lo << 8) | b[i].to_u64() }
+    .Some(IpAddress { v6: true, hi, lo })
+}
+
+pub fn IpAddress.is_v6(ip: IpAddress) -> bool { ip.v6 }
+
+/// Dotted decimal, or IPv6 the way the WHATWG URL standard writes it: lowercase, the first
+/// longest run of two or more zero groups as `::`, an embedded IPv4 address in hex.
+pub fn IpAddress.text(ip: IpAddress) -> str {
+    let out = ""
+    if !ip.v6 {
+        for i in 0..4u64 {
+            if i > 0 { out.push(".") }
+            out.push_u64((ip.lo >> (8 * (3 - i))) & 0xff)
+        }
+        return out
+    }
+    let start: u64 = 8
+    let best: u64 = 1
+    let i: u64 = 0
+    while i < 8 {
+        if ip.group(i) == 0 {
+            let j = i
+            while j < 8 && ip.group(j) == 0 { j += 1 }
+            if j - i > best {
+                start = i
+                best = j - i
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    let k: u64 = 0
+    while k < 8 {
+        if k == start {
+            out.push(if k == 0 { "::" } else { ":" })
+            k += best
+            continue
+        }
+        push_hex(mut out, ip.group(k))
+        if k < 7 { out.push(":") }
+        k += 1
+    }
+    out
+}
+
+/// Whether the address is outside the public internet: every range Electron's
+/// `isPrivateAddress` refuses, plus the IPv6 ranges it misses (local-use NAT64 64:ff9b:1::/48,
+/// discard 100::/64, dummy 100:0:0:1::/64, IETF protocol assignments 2001::/23 with Teredo,
+/// documentation 3fff::/20, SRv6 5f00::/16, IPv4-translated ::ffff:0:a.b.c.d).
+pub fn IpAddress.is_private(ip: IpAddress) -> bool {
+    if !ip.v6 { return private_v4(ip.lo) }
+    let g0 = ip.group(0)
+    let g1 = ip.group(1)
+    let embedded = ip.lo & 0xffff_ffff
+    if ip.hi == 0 {
+        let top = ip.lo >> 32
+        if ip.lo <= 1 { return true }
+        if top == 0xffff || top == 0 { return private_v4(embedded) }
+        if top == 0xffff_0000 { return true }
+    }
+    if g0 == 0x64 && g1 == 0xff9b {
+        if ip.hi == 0x0064_ff9b_0000_0000 && (ip.lo >> 32) == 0 { return private_v4(embedded) }
+        if ip.group(2) == 1 { return true }
+    }
+    if g0 == 0x2002 { return private_v4((ip.hi >> 16) & 0xffff_ffff) }
+    if g0 == 0x100 && g1 == 0 && ip.group(2) == 0 && ip.group(3) <= 1 { return true }
+    if g0 == 0x2001 && g1 < 0x200 { return true }
+    if g0 == 0x2001 && g1 == 0x0db8 { return true }
+    if (g0 & 0xfff0) == 0x3ff0 { return true }
+    if g0 == 0x5f00 { return true }
+    if (g0 & 0xfe00) == 0xfc00 { return true }
+    if (g0 & 0xffc0) == 0xfe80 || (g0 & 0xffc0) == 0xfec0 { return true }
+    (g0 & 0xff00) == 0xff00
+}
+
+priv fn IpAddress.v4(bits: u64) -> IpAddress { IpAddress { v6: false, hi: 0, lo: bits } }
+
+priv fn IpAddress.group(ip: IpAddress, i: u64) -> u64 {
+    let half = if i < 4 { ip.hi } else { ip.lo }
+    (half >> (16 * (3 - i % 4))) & 0xffff
+}
+
+/// [network, prefix length] pairs Electron's net.ts blocks, in its order.
+priv fn private_v4(a: u64) -> bool {
+    in_v4(a, 0, 8) || in_v4(a, 0x0a00_0000, 8) || in_v4(a, 0x6440_0000, 10) || in_v4(a, 0x7f00_0000, 8)
+        || in_v4(a, 0xa9fe_0000, 16) || in_v4(a, 0xac10_0000, 12) || in_v4(a, 0xc000_0000, 24)
+        || in_v4(a, 0xc000_0200, 24) || in_v4(a, 0xc0a8_0000, 16) || in_v4(a, 0xc612_0000, 15)
+        || in_v4(a, 0xc633_6400, 24) || in_v4(a, 0xcb00_7100, 24) || in_v4(a, 0xe000_0000, 4)
+        || in_v4(a, 0xf000_0000, 4)
+}
+
+priv fn in_v4(a: u64, net: u64, prefix: u64) -> bool { (a >> (32 - prefix)) == (net >> (32 - prefix)) }
+
+/// The WHATWG URL standard's IPv6 parser, on the text between the brackets.
+priv fn parse_v6(b: [u8]) -> Option<IpAddress> {
+    let g: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let n = b.len()
+    let piece: u64 = 0
+    let compress: u64 = 9
+    let p: u64 = 0
+    if n > 0 && b[0] == ':' {
+        if n < 2 || b[1] != ':' { return .None }
+        p = 2
+        piece = 1
+        compress = 1
+    }
+    while p < n {
+        if piece == 8 { return .None }
+        if b[p] == ':' {
+            if compress != 9 { return .None }
+            p += 1
+            piece += 1
+            compress = piece
+            continue
+        }
+        let value: u64 = 0
+        let length: u64 = 0
+        while length < 4 && p < n && hex_value(b[p]) < 16 {
+            value = value * 16 + hex_value(b[p])
+            p += 1
+            length += 1
+        }
+        if p < n && b[p] == '.' {
+            if length == 0 { return .None }
+            p -= length
+            if piece > 6 { return .None }
+            let seen: u64 = 0
+            while p < n {
+                if seen > 0 {
+                    if b[p] == '.' && seen < 4 { p += 1 } else { return .None }
+                }
+                if p >= n || b[p] < '0' || b[p] > '9' { return .None }
+                let v4: u64 = 0
+                let first = true
+                while p < n && b[p] >= '0' && b[p] <= '9' {
+                    let d = (b[p] - '0').to_u64()
+                    if first {
+                        v4 = d
+                        first = false
+                    } else if v4 == 0 {
+                        return .None
+                    } else {
+                        v4 = v4 * 10 + d
+                    }
+                    if v4 > 255 { return .None }
+                    p += 1
+                }
+                g[piece] = g[piece] * 0x100 + v4
+                seen += 1
+                if seen == 2 || seen == 4 { piece += 1 }
+            }
+            if seen != 4 { return .None }
+            break
+        }
+        if p < n && b[p] == ':' {
+            p += 1
+            if p >= n { return .None }
+        } else if p < n {
+            return .None
+        }
+        g[piece] = value
+        piece += 1
+    }
+    if compress != 9 {
+        let swaps = piece - compress
+        let at: u64 = 7
+        while at != 0 && swaps > 0 {
+            let t = g[at]
+            g[at] = g[compress + swaps - 1]
+            g[compress + swaps - 1] = t
+            at -= 1
+            swaps -= 1
+        }
+    } else if piece != 8 {
+        return .None
+    }
+    let hi = (g[0] << 48) | (g[1] << 32) | (g[2] << 16) | g[3]
+    let lo = (g[4] << 48) | (g[5] << 32) | (g[6] << 16) | g[7]
+    .Some(IpAddress { v6: true, hi, lo })
+}
+
+priv fn hex_value(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    16
+}
+
+priv fn is_alnum(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn push_hex(mut out: str, v: u64) {
+    let digits = "0123456789abcdef"
+    let started = false
+    for k in 0..4u64 {
+        let d = (v >> (12 - 4 * k)) & 0xf
+        if d != 0 || started || k == 3 {
+            started = true
+            out.push(digits[d..d + 1])
+        }
+    }
+}
