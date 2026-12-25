@@ -1,0 +1,659 @@
+/// Codex: the user's own `codex app-server`, one process per turn, spoken to over JSON-RPC on its
+/// stdio. Every turn runs in an ephemeral, read-only thread with approvals off, and every request
+/// for more is declined. `Codex` is the protocol as a pure machine; `Agent.Codex` finds the binary,
+/// builds its environment and hands the machine to `agents.drive`. Requests, parameters,
+/// instructions, declines, final-text rules, error words and the model list are those of
+/// Electron's src/main/agents/codex/*.ts.
+namespace agents
+
+pub const CODEX_LOGIN_HINT: str = "Codex is not logged in. Run `codex login` in a terminal, then try again."
+pub const CODEX_MISSING: str = "Codex CLI not found. Install it (https://github.com/openai/codex) or set its path in settings."
+pub const CODEX_NAME: str = "Codex app-server"
+
+/// What Codex reads besides `CHILD_VARS`: its home and its own API keys.
+pub const CODEX_VARS: [str; 3] = ["CODEX_HOME", "OPENAI_API_KEY", "CODEX_API_KEY"]
+
+/// How mint runs Codex.
+@derive(Eq, Show)
+pub struct CodexConfig {
+    /// The codex binary set in Settings; empty searches PATH, then `places`.
+    pub path: str = ""
+    /// Searched after PATH, in order; `.None` means `codex_places` under HOME.
+    pub places: Option<Vec<str>> = .None
+    /// mint's version, which the app-server is told.
+    pub client_version: str = "0.0.0"
+    /// mint's own environment, as the app read it when it started. Codex gets only what
+    /// `child_env` lets through, and PATH and HOME are read here to find it.
+    pub vars: Vec<(str, str)> = []
+    /// How long a whole turn may take.
+    pub turn_ns: u64 = 360_000_000_000
+    /// How long any other request may wait for its answer.
+    pub request_ns: u64 = 60_000_000_000
+    pub init_ns: u64 = 30_000_000_000
+}
+
+/// Where Codex is installed when it is not on PATH: an app opened from the Finder gets a
+/// minimal PATH.
+pub fn codex_places(home: str) -> Vec<str> {
+    [std.path.join(home, ".local/bin/codex"), "/opt/homebrew/bin/codex", "/usr/local/bin/codex", std.path.join(home, ".npm-global/bin/codex")]
+}
+
+/// The codex binary: the one set in Settings if it is executable, else the first `codex` on PATH,
+/// else the first of `places`.
+pub fn find_codex(config: agents.CodexConfig) -> Option<str> needs { std.sys.Fs } {
+    if !config.path.is_empty() { return if agents.executable(config.path) { .Some(config.path.clone()) } else { .None } }
+    for dir in agents.var(config.vars, "PATH").split(":") {
+        if dir.is_empty() { continue }
+        let f = std.path.join(dir, "codex")
+        if agents.executable(f) { return .Some(f) }
+    }
+    let places = config.places.clone() ?? codex_places(agents.var(config.vars, "HOME"))
+    for f in places { if agents.executable(f) { return .Some(f.clone()) } }
+    .None
+}
+
+/// The rules Codex is given after the job's own instructions. Codex always has a shell, so its
+/// limits are stated in words.
+pub fn developer_instructions(req: agents.Request) -> str {
+    let rules: Vec<str> = []
+    rules.push(match req.limits.files {
+        .ClassFolder => "You may read files inside the working directory using read-only commands. Never create, modify, or delete files."
+        .Nothing => "Do not run shell commands or use any file tools. Answer only from the information given in this conversation."
+    })
+    rules.push(match req.limits.web {
+        .Trusted { domains } => "Web search is available, restricted to these domains: ${std.text.join(domains, ", ")}. Do not use or cite any other web source."
+        .Nothing => "Do not access the web."
+    })
+    rules.push("Do not ask the user questions; this turn is non-interactive.")
+    let out: str = req.system.trim()
+    out.push("\n\n# Tool policy")
+    for r in rules { out.push("\n- $r") }
+    out
+}
+
+/// The `thread/start` parameters: ephemeral, read-only, never asking for approval, and the web
+/// on only for the trusted sites.
+pub fn thread_params(req: agents.Request) -> str {
+    let p: str = "{\"cwd\":${agents.json_str(req.folder)}"
+    if !req.model.is_empty() { p.push(",\"model\":${agents.json_str(req.model)}") }
+    p.push(",\"ephemeral\":true,\"sandbox\":\"read-only\",\"approvalPolicy\":\"never\"")
+    p.push(",\"developerInstructions\":${agents.json_str(developer_instructions(req))}")
+    match req.limits.web {
+        .Trusted { domains } => {
+            let list: Vec<str> = []
+            for d in domains { list.push(agents.json_str(d)) }
+            // The real server refuses `tools.web_search: null`, so `tools` goes only with the web on.
+            p.push(",\"config\":{\"web_search\":\"live\",\"tools\":{\"web_search\":{\"allowed_domains\":[${std.text.join(list, ",")}]}}}")
+        }
+        .Nothing => p.push(",\"config\":{\"web_search\":\"disabled\"}")
+    }
+    p.push("}")
+    p
+}
+
+/// The `turn/start` parameters; `schema` is checked JSON text.
+pub fn turn_params(thread: str, req: agents.Request) -> str {
+    let p: str = "{\"threadId\":${agents.json_str(thread)},\"input\":[{\"type\":\"text\",\"text\":${agents.json_str(req.prompt)},\"text_elements\":[]}]"
+    if req.schema is .Some(s) { p.push(",\"outputSchema\":${s.trim()}") }
+    if req.effort is .Some(e) { p.push(",\"effort\":${agents.json_str(e.word())}") }
+    p.push("}")
+    p
+}
+
+/// What a request the app-server sends is answered with. mint never grants anything: the thread
+/// already runs read-only with approvals off, so these come only if Codex escalates anyway.
+pub fn codex_answer(id: str, method: str, now: agents.Now) -> str {
+    let result: str = match method {
+        "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => "{\"decision\":\"decline\"}"
+        "item/permissions/requestApproval" => "{\"permissions\":{},\"scope\":\"turn\"}"
+        "execCommandApproval" | "applyPatchApproval" => "{\"decision\":{\"denied\":{\"rejection\":\"mint runs Codex read-only; this action is not allowed.\"}}}"
+        "item/tool/call" => "{\"contentItems\":[{\"type\":\"inputText\",\"text\":\"Tool not available\"}],\"success\":false}"
+        "mcpServer/elicitation/request" => "{\"action\":\"decline\",\"content\":null,\"_meta\":null}"
+        "item/tool/requestUserInput" => "{\"answers\":{}}"
+        "currentTime/read" => "{\"currentTimeAt\":${now.unix_s}}"
+        _ => ""
+    }
+    if result.is_empty() { agents.rpc_error(id, agents.RPC_METHOD_NOT_FOUND, "Method not supported: $method") } else { agents.rpc_result(id, result) }
+}
+
+/// True when an error's words say Codex is logged out, as Electron's `isAuthFailure` reads them.
+pub fn codex_auth_words(message: str) -> bool {
+    let m = lower(message)
+    if m.contains("not logged in") || m.contains("unauthorized") || m.contains("unauthorised") || m.contains("login required") || m.contains("codex login") || m.contains("authentication") { return true }
+    let at: u64 = 0
+    while (m.find_from("401", at) ?? m.len()) < m.len() {
+        let i = m.find_from("401", at) ?? 0
+        let before = i == 0 || !word_byte(m.byte(i - 1))
+        let after = i + 3 >= m.len() || !word_byte(m.byte(i + 3))
+        if before && after { return true }
+        at = i + 1
+    }
+    false
+}
+
+priv fn lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn word_byte(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+
+/// Why a request failed, as Electron's `toAgentError` words it.
+@derive(Copy, Eq, Show)
+priv enum Why {
+    /// The process could not start, exited, or crashed.
+    Process
+    /// No answer in time.
+    Timeout
+    /// The app-server answered with an error.
+    Rpc
+}
+
+priv fn codex_error(context: str, message: str, why: agents.Why) -> agents.AgentError {
+    if codex_auth_words(message) { return agents.AgentError.Auth { message: CODEX_LOGIN_HINT.clone() } }
+    match why {
+        .Process => agents.AgentError.Unavailable { message: "Codex app-server unavailable ($context): $message" }
+        .Timeout => agents.AgentError.Unavailable { message: "Codex app-server did not respond ($context): $message" }
+        .Rpc => agents.AgentError.Failed { message: "Codex $context failed: $message" }
+    }
+}
+
+/// The answer of a structured turn: the JSON in `text`, which may sit in a ``` fence or have
+/// prose around one top-level value, as Electron's `parseStructuredOutput` finds it.
+pub fn structured_json(text: str) -> Option<str> {
+    let trimmed: str = text.trim()
+    let body: str = trimmed.clone()
+    if trimmed.len() >= 6 && trimmed.starts_with("```") && trimmed.ends_with("```") {
+        let inner: str = trimmed[3..trimmed.len() - 3].clone()
+        let i: u64 = 0
+        while i < inner.len() && (word_byte(inner.byte(i)) || inner.byte(i) == '-') { i += 1 }
+        body = inner[i..].trim()
+    }
+    if (try { std.json.Value.parse(body)? }).is_ok() { return .Some(body) }
+    let start = std.num.min(body.find("{") ?? body.len(), body.find("[") ?? body.len())
+    let end = std.num.max(last_index(body, '}') ?? 0, last_index(body, ']') ?? 0)
+    if start < body.len() && end > start {
+        let span: str = body[start..end + 1].clone()
+        if (try { std.json.Value.parse(span)? }).is_ok() { return .Some(span) }
+    }
+    .None
+}
+
+priv fn last_index(s: str, c: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == c { return .Some(i) }
+    }
+    .None
+}
+
+/// The first 200 characters, and `...` when there were more.
+priv fn preview(text: str) -> str {
+    let at: u64 = 0
+    let n: u64 = 0
+    while at < text.len() && n < 200 {
+        at += std.text.decode_char(text, at).len
+        n += 1
+    }
+    if at < text.len() { "${text[0..at]}..." } else { text.clone() }
+}
+
+/// What a Codex process is for.
+@derive(Eq, Show)
+priv enum Goal {
+    Run(agents.Request)
+    Check
+    Models
+}
+
+/// Where a Codex conversation is.
+@derive(Copy, Eq, Show)
+priv enum Phase {
+    Init
+    Account
+    Thread
+    /// `turn/start` sent, its answer not yet in.
+    Starting
+    Turn
+    Listing { page: u64 }
+    Done
+}
+
+/// One Codex app-server conversation as a pure machine: run a turn, check the login, or list the
+/// models. Lines go in through `agents.Machine`; the answer is read once it finishes.
+pub struct Codex {
+    priv goal: agents.Goal
+    priv phase: agents.Phase = agents.Phase.Init
+    priv turn_ns: u64
+    priv request_ns: u64
+    priv init_ns: u64
+    priv client_version: str
+    priv next_id: u64 = 1
+    /// The request whose answer the machine waits for, and its method, for a timeout's words.
+    priv waiting: u64 = 0
+    priv method: str = ""
+    priv waited_ns: u64 = 0
+    priv due: u64 = std.u64.MAX
+    priv turn_due: u64 = std.u64.MAX
+    priv thread: str = ""
+    /// The agent message streaming now, so the next one is set apart.
+    priv streaming: str = ""
+    priv streamed_any: bool = false
+    priv carry: agents.Carry = agents.Carry {}
+    priv last_message: Option<str> = .None
+    priv last_final: Option<str> = .None
+    priv last_error: Option<std.json.Value> = .None
+    priv answer: Option<agents.Answer> = .None
+    priv checked: Option<agents.Check> = .None
+    priv listed: Vec<model.ModelOption> = []
+}
+
+priv fn codex_with(move goal: agents.Goal, config: agents.CodexConfig) -> agents.Codex {
+    agents.Codex { goal, turn_ns: config.turn_ns, request_ns: config.request_ns, init_ns: config.init_ns, client_version: config.client_version.clone() }
+}
+
+/// A machine that runs `req` as one turn.
+pub fn Codex.run(req: agents.Request, config: agents.CodexConfig) -> agents.Codex { codex_with(agents.Goal.Run(req.clone()), config) }
+
+/// A machine that asks who is logged in.
+pub fn Codex.check(config: agents.CodexConfig) -> agents.Codex { codex_with(agents.Goal.Check, config) }
+
+/// A machine that lists the models.
+pub fn Codex.models(config: agents.CodexConfig) -> agents.Codex { codex_with(agents.Goal.Models, config) }
+
+/// The turn's answer, once a run finished.
+pub fn Codex.answer(c: agents.Codex) -> Option<agents.Answer> { c.answer.clone() }
+
+/// What a check found, once it finished.
+pub fn Codex.checked(c: agents.Codex) -> Option<agents.Check> { c.checked.clone() }
+
+pub fn Codex.listed(c: agents.Codex) -> Vec<model.ModelOption> { c.listed.clone() }
+
+/// Sends a request and waits `ns` for its answer.
+priv fn ask(mut c: agents.Codex, method: str, params: str, ns: u64, now: agents.Now) -> agents.Step {
+    let id = c.next_id
+    c.next_id += 1
+    c.waiting = id
+    c.method = method.clone()
+    c.waited_ns = ns
+    c.due = now.mono_ns + ns
+    agents.Step.Send(agents.rpc_request(id, method, params))
+}
+
+priv fn timeout_words(c: agents.Codex) -> str { "JSON-RPC request \"${c.method}\" timed out after ${c.waited_ns / 1_000_000} ms" }
+
+/// How a turn's time limit is told: minutes to a tenth from one minute on, else seconds.
+pub fn turn_budget(ns: u64) -> str {
+    let seconds = (ns + 500_000_000) / 1_000_000_000
+    if seconds < 60 { return "$seconds s" }
+    let tenths = (seconds * 10 + 30) / 60
+    if tenths % 10 == 0 { "${tenths / 10} min" } else { "${tenths / 10}.${tenths % 10} min" }
+}
+
+/// What a request that failed in this phase is called in its error.
+priv fn context(c: agents.Codex) -> str {
+    match c.phase {
+        .Init => "initialize"
+        .Account => if c.goal is .Check { "startup" } else { "thread/start" }
+        .Thread => "thread/start"
+        .Starting | .Turn => "turn/start"
+        .Listing { .. } => "model/list"
+        .Done => "turn"
+    }
+}
+
+/// The steps after `initialize` was answered.
+priv fn after_init(mut c: agents.Codex, now: agents.Now) -> Vec<agents.Step> {
+    let out: Vec<agents.Step> = [agents.Step.Send(agents.rpc_notify("initialized", ""))]
+    match c.goal {
+        .Models => {
+            c.phase = agents.Phase.Listing { page: 0 }
+            out.push(ask(mut c, "model/list", "{\"cursor\":null,\"includeHidden\":false}", c.request_ns, now))
+        }
+        _ => {
+            c.phase = agents.Phase.Account
+            out.push(ask(mut c, "account/read", "{\"refreshToken\":false}", c.request_ns, now))
+        }
+    }
+    out
+}
+
+priv fn start_thread(mut c: agents.Codex, now: agents.Now) -> Vec<agents.Step> {
+    let .Run(req) = c.goal else { return [] }
+    let params = thread_params(req)
+    c.phase = agents.Phase.Thread
+    [ask(mut c, "thread/start", params, c.request_ns, now)]
+}
+
+priv fn str_at(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(x) => x.as_str()
+        .None => .None
+    }
+}
+
+priv fn truthy(v: std.json.Value, key: str) -> bool {
+    match v.get_view(key) {
+        .Some(x) => match x.kind() {
+            .Null => false
+            .Bool => x.as_bool() ?? false
+            .Number => (x.as_f64() ?? 0.0) != 0.0
+            .Str => !(x.as_str() ?? "").is_empty()
+            _ => true
+        }
+        .None => false
+    }
+}
+
+/// A non-empty string member, as JavaScript's `a || b` skips empty ones.
+priv fn filled(v: std.json.Value, key: str) -> Option<str> {
+    let s = str_at(v, key) ?? ""
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn on_account(mut c: agents.Codex, value: std.json.Value, now: agents.Now) -> Vec<agents.Step> {
+    let account = value.get_view("account")
+    let logged_out = match account {
+        .Some(a) => a.is_null()
+        .None => true
+    }
+    if c.goal is .Check {
+        let check = if logged_out {
+            if truthy(value, "requiresOpenaiAuth") { agents.Check { ok: false, message: CODEX_LOGIN_HINT.clone() } } else { agents.Check { ok: true, message: "Codex app-server ready (no login required)" } }
+        } else {
+            let kind: str = match account {
+                .Some(a) => str_at(a.to_owned(), "type") ?? ""
+                .None => ""
+            }
+            let how = match kind {
+                "chatgpt" => "ChatGPT login"
+                "apiKey" => "API key"
+                "amazonBedrock" => "Amazon Bedrock"
+                _ => "signed in"
+            }
+            agents.Check { ok: true, message: "Codex app-server ready ($how)" }
+        }
+        c.checked = .Some(check)
+        c.phase = agents.Phase.Done
+        return [agents.Step.Finish]
+    }
+    if logged_out && truthy(value, "requiresOpenaiAuth") { return [agents.Step.Fail(agents.AgentError.Auth { message: CODEX_LOGIN_HINT.clone() })] }
+    start_thread(mut c, now)
+}
+
+priv fn on_models(mut c: agents.Codex, page: u64, value: std.json.Value, now: agents.Now) -> Vec<agents.Step> {
+    if value.get_view("data") is .Some(data) {
+        for i in 0..data.len() {
+            let .Some(m) = data.at_view(i) else { continue }
+            let entry = m.to_owned()
+            if truthy(entry, "hidden") { continue }
+            let id = filled(entry, "model") ?? (str_at(entry, "id") ?? "")
+            let label = filled(entry, "displayName") ?? (filled(entry, "model") ?? (str_at(entry, "id") ?? ""))
+            c.listed.push(model.ModelOption { id, label, description: str_at(entry, "description") ?? "", is_default: .Some(truthy(entry, "isDefault")) })
+        }
+    }
+    let cursor = filled(value, "nextCursor") ?? ""
+    if cursor.is_empty() || page + 1 >= 10 {
+        c.phase = agents.Phase.Done
+        return [agents.Step.Finish]
+    }
+    c.phase = agents.Phase.Listing { page: page + 1 }
+    [ask(mut c, "model/list", "{\"cursor\":${agents.json_str(cursor)},\"includeHidden\":false}", c.request_ns, now)]
+}
+
+priv fn on_result(mut c: agents.Codex, value: std.json.Value, now: agents.Now) -> Vec<agents.Step> {
+    c.waiting = 0
+    match c.phase {
+        .Init => after_init(mut c, now)
+        .Account => on_account(mut c, value, now)
+        .Thread => {
+            let id: str = match value.get_view("thread") {
+                .Some(t) => str_at(t.to_owned(), "id") ?? ""
+                .None => ""
+            }
+            c.thread = id
+            let .Run(req) = c.goal else { return [] }
+            let params = turn_params(c.thread, req)
+            c.phase = agents.Phase.Starting
+            c.turn_due = now.mono_ns + c.turn_ns
+            let step = ask(mut c, "turn/start", params, c.request_ns, now)
+            c.due = std.num.min(c.due, c.turn_due)
+            [step]
+        }
+        .Starting => {
+            c.phase = agents.Phase.Turn
+            c.due = c.turn_due
+            []
+        }
+        .Listing { page } => on_models(mut c, page, value, now)
+        .Turn | .Done => []
+    }
+}
+
+priv fn on_error(mut c: agents.Codex, message: str, now: agents.Now) -> Vec<agents.Step> {
+    c.waiting = 0
+    if c.phase == agents.Phase.Account && !(c.goal is .Check) { return start_thread(mut c, now) }
+    let e = codex_error(context(c), message, agents.Why.Rpc)
+    if c.goal is .Check {
+        c.checked = .Some(agents.Check { ok: false, message: agent_words(e) })
+        c.phase = agents.Phase.Done
+        return [agents.Step.Finish]
+    }
+    [agents.Step.Fail(e)]
+}
+
+/// The words a failed agent shows, as a check reports them.
+pub fn agent_words(e: agents.AgentError) -> str {
+    match e {
+        .Unavailable { message } | .Auth { message } | .Refused { message } | .InvalidOutput { message } | .Failed { message } => message.clone()
+        .Stopped => "Cancelled"
+    }
+}
+
+priv fn is_agent_message(item: std.json.Value) -> bool {
+    str_at(item, "type") == .Some("agentMessage") && (match item.get_view("text") {
+        .Some(t) => t.is_str()
+        .None => false
+    })
+}
+
+/// The answer is the last `final_answer` agent message, else the last agent message. Items
+/// that streamed win; the finished turn's item list is the fallback.
+priv fn final_text(c: agents.Codex, turn: std.json.Value) -> str {
+    if c.last_final is .Some(t) { return t.clone() }
+    if c.last_message is .Some(t) { return t.clone() }
+    let last: str = ""
+    let last_final: Option<str> = .None
+    let any = false
+    if turn.get_view("items") is .Some(items) && items.is_array() {
+        for i in 0..items.len() {
+            let .Some(it) = items.at_view(i) else { continue }
+            let item = it.to_owned()
+            if !is_agent_message(item) { continue }
+            let text = str_at(item, "text") ?? ""
+            if str_at(item, "phase") == .Some("final_answer") { last_final = .Some(text.clone()) }
+            last = text
+            any = true
+        }
+    }
+    if last_final is .Some(t) { return t.clone() }
+    if any { last } else { "" }
+}
+
+priv fn turn_failed(c: agents.Codex, turn: std.json.Value) -> agents.AgentError {
+    let error: Option<std.json.Value> = match turn.get_view("error") {
+        .Some(e) => if e.is_object() { .Some(e.to_owned()) } else { c.last_error.clone() }
+        .None => c.last_error.clone()
+    }
+    let message = match error {
+        .Some(e) => str_at(e, "message") ?? ""
+        .None => ""
+    }
+    if str_at(turn, "status") == .Some("interrupted") { return agents.AgentError.Stopped }
+    let info = match error {
+        .Some(e) => str_at(e, "codexErrorInfo") ?? ""
+        .None => ""
+    }
+    if info == "unauthorized" || codex_auth_words(message) { return agents.AgentError.Auth { message: CODEX_LOGIN_HINT.clone() } }
+    agents.AgentError.Failed { message: if message.is_empty() { "Codex turn failed" } else { "Codex turn failed: $message" } }
+}
+
+priv fn finish_turn(mut c: agents.Codex, turn: std.json.Value) -> Vec<agents.Step> {
+    let out: Vec<agents.Step> = [agents.Step.Say(c.carry.flush())]
+    if str_at(turn, "status") != .Some("completed") {
+        out.push(agents.Step.Fail(turn_failed(c, turn)))
+        return out
+    }
+    let text = final_text(c, turn)
+    let .Run(req) = c.goal else { return out }
+    let answer: str = if req.schema.is_some() {
+        match structured_json(text) {
+            .Some(json) => json
+            .None => {
+                let shown = preview(text)
+                out.push(agents.Step.Fail(agents.AgentError.InvalidOutput { message: "Codex returned invalid structured output: ${if shown.is_empty() { "(empty)" } else { shown }}" }))
+                return out
+            }
+        }
+    } else { text }
+    c.answer = .Some(agents.Answer { text: answer })
+    c.phase = agents.Phase.Done
+    out.push(agents.Step.Finish)
+    out
+}
+
+/// The raw text of `params.delta`, escapes intact, so a split surrogate pair can be joined.
+priv fn raw_delta(raw: str) -> Option<str> {
+    let c = std.json.Cursor.new(raw)
+    let r = try { std.text.from_utf8_lossy(c.field("params")?.field("delta")?.as_str_raw()?) }
+    match move r {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn on_notification(mut c: agents.Codex, method: str, params: std.json.Value, raw: str) -> Vec<agents.Step> {
+    if !(c.phase == agents.Phase.Starting || c.phase == agents.Phase.Turn) { return [] }
+    if str_at(params, "threadId") != .Some(c.thread.clone()) { return [] }
+    match method {
+        "item/agentMessage/delta" => {
+            let .Some(delta) = raw_delta(raw) else { return [] }
+            let item = str_at(params, "itemId") ?? ""
+            let out: Vec<agents.Step> = []
+            if c.streaming != item {
+                out.push(agents.Step.Say(c.carry.flush()))
+                // Consecutive agent messages, such as commentary and then the answer, are set apart.
+                if c.streamed_any { out.push(agents.Step.Say("\n\n")) }
+                c.streaming = item
+            }
+            c.streamed_any = true
+            out.push(agents.Step.Say(c.carry.take(delta)))
+            out
+        }
+        "item/completed" => {
+            if params.get_view("item") is .Some(it) {
+                let item = it.to_owned()
+                if is_agent_message(item) {
+                    let text = str_at(item, "text") ?? ""
+                    if str_at(item, "phase") == .Some("final_answer") { c.last_final = .Some(text.clone()) }
+                    c.last_message = .Some(text)
+                }
+            }
+            []
+        }
+        "error" => {
+            if params.get_view("error") is .Some(e) {
+                let error = e.to_owned()
+                if str_at(error, "message").is_some() && !truthy(params, "willRetry") { c.last_error = .Some(error) }
+            }
+            []
+        }
+        "turn/completed" => {
+            let .Some(t) = params.get_view("turn") else { return [] }
+            let turn = t.to_owned()
+            if str_at(turn, "status").is_none() { return [] }
+            finish_turn(mut c, turn)
+        }
+        _ => []
+    }
+}
+
+impl agents.Machine for agents.Codex {
+    fn begin(mut m: Self, now: agents.Now) -> Vec<agents.Step> {
+        if m.goal is .Run(req) && req.schema is .Some(s) && (try { std.json.Value.parse(s)? }).is_err() {
+            return [agents.Step.Fail(agents.AgentError.Failed { message: "The job's schema is not valid JSON." })]
+        }
+        let params = "{\"clientInfo\":{\"name\":\"mint\",\"title\":\"mint\",\"version\":${agents.json_str(if m.client_version.is_empty() { "0.0.0" } else { m.client_version })}},\"capabilities\":{\"experimentalApi\":true,\"requestAttestation\":false}}"
+        [ask(mut m, "initialize", params, m.init_ns, now)]
+    }
+
+    fn take(mut m: Self, line: std.json.Value, raw: str, now: agents.Now) -> Vec<agents.Step> {
+        match agents.Rpc.of(line) {
+            .Request { id, method, .. } => [agents.Step.Send(codex_answer(id, method, now))]
+            .Notification { method, params } => on_notification(mut m, method, params, raw)
+            .Result { id, value } => if m.waiting != 0 && id == "${m.waiting}" { on_result(mut m, value, now) } else { [] }
+            .Error { id, message, .. } => if m.waiting != 0 && id == "${m.waiting}" { on_error(mut m, message, now) } else { [] }
+            .Other => []
+        }
+    }
+
+    fn due(m: Self) -> u64 { m.due }
+
+    fn expired(mut m: Self, now: agents.Now) -> Vec<agents.Step> {
+        if m.phase == agents.Phase.Turn || (m.phase == agents.Phase.Starting && now.mono_ns >= m.turn_due) {
+            return [agents.Step.Fail(agents.AgentError.Failed { message: "Codex turn timed out after ${turn_budget(m.turn_ns)}" })]
+        }
+        // A login check that does not answer is not fatal to a turn: the turn itself reports a
+        // real login failure.
+        if m.phase == agents.Phase.Account && !(m.goal is .Check) { return start_thread(mut m, now) }
+        let e = codex_error(context(m), timeout_words(m), agents.Why.Timeout)
+        if m.goal is .Check {
+            m.checked = .Some(agents.Check { ok: false, message: agent_words(e) })
+            m.phase = agents.Phase.Done
+            m.due = std.u64.MAX
+            return [agents.Step.Finish]
+        }
+        [agents.Step.Fail(e)]
+    }
+
+    fn ended(m: Self, why: str) -> agents.AgentError {
+        if m.phase == agents.Phase.Starting || m.phase == agents.Phase.Turn {
+            return agents.AgentError.Unavailable { message: "Codex app-server stopped unexpectedly: $why" }
+        }
+        codex_error(context(m), why, agents.Why.Process)
+    }
+}
+
+/// Codex as mint's agent. Every call starts one `codex app-server` and ends it before returning.
+pub layer agents.Agent.Codex(move config: agents.CodexConfig): agents.Agent needs { agents.Turn, std.sys.Clock, std.sys.Fs } {
+    fn run(req: agents.Request) -> agents.Answer fails { agents.AgentError } {
+        if agents.Turn.stopped() { fail agents.AgentError.Stopped }
+        let .Some(bin) = find_codex(config) else { fail agents.AgentError.Unavailable { message: CODEX_MISSING.clone() } }
+        if !req.folder.starts_with("/") { fail agents.AgentError.Failed { message: "The class folder is not an absolute path: ${req.folder}" } }
+        let done = agents.drive(agents.Codex.run(req, config), codex_launch(bin, req.folder, config.vars))?
+        let .Some(answer) = done.answer() else { fail agents.AgentError.Failed { message: "Codex finished without an answer." } }
+        answer
+    }
+    fn check() -> agents.Check {
+        let .Some(bin) = find_codex(config) else { return agents.Check { ok: false, message: CODEX_MISSING.clone() } }
+        let done = try { agents.drive(agents.Codex.check(config), codex_launch(bin, "/", config.vars))? }
+        match done {
+            .Ok(m) => m.checked() ?? agents.Check { ok: false, message: "Codex finished without an answer." }
+            .Err(e) => agents.Check { ok: false, message: agent_words(e) }
+        }
+    }
+    fn models() -> Vec<model.ModelOption> fails { agents.AgentError } {
+        let .Some(bin) = find_codex(config) else { fail agents.AgentError.Unavailable { message: CODEX_MISSING.clone() } }
+        let done = agents.drive(agents.Codex.models(config), codex_launch(bin, "/", config.vars))?
+        done.listed()
+    }
+}
+
+priv fn codex_launch(bin: str, cwd: str, vars: Vec<(str, str)>) -> agents.Launch {
+    agents.Launch { argv: [bin.clone(), "app-server"], env: agents.child_env(bin, CODEX_VARS, vars), cwd: cwd.clone(), name: CODEX_NAME.clone() }
+}

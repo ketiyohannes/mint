@@ -1,0 +1,306 @@
+/// The Codex machine with no process: recorded app-server lines in, steps out.
+namespace agents.codex_machine_tests
+
+priv fn request(prompt: str) -> agents.Request {
+    agents.Request { purpose: "test", system: "  You are a tutor.  ", prompt: prompt.clone(), model: "", folder: "/tmp/class", limits: agents.Limits { files: .Nothing, web: .Nothing }, demo: "" }
+}
+
+priv fn at(ms: u64) -> agents.Now { agents.Now { mono_ns: ms * 1_000_000, unix_s: 1_700_000_000 } }
+
+priv fn parse(line: str) -> std.json.Value { std.json.Value.parse(line) ?? std.json.Value.Null }
+
+/// Feeds lines as if they arrived at `ms`, and gathers the steps.
+priv fn feed(mut m: agents.Codex, lines: [str], ms: u64) -> Vec<agents.Step> {
+    let out: Vec<agents.Step> = []
+    for l in lines {
+        for s in move agents.Machine.take(mut m, parse(l), l, at(ms)) { out.push(s) }
+    }
+    out
+}
+
+priv fn sent(steps: Vec<agents.Step>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in steps { if s is .Send(l) { out.push(l.clone()) } }
+    out
+}
+
+priv fn said(steps: Vec<agents.Step>) -> str {
+    let out: str = ""
+    for s in steps { if s is .Say(t) { out.push(t) } }
+    out
+}
+
+priv fn failure(steps: Vec<agents.Step>) -> Option<agents.AgentError> {
+    for s in steps { if s is .Fail(e) { return .Some(e.clone()) } }
+    .None
+}
+
+priv fn finished(steps: Vec<agents.Step>) -> bool { steps.any({ s => s == agents.Step.Finish }) }
+
+/// A run brought to its streaming turn: initialize, account, thread and turn answered.
+priv fn streaming(req: agents.Request) -> agents.Codex {
+    let m = agents.Codex.run(req, agents.CodexConfig {})
+    let _ = agents.Machine.begin(mut m, at(0))
+    let _ = feed(mut m, ["{\"id\":1,\"result\":{\"userAgent\":\"x\"}}", "{\"id\":2,\"result\":{\"account\":{\"type\":\"chatgpt\"},\"requiresOpenaiAuth\":true}}", "{\"id\":3,\"result\":{\"thread\":{\"id\":\"thread-1\"}}}", "{\"id\":4,\"result\":{\"turn\":{\"id\":\"turn-2\"}}}"], 10)
+    m
+}
+
+priv fn delta(item: str, text: str) -> str { "{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"thread-1\",\"turnId\":\"turn-2\",\"itemId\":\"$item\",\"delta\":$text}}" }
+
+priv fn completed(status: str, rest: str) -> str { "{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"thread-1\",\"turn\":{\"id\":\"turn-2\",\"status\":\"$status\"$rest}}}" }
+
+test "a run sends initialize, initialized, account/read, thread/start and turn/start in order" {
+    let req = request("ECHO")
+    req.model = "gpt-test"
+    req.effort = .Some(agents.Effort.Low)
+    req.limits = agents.Limits { files: .ClassFolder, web: .Trusted { domains: ["en.wikipedia.org", "https://www.Khanacademy.org/"] } }
+    let m = agents.Codex.run(req, agents.CodexConfig { client_version: "1.2.3" })
+    let first = agents.Machine.begin(mut m, at(0))
+    assert sent(first) == ["{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"mint\",\"title\":\"mint\",\"version\":\"1.2.3\"},\"capabilities\":{\"experimentalApi\":true,\"requestAttestation\":false}}}"]
+    let second = feed(mut m, ["{\"id\":1,\"result\":{}}"], 5)
+    assert sent(second) == ["{\"method\":\"initialized\"}", "{\"id\":2,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}"]
+    let third = feed(mut m, ["{\"id\":2,\"result\":{\"account\":{\"type\":\"apiKey\"},\"requiresOpenaiAuth\":true}}"], 6)
+    let instructions = "You are a tutor.\n\n# Tool policy\n- You may read files inside the working directory using read-only commands. Never create, modify, or delete files.\n- Web search is available, restricted to these domains: en.wikipedia.org, https://www.Khanacademy.org/. Do not use or cite any other web source.\n- Do not ask the user questions; this turn is non-interactive."
+    assert sent(third) == ["{\"id\":3,\"method\":\"thread/start\",\"params\":{\"cwd\":\"/tmp/class\",\"model\":\"gpt-test\",\"ephemeral\":true,\"sandbox\":\"read-only\",\"approvalPolicy\":\"never\",\"developerInstructions\":${agents.json_str(instructions)},\"config\":{\"web_search\":\"live\",\"tools\":{\"web_search\":{\"allowed_domains\":[\"en.wikipedia.org\",\"https://www.Khanacademy.org/\"]}}}}}"]
+    let fourth = feed(mut m, ["{\"id\":3,\"result\":{\"thread\":{\"id\":\"thread-9\"}}}"], 7)
+    assert sent(fourth) == ["{\"id\":4,\"method\":\"turn/start\",\"params\":{\"threadId\":\"thread-9\",\"input\":[{\"type\":\"text\",\"text\":\"ECHO\",\"text_elements\":[]}],\"effort\":\"low\"}}"]
+}
+
+test "with no files and no web the thread is told so, and a schema goes with the turn" {
+    let req = request("Q")
+    req.schema = .Some("{\"type\":\"object\"}")
+    let m = agents.Codex.run(req, agents.CodexConfig {})
+    let _ = agents.Machine.begin(mut m, at(0))
+    let t = sent(feed(mut m, ["{\"id\":1,\"result\":{}}", "{\"id\":2,\"result\":{\"account\":null,\"requiresOpenaiAuth\":false}}"], 1))
+    assert t.len() == 3 && t[2].contains("\"config\":{\"web_search\":\"disabled\"}") && !t[2].contains("\"model\"") && !t[2].contains("\"tools\"")
+    assert t[2].contains("Do not run shell commands or use any file tools.") && t[2].contains("Do not access the web.")
+    let u = sent(feed(mut m, ["{\"id\":3,\"result\":{\"thread\":{\"id\":\"th\"}}}"], 2))
+    assert u == ["{\"id\":4,\"method\":\"turn/start\",\"params\":{\"threadId\":\"th\",\"input\":[{\"type\":\"text\",\"text\":\"Q\",\"text_elements\":[]}],\"outputSchema\":{\"type\":\"object\"}}}"]
+}
+
+test "every request the app-server makes is declined or answered as runtime.ts answers it" {
+    let m = streaming(request("x"))
+    let asks: Vec<(str, str)> = [
+        ("item/commandExecution/requestApproval", "{\"id\":1001,\"result\":{\"decision\":\"decline\"}}"),
+        ("item/fileChange/requestApproval", "{\"id\":1001,\"result\":{\"decision\":\"decline\"}}"),
+        ("item/permissions/requestApproval", "{\"id\":1001,\"result\":{\"permissions\":{},\"scope\":\"turn\"}}"),
+        ("execCommandApproval", "{\"id\":1001,\"result\":{\"decision\":{\"denied\":{\"rejection\":\"mint runs Codex read-only; this action is not allowed.\"}}}}"),
+        ("applyPatchApproval", "{\"id\":1001,\"result\":{\"decision\":{\"denied\":{\"rejection\":\"mint runs Codex read-only; this action is not allowed.\"}}}}"),
+        ("item/tool/call", "{\"id\":1001,\"result\":{\"contentItems\":[{\"type\":\"inputText\",\"text\":\"Tool not available\"}],\"success\":false}}"),
+        ("mcpServer/elicitation/request", "{\"id\":1001,\"result\":{\"action\":\"decline\",\"content\":null,\"_meta\":null}}"),
+        ("item/tool/requestUserInput", "{\"id\":1001,\"result\":{\"answers\":{}}}"),
+        ("currentTime/read", "{\"id\":1001,\"result\":{\"currentTimeAt\":1700000000}}"),
+        ("made/up", "{\"id\":1001,\"error\":{\"code\":-32601,\"message\":\"Method not supported: made/up\"}}"),
+    ]
+    for a in asks {
+        let got = sent(feed(mut m, ["{\"id\":1001,\"method\":\"${a.0}\",\"params\":{\"threadId\":\"thread-1\"}}"], 20))
+        assert got == [a.1.clone()]
+    }
+    assert sent(feed(mut m, ["{\"id\":\"srv-7\",\"method\":\"item/fileChange/requestApproval\"}"], 20)) == ["{\"id\":\"srv-7\",\"result\":{\"decision\":\"decline\"}}"]
+}
+
+test "deltas stream, consecutive messages are set apart, and the final answer wins" {
+    let m = streaming(request("x"))
+    let steps = feed(mut m, [
+        delta("c", "\"Thinking out loud.\""),
+        "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"id\":\"c\",\"text\":\"Thinking out loud.\",\"phase\":\"commentary\"}}}",
+        "{\"method\":\"item/reasoning/textDelta\",\"params\":{\"threadId\":\"thread-1\",\"itemId\":\"r\",\"delta\":\"SECRET_REASONING\"}}",
+        delta("m", "\"Hello \""),
+        delta("m", "\"there\""),
+        delta("m", "\"x\"").replace("thread-1", "thread-other"),
+        "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"id\":\"m\",\"text\":\"Hello there\",\"phase\":\"final_answer\"}}}",
+        completed("completed", ""),
+    ], 30)
+    assert said(steps) == "Thinking out loud.\n\nHello there"
+    assert finished(steps) && m.answer() == .Some(agents.Answer { text: "Hello there" })
+}
+
+test "without streamed items the last final answer of the finished turn is the text" {
+    let m = streaming(request("x"))
+    let items = ",\"items\":[{\"type\":\"agentMessage\",\"id\":\"a\",\"text\":\"first\",\"phase\":\"final_answer\"},{\"type\":\"agentMessage\",\"id\":\"b\",\"text\":\"note\",\"phase\":\"commentary\"},{\"type\":\"reasoning\",\"id\":\"r\"}]"
+    let steps = feed(mut m, [completed("completed", items)], 30)
+    assert finished(steps) && m.answer() == .Some(agents.Answer { text: "first" })
+    let n = streaming(request("x"))
+    let _ = feed(mut n, ["{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"id\":\"b\",\"text\":\"only\",\"phase\":null}}}", completed("completed", "")], 30)
+    assert n.answer() == .Some(agents.Answer { text: "only" })
+    let e = streaming(request("x"))
+    let _ = feed(mut e, [completed("completed", ",\"items\":[]")], 30)
+    assert e.answer() == .Some(agents.Answer { text: "" })
+}
+
+test "a surrogate pair cut between deltas arrives whole, and a lost half as U+FFFD" {
+    let m = streaming(request("x"))
+    let steps = feed(mut m, [delta("m", "\"ab\\ud83d\""), "{\"method\":\"item/reasoning/textDelta\",\"params\":{\"threadId\":\"thread-1\",\"delta\":\"r\"}}", delta("m", "\"\\ude00cd\"")], 30)
+    let pieces: Vec<str> = []
+    for s in steps { if s is .Say(t) && !t.is_empty() { pieces.push(t.clone()) } }
+    assert pieces == ["ab", "😀cd"]
+    let half = streaming(request("x"))
+    let h = feed(mut half, [delta("a", "\"ab\\ud83d\""), delta("b", "\"cd\""), completed("completed", "")], 30)
+    assert said(h) == "ab\u{fffd}\n\ncd"
+    let tail = streaming(request("x"))
+    let t = feed(mut tail, [delta("a", "\"ab\\ud83d\""), completed("completed", "")], 30)
+    assert said(t) == "ab\u{fffd}"
+}
+
+test "structured answers are read through fences and prose, and anything else is invalid output" {
+    assert agents.structured_json("{\"a\":1}") == .Some("{\"a\":1}")
+    assert agents.structured_json("```json\n{\"a\":1}\n```") == .Some("{\"a\":1}")
+    assert agents.structured_json("```\n[1,2]\n```") == .Some("[1,2]")
+    assert agents.structured_json("Here you go: {\"a\":1} done") == .Some("{\"a\":1}")
+    assert agents.structured_json("no json here") == .None
+    assert agents.structured_json("") == .None
+    let req = request("x")
+    req.schema = .Some("{\"type\":\"object\"}")
+    let m = streaming(req)
+    let steps = feed(mut m, ["{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"id\":\"m\",\"text\":\"```json\\n{\\\"answer\\\":\\\"FENCED\\\"}\\n```\",\"phase\":\"final_answer\"}}}", completed("completed", "")], 30)
+    assert finished(steps) && m.answer() == .Some(agents.Answer { text: "{\"answer\":\"FENCED\"}" })
+    let bad = streaming(req)
+    let b = feed(mut bad, ["{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"id\":\"m\",\"text\":\"Sorry, here is prose.\",\"phase\":\"final_answer\"}}}", completed("completed", "")], 30)
+    assert failure(b) == .Some(agents.AgentError.InvalidOutput { message: "Codex returned invalid structured output: Sorry, here is prose." })
+    let long = streaming(req)
+    let text: str = ""
+    for _ in 0..250 { text.push("é") }
+    let l = feed(mut long, ["{\"method\":\"item/completed\",\"params\":{\"threadId\":\"thread-1\",\"item\":{\"type\":\"agentMessage\",\"id\":\"m\",\"text\":\"$text\",\"phase\":\"final_answer\"}}}", completed("completed", "")], 30)
+    let shown = text[0..400].clone()
+    assert failure(l) == .Some(agents.AgentError.InvalidOutput { message: "Codex returned invalid structured output: $shown..." })
+    let empty = streaming(req)
+    assert failure(feed(mut empty, [completed("completed", "")], 30)) == .Some(agents.AgentError.InvalidOutput { message: "Codex returned invalid structured output: (empty)" })
+    let broken = request("x")
+    broken.schema = .Some("{not json")
+    let k = agents.Codex.run(broken, agents.CodexConfig {})
+    assert failure(agents.Machine.begin(mut k, at(0))) == .Some(agents.AgentError.Failed { message: "The job's schema is not valid JSON." })
+}
+
+test "failed, unauthorized and interrupted turns read as failed, auth and stopped" {
+    let m = streaming(request("x"))
+    let f = feed(mut m, ["{\"method\":\"error\",\"params\":{\"threadId\":\"thread-1\",\"error\":{\"message\":\"model exploded\",\"codexErrorInfo\":\"other\"},\"willRetry\":false}}", completed("failed", "")], 30)
+    assert failure(f) == .Some(agents.AgentError.Failed { message: "Codex turn failed: model exploded" })
+    let r = streaming(request("x"))
+    let retried = feed(mut r, ["{\"method\":\"error\",\"params\":{\"threadId\":\"thread-1\",\"error\":{\"message\":\"blip\"},\"willRetry\":true}}", completed("failed", ",\"error\":null")], 30)
+    assert failure(retried) == .Some(agents.AgentError.Failed { message: "Codex turn failed" })
+    let a = streaming(request("x"))
+    assert failure(feed(mut a, [completed("failed", ",\"error\":{\"message\":\"unexpected status 401 Unauthorized\",\"codexErrorInfo\":\"unauthorized\"}")], 30)) == .Some(agents.AgentError.Auth { message: agents.CODEX_LOGIN_HINT })
+    let w = streaming(request("x"))
+    assert failure(feed(mut w, [completed("failed", ",\"error\":{\"message\":\"Login required\",\"codexErrorInfo\":null}")], 30)) == .Some(agents.AgentError.Auth { message: agents.CODEX_LOGIN_HINT })
+    let i = streaming(request("x"))
+    assert failure(feed(mut i, [completed("interrupted", "")], 30)) == .Some(agents.AgentError.Stopped)
+}
+
+test "the login words are read as Electron's isAuthFailure reads them" {
+    assert agents.codex_auth_words("Not logged in") && agents.codex_auth_words("HTTP 401") && agents.codex_auth_words("unauthorised") && agents.codex_auth_words("run codex login") && agents.codex_auth_words("Authentication failed")
+    assert !agents.codex_auth_words("error 4010") && !agents.codex_auth_words("x401") && !agents.codex_auth_words("model exploded")
+}
+
+test "a logged-out account ends a run as auth before any thread starts, and a failed account read does not" {
+    let m = agents.Codex.run(request("x"), agents.CodexConfig {})
+    let _ = agents.Machine.begin(mut m, at(0))
+    let out = feed(mut m, ["{\"id\":1,\"result\":{}}", "{\"id\":2,\"result\":{\"account\":null,\"requiresOpenaiAuth\":true}}"], 1)
+    assert failure(out) == .Some(agents.AgentError.Auth { message: agents.CODEX_LOGIN_HINT })
+    assert !sent(out).any({ l => l.contains("thread/start") })
+    let n = agents.Codex.run(request("x"), agents.CodexConfig {})
+    let _ = agents.Machine.begin(mut n, at(0))
+    let next = sent(feed(mut n, ["{\"id\":1,\"result\":{}}", "{\"id\":2,\"error\":{\"code\":-32000,\"message\":\"no\"}}"], 1))
+    assert next.len() == 3 && next[2].contains("thread/start")
+}
+
+test "an error answer names the request that failed" {
+    let m = agents.Codex.run(request("x"), agents.CodexConfig {})
+    let _ = agents.Machine.begin(mut m, at(0))
+    let init = feed(mut m, ["{\"id\":1,\"error\":{\"code\":-32000,\"message\":\"bad client\"}}"], 1)
+    assert failure(init) == .Some(agents.AgentError.Failed { message: "Codex initialize failed: bad client" })
+    let t = agents.Codex.run(request("x"), agents.CodexConfig {})
+    let _ = agents.Machine.begin(mut t, at(0))
+    let th = feed(mut t, ["{\"id\":1,\"result\":{}}", "{\"id\":2,\"result\":{\"account\":{\"type\":\"apiKey\"}}}", "{\"id\":3,\"error\":{\"code\":-32600,\"message\":\"thread not found: x\"}}"], 1)
+    assert failure(th) == .Some(agents.AgentError.Failed { message: "Codex thread/start failed: thread not found: x" })
+    let s = agents.Codex.run(request("x"), agents.CodexConfig {})
+    let _ = agents.Machine.begin(mut s, at(0))
+    let ts = feed(mut s, ["{\"id\":1,\"result\":{}}", "{\"id\":2,\"result\":{\"account\":{\"type\":\"apiKey\"}}}", "{\"id\":3,\"result\":{\"thread\":{\"id\":\"t\"}}}", "{\"id\":4,\"error\":{\"code\":-32600,\"message\":\"busy\"}}"], 1)
+    assert failure(ts) == .Some(agents.AgentError.Failed { message: "Codex turn/start failed: busy" })
+    let late = streaming(request("x"))
+    assert feed(mut late, ["{\"id\":3,\"result\":{}}", "{\"id\":99,\"error\":{\"code\":1,\"message\":\"x\"}}"], 40).is_empty()
+}
+
+test "each wait has its own limit and its own words" {
+    let cfg = agents.CodexConfig { init_ns: 30_000_000_000, request_ns: 60_000_000_000, turn_ns: 360_000_000_000 }
+    let m = agents.Codex.run(request("x"), cfg)
+    let _ = agents.Machine.begin(mut m, at(1000))
+    assert agents.Machine.due(m) == 31_000_000_000
+    assert failure(agents.Machine.expired(mut m, at(31_000))) == .Some(agents.AgentError.Unavailable { message: "Codex app-server did not respond (initialize): JSON-RPC request \"initialize\" timed out after 30000 ms" })
+    let a = agents.Codex.run(request("x"), cfg)
+    let _ = agents.Machine.begin(mut a, at(0))
+    let _ = feed(mut a, ["{\"id\":1,\"result\":{}}"], 10)
+    assert agents.Machine.due(a) == 60_010_000_000
+    assert sent(agents.Machine.expired(mut a, at(60_010))) == ["{\"id\":3,\"method\":\"thread/start\",\"params\":${agents.thread_params(request("x"))}}"]
+    assert failure(agents.Machine.expired(mut a, at(120_010))) == .Some(agents.AgentError.Unavailable { message: "Codex app-server did not respond (thread/start): JSON-RPC request \"thread/start\" timed out after 60000 ms" })
+    let t = streaming(request("x"))
+    assert agents.Machine.due(t) == 360_010_000_000
+    assert failure(agents.Machine.expired(mut t, at(360_010))) == .Some(agents.AgentError.Failed { message: "Codex turn timed out after 6 min" })
+    assert agents.turn_budget(150_000_000) == "0 s" && agents.turn_budget(45_000_000_000) == "45 s" && agents.turn_budget(90_000_000_000) == "1.5 min" && agents.turn_budget(360_000_000_000) == "6 min"
+}
+
+test "a process that ends is told as Electron tells it, by where the conversation was" {
+    let m = agents.Codex.run(request("x"), agents.CodexConfig {})
+    let _ = agents.Machine.begin(mut m, at(0))
+    assert agents.Machine.ended(m, "process exited with code 3") == agents.AgentError.Unavailable { message: "Codex app-server unavailable (initialize): process exited with code 3" }
+    let t = streaming(request("x"))
+    assert agents.Machine.ended(t, "process exited with code 3\nERROR fake codex: simulated crash") == agents.AgentError.Unavailable { message: "Codex app-server stopped unexpectedly: process exited with code 3\nERROR fake codex: simulated crash" }
+    assert agents.Machine.ended(m, "error: not logged in") == agents.AgentError.Auth { message: agents.CODEX_LOGIN_HINT }
+}
+
+test "a check reports the login method, a logged-out account, or what went wrong" {
+    let cases: Vec<(str, agents.Check)> = [
+        ("{\"id\":2,\"result\":{\"account\":{\"type\":\"chatgpt\",\"email\":\"a@b\"},\"requiresOpenaiAuth\":true}}", agents.Check { ok: true, message: "Codex app-server ready (ChatGPT login)" }),
+        ("{\"id\":2,\"result\":{\"account\":{\"type\":\"apiKey\"},\"requiresOpenaiAuth\":true}}", agents.Check { ok: true, message: "Codex app-server ready (API key)" }),
+        ("{\"id\":2,\"result\":{\"account\":{\"type\":\"amazonBedrock\"}}}", agents.Check { ok: true, message: "Codex app-server ready (Amazon Bedrock)" }),
+        ("{\"id\":2,\"result\":{\"account\":{\"type\":\"other\"}}}", agents.Check { ok: true, message: "Codex app-server ready (signed in)" }),
+        ("{\"id\":2,\"result\":{\"account\":null,\"requiresOpenaiAuth\":true}}", agents.Check { ok: false, message: agents.CODEX_LOGIN_HINT }),
+        ("{\"id\":2,\"result\":{\"account\":null,\"requiresOpenaiAuth\":false}}", agents.Check { ok: true, message: "Codex app-server ready (no login required)" }),
+        ("{\"id\":2,\"error\":{\"code\":-1,\"message\":\"boom\"}}", agents.Check { ok: false, message: "Codex startup failed: boom" }),
+    ]
+    for c in cases {
+        let m = agents.Codex.check(agents.CodexConfig {})
+        let _ = agents.Machine.begin(mut m, at(0))
+        let steps = feed(mut m, ["{\"id\":1,\"result\":{}}", c.0.clone()], 1)
+        assert finished(steps) && m.checked() == .Some(c.1.clone())
+    }
+    let slow = agents.Codex.check(agents.CodexConfig {})
+    let _ = agents.Machine.begin(mut slow, at(0))
+    let _ = feed(mut slow, ["{\"id\":1,\"result\":{}}"], 1)
+    assert finished(agents.Machine.expired(mut slow, at(60_001))) && slow.checked() == .Some(agents.Check { ok: false, message: "Codex app-server did not respond (startup): JSON-RPC request \"account/read\" timed out after 60000 ms" })
+}
+
+test "models are listed page by page, hidden ones left out, for at most ten pages" {
+    let m = agents.Codex.models(agents.CodexConfig {})
+    let _ = agents.Machine.begin(mut m, at(0))
+    let s1 = feed(mut m, ["{\"id\":1,\"result\":{}}"], 1)
+    assert sent(s1) == ["{\"method\":\"initialized\"}", "{\"id\":2,\"method\":\"model/list\",\"params\":{\"cursor\":null,\"includeHidden\":false}}"]
+    let s2 = feed(mut m, ["{\"id\":2,\"result\":{\"data\":[{\"id\":\"a\",\"model\":\"gpt-a\",\"displayName\":\"GPT A\",\"description\":\"fast\",\"hidden\":false,\"isDefault\":true},{\"id\":\"h\",\"model\":\"h\",\"displayName\":\"H\",\"description\":\"\",\"hidden\":true,\"isDefault\":false}],\"nextCursor\":\"p2\"}}"], 2)
+    assert sent(s2) == ["{\"id\":3,\"method\":\"model/list\",\"params\":{\"cursor\":\"p2\",\"includeHidden\":false}}"]
+    let s3 = feed(mut m, ["{\"id\":3,\"result\":{\"data\":[{\"id\":\"b\",\"model\":\"\",\"displayName\":\"\",\"description\":null,\"hidden\":false}],\"nextCursor\":null}}"], 3)
+    assert finished(s3)
+    assert m.listed() == [
+        model.ModelOption { id: "gpt-a", label: "GPT A", description: "fast", is_default: .Some(true) },
+        model.ModelOption { id: "b", label: "b", description: "", is_default: .Some(false) },
+    ]
+    let loop_ = agents.Codex.models(agents.CodexConfig {})
+    let _ = agents.Machine.begin(mut loop_, at(0))
+    let _ = feed(mut loop_, ["{\"id\":1,\"result\":{}}"], 1)
+    let pages: u64 = 0
+    for k in 2..20 {
+        let st = feed(mut loop_, ["{\"id\":$k,\"result\":{\"data\":[],\"nextCursor\":\"again\"}}"], 2)
+        pages += 1
+        if finished(st) { break }
+    }
+    assert pages == 10
+    let e = agents.Codex.models(agents.CodexConfig {})
+    let _ = agents.Machine.begin(mut e, at(0))
+    assert failure(feed(mut e, ["{\"id\":1,\"result\":{}}", "{\"id\":2,\"error\":{\"code\":-32601,\"message\":\"unknown method model/list\"}}"], 1)) == .Some(agents.AgentError.Failed { message: "Codex model/list failed: unknown method model/list" })
+}
+
+test "the child's environment keeps only allowed variables and merges PATH" {
+    let vars: Vec<(str, str)> = [("HOME", "/Users/x"), ("PATH", "/usr/bin:/custom::/usr/bin"), ("ANTHROPIC_API_KEY", "sk-ant-secret"), ("OPENAI_API_KEY", "sk-openai"), ("LC_ALL", "en_US.UTF-8"), ("HTTPS_PROXY", "http://proxy"), ("ELECTRON_RUN_AS_NODE", "1"), ("MINT_SECRET", "s"), ("CODEX_HOME", "/Users/x/.codex"), ("SSL_CERT_FILE", "/c.pem")]
+    let env = agents.child_env("/opt/tools/bin/codex", agents.CODEX_VARS, vars)
+    assert env == [("HOME", "/Users/x"), ("OPENAI_API_KEY", "sk-openai"), ("LC_ALL", "en_US.UTF-8"), ("HTTPS_PROXY", "http://proxy"), ("CODEX_HOME", "/Users/x/.codex"), ("SSL_CERT_FILE", "/c.pem"), ("PATH", "/usr/bin:/custom:/opt/tools/bin:/Users/x/.local/bin:/opt/homebrew/bin:/usr/local/bin:/bin")]
+    let bare = agents.child_env("/a/codex", [], [("ANTHROPIC_API_KEY", "k")])
+    assert bare == [("PATH", "/a:.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")]
+}
