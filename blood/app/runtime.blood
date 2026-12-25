@@ -539,6 +539,9 @@ priv fn take_launched(mut w: Vec<mint.Launched>, slot: u64) -> Option<mint.Launc
 
 // ---- the UI side ----
 
+/// The answer a request gets when the backlog refuses it, which the learner reads in its notice.
+pub const BUSY_TEXT: str = "Mint is busy: this action did not go through. Try again."
+
 /// Whether `Link.send` took a command.
 @derive(Copy, Eq, Show)
 pub enum Taken {
@@ -647,28 +650,38 @@ pub fn Link.save_secret(mut l: mint.Link, rt: mint.Runtime, request: model.Reque
     }
 }
 
-/// Sends every root command waiting in `out`. Answers how many were refused.
-priv fn Link.send_all(mut l: mint.Link, rt: mint.Runtime, mut out: model.Outbox) -> u64 {
+/// Sends every root command waiting in `out`. Answers how many were refused, and the requests
+/// among them, which the state thread will never answer.
+priv fn Link.send_all(mut l: mint.Link, rt: mint.Runtime, mut out: model.Outbox) -> (u64, Vec<model.RequestId>) {
     let refused: u64 = 0
+    let asked: Vec<model.RequestId> = []
     for c in move out.take_commands() {
-        if l.send(rt, move c) == .Refused { refused += 1 }
+        let request: Option<model.RequestId> = if c is .Ask { request, .. } { .Some(request) } else { .None }
+        if l.send(rt, move c) == .Refused {
+            if request is .Some(r) { asked.push(r) } else { refused += 1 }
+        }
     }
-    refused
+    (refused, asked)
 }
 
 /// One turn of the UI thread, run after every return of the window loop: hands each event that
 /// arrived to `deliver`, sends what the root put in its outbox, retries the commands still waiting
-/// for room, and tells `deliver` how many were refused. The app, the probe and the tests all run
-/// this one turn. While commands wait, the state thread wakes the UI thread when it makes room.
+/// for room, and tells `deliver` how many were refused. A refused request is answered here, since
+/// the state thread never sees it: whoever asked hears it failed, can ask again, and its notice is
+/// the only one the learner sees for it. The app, the probe and the tests all run this one turn.
+/// While commands wait, the state thread wakes the UI thread when it makes room.
 pub fn Link.turn(mut l: mint.Link, rt: mint.Runtime, mut s: mint.State, deliver: (mut mint.State, move mint.Msg) -> ()) needs { mint.Pipe } {
     let events: Vec<model.Event> = []
     l.drain(rt, mut events)
     for e in move events { deliver(mut s, .Event { e }) }
     loop {
-        let refused = l.send_all(rt, mut s.out)
+        let (refused, asked) = l.send_all(rt, mut s.out)
         l.pump(rt)
-        if refused == 0 { break }
-        deliver(mut s, .Refused { count: refused })
+        if refused == 0 && asked.is_empty() { break }
+        for request in asked {
+            deliver(mut s, .Event { e: .Answer { request, outcome: .Failed { failure: .Learner { message: BUSY_TEXT } } } })
+        }
+        if refused > 0 { deliver(mut s, .Refused { count: refused }) }
     }
 }
 
@@ -774,7 +787,8 @@ pub fn Link.quit(mut l: mint.Link, rt: mint.Runtime, mut out: model.Outbox, dead
     // No child may start from here on, even while the state thread is stuck in a save. If the
     // lock is busy now, the close happens at the end, before anything is killed.
     let _ = std.sync.Shared.try_with_mutex(rt.children) { mut reg => reg.close() }
-    let lost = l.send_all(rt, mut out) > 0
+    let (refused, asked) = l.send_all(rt, mut out)
+    let lost = refused > 0 || !asked.is_empty()
     loop {
         l.pump(rt)
         if l.pending.is_empty() { break }

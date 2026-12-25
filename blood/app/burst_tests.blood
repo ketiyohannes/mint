@@ -134,3 +134,64 @@ test "commands that cannot coalesce wait in order behind a full queue, and past 
         dir.close()?
     }
 }
+
+/// A wake and one UI turn through `mint.update`, as the app's loop runs them.
+priv fn woken_turn(mut link: mint.Link, rt: mint.Runtime, mut s: mint.State) needs { mint.Pipe } {
+    { let cmds = ui.Cmds.new<mint.Msg>(); mint.update(mut s, .Wake, mut cmds) }
+    let seen: Vec<model.Event> = []
+    root_turn(mut link, rt, mut s, mut seen)
+}
+
+priv fn refused_ask(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fixtures.Gate) needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.r#test.Asserts
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    make_class(root, "geometry")
+    assert load(mut link, rt, mut seen, "algebra")
+    disk.hold("interface")
+    let entered = disk.entered()
+    let _ = link.send(rt, draft("algebra", "draft", "x"))
+    assert disk.wait_entered(entered + 1, 5_000_000_000)
+    for seq in 1..=(mint.CMD_CAP + mint.BACKLOG_CAP) { let _ = link.send(rt, .Ping { seq }) }
+    // A feature reveals a lesson of a class that is not open: the router asks for its load,
+    // and the full backlog refuses that request.
+    let s = mint.State { screen: .Study }
+    let reveal: model.Intent = .RevealLesson { class: class("geometry"), session: model.Id.of<model.id.Session>("s1") }
+    s.out.intend(reveal.clone())
+    woken_turn(mut link, rt, mut s)
+    let notices = s.notices.items()
+    let busy = s.refused
+    let held = s.intents.held_count()
+    disk.release()
+    let until = now() + 10_000_000_000
+    while (link.pending() > 0 || rt.in_flight() > 0) && now() < until {
+        let _ = link.wait(rt, 5i32)
+        woken_turn(mut link, rt, mut s)
+    }
+    // The learner tries again, as the notice says.
+    s.out.intend(reveal)
+    woken_turn(mut link, rt, mut s)
+    let opened = now() + 5_000_000_000
+    while s.desk.class_id() != .Some(class("geometry")) && now() < opened {
+        let _ = link.wait(rt, 5i32)
+        woken_turn(mut link, rt, mut s)
+    }
+    std.r#test.assert_msg(notices.len() == 1 && notices[0].text == mint.BUSY_TEXT && busy == 0, "after the refusal: notices=$notices busy=$busy")
+    std.r#test.assert_msg(held == 0, "the refused load still holds $held intents")
+    std.r#test.assert_msg(s.desk.class_id() == .Some(class("geometry")) && s.intents.held_count() == 0, "after trying again: open=${s.desk.class_id()} held=${s.intents.held_count()}")
+}
+
+test "a request the full backlog refuses is answered, so whoever asked can try again, with one notice" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-refused-ask")?
+        let gate = fixtures.Gate.new()
+        provide { store.Disk.Live, fixtures.SlowDisk(gate.share()) } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => refused_ask(mut link, rt, dir.path(), gate) }
+            rt.close()
+        }
+        gate.close()
+        dir.close()?
+    }
+}
