@@ -1,6 +1,6 @@
 #!/bin/sh
 # Every Blood gate that needs no GPU: locked packages, types, tests, lint, both binaries, and
-# the test-only guard staying out of the shipping app. Nothing here opens a window.
+# test-only code staying out of the shipping app. Nothing here opens a window.
 set -eu
 
 usage() {
@@ -11,9 +11,10 @@ Runs, from the blood/ workspace:
   1. blood pkg fetch, failing if the manifests drift from package.lock or it changes
   2. blood check
   3. blood test --engine native
-  4. blood lint, failing on advice in this workspace's own code
+  4. blood lint, failing on advice in this workspace's own code (every package in the workspace)
   5. blood build mint.main -o out/mint and testhost.main -o out/mint-testhost
-  6. nm: the guard symbol is in out/mint-testhost and absent from out/mint
+  6. test-only code: no package named in a test_deps list is among the app's dependencies,
+     and nm finds the guard symbol in out/mint-testhost and not in out/mint
 
 Env: BLOOD (path to the blood binary; default: blood on PATH, then ~/.blood/bin/blood).
 Exit: 0 all gates pass, 1 a gate failed, 2 usage or missing toolchain.
@@ -47,6 +48,44 @@ fi
 step() { printf '\n== %s\n' "$*"; }
 fail() { echo "check: $*" >&2; exit 1; }
 
+manifests() { printf '%s\n' app/package.blood packages/*/package.blood; }
+
+# The package a manifest declares: the first `name:` in it.
+name_of() { sed -n 's/.*name: "\([^"]*\)".*/\1/p' "$1" | head -n 1; }
+
+manifest_of() {
+    for m in $(manifests); do
+        if [ "$(name_of "$m")" = "$1" ]; then echo "$m"; return; fi
+    done
+}
+
+# The names inside one list of a manifest (`deps` or `test_deps`), on one line or several.
+list_of() {
+    awk -v key="$2" '
+        $0 ~ "^[[:space:]]*" key ": \\[" { on = 1 }
+        on { print }
+        on && /\]$/ && !($0 ~ "^[[:space:]]*" key ": \\[$") { on = 0 }
+    ' "$1" | sed -n 's/.*Dep { name: "\([^"]*\)".*/\1/p'
+}
+
+# Every workspace package the app reaches through `deps`, never `test_deps`.
+app_closure() {
+    seen=" mint "
+    todo=mint
+    while [ -n "$todo" ]; do
+        next=""
+        for p in $todo; do
+            m=$(manifest_of "$p")
+            [ -n "$m" ] || continue
+            for d in $(list_of "$m" deps); do
+                case "$seen" in *" $d "*) ;; *) seen="$seen$d "; next="$next $d" ;; esac
+            done
+        done
+        todo=$next
+    done
+    echo "$seen"
+}
+
 # --frozen refuses on a machine with no package cache yet, so drift is caught by fetch failing
 # on an unlocked edge and by the checksum of the lock.
 step "blood pkg fetch"
@@ -62,19 +101,27 @@ step "blood test --engine native"
 
 step "blood lint"
 lint=$("$blood" lint 2>&1) || { printf '%s\n' "$lint"; fail "blood lint failed"; }
-own=$(printf '%s\n' "$lint" | grep -E '^(app/|packages/|(mint|welcome|testhost)[.:])' || true)
+names=$(for m in $(manifests); do name_of "$m"; done | sort -u | paste -sd '|' -)
+own=$(printf '%s\n' "$lint" | grep -E "^(app/|packages/|($names)[.:])" || true)
 if [ -n "$own" ]; then
     printf '%s\n' "$own"
     fail "lint advice in this workspace"
 fi
-echo "ok: no lint advice in app/ or packages/ ($(printf '%s\n' "$lint" | grep -c . || true) lines from fetched packages)"
+echo "ok: no lint advice in app/ or packages/ ($names; $(printf '%s\n' "$lint" | grep -c . || true) lines from fetched packages)"
 
 step "blood build"
 mkdir -p out
 "$blood" build mint.main -o out/mint || fail "building mint.main failed"
 "$blood" build testhost.main -o out/mint-testhost || fail "building testhost.main failed"
 
-step "guard symbol"
+step "test-only code"
+closure=$(app_closure)
+test_only=$(for m in $(manifests); do list_of "$m" test_deps; done | sort -u)
+[ -n "$test_only" ] || fail "found no test_deps in any manifest; the guard below would check nothing"
+for t in $test_only; do
+    case "$closure" in *" $t "*) fail "the app depends on test-only package $t" ;; esac
+done
+echo "ok: the app reaches$(echo "$closure" | tr -s ' ' ' ' | sed 's/ $//'), none of: $(echo $test_only)"
 in_app=$(nm out/mint | grep -c '_mint_testhost_' || true)
 in_host=$(nm out/mint-testhost | grep -c '_mint_testhost_window_kind' || true)
 [ "$in_app" -eq 0 ] || fail "out/mint links $in_app test-host symbols"
