@@ -1,0 +1,71 @@
+namespace timer.timer_tests
+
+priv const FOCUS: str = "src/shared/focus.ts"
+
+priv fn spec_of(v: std.json.Value) -> model.FocusSpec { model.FocusSpec.sanitize(v) }
+
+priv fn state_of(v: std.json.Value) -> model.FocusState fails { std.json.Bad } { std.json.decode<model.FocusState>(std.json.encode(v))? }
+
+priv fn phase_of(v: std.json.Value) -> model.FocusPhase fails { std.json.Bad } { std.json.decode<model.FocusPhase>(std.json.encode(v))? }
+
+priv fn num(v: std.json.Value) -> f64 { model.js_number(v) }
+
+test "phaseLength, remaining, start, pause, advance and clock: every recorded answer" {
+    provide { std.sys.Host } {
+        let lengths = replay.cases(FOCUS, "phaseLength")
+        assert lengths.len() == 2
+        for c in lengths { assert timer.phase_length(spec_of(c.args[0]), phase_of(c.args[1])?) == num(c.returns ?? .Null) }
+        let left = replay.cases(FOCUS, "remaining")
+        assert left.len() == 4
+        for c in left { assert timer.remaining(state_of(c.args[0])?, spec_of(c.args[1]), num(c.args[2])) == num(c.returns ?? .Null) }
+        let started = replay.cases(FOCUS, "start")
+        assert started.len() == 3
+        for c in started { assert timer.start(state_of(c.args[0])?, spec_of(c.args[1]), num(c.args[2])) == state_of(c.returns ?? .Null)? }
+        let paused = replay.cases(FOCUS, "pause")
+        assert paused.len() == 1
+        for c in paused { assert timer.pause(state_of(c.args[0])?, spec_of(c.args[1]), num(c.args[2])) == state_of(c.returns ?? .Null)? }
+        let advanced = replay.cases(FOCUS, "advance")
+        assert advanced.len() == 4
+        for c in advanced {
+            let mint = timer.advance(state_of(c.args[0])?, spec_of(c.args[1]), num(c.args[2]), c.args[3].as_bool() ?? false)
+            std.r#test.assert_msg(mint == state_of(c.returns ?? .Null)?, "advance: mint gives ${std.json.encode(mint)}")
+        }
+        let clocks = replay.cases(FOCUS, "clock")
+        assert clocks.len() == 4
+        for c in clocks { assert c.returns == .Some(std.json.Value.Str { value: timer.clock(num(c.args[0])) }) }
+    }
+}
+
+priv fn desk(state: model.FocusState) -> model.Desk {
+    let d = model.Desk {}
+    d.ui.focus.state = state
+    d
+}
+
+priv fn step(mut s: timer.State, move m: timer.Msg, d: model.Desk) -> Vec<model.Command> {
+    let cmds = ui.Cmds.new<timer.Msg>()
+    let out = model.Outbox.new()
+    timer.update(mut s, move m, d, mut cmds, mut out)
+    out.take_commands()
+}
+
+test "a block that ends on time is tallied and chimes; one that ended while mint was closed ends quietly" {
+    let s = timer.State.new()
+    let running = model.FocusState { phase: .Focus, ends_at: .Some(1_500_000.0), done: 0 }
+    assert step(mut s, .Tick { now: 1_000_000.0, day: "2026-12-25" }, desk(running)).is_empty()
+    let sent = step(mut s, .Tick { now: 1_500_500.0, day: "2026-12-25" }, desk(running))
+    assert sent == [
+        model.Command.Ui { change: .FocusToday { day: model.FocusDay { day: "2026-12-25", blocks: 1, minutes: 25 } } },
+        model.Command.Ui { change: .Focus { state: model.FocusState { phase: .Short, ends_at: .None, left: .None, done: 1 } } },
+    ]
+    assert s.take_ended() == [timer.Ended { phase: .Focus, message: "Focus block done. Take a 5-minute break.", late: false }]
+    let _ = step(mut s, .Tick { now: 1_500_000.0 + 61_000.0, day: "2026-12-25" }, desk(running))
+    assert s.take_ended()[0].late
+}
+
+test "start, pause and reset go to the state thread, and the pill counts down" {
+    let s = timer.State.new()
+    assert step(mut s, .Toggle { now: 0.0 }, desk(model.FocusState {})) == [model.Command.Ui { change: .Focus { state: model.FocusState { phase: .Focus, ends_at: .Some(1_500_000.0), done: 0 } } }]
+    assert step(mut s, .Reset, desk(model.FocusState { done: 3 })) == [model.Command.Ui { change: .Focus { state: model.FocusState {} } }]
+    assert timer.clock(61_001.0) == "1:02" && timer.clock(0.0) == "0:00"
+}
