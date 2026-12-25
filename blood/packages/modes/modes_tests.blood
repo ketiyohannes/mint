@@ -1,0 +1,44 @@
+namespace modes.modes_tests
+
+priv fn class() -> model.Id<model.id.Class> { model.Id.of<model.id.Class>("paper") }
+
+priv fn desk() -> model.Desk {
+    let b = model.ClassBundle.new(model.ClassMeta.new(class(), "A paper", model.Stamp.from_unix_ms(0), [], 0.0))
+    b.contents = .Some(model.Contents { updated_at: model.Stamp.from_unix_ms(0), summary: "Two ideas.", items: [model.ContentsItem { id: model.Id.of<model.id.Item>("i1"), title: "Spectral theorem", summary: "", sources: [] }] })
+    model.Desk { class: .Some(b) }
+}
+
+test "explainRequest: every recorded answer" {
+    provide { std.sys.Host } {
+        let cs = replay.cases("src/shared/mode.ts", "explainRequest")
+        assert cs.len() == 1
+        for c in cs { assert c.returns == .Some(std.json.Value.Str { value: modes.explain_request(c.args[0].as_str() ?? "") }) }
+    }
+}
+
+priv fn step(move m: modes.Msg) -> Vec<model.Command> {
+    let s = modes.State {}
+    let cmds = ui.Cmds.new<modes.Msg>()
+    let out = model.Outbox.new()
+    modes.update(mut s, move m, desk(), mut cmds, mut out)
+    out.take_commands()
+}
+
+test "explaining a contents item asks the tutor on the learner's behalf, and the course controls go to the state thread" {
+    let send = model.ChatOp.Send { class: class(), thread: .None, message: model.Text.make<model.limit.Message>("Explain: Spectral theorem"), study: .None, minutes: .None }
+    assert step(.Explain { item: model.Id.of<model.id.Item>("i1") }) == [model.Command.Ask { request: model.RequestId { raw: 1 }, op: .Chat(send) }]
+    assert step(.Explain { item: model.Id.of<model.id.Item>("nope") }).is_empty()
+    assert step(.Stop) == [model.Command.Ask { request: model.RequestId { raw: 1 }, op: .Sources(.StopQuick { class: class() }) }]
+}
+
+test "a part streams into a document, a reset starts it again, and another class's parts are ignored" {
+    let s = modes.State {}
+    let part = model.Id.of<model.id.Part>("p1")
+    modes.on_event(mut s, .Writing { class: class(), part: part.clone(), piece: .Delta("Eigen") }, desk())
+    modes.on_event(mut s, .Writing { class: class(), part: part.clone(), piece: .Delta("values.\n\nNext") }, desk())
+    assert s.writing.len() == 1 && s.writing[0].1 == richtext.Document.parse("Eigenvalues.\n\nNext")
+    modes.on_event(mut s, .Writing { class: class(), part: part.clone(), piece: .Reset }, desk())
+    assert s.writing[0].1.blocks().is_empty()
+    modes.on_event(mut s, .Writing { class: model.Id.of<model.id.Class>("other"), part, piece: .Delta("x") }, desk())
+    assert s.writing[0].1.blocks().is_empty()
+}
