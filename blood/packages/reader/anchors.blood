@@ -1,0 +1,115 @@
+/// A selection in a source as Electron saves it: block ids with UTF-16 offsets into each block's
+/// text, so a highlight, note or side chat saved by Electron lands on the same words. Ported from
+/// \`src/renderer/src/lib/anchors.ts\`.
+namespace reader
+
+/// A place in a source: a block, and a UTF-16 offset into its text.
+@derive(Eq, Show)
+pub struct Point {
+    pub block: model.Id<model.id.Block>
+    pub offset: u64
+}
+
+/// The most ranges one anchor keeps, and the longest quote, as Electron cuts them.
+pub const MAX_RANGES: u64 = 50
+pub const MAX_QUOTE: u64 = 2000
+
+/// The byte where UTF-16 offset \`units\` falls, never inside a character.
+priv fn byte_at(s: str, units: u64) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && n < units {
+        let d = std.text.decode_char(s, i)
+        n += if d.c >= 0x10000 { 2 } else { 1 }
+        i += d.len
+    }
+    i
+}
+
+/// \`text.slice(start, end)\` in UTF-16 units.
+pub fn slice16(text: str, start: u64, end: u64) -> str {
+    let a = byte_at(text, start)
+    let b = byte_at(text, end)
+    if b <= a { "" } else { text[a..b].clone() }
+}
+
+/// The passage between two points of \`doc\`, in reading order: a range in each block from the
+/// first to the last, each clipped to its block, empty ones left out, at most 50; the quote is
+/// their text joined and squashed. \`.None\` when nothing is selected or a point is not in \`doc\`.
+pub fn anchor(doc: model.SourceDoc, from: reader.Point, to: reader.Point) -> Option<model.SourceAnchor> {
+    let blocks: Vec<(str, model.SourceBlock)> = []
+    for s in doc.sections {
+        for b in s.blocks { blocks.push((s.label.clone(), b.clone())) }
+    }
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    for i in 0..blocks.len() {
+        if blocks[i].1.id == from.block && first.is_none() { first = .Some(i) }
+        if blocks[i].1.id == to.block { last = .Some(i) }
+    }
+    let .Some(a) = first else { return .None }
+    let .Some(z) = last else { return .None }
+    if z < a { return .None }
+    let ranges: Vec<model.TextRange> = []
+    let parts: Vec<str> = []
+    for i in a..z + 1 {
+        let b = blocks[i].1
+        let length = model.utf16_len(b.text)
+        let start = std.num.min(if i == a { from.offset } else { 0 }, length)
+        let end = std.num.min(if i == z { to.offset } else { length }, length)
+        if end > start {
+            ranges.push(model.TextRange { block_id: b.id.clone(), start, end })
+            parts.push(slice16(b.text, start, end))
+        }
+        if ranges.len() >= MAX_RANGES { break }
+    }
+    if ranges.is_empty() { return .None }
+    let joined: str = ""
+    for k in 0..parts.len() {
+        if k > 0 { joined.push(" ") }
+        joined.push(parts[k])
+    }
+    let quote = model.squash(joined, MAX_QUOTE)
+    if quote.is_empty() { return .None }
+    .Some(model.SourceAnchor { source_id: doc.meta.id.clone(), section_label: blocks[a].0.clone(), ranges, quote })
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "kebab-case")
+pub enum MarkKind { Highlight, Note, Thread, FlashQuote }
+
+/// A highlight, note or chat drawn over part of a block, in UTF-16 offsets.
+@derive(Eq, Show, std.Json)
+pub struct Mark {
+    pub start: u64
+    pub end: u64
+    pub kind: reader.MarkKind
+    pub id: str
+}
+
+/// A run of a block's text and the marks over all of it.
+@derive(Eq, Show, std.Json)
+pub struct Run {
+    pub text: str
+    pub marks: Vec<reader.Mark>
+}
+
+/// A block's text cut wherever a mark starts or ends, so overlapping marks draw as flat runs.
+pub fn segment_text(text: str, marks: [reader.Mark]) -> Vec<reader.Run> {
+    let length = model.utf16_len(text)
+    let cuts: Vec<u64> = [0, length]
+    for m in marks {
+        for p in [std.num.min(m.start, length), std.num.min(m.end, length)] { if !cuts.contains(p) { cuts.push(p) } }
+    }
+    cuts.sort()
+    let out: Vec<reader.Run> = []
+    for i in 0..cuts.len() - 1 {
+        let a = cuts[i]
+        let b = cuts[i + 1]
+        if b <= a { continue }
+        let over: Vec<reader.Mark> = []
+        for m in marks { if m.start <= a && m.end >= b { over.push(m.clone()) } }
+        out.push(reader.Run { text: slice16(text, a, b), marks: over })
+    }
+    out
+}
