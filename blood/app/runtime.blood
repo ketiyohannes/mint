@@ -78,6 +78,10 @@ priv struct Launched {
 pub struct Runtime {
     priv cmd: std.sync.Channel<mint.Inbox>
     priv reports: std.sync.Channel<model.JobReport>
+    /// Held for the runtime's life and shared with each job. A channel closes when its last
+    /// `Sink` goes, so without these the first job to end would close `reports` and `bell`.
+    priv report_sink: std.sync.Sink<model.JobReport>
+    priv bell_sink: std.sync.Sink<()>
     priv ev: std.sync.Channel<mint.Outgoing>
     priv bell: std.sync.Channel<()>
     priv launch: std.sync.Channel<mint.Launch>
@@ -100,11 +104,17 @@ pub struct Runtime {
 pub fn Runtime.open() -> mint.Runtime needs { mint.Pipe } {
     let fds = mint.Fds {}
     let _ = mint.Pipe.pipe(mut fds)
+    let reports = std.sync.Channel.new<model.JobReport>(REPORT_CAP)
+    let bell = std.sync.Channel.new<()>(1)
+    let report_sink = reports.sink()
+    let bell_sink = bell.sink()
     mint.Runtime {
         cmd: std.sync.Channel.new<mint.Inbox>(CMD_CAP)
-        reports: std.sync.Channel.new<model.JobReport>(REPORT_CAP)
+        reports
+        report_sink
+        bell_sink
         ev: std.sync.Channel.new<mint.Outgoing>(EVENT_CAP)
-        bell: std.sync.Channel.new<()>(1)
+        bell
         launch: std.sync.Channel.new<mint.Launch>(CMD_CAP)
         wake_r: fds.r
         wake_w: fds.w
@@ -140,7 +150,9 @@ pub fn Runtime.child_groups(rt: mint.Runtime) -> Vec<u32> {
 }
 
 pub fn Runtime.close(move rt: mint.Runtime) needs { mint.Pipe } {
-    let mint.Runtime { cmd, reports, ev, bell, launch, wake_r, wake_w, armed: _, unsent: _, children, jobs: _, quitting: _ } = move rt
+    let mint.Runtime { cmd, reports, report_sink, bell_sink, ev, bell, launch, wake_r, wake_w, armed: _, unsent: _, children, jobs: _, quitting: _ } = move rt
+    std.sync.Sink.release(move report_sink)
+    std.sync.Sink.release(move bell_sink)
     std.sync.Channel.close_drain(move cmd) { move _i => {} }
     std.sync.Channel.close_drain(move reports) { move _r => {} }
     std.sync.Channel.close_drain(move ev) { move _e => {} }
@@ -392,7 +404,7 @@ priv fn run_job(rt: mint.Runtime, move waiting: std.sync.Shared<std.sync.Mutex<V
     if move mine is .Some(l) {
         let mint.Launched { slot: _, job, cancel } = move l
         let services.Job.Answer { key, prompt } = move job
-        let ctx = services.JobCtx.open(slot, move key, move cancel, rt.reports.sink(), rt.bell.sink(), rt.children.share())
+        let ctx = services.JobCtx.open(slot, move key, move cancel, rt.report_sink.share(), rt.bell_sink.share(), rt.children.share())
         let r = try { services.Provider.answer(prompt, ctx)? }
         ctx.close(r.is_ok())
     }
