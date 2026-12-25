@@ -42,6 +42,9 @@ pub struct Store {
     priv ui: model.Ui = model.Ui {}
     /// The interface documents changed since the last flush.
     priv dirty: Vec<model.UiDoc> = []
+    /// Documents that could not be read and could not be kept aside either: never written in
+    /// this run, so what is in them is not lost.
+    priv held: Vec<model.UiDoc> = []
 }
 
 pub fn Store.open(root: str) -> services.Store { services.Store { root: root.clone(), classes: store.ClassStore.open(root) } }
@@ -493,12 +496,42 @@ pub fn Store.accept(mut st: services.Store, move r: services.JobReport, now: mod
     out
 }
 
+/// Reads what the interface shows from the start and answers the one `Started` event. Each
+/// interface document is read tolerantly: a missing one, or a field that does not fit, gives
+/// its defaults. One that cannot be read as JSON is renamed to `<file>.corrupt-<ms>`, as
+/// Electron's `readJson` does, and starts afresh; if even that fails it is held, never written
+/// in this run. Unreadable settings show their defaults here and are reported by the requests
+/// that need them.
+pub fn Store.start(mut st: services.Store, now: model.Stamp) -> services.Step needs { store.Disk, store.SecretStore } {
+    for d in model.UI_DOCS {
+        let path = st.ui_path(d)
+        if !store.Disk.exists(path) { continue }
+        let text = store.Disk.read_text(path) catch {
+            store.DiskError { .. } => { st.held.push(d); continue }
+        }
+        let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+        if move parsed is .Some(v) {
+            st.ui.load(d, v)
+            continue
+        }
+        let r = try { store.Disk.rename(path, "$path.corrupt-${now.unix_ms()}")? }
+        if r.is_err() { st.held.push(d) }
+    }
+    let settings = settings_view(st) catch {
+        store.Corrupt { .. } | store.DiskError { .. } => model.SettingsView { has_anthropic_key: store.SecretStore.has(.Anthropic), data_dir: st.root.clone() }
+    }
+    let step = services.Step {}
+    step.events.push(.Started { settings, classes: [], ui: st.ui.clone() })
+    step
+}
+
 /// Writes every interface document that changed since the last flush. One whose save fails
 /// stays dirty, so the next flush tries again; only failures are reported.
 pub fn Store.flush(mut st: services.Store) -> Vec<model.Event> needs { store.Disk } {
     let out: Vec<model.Event> = []
     let failed: Vec<model.UiDoc> = []
     for d in move std.mem.take(mut st.dirty) {
+        if st.held.contains(d) { continue }
         let path = st.ui_path(d)
         let r = try {
             store.Disk.make_dir(std.path.join(st.root, "interface"))?

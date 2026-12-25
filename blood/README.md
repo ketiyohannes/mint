@@ -84,28 +84,30 @@ Directories later slices will add, none of which exist yet:
 The store here is what S01 needs; S04 completes it. Not yet built: the Keychain layer of the
 secret store (the app has `SecretStore.Unavailable`, so saving a key is refused with Electron's
 message), the profile lock, exports, recovery tested by a crash at every step of a save, and the
-store's golden results against Electron. A corrupt file is reported as `store.Corrupt` and left
-where it is, where Electron renames it to `.corrupt-<time>` and starts again.
+store's golden results against Electron. A corrupt class or settings file is reported as
+`store.Corrupt` and left where it is, where Electron renames it to `.corrupt-<time>` and starts
+again; an unreadable interface document is renamed that way when the state thread starts.
 
 ## Tests
 
 | Where | What |
 | --- | --- |
 | `packages/model/command_tests.blood` | request ids, coalescing, failure and refusal words, free text cut where Electron cuts it |
-| `packages/model/desk_tests.blood` | the desk follows events; an import's progress survives opening its class |
+| `packages/model/desk_tests.blood` | the desk follows events, `Started` and early changes; progress and ready PDF pages survive opening a class |
 | `packages/model/unknown_tests.blood` | fields a newer version wrote survive a save, also when list elements move |
-| `packages/model/{golden,ids,interface,records}_tests.blood` | model types against Electron's recorded answers, ids, interface state, records |
+| `packages/model/{golden,ids,interface,records}_tests.blood` | model types against Electron's recorded answers, ids and stamps both ways, interface state, records |
 | `packages/policy/links_tests.blood` | finding links as Electron's links.ts does, replayed from its recorded answers |
 | `packages/policy/*_tests.blood` | web address policy: golden, hostile, oracle and parity cases |
 | `packages/store/store_tests.blood` | disk, documents, class folders, settings and the in-memory secret store |
 | `packages/services/jobs_tests.blood` | job keys and reports |
 | `packages/services/answers_tests.blood` | every request answered exactly once over random command sequences (seeded) |
 | `packages/services/refusals_tests.blood` | a command naming nothing known is refused with its reason and changes nothing |
+| `packages/services/start_tests.blood` | an interface document that can be neither read nor kept aside is never written over |
 | `packages/welcome/welcome_tests.blood` | `update` transitions, labels, copy |
 | `packages/{chat,lessons,shell}/*_tests.blood` | each feature's own state and drawing |
 | `app/app_tests.blood` | clicks through `ui.FakeShell` reach only the welcome state, keyed layout, the shell's window |
 | `app/regions_tests.blood` | features in shell regions get their own clicks; the busy notice |
-| `app/notices_tests.blood` | a refused request shows one notice until it is dismissed |
+| `app/notices_tests.blood` | a refused request shows one notice until it is dismissed; a draft reaches the desk in the same turn |
 | `app/intents_tests.blood` | intents wait for their own class to load and arrive once, in order |
 | `app/roundtrip_tests.blood` | commands and events over real threads and the wake pipe |
 | `app/stop_tests.blood` | Stop while more jobs than threads are stalled |
@@ -113,7 +115,8 @@ where it is, where Electron renames it to `.corrupt-<time>` and starts again.
 | `app/burst_tests.blood` | edits during a stalled save stay bounded and keep the last text; a full backlog refuses |
 | `app/{turn,wake,child,quit,data}_tests.blood` | the UI turn, waking, children, quit by the deadline, data folder |
 | `app/secret_tests.blood` | a secret from the root reaches the store; refused, stopped, queued at quit or with no room |
-| `app/hooks_tests.blood` | the scripted provider, the held disk save, and what a failed job shows |
+| `app/hooks_tests.blood` | the scripted provider, the held disk save, what a failed job shows, a child's environment and folder |
+| `app/started_tests.blood` | interface state from one run is on the desk in the next; an unreadable document is kept aside |
 | `packages/testhost/testhost_tests.blood` | step mapping, blank-frame detection, guard on a null host |
 
 CI (`.github/workflows/blood.yml`) installs the pinned release archive, verifies its SHA-256,
