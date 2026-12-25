@@ -1,0 +1,137 @@
+#!/bin/sh
+# Shows that Blood refuses every way to leak a `model.Secret`: each snippet below is checked on
+# its own against the real model package, and must be rejected for its own reason. A control
+# snippet that uses a secret correctly must pass, so a broken harness cannot pass for a refusal.
+set -eu
+
+usage() {
+    cat <<'TXT'
+usage: blood/scripts/refuses [--help]
+
+Checks, in a scratch workspace holding a copy of packages/model and one package `bad`:
+  - each snippet that copies, prints, encodes, forgets, opens or carries a model.Secret in a
+    message type fails `blood check` with the rejection named next to it;
+  - a snippet that consumes a secret properly passes;
+  - model.Command, model.Event and every feature's Msg derive Eq and Show, which is why none
+    of them can hold a Secret.
+
+Env: BLOOD (path to the blood binary; default: blood on PATH, then ~/.blood/bin/blood).
+Exit: 0 every refusal holds, 1 one does not, 2 usage or missing toolchain.
+TXT
+}
+
+case "${1:-}" in
+    -h | --help) usage; exit 0 ;;
+    "") ;;
+    *) echo "refuses: unknown argument '$1'" >&2; usage >&2; exit 2 ;;
+esac
+
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$here"
+
+blood=${BLOOD:-}
+if [ -z "$blood" ]; then
+    if command -v blood >/dev/null 2>&1; then blood=blood
+    elif [ -x "$HOME/.blood/bin/blood" ]; then blood="$HOME/.blood/bin/blood"
+    else echo "refuses: blood not found; install 0.0.22 or set BLOOD" >&2; exit 2
+    fi
+fi
+
+toolchain=$(sed -n 's/.*toolchain: "\([^"]*\)".*/\1/p' workspace.blood)
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/mint-refuses.XXXXXX")
+trap 'rm -rf "$scratch"' EXIT INT TERM
+mkdir -p "$scratch/packages/model" "$scratch/packages/bad"
+for f in packages/model/*.blood; do
+    case "$f" in *_tests.blood) ;; *) cp "$f" "$scratch/packages/model/" ;; esac
+done
+printf 'Workspace { members: ["packages/*"], toolchain: "%s" }\n' "$toolchain" > "$scratch/workspace.blood"
+printf 'Lock {\n  deps: []\n}\n' > "$scratch/package.lock"
+printf 'Package {\n    name: "bad"\n    deps: [Dep { name: "model" }]\n}\n' > "$scratch/packages/bad/package.blood"
+
+failed=0
+
+# check NAME EXPECT SNIPPET: EXPECT is a pattern the rejection must match, or `ok`.
+check() {
+    printf 'namespace bad\n\n%s\n' "$3" > "$scratch/packages/bad/bad.blood"
+    out=$(cd "$scratch" && "$blood" check packages/bad 2>&1 || true)
+    if [ "$2" = ok ]; then
+        if printf '%s\n' "$out" | grep -q '^ok: check'; then echo "ok: $1 passes"; return; fi
+    elif printf '%s\n' "$out" | grep -E 'rejected' | grep -qE "$2"; then
+        echo "ok: $1 is refused: $(printf '%s\n' "$out" | grep -E 'rejected' | grep -E "$2" | head -n 1 | sed 's/ at packages.*//; s/ (in packages.*//' | cut -c1-140)"
+        return
+    fi
+    printf '%s\n' "$out" | head -n 8
+    echo "refuses: $1 was not refused as expected ($2)" >&2
+    failed=1
+}
+
+secret='let b: Vec<u8> = [1u8, 2u8]
+    let s = model.Secret.take(mut b)'
+
+check "consuming a secret once" ok "pub fn f() -> u64 {
+    $secret
+    s.consume({ bytes => bytes.len() })
+}"
+check "copying a secret" 'not_copyable' "pub fn f() {
+    $secret
+    let t = s.clone()
+    s.discard()
+    t.discard()
+}"
+check "printing a secret" 'trait_impl: no impl of `std.Show`' "pub fn f() -> str {
+    $secret
+    let t = \"key: \${s}\"
+    s.discard()
+    t
+}"
+check "writing a secret as JSON" 'type_argument: `std.json.encode` requires `Discard`.*linear' "pub fn f() -> str {
+    $secret
+    let t = std.json.encode(s)
+    s.discard()
+    t
+}"
+check "forgetting a secret" 'linear_not_consumed' "pub fn f() {
+    $secret
+}"
+check "taking the bytes out of a secret" 'privacy_violation' "pub fn f() {
+    $secret
+    let model.Secret { inner } = move s
+    std.crypto.Secret.wipe(move inner)
+}"
+check "a command holding a secret" 'derive_attr: secret: `Secret` has no `(Eq|Show)` impl' "@derive(Eq, Show)
+pub enum Command { SetKey { secret: model.Secret } }"
+check "an event holding a secret" 'derive_attr: secret: `Secret` has no `(Eq|Show)` impl' "@derive(Eq, Show)
+pub enum Event { KeySaved { secret: model.Secret } }"
+check "a feature message holding a secret" 'derive_attr: secret: `Secret` has no `(Eq|Show)` impl' "@derive(Eq, Show)
+pub enum Msg { Typed { secret: model.Secret } }"
+check "a plain value holding a secret, then forgotten" 'linear_not_consumed' "pub enum Held { Key { secret: model.Secret } }
+pub fn f() {
+    $secret
+    let _held: Held = .Key { secret: s }
+}"
+
+# The message types the app really sends: each must derive Eq and Show, so none can hold one.
+derives() {
+    file=$1
+    enum=$2
+    awk -v e="pub enum $enum " '
+        /^@derive\(/ { d = $0 }
+        index($0, e) == 1 { found = 1; ok = (d ~ /Eq/ && d ~ /Show/) }
+        !/^@/ && index($0, e) != 1 { d = "" }
+        END { exit !(found && ok) }
+    ' "$file"
+}
+for pair in packages/model/command.blood:Command packages/model/event.blood:Event app/mint.blood:Msg \
+    packages/chat/chat.blood:Msg packages/lessons/lessons.blood:Msg packages/shell/shell.blood:Msg packages/welcome/welcome.blood:Msg; do
+    file=${pair%%:*}
+    enum=${pair##*:}
+    if derives "$file" "$enum"; then
+        echo "ok: $enum in $file derives Eq and Show"
+    else
+        echo "refuses: $enum in $file does not derive Eq and Show, so it could hold a Secret" >&2
+        failed=1
+    fi
+done
+
+[ "$failed" -eq 0 ] || exit 1
+printf '\nok: every way to leak a Secret is refused\n'
