@@ -29,13 +29,14 @@ package.lock        one lock for the workspace; commit it, never .blood/ or out/
 app/                package mint, entry mint.main
   mint.blood        root State, Msg, WindowId, draw, update, and saving a secret from the root;
                     the side region shows the pane the shell picks, the timer sits in the bar
-  seams.blood       empties each feature's seam into the host every turn, turns host events back
-                    into feature messages, and tells the learner once what this build cannot do
+  seams.blood       the host side of each turn: one view per place a feature holds, each seam
+                    emptied into the host, host events turned back into feature messages, settled
+                    before the loop sleeps, and what this build cannot do told once
   notices.blood     refused and failed requests, shown until the learner dismisses them
   router.blood      holds intents until their class has loaded
   runtime.blood     the state thread, the job host, the bounded queues and the wake pipe
-  main.blood        the shell: declares windows, runs ui.app.Runner, stamps the clock before each
-                    message, serves the host and quits by the deadline
+  main.blood        the shell: declares windows, runs ui.app.Runner, stamps the clock and the
+                    learner's local day before each message, serves the host and quits by the deadline
 packages/model/     commands, events, intents and the outbox; uses nothing
 packages/policy/    which web addresses may be fetched: parsing, private addresses, redirects, DNS
                     answers, trusted sites, import limits and release downloads, and finding links
@@ -48,11 +49,12 @@ packages/editor/    the code and notes editors in editor views, and the larger e
 packages/modes/     simple classes and quick courses: the contents list and its Explain
 packages/notes/     the class's notes and the open note in its editor
 packages/reader/    a source's sections and blocks, highlights and the selection
-packages/sandbox/   the diagrams shown in chat, each in its own diagram view
+packages/sandbox/   the diagrams shown in chat, each in its own diagram view, at most eight at once
 packages/settings/  the tutor and its test, the Anthropic key, the look and the focus rhythm
 packages/timer/     the focus timer in the bar and today's tally
 packages/host/      native views, page messages, the secure field and sound; Memory layers for
-                    tests, and Unavailable and Silent layers the app runs on until S02
+                    tests (steered through MemoryControl), and Unavailable and Silent layers the
+                    app runs on until S02
 packages/kit/       palettes and the theme drawn from one
 packages/richtext/  the directives a tutor may write inside its Markdown
 packages/agents/    the tutors mint can ask; Demo offline (no view reaches it yet)
@@ -66,7 +68,8 @@ packages/store/     the disk, documents that keep fields they do not know, class
 packages/services/  the state the state thread owns, every request's answer, jobs, children and
                     the provider
 packages/welcome/   the in-memory welcome tour
-packages/fixtures/  test-only: a scripted provider and a disk whose saves can be held
+packages/fixtures/  test-only: a scripted provider, a disk whose saves can be held, and TZ for this
+                    process
 packages/replay/    test-only: the answers today's TypeScript recorded in golden/answers
 packages/probe/     test-only binary behind scripts/roundtrip, scripts/quit and scripts/secrets
 packages/testhost/  test-only: offscreen PNG render of mint.draw and the window guard
@@ -129,6 +132,9 @@ again; an unreadable interface document is renamed that way when the state threa
 | `app/app_tests.blood` | clicks through `ui.FakeShell` reach only the welcome state, keyed layout, the shell's window |
 | `app/regions_tests.blood` | features in shell regions get their own clicks; the busy notice |
 | `app/features_tests.blood` | every feature through the root: its clicks reach only its state, panes keep their state, the palette, the host seams emptied each turn |
+| `app/views_tests.blood` | one view per place, kept while its feature holds it; page messages reach their own feature or are dropped |
+| `app/settle_tests.blood` | what a host event makes reaches the state thread or its view in the same turn; a flood is bounded and woken |
+| `app/day_tests.blood` | the focus tally's day turns at local midnight, across daylight saving |
 | `app/notices_tests.blood` | a refused request shows one notice until it is dismissed; a draft reaches the desk in the same turn |
 | `app/intents_tests.blood` | intents wait for their own class to load and arrive once, in order |
 | `app/roundtrip_tests.blood` | commands and events over real threads and the wake pipe |
@@ -136,7 +142,7 @@ again; an unreadable interface document is renamed that way when the state threa
 | `app/delete_tests.blood` | deleting a class answers its live requests and drops their late results |
 | `app/burst_tests.blood` | edits during a stalled save stay bounded and keep the last text; a full backlog refuses |
 | `app/{turn,wake,child,quit,data}_tests.blood` | the UI turn, waking, children, quit by the deadline, data folder |
-| `app/secret_tests.blood` | a secret from the root reaches the store; refused, stopped, queued at quit or with no room; Save key through the secure field |
+| `app/secret_tests.blood` | a secret from the root reaches the store; refused, stopped, queued at quit or with no room; Save key through a secure field open while settings shows it |
 | `app/hooks_tests.blood` | the scripted provider, the held disk save, what a failed job shows, a child's environment and folder |
 | `app/started_tests.blood` | interface state from one run is on the desk in the next; an unreadable document is kept aside |
 | `packages/testhost/testhost_tests.blood` | step mapping, blank-frame detection, guard on a null host |
