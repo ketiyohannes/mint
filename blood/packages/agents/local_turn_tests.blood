@@ -1,0 +1,304 @@
+/// Test-only: a `Turn` over real processes, for the package's tests of `drive` and of each
+/// harness against its stand-in under testdata/. It lives in a `_tests.blood` file, so nothing
+/// that ships can name it. Each process runs in its own process group with exactly the
+/// environment its harness built, reads have a deadline, and stderr is drained on every read.
+/// A test can wrap the command line, add variables, and choose when the turn is stopped.
+namespace agents.testing
+
+/// How a test turn starts its processes.
+@derive(Eq, Show)
+pub struct Launcher {
+    /// Put before the harness's own command line.
+    pub wrap: Vec<str> = []
+    /// Drop the harness's own program and keep its arguments, so `wrap` runs instead.
+    pub replace_program: bool = false
+    /// Added to the environment the harness built, replacing a variable of the same name.
+    pub env: Vec<(str, str)> = []
+}
+
+/// When a test turn reports itself stopped.
+@derive(Copy, Eq, Show)
+pub enum StopAt {
+    Never
+    Now
+    AfterPieces(u64)
+    /// This long after the turn was first used.
+    AfterNs(u64)
+}
+
+/// A process a test turn started.
+@derive(Eq, Show)
+pub struct Started {
+    pub argv: Vec<str>
+    pub env: Vec<(str, str)>
+    pub cwd: str
+    pub pid: u32
+}
+
+/// What a test turn saw.
+@derive(Eq, Show)
+pub struct Seen {
+    pub pieces: Vec<str> = []
+    pub resets: u64 = 0
+    pub starts: Vec<agents.testing.Started> = []
+    /// How each process ended, in the order they ended.
+    pub ends: Vec<std.sys.Exit> = []
+    /// What each process's stderr tail held when it ended, in the same order.
+    pub tails: Vec<str> = []
+}
+
+pub fn Seen.text(s: agents.testing.Seen) -> str { std.text.join(s.pieces, "") }
+
+priv struct Procs {
+    kids: Vec<Option<std.sys.IoChild>> = Vec.new_linear()
+    tails: Vec<agents.Tail> = []
+    /// When the turn was first used, which `StopAt.AfterNs` counts from.
+    born: u64 = 0
+    /// Set once a stop has killed every running process, as Stop does in the app.
+    killed: bool = false
+}
+
+priv fn close_all(move s: std.sync.Shared<std.sync.Mutex<agents.testing.Procs>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move s) { move p =>
+        let agents.testing.Procs { kids, tails: _, born: _, killed: _ } = move p
+        for k in move kids {
+            if move k is .Some(c) { std.sys.IoChild.abort(move c) }
+        }
+    }
+}
+
+priv fn take(s: std.sync.Shared<std.sync.Mutex<agents.testing.Procs>>, id: u64) -> Option<std.sys.IoChild> {
+    std.sync.Shared.with_mutex(s) { mut p => if id < p.kids.len() { std.mem.replace(mut p.kids[id], .None) } else { .None } }
+}
+
+priv fn put(s: std.sync.Shared<std.sync.Mutex<agents.testing.Procs>>, id: u64, move c: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.sync.Shared.with_mutex(s) { mut p => std.mem.replace(mut p.kids[id], .Some(c)) }
+    if move old is .Some(o) { std.sys.IoChild.abort(move o) }
+}
+
+/// Moves what the process wrote to stderr into its tail, without waiting. Bounded, so a process
+/// that writes faster than this reads cannot hold the turn here.
+priv fn drain(s: std.sync.Shared<std.sync.Mutex<agents.testing.Procs>>, id: u64, mut c: std.sys.IoChild) {
+    let chunk = std.bytes.Bytes.with_capacity(65_536)
+    for _ in 0..64 {
+        chunk.clear()
+        let got = try { c.read_stderr_within(mut chunk, 0)? }
+        let n = match got {
+            .Ok(n) => n
+            .Err(_) => 0
+        }
+        if n == 0 { break }
+        std.sync.Shared.with_mutex(s) { mut p => p.tails[id].push(chunk.view_of()) }
+    }
+}
+
+priv fn born(s: std.sync.Shared<std.sync.Mutex<agents.testing.Procs>>) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    std.sync.Shared.with_mutex(s) { mut p => {
+        if p.born == 0 { p.born = now }
+        p.born
+    } }
+}
+
+priv fn stop_now(seen: std.sync.Shared<std.sync.Mutex<agents.testing.Seen>>, stop: agents.testing.StopAt, born: u64) -> bool needs { std.sys.Clock } {
+    match stop {
+        .Never => false
+        .Now => true
+        .AfterPieces(n) => std.sync.Shared.with_mutex(seen) { mut x => x.pieces.len() >= n }
+        .AfterNs(ns) => std.sys.Clock.now() - born >= ns
+    }
+}
+
+/// Sends SIGKILL to every process still running, as the app's Stop kills a job's groups. The
+/// group leader is enough here: the test processes keep no output open in a child.
+priv fn kill_all(s: std.sync.Shared<std.sync.Mutex<agents.testing.Procs>>) needs { std.sys.Process } {
+    let pids: Vec<u32> = std.sync.Shared.with_mutex(s) { mut p => {
+        let out: Vec<u32> = []
+        for k in p.kids { if k is .Some(c) { out.push(c.pid()) } }
+        p.killed = true
+        out
+    } }
+    for pid in pids { let _ = try { std.sys.Process.kill(pid.to_u64(), 9i32)? } }
+}
+
+priv fn is_stopped(seen: std.sync.Shared<std.sync.Mutex<agents.testing.Seen>>, procs: std.sync.Shared<std.sync.Mutex<agents.testing.Procs>>, stop: agents.testing.StopAt, kill_on_stop: bool) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let now = stop_now(seen, stop, born(procs))
+    let killed = std.sync.Shared.with_mutex(procs) { mut p => p.killed }
+    if now && kill_on_stop && !killed { kill_all(procs) }
+    now
+}
+
+/// A `Turn` over real processes. `kill_on_stop` kills the processes the moment the turn is
+/// stopped, as the app does, so an agent can see its output close instead of `stopped()`.
+pub layer agents.Turn.Local(move seen: std.sync.Shared<std.sync.Mutex<agents.testing.Seen>>, move launcher: agents.testing.Launcher, move stop: agents.testing.StopAt, move kill_on_stop: bool): agents.Turn needs { std.sys.Process, std.sys.Clock } {
+    let procs: std.sync.Shared<std.sync.Mutex<agents.testing.Procs>> = std.sync.Shared.new_mutex(agents.testing.Procs {})
+    defer close_all(move procs)
+    fn say(text: str) { std.sync.Shared.with_mutex(seen) { mut t => t.pieces.push(text.clone()) } }
+    fn reset() { std.sync.Shared.with_mutex(seen) { mut t => { t.pieces.clear(); t.resets += 1 } } }
+    fn stopped() -> bool { is_stopped(seen, procs, stop, kill_on_stop) }
+    fn wait(ns: u64) -> bool {
+        let until = std.sys.Clock.now() + ns
+        loop {
+            if is_stopped(seen, procs, stop, kill_on_stop) { break true }
+            let now = std.sys.Clock.now()
+            if now >= until { break false }
+            std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, 5_000_000)))
+        }
+    }
+    fn start(argv: Vec<str>, env: Vec<(str, str)>, cwd: str) -> agents.ProcId fails { agents.AgentError } {
+        if stop_now(seen, stop, born(procs)) { fail agents.AgentError.Stopped }
+        if !cwd.starts_with("/") { fail agents.AgentError.Failed { message: "a relative folder: $cwd" } }
+        let line: Vec<str> = launcher.wrap.clone()
+        let first: u64 = if launcher.replace_program { 1 } else { 0 }
+        for i in first..argv.len() { line.push(argv[i].clone()) }
+        let vars: Vec<(str, str)> = []
+        for kv in env { if !launcher.env.any({ e => e.0 == kv.0 }) { vars.push(kv.clone()) } }
+        for kv in launcher.env { vars.push(kv.clone()) }
+        let cmd = std.sys.command(line[0])
+        for i in 1..line.len() { cmd.args.push(line[i].clone()) }
+        let lines: Vec<str> = []
+        for kv in vars { lines.push("${kv.0}=${kv.1}") }
+        cmd.env = .Some(lines)
+        cmd.cwd = cwd.clone()
+        let spawned = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? }
+        let c = match move spawned {
+            .Ok(c) => c
+            .Err(e) => fail agents.AgentError.Unavailable { message: "could not start ${line[0]}: ${e.kind.message()}" }
+        }
+        let pid = c.pid()
+        std.sync.Shared.with_mutex(seen) { mut t => t.starts.push(agents.testing.Started { argv: line.clone(), env: vars.clone(), cwd: cwd.clone(), pid }) }
+        let id = std.sync.Shared.with_mutex(procs) { mut p => {
+            p.kids.push_linear(.Some(c))
+            p.tails.push(agents.Tail {})
+            p.kids.len() - 1
+        } }
+        agents.ProcId { raw: id }
+    }
+    fn read(p: agents.ProcId, mut into: std.bytes.Bytes, within_ns: u64) -> agents.Read fails { agents.AgentError } {
+        let .Some(c) = take(procs, p.raw) else { return agents.Read.Closed }
+        let until = std.sys.Clock.now() + within_ns
+        let before = into.len()
+        let out: Result<agents.Read, str> = loop {
+            drain(procs, p.raw, mut c)
+            let now = std.sys.Clock.now()
+            let step = if now >= until { 0 } else { std.num.min(until - now, 5_000_000) }
+            let got = try { c.read_stdout_within(mut into, step)? }
+            match got {
+                .Ok(0) => break .Ok(agents.Read.Closed)
+                .Ok(_) => break .Ok(agents.Read.Arrived(into.len() - before))
+                .Err(e) => {
+                    if !(e.kind is std.sys.IoKind.TimedOut) { break .Err(e.kind.message()) }
+                    if std.sys.Clock.now() >= until { break .Ok(agents.Read.Silent) }
+                }
+            }
+        }
+        drain(procs, p.raw, mut c)
+        put(procs, p.raw, move c)
+        match move out {
+            .Ok(r) => r
+            .Err(m) => fail agents.AgentError.Failed { message: m }
+        }
+    }
+    fn write(p: agents.ProcId, bytes: [u8]) fails { agents.AgentError } {
+        let .Some(c) = take(procs, p.raw) else { fail agents.AgentError.Failed { message: "no such process" } }
+        let wrote = try { c.write_all(bytes)? }
+        put(procs, p.raw, move c)
+        if wrote is .Err(e) { fail agents.AgentError.Failed { message: e.kind.message() } }
+    }
+    fn stderr(p: agents.ProcId) -> str {
+        std.sync.Shared.with_mutex(procs) { mut x => if p.raw < x.tails.len() { x.tails[p.raw].text() } else { "" } }
+    }
+    fn end(p: agents.ProcId, grace_ns: u64) -> std.sys.Exit {
+        let .Some(c) = take(procs, p.raw) else { return std.sys.Exit.Unknown }
+        drain(procs, p.raw, mut c)
+        c.close_stdin()
+        let until = std.sys.Clock.now() + grace_ns
+        let exit: Option<std.sys.Exit> = loop {
+            let now = std.sys.Clock.now()
+            let step = if now >= until { 0 } else { std.num.min(until - now, 10_000_000) }
+            let waited = try { c.wait_within(step)? }
+            drain(procs, p.raw, mut c)
+            match waited {
+                .Ok(.Some(e)) => break .Some(e)
+                .Ok(.None) => if std.sys.Clock.now() >= until { break .None }
+                .Err(_) => break .None
+            }
+        }
+        std.sys.IoChild.abort(move c)
+        let how = exit ?? std.sys.Exit.Signal { number: 9 }
+        let tail = std.sync.Shared.with_mutex(procs) { mut x => x.tails[p.raw].text() }
+        std.sync.Shared.with_mutex(seen) { mut t => { t.ends.push(how); t.tails.push(tail) } }
+        how
+    }
+}
+
+/// A file under packages/agents/testdata, found from the working directory up: `blood test`
+/// runs where it is started, blood/ or a folder under it, also in a copy of blood/ alone.
+pub fn testdata(name: str) -> str needs { std.sys.Fs, std.r#test.Asserts } {
+    let start = std.path.resolve(".") ?? "."
+    loop (dir: str = start.clone()) {
+        for base in ["packages/agents/testdata", "testdata", "agents/testdata"] {
+            let f = std.path.join(std.path.join(dir, base), name)
+            if std.sys.Fs.exists(f) ?? false { return f }
+        }
+        let up = std.path.parent(dir) ?? ""
+        if up.is_empty() || up == dir {
+            std.r#test.fail_msg("no packages/agents/testdata/$name in $start or any folder above it")
+            return ""
+        }
+        continue(up)
+    }
+}
+
+/// Node, which runs the stand-ins: from PATH, then where installers put it.
+pub fn node() -> str needs { std.sys.Env, std.sys.Fs, std.r#test.Asserts } {
+    let dirs: Vec<str> = (std.sys.Env.var("PATH") ?? "").split(":")
+    dirs.push("/opt/homebrew/bin")
+    dirs.push("/usr/local/bin")
+    for d in dirs {
+        if d.is_empty() { continue }
+        let f = std.path.join(d, "node")
+        if std.sys.Fs.exists(f) ?? false { return f }
+    }
+    std.r#test.fail_msg("the stand-ins need node on PATH")
+    ""
+}
+
+/// True once nothing is left of a process: the pid answers no signal and no process is in its
+/// group, as `pgrep -g` sees it.
+pub fn gone(pid: u32) -> bool needs { std.sys.Process } {
+    let alive = try { std.sys.Process.kill(pid.to_u64(), 0i32)? }
+    if alive.is_ok() { return false }
+    let cmd = std.sys.command("/usr/bin/pgrep")
+    cmd.args.push("-g")
+    cmd.args.push("$pid")
+    let out = try { std.sys.Process.run_status(cmd)? }
+    match out {
+        .Ok(o) => o.status == std.sys.Exit.Code { code: 1 }
+        .Err(_) => false
+    }
+}
+
+/// The process group of a running process, as `ps` reports it; 0 once it is gone.
+pub fn group_of(pid: u32) -> u32 needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args.push("-o")
+    cmd.args.push("pgid=")
+    cmd.args.push("-p")
+    cmd.args.push("$pid")
+    let out = try { std.sys.Process.run_status(cmd)? }
+    match out {
+        .Ok(o) => (std.num.parse_u64(std.text.from_utf8_lossy(o.stdout).trim()) ?? 0).to_u32()
+        .Err(_) => 0
+    }
+}
+
+/// A fresh test turn's record.
+pub fn seen() -> std.sync.Shared<std.sync.Mutex<agents.testing.Seen>> { std.sync.Shared.new_mutex(agents.testing.Seen {}) }
+
+/// What the turn saw, and the record released.
+pub fn finish(move s: std.sync.Shared<std.sync.Mutex<agents.testing.Seen>>) -> agents.testing.Seen {
+    let out = std.sync.Shared.with_mutex(s) { mut x => x.clone() }
+    std.sync.Shared.release_mutex(move s)
+    out
+}

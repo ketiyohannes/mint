@@ -1,0 +1,221 @@
+/// The one loop that does a harness's IO. A protocol is a pure `Machine`: a line goes in, steps
+/// come out. `drive` starts the process, reads it in short slices, hands each line to the
+/// machine, carries out its steps, keeps its deadline, notices Stop, and ends the process on
+/// every way out. Recorded lines can replay through a machine with no process at all.
+namespace agents
+
+/// When something happens: `mono_ns` on the monotonic clock deadlines use, `unix_s` for a
+/// harness that asks the time.
+@derive(Copy, Eq, Show)
+pub struct Now {
+    pub mono_ns: u64
+    pub unix_s: i64 = 0
+}
+
+/// What a machine wants done.
+@derive(Eq, Show)
+pub enum Step {
+    /// Write this line (without its newline) to the process.
+    Send(str)
+    Say(str)
+    Reset
+    /// The machine has its answer; the process can go.
+    Finish
+    Fail(agents.AgentError)
+}
+
+/// A harness's protocol as a state machine over the lines it reads.
+pub trait Machine {
+    /// The first steps, taken as soon as the process has started.
+    fn begin(mut m: Self, now: agents.Now) -> Vec<agents.Step>;
+    /// One line from the process.
+    fn take(mut m: Self, line: std.json.Value, raw: str, now: agents.Now) -> Vec<agents.Step>;
+    /// When the machine's current wait runs out, on `Now.mono_ns`'s clock.
+    fn due(m: Self) -> u64;
+    /// The steps once `due` has passed. A machine may wait again or fail.
+    fn expired(mut m: Self, now: agents.Now) -> Vec<agents.Step>;
+    /// Why the turn failed when the process ended before the machine finished; `why` says how it
+    /// ended and what it last wrote to stderr.
+    fn ended(m: Self, why: str) -> agents.AgentError;
+}
+
+/// How to start a harness and what to call it.
+@derive(Eq, Show)
+pub struct Launch {
+    pub argv: Vec<str>
+    pub env: Vec<(str, str)>
+    /// Absolute.
+    pub cwd: str
+    /// How errors name the process, such as `Codex app-server`.
+    pub name: str
+    pub line_limit: u64 = agents.LINE_LIMIT
+}
+
+/// The longest `drive` waits in one read before it asks `stopped()` again.
+pub const SLICE_NS: u64 = 50_000_000
+
+/// How long a finished harness may take to leave after its stdin closes.
+pub const FINISH_GRACE_NS: u64 = 200_000_000
+
+/// How long a harness whose output closed may take to exit, so its exit code and last stderr
+/// can be read.
+pub const CLOSED_GRACE_NS: u64 = 1_000_000_000
+
+priv fn now() -> agents.Now needs { std.sys.Clock } {
+    agents.Now { mono_ns: std.sys.Clock.now(), unix_s: std.sys.Clock.wall().ns / 1_000_000_000 }
+}
+
+/// How a process ended, in the words Electron's jsonrpc.ts uses.
+pub fn exit_words(e: std.sys.Exit) -> str {
+    match e {
+        .Code { code } => "process exited with code $code"
+        .Signal { number } => "process exited with signal ${signal_name(number)}"
+        .Unknown => "process exited"
+    }
+}
+
+priv fn signal_name(n: u8) -> str {
+    match n {
+        1 => "SIGHUP"
+        2 => "SIGINT"
+        6 => "SIGABRT"
+        9 => "SIGKILL"
+        11 => "SIGSEGV"
+        13 => "SIGPIPE"
+        15 => "SIGTERM"
+        _ => "$n"
+    }
+}
+
+/// What happened to the process, for `Machine.ended`: how it exited and its last stderr lines.
+priv fn ended_why(e: std.sys.Exit, tail: str) -> str {
+    let why = exit_words(e)
+    let reason = agents.stderr_reason(tail)
+    if !reason.is_empty() {
+        why.push("\n")
+        why.push(reason)
+    }
+    why
+}
+
+/// What the loop does after a batch of steps.
+@derive(Eq, Show)
+priv enum After {
+    More
+    Done
+    Failed(agents.AgentError)
+    /// A write failed: the process is gone.
+    Gone
+}
+
+/// Carries out steps in order. A failed write ends the loop the way closed output does: the
+/// process is gone, and its exit and stderr say why.
+priv fn perform(p: agents.ProcId, move steps: Vec<agents.Step>) -> agents.After needs { agents.Turn } {
+    for step in move steps {
+        match move step {
+            .Send(line) => {
+                let b = std.bytes.Bytes.with_capacity(line.len() + 1)
+                b.push_str(line)
+                b.push_byte('\n')
+                let wrote = try { agents.Turn.write(p, b.view_of())? }
+                if wrote.is_err() { return agents.After.Gone }
+            }
+            .Say(text) => if !text.is_empty() { agents.Turn.say(text) }
+            .Reset => agents.Turn.reset()
+            .Finish => return agents.After.Done
+            .Fail(e) => return agents.After.Failed(e)
+        }
+    }
+    agents.After.More
+}
+
+/// Runs one process under machine `m` until the machine finishes, and returns the machine so the
+/// caller can read its answer. Fails with the machine's error, with `Stopped` once the turn is
+/// stopped, with the machine's `expired` error when its deadline passes, and with its `ended`
+/// error when the process ends first. The process is ended on every way out.
+pub fn drive<M: agents.Machine>(move m: M, launch: agents.Launch) -> M needs { agents.Turn, std.sys.Clock } fails { agents.AgentError } {
+    if agents.Turn.stopped() { fail agents.AgentError.Stopped }
+    let started = try { agents.Turn.start(launch.argv, launch.env, launch.cwd)? }
+    let p = match move started {
+        .Ok(p) => p
+        .Err(e) => match e {
+            .Stopped => fail agents.AgentError.Stopped
+            .Unavailable { message } | .Failed { message } => fail m.ended(message)
+            _ => fail e
+        }
+    }
+    let peer = agents.Peer.new(launch.line_limit)
+    let buf = std.bytes.Bytes.with_capacity(65_536)
+    let first = perform(p, m.begin(now()))
+    let state: agents.After = first
+    loop {
+        match state {
+            .Done => {
+                let _ = agents.Turn.end(p, FINISH_GRACE_NS)
+                return m
+            }
+            .Failed(e) => {
+                let _ = agents.Turn.end(p, 0)
+                fail e.clone()
+            }
+            .Gone => break
+            .More => {}
+        }
+        if agents.Turn.stopped() {
+            let _ = agents.Turn.end(p, 0)
+            fail agents.AgentError.Stopped
+        }
+        let t = now()
+        let due = m.due()
+        if t.mono_ns >= due {
+            state = perform(p, m.expired(t))
+            if state == agents.After.More && m.due() <= t.mono_ns {
+                let _ = agents.Turn.end(p, 0)
+                fail agents.AgentError.Failed { message: "${launch.name} kept no deadline." }
+            }
+            continue
+        }
+        let wait = std.num.min(SLICE_NS, due - t.mono_ns)
+        buf.clear()
+        let got = try { agents.Turn.read(p, mut buf, wait)? }
+        let read = match move got {
+            .Ok(r) => r
+            .Err(e) => {
+                let _ = agents.Turn.end(p, 0)
+                fail e
+            }
+        }
+        match read {
+            .Silent => {}
+            .Arrived(_) => {
+                peer.feed(buf.view_of())
+                state = lines(mut m, mut peer, p, launch)
+            }
+            .Closed => {
+                if peer.finish() is .Some(f) { state = line(mut m, move f, p, launch) }
+                if state == agents.After.More { break }
+            }
+        }
+    }
+    if agents.Turn.stopped() {
+        let _ = agents.Turn.end(p, 0)
+        fail agents.AgentError.Stopped
+    }
+    let how = agents.Turn.end(p, CLOSED_GRACE_NS)
+    fail m.ended(ended_why(how, agents.Turn.stderr(p)))
+}
+
+priv fn lines<M: agents.Machine>(mut m: M, mut peer: agents.Peer, p: agents.ProcId, launch: agents.Launch) -> agents.After needs { agents.Turn, std.sys.Clock } {
+    while peer.next() is .Some(f) {
+        let after = line(mut m, move f, p, launch)
+        if after != agents.After.More { return after }
+    }
+    agents.After.More
+}
+
+priv fn line<M: agents.Machine>(mut m: M, move f: agents.Frame, p: agents.ProcId, launch: agents.Launch) -> agents.After needs { agents.Turn, std.sys.Clock } {
+    match move f {
+        .Line { value, raw } => perform(p, m.take(value, raw, now()))
+        .TooLong => agents.After.Failed(agents.AgentError.Failed { message: "${launch.name} sent a line longer than ${launch.line_limit} bytes." })
+    }
+}

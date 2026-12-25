@@ -1,0 +1,192 @@
+namespace agents.drive_tests
+
+/// A machine for testing the loop: says every line it reads, finishes on a line with `done`,
+/// and fails when its budget runs out or its process ends.
+@derive(Eq, Show)
+priv struct Echo {
+    hello: str = ""
+    budget_ns: u64 = 10_000_000_000
+    due: u64 = std.u64.MAX
+    finished: bool = false
+}
+
+impl agents.Machine for agents.drive_tests.Echo {
+    fn begin(mut m: Self, now: agents.Now) -> Vec<agents.Step> {
+        m.due = now.mono_ns + m.budget_ns
+        if m.hello.is_empty() { [] } else { [agents.Step.Send(m.hello.clone())] }
+    }
+    fn take(mut m: Self, line: std.json.Value, raw: str, now: agents.Now) -> Vec<agents.Step> {
+        let _ = now
+        if line.get_view("done").is_some() {
+            m.finished = true
+            return [agents.Step.Finish]
+        }
+        [agents.Step.Say(raw.clone())]
+    }
+    fn due(m: Self) -> u64 { m.due }
+    fn expired(mut m: Self, now: agents.Now) -> Vec<agents.Step> {
+        let _ = now
+        [agents.Step.Fail(agents.AgentError.Failed { message: "timed out" })]
+    }
+    fn ended(m: Self, why: str) -> agents.AgentError { agents.AgentError.Failed { message: "ended: $why" } }
+}
+
+priv fn sh(script: str) -> agents.Launch {
+    agents.Launch { argv: ["/bin/sh", "-c", script.clone()], env: [("PATH", "/usr/bin:/bin")], cwd: "/", name: "Test peer" }
+}
+
+priv fn run(m: agents.drive_tests.Echo, launch: agents.Launch, stop: agents.testing.StopAt, kill_on_stop: bool) -> (Result<agents.drive_tests.Echo, agents.AgentError>, agents.testing.Seen, u64) needs { std.sys.Process, std.sys.Clock } {
+    let s = agents.testing.seen()
+    let t0 = std.sys.Clock.now()
+    let r = provide { agents.Turn.Local(s.share(), agents.testing.Launcher {}, stop, kill_on_stop) } {
+        try { agents.drive(m.clone(), launch)? }
+    }
+    let ms = (std.sys.Clock.now() - t0) / 1_000_000
+    (r, agents.testing.finish(move s), ms)
+}
+
+/// Every process the turn started has gone, by pid and by process group.
+priv fn check_all_gone(seen: agents.testing.Seen) -> bool needs { std.sys.Process } {
+    if seen.starts.is_empty() { return false }
+    for st in seen.starts { if !agents.testing.gone(st.pid) { return false } }
+    true
+}
+
+test "drive starts a process, writes to it, reads its lines, and ends it when the machine finishes" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (r, seen, _) = run(agents.drive_tests.Echo { hello: "{\"hello\":1}" }, sh("read l; echo \"{\\\"got\\\":$$l}\"; echo '{\"done\":1}'; sleep 30"), .Never, false)
+        assert r is .Ok(_)
+        if r is .Ok(m) { assert m.finished }
+        assert seen.pieces == ["{\"got\":{\"hello\":1}}"]
+        assert seen.ends.len() == 1 && check_all_gone(seen)
+    }
+}
+
+test "a turn stopped before it starts starts nothing" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (r, seen, _) = run(agents.drive_tests.Echo {}, sh("echo '{\"done\":1}'"), .Now, false)
+        assert r == .Err(agents.AgentError.Stopped)
+        assert seen.starts.is_empty()
+    }
+}
+
+test "Stop during a stall ends the turn and its process soon after" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (r, seen, ms) = run(agents.drive_tests.Echo {}, sh("sleep 30"), .AfterNs(200_000_000), false)
+        assert r == .Err(agents.AgentError.Stopped)
+        assert ms < 2_000
+        assert check_all_gone(seen)
+    }
+}
+
+test "Stop during a burst of output ends the turn and its process" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (r, seen, ms) = run(agents.drive_tests.Echo {}, sh("while :; do echo '{\"x\":1}'; done"), .AfterPieces(200), false)
+        assert r == .Err(agents.AgentError.Stopped)
+        assert seen.pieces.len() >= 200 && ms < 5_000
+        assert check_all_gone(seen)
+    }
+}
+
+test "Stop that kills the process reads as Stopped, not as a crash" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (stall, a, _) = run(agents.drive_tests.Echo {}, sh("exec sleep 30"), .AfterNs(200_000_000), true)
+        assert stall == .Err(agents.AgentError.Stopped)
+        assert check_all_gone(a)
+        let (burst, b, _) = run(agents.drive_tests.Echo {}, sh("while :; do echo '{\"x\":1}'; done"), .AfterPieces(50), true)
+        assert burst == .Err(agents.AgentError.Stopped)
+        assert check_all_gone(b)
+    }
+}
+
+test "a process that writes nothing is ended when the deadline passes" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (r, seen, ms) = run(agents.drive_tests.Echo { budget_ns: 300_000_000 }, sh("sleep 30"), .Never, false)
+        assert r == .Err(agents.AgentError.Failed { message: "timed out" })
+        assert ms >= 300 && ms < 2_000
+        assert check_all_gone(seen)
+    }
+}
+
+test "a process that floods stderr is drained, keeps answering, and only the end of it is kept" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (r, seen, _) = run(agents.drive_tests.Echo { budget_ns: 20_000_000_000 }, sh("head -c 4000000 /dev/zero | tr '\\0' e >&2; echo 'last words' >&2; echo '{\"done\":1}'; sleep 30"), .Never, false)
+        assert r is .Ok(_)
+        assert seen.tails.len() == 1
+        assert seen.tails[0].len() == agents.STDERR_TAIL_BYTES && seen.tails[0].ends_with("eeelast words\n")
+        assert check_all_gone(seen)
+    }
+}
+
+test "a process that ignores SIGTERM is still ended, with everything in its group" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let s = agents.testing.seen()
+        let r = provide { agents.Turn.Local(s.share(), agents.testing.Launcher {}, .Never, false) } {
+            try {
+                let p = agents.Turn.start(["/bin/sh", "-c", "trap 'echo term' TERM; echo up; while :; do sleep 30 & wait; done"], [], "/")?
+                let b = std.bytes.Bytes.new()
+                let got = agents.Turn.read(p, mut b, 5_000_000_000)?
+                assert got is .Arrived(_) && std.text.from_utf8_lossy(b.view_of()) == "up\n"
+                let pid = std.sync.Shared.with_mutex(s) { mut x => x.starts[0].pid }
+                assert agents.testing.group_of(pid) == pid
+                let _ = try { std.sys.Process.kill(pid.to_u64(), 15i32)? }
+                b.clear()
+                let heard = agents.Turn.read(p, mut b, 5_000_000_000)?
+                assert heard is .Arrived(_) && std.text.from_utf8_lossy(b.view_of()) == "term\n"
+                assert !agents.testing.gone(pid)
+                let how = agents.Turn.end(p, 300_000_000)
+                assert how == std.sys.Exit.Signal { number: 9 }
+                assert agents.testing.gone(pid)
+            }
+        }
+        assert r.is_ok()
+        let seen = agents.testing.finish(move s)
+        assert seen.ends.len() == 1
+    }
+}
+
+test "a crash fails the turn with its exit and its stderr, colour codes removed" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (r, seen, _) = run(agents.drive_tests.Echo {}, sh("printf '\\033[31mERROR\\033[0m fake: simulated crash\\n' >&2; exit 3"), .Never, false)
+        assert r == .Err(agents.AgentError.Failed { message: "ended: process exited with code 3\nERROR fake: simulated crash" })
+        assert check_all_gone(seen)
+        let (clean, _, _) = run(agents.drive_tests.Echo {}, sh("echo '{\"half\":1}'; exit 0"), .Never, false)
+        assert clean == .Err(agents.AgentError.Failed { message: "ended: process exited with code 0" })
+    }
+}
+
+test "a last line with no newline is still read when the output closes" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (r, seen, _) = run(agents.drive_tests.Echo {}, sh("printf '{\"a\":1}\\n{\"done\":1}'"), .Never, false)
+        assert r is .Ok(_)
+        assert seen.pieces == ["{\"a\":1}"]
+    }
+}
+
+test "a line longer than the limit fails the turn and ends the process" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let launch = sh("head -c 100000 /dev/zero | tr '\\0' a; sleep 30")
+        launch.line_limit = 4096
+        let (r, seen, _) = run(agents.drive_tests.Echo {}, launch, .Never, false)
+        assert r == .Err(agents.AgentError.Failed { message: "Test peer sent a line longer than 4096 bytes." })
+        assert check_all_gone(seen)
+    }
+}
+
+test "a program that cannot start fails through the machine" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let launch = agents.Launch { argv: ["/nonexistent/peer"], env: [], cwd: "/", name: "Test peer" }
+        let (r, seen, _) = run(agents.drive_tests.Echo {}, launch, .Never, false)
+        assert r is .Err(.Failed { .. })
+        if r is .Err(.Failed { message }) { assert message.starts_with("ended: could not start /nonexistent/peer") }
+        assert seen.starts.is_empty()
+    }
+}
+
+test "a write to a process that is gone ends the turn as a crash" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (r, _, _) = run(agents.drive_tests.Echo { hello: "{\"hello\":1}" }, sh("exec 0<&-; echo bye >&2; exit 4"), .Never, false)
+        assert r is .Err(.Failed { .. })
+        if r is .Err(.Failed { message }) { assert message.starts_with("ended: process exited with code 4") }
+    }
+}
