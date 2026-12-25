@@ -1,0 +1,333 @@
+/// Turning a learner's materials into a \`Source\`: sections and blocks with the ids Electron
+/// gives (see normalize.blood), so anchors saved by Electron land on the same words.
+///
+/// Every import runs on a job's thread from services' pool (S08), never on the main or state
+/// thread: a 300-page PDF has 750 ms. PDF text is read through \`host.PdfKit\`, the one call a job
+/// makes into C, which the live layer wraps in its own autorelease pool. A PDF arrives in two
+/// steps: [[sources.open_pdf]] gives "pages ready", once the file opened and its pages can be
+/// shown, and [[sources.PdfPages.index]] gives "imported", once their text is in sections.
+/// Either refuses with a clear [[sources.ImportError]] and leaves nothing to save.
+///
+/// S07 adds the Markdown, HTML, Word and YouTube importers, links and the file and link entries
+/// that choose among them, all ending in [[sources.normalize]].
+namespace sources
+
+/// The original a source keeps beside its text.
+@derive(Eq, Show)
+pub enum Original {
+    /// Bytes already in memory: a text file, or a page curl fetched.
+    Bytes { bytes: Vec<u8>, ext: str }
+    /// A file on disk, copied into the class folder: a PDF PDFKit read in place.
+    File { path: str, ext: str }
+}
+
+/// What an importer gives services (S08), which adds the id, class, origin and time and saves
+/// it as a \`model.SourceDoc\`.
+@derive(Eq, Show)
+pub struct Imported {
+    pub kind: model.SourceKind
+    pub title: str
+    pub url: Option<str> = .None
+    pub domain: Option<str> = .None
+    pub author: Option<str> = .None
+    pub video_id: Option<str> = .None
+    pub sections: Vec<model.SourceSection>
+    pub original: Option<sources.Original> = .None
+    /// A video with no transcript yet, which the learner may paste.
+    pub needs_transcript: bool = false
+}
+
+@derive(Eq)
+pub enum ImportError {
+    NoText
+    /// A PDF without a text layer.
+    Scan
+    Password
+    NotAPdf
+    Net { e: net.NetError }
+}
+
+/// What the learner reads, in Electron's words. Electron added pdf.js's reason to "could not be
+/// read as a PDF"; PDFKit gives none.
+pub fn ImportError.message(e: sources.ImportError) -> str {
+    match e {
+        .NoText => "This file has no text.",
+        .Scan => "This PDF has no selectable text (it may be a scan). Try an OCR'd copy.",
+        .Password => "This PDF is password-protected. Remove the password and try again.",
+        .NotAPdf => "This file could not be read as a PDF.",
+        .Net { e: failed } => failed.message(),
+    }
+}
+
+/// UTF-8 as \`TextDecoder\` reads it, without a byte order mark, with every line break as \`\\n\`.
+priv fn decode_text(bytes: [u8]) -> str {
+    let text = std.text.from_utf8_lossy(bytes)
+    let from: u64 = 0
+    while text[from..].starts_with("\u{FEFF}") { from += 3 }
+    let out: str = ""
+    let first = true
+    for line in split_lines(text[from..].clone()) {
+        if !first { out.push("\n") }
+        out.push(line)
+        first = false
+    }
+    out
+}
+
+/// Paragraphs as \`split(/\\n\\s*\\n/)\` finds them: a line break, white space, a line break.
+priv fn paragraphs(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '\n' { i += 1; continue }
+        let last: u64 = i
+        let k = i + 1
+        while k < text.len() {
+            let d = std.text.decode_char(text, k)
+            if !model.is_js_space(d.c) { break }
+            if d.c == '\n' { last = k }
+            k += d.len
+        }
+        if last > i {
+            out.push(text[start..i].clone())
+            start = last + 1
+            i = last + 1
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[start..].clone())
+    out
+}
+
+/// A plain text file: paragraphs between blank lines, in sections of 30 labelled "Part N".
+/// S07's file and link entries call it for \`.txt\` files and \`text/plain\` pages.
+pub fn import_text(bytes: [u8], file_name: str) -> sources.Imported fails { sources.ImportError } {
+    let blocks: Vec<sources.RawBlock> = []
+    for p in paragraphs(decode_text(bytes)) {
+        if !model.js_trim(p).is_empty() { blocks.push(sources.RawBlock { kind: .Paragraph, text: p.clone() }) }
+    }
+    let sections = normalize(chunk_into_parts(blocks.view_of(), PARAGRAPHS_PER_PART).view_of())
+    if sections.is_empty() { fail sources.ImportError.NoText }
+    sources.Imported { kind: .Text, title: title_from_file_name(file_name), sections }
+}
+
+/// A PDF whose pages can be shown but whose text is not read yet.
+pub linear struct PdfPages {
+    priv doc: host.PdfDoc
+    priv path: str
+    priv file_name: str
+}
+
+/// Opens a PDF: "pages ready". A password, a scan or another kind of file is refused here.
+pub fn open_pdf(path: str, file_name: str) -> sources.PdfPages needs { host.PdfKit } fails { sources.ImportError } {
+    let doc = match move try { host.PdfDoc.open(path)? } {
+        .Ok(d) => d
+        .Err(.Password) => fail sources.ImportError.Password
+        .Err(.NoText) => fail sources.ImportError.Scan
+        .Err(.NotAPdf) => fail sources.ImportError.NotAPdf
+    }
+    sources.PdfPages { doc, path: path.clone(), file_name: file_name.clone() }
+}
+
+pub fn PdfPages.pages(p: sources.PdfPages) -> u64 { p.doc.pages() }
+
+/// An import stopped after "pages ready".
+pub fn PdfPages.close(move p: sources.PdfPages) needs { host.PdfKit } {
+    let sources.PdfPages { doc, path: _, file_name: _ } = move p
+    host.PdfDoc.close(move doc)
+}
+
+/// Reads every page's text into one section per page, labelled \`p. N\`: "imported". The title is
+/// the PDF's own unless it is a placeholder, else the file name.
+pub fn PdfPages.index(move p: sources.PdfPages) -> sources.Imported needs { host.PdfKit } fails { sources.ImportError } {
+    let sources.PdfPages { doc, path, file_name } = move p
+    let info = doc.info()
+    let sections: Vec<sources.RawSection> = []
+    for page in 1..doc.pages() + 1 {
+        sections.push(sources.RawSection { label: "p. $page", blocks: page_blocks(doc.text(page)) })
+    }
+    host.PdfDoc.close(move doc)
+    let normalized = normalize(sections.view_of())
+    if normalized.is_empty() { fail sources.ImportError.Scan }
+    let author = collapse(info.author)
+    sources.Imported {
+        kind: .Pdf
+        title: meaningful_title(info.title) ?? title_from_file_name(file_name)
+        author: if author.is_empty() { .None } else { .Some(author) }
+        sections: normalized
+        original: .Some(.File { path, ext: "pdf" })
+    }
+}
+
+/// A PDF's Title, unless it is a placeholder a program wrote: "Untitled", "Document1", "Microsoft
+/// Word - notes.docx", a file name.
+priv fn meaningful_title(raw: str) -> Option<str> {
+    let title = collapse(raw)
+    if model.utf16_len(title) < 3 { return .None }
+    let low = model.ascii_lower(title)
+    let placeholder = low == "untitled" || low == "unknown" || low == "none" || low == "null"
+        || word_then_digits(low, "document") || word_then_digits(low, "presentation")
+        || word_then_digits(low, "slide") || word_then_digits(low, "slide ")
+        || after_word(low, "microsoft word") || after_word(low, "microsoft powerpoint")
+        || file_name_like(low)
+    if placeholder { .None } else { .Some(title) }
+}
+
+priv fn word_then_digits(low: str, word: str) -> bool {
+    if !low.starts_with(word) { return false }
+    for i in word.len()..low.len() { if !is_digit(low.byte(i).to_u32()) { return false } }
+    true
+}
+
+/// \`word\` then the end or a character that is not a letter, digit or \`_\`.
+priv fn after_word(low: str, word: str) -> bool {
+    if !low.starts_with(word) { return false }
+    if low.len() == word.len() { return true }
+    let c = low.byte(word.len()).to_u32()
+    !(is_lower(c) || is_digit(c) || c == '_')
+}
+
+priv fn file_name_like(low: str) -> bool {
+    for ext in [".pdf", ".doc", ".docx", ".ppt", ".pptx", ".tex", ".indd", ".odt", ".rtf", ".txt"] {
+        if low.ends_with(ext) { return true }
+    }
+    false
+}
+
+/// The length of a list marker at the start of a line (\`•\`, \`3.\`, \`(a)\`) and the space after
+/// it, or 0.
+priv fn bullet(line: str) -> u64 {
+    if line.is_empty() { return 0 }
+    let first = std.text.decode_char(line, 0)
+    let marks: [u32] = [0x2022, 0x25E6, 0x25AA, 0x2023, 0x2219, 0xB7, 0x25CF, 0x25CB, 0x25A0, 0x25A1, 0x2013, 0x2014, '*', '-']
+    let at: u64 = 0
+    let marked = false
+    for m in marks { if first.c == m { marked = true } }
+    if marked {
+        at = first.len
+    } else {
+        let i: u64 = 0
+        if line.byte(0) == '(' { i = 1 }
+        let digits = i
+        while digits < line.len() && is_digit(line.byte(digits).to_u32()) { digits += 1 }
+        if digits > i && digits - i <= 3 {
+            i = digits
+        } else if digits == i && i < line.len() && is_lower(line.byte(i).to_u32()) {
+            i += 1
+        } else {
+            return 0
+        }
+        if i >= line.len() || (line.byte(i) != '.' && line.byte(i) != ')') { return 0 }
+        at = i + 1
+    }
+    let spaces = at
+    while spaces < line.len() && model.is_js_space(std.text.decode_char(line, spaces).c) { spaces += std.text.decode_char(line, spaces).len }
+    if spaces == at { 0 } else { spaces }
+}
+
+priv fn ends_sentence(line: str) -> bool {
+    let end = line.len()
+    loop {
+        if end == 0 { return false }
+        let j = end - 1
+        while j > 0 && (line.byte(j) & 0xC0) == 0x80 { j -= 1 }
+        let c = std.text.decode_char(line, j).c
+        if c == '"' || c == '\'' || c == 0x201D || c == 0x2019 || c == ')' || c == ']' { end = j; continue }
+        return c == '.' || c == '!' || c == '?' || c == ':' || c == ';'
+    }
+}
+
+priv fn starts_sentence(line: str) -> bool {
+    if line.is_empty() { return false }
+    let first = std.text.decode_char(line, 0)
+    let i: u64 = 0
+    if first.c == '"' || first.c == '\'' || first.c == 0x201C || first.c == 0x2018 || first.c == '(' || first.c == '[' { i = first.len }
+    if i >= line.len() { return false }
+    let c = line.byte(i).to_u32()
+    is_upper(c) || is_digit(c)
+}
+
+priv fn page_number(line: str) -> bool {
+    let low = model.ascii_lower(line)
+    let i: u64 = 0
+    if low.starts_with("page") {
+        let k: u64 = 4
+        while k < low.len() && model.is_js_space(low.byte(k).to_u32()) { k += 1 }
+        if k > 4 { i = k }
+    }
+    let n = low.len() - i
+    if n == 0 || n > 4 { return false }
+    for k in i..low.len() { if !is_digit(low.byte(k).to_u32()) { return false } }
+    true
+}
+
+/// The usual length of a full line on a page: a line much shorter probably ends a paragraph.
+/// \`.None\` when the page has too few lines to say.
+priv fn full_line(lines: [str]) -> Option<u64> {
+    let lengths: Vec<u64> = []
+    for l in lines { if !l.is_empty() { lengths.push(model.utf16_len(l)) } }
+    if lengths.len() < 3 { return .None }
+    lengths.sort()
+    .Some(lengths[lengths.len() * 3 / 4])
+}
+
+/// \`line\` joined onto a paragraph, undoing a hyphen that only broke a word at the line's end.
+priv fn join_line(paragraph: str, line: str) -> str {
+    if paragraph.is_empty() { return line.clone() }
+    let n = paragraph.len()
+    if n >= 2 && paragraph.byte(n - 1) == '-' && is_lower(paragraph.byte(n - 2).to_u32()) && !line.is_empty() && is_lower(line.byte(0).to_u32()) {
+        return "${paragraph[..n - 1]}$line"
+    }
+    "$paragraph $line"
+}
+
+/// Paragraphs and list items rebuilt from a page's lines, as Electron's \`pageTextToBlocks\` does:
+/// PDF text has no paragraphs, so one ends at a blank line, at a list marker, or where a short
+/// line ends a sentence and the next starts one. A bare page number at the top or bottom goes.
+priv fn page_blocks(page: str) -> Vec<sources.RawBlock> {
+    let lines: Vec<str> = []
+    for raw in split_lines(page) { lines.push(collapse(raw)) }
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    for k in 0..lines.len() {
+        if !lines[k].is_empty() {
+            if first.is_none() { first = .Some(k) }
+            last = .Some(k)
+        }
+    }
+    for edge in [first, last] {
+        if edge is .Some(k) {
+            if page_number(lines[k]) { lines[k] = "" }
+        }
+    }
+    let full = full_line(lines.view_of())
+    let blocks: Vec<sources.RawBlock> = []
+    let current: Option<sources.RawBlock> = .None
+    let previous: str = ""
+    for line in lines {
+        if line.is_empty() {
+            if current is .Some(b) { if !model.js_trim(b.text).is_empty() { blocks.push(b.clone()) } }
+            current = .None
+            previous = ""
+            continue
+        }
+        let marker = bullet(line)
+        let short = if full is .Some(f) { model.utf16_len(previous).to_f64() < f.to_f64() * 0.85 } else { true }
+        let ended = !previous.is_empty() && ends_sentence(previous) && starts_sentence(line) && short
+        if marker > 0 || ended || current.is_none() {
+            if current is .Some(b) { if !model.js_trim(b.text).is_empty() { blocks.push(b.clone()) } }
+            current = if marker > 0 {
+                .Some(sources.RawBlock { kind: .ListItem, text: line[marker..].clone() })
+            } else {
+                .Some(sources.RawBlock { kind: .Paragraph, text: line.clone() })
+            }
+        } else if current is .Some(b) {
+            current = .Some(sources.RawBlock { kind: b.kind, text: join_line(b.text, line) })
+        }
+        previous = line.clone()
+    }
+    if current is .Some(b) { if !model.js_trim(b.text).is_empty() { blocks.push(b.clone()) } }
+    blocks
+}

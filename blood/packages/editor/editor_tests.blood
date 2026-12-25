@@ -1,0 +1,86 @@
+namespace editor.editor_tests
+
+priv fn note_key() -> editor.DocKey { .Note { class: model.Id.of<model.id.Class>("algebra"), note: model.Id.of<model.id.Note>("n1") } }
+
+priv fn note_place() -> host.EditorPlace { .Note { class: model.Id.of<model.id.Class>("algebra") } }
+
+priv fn note_doc(text: str) -> editor.Doc {
+    editor.Doc { key: note_key(), format: .Note { title: "Week 1", format: .Html }, snapshot: editor.Snapshot { text: text.clone() } }
+}
+
+priv fn step(mut s: editor.State, move m: editor.Msg) -> model.Outbox {
+    let cmds = ui.Cmds.new<editor.Msg>()
+    let out = model.Outbox.new()
+    editor.update(mut s, move m, model.Desk {}, mut cmds, mut out)
+    out
+}
+
+test "a document key travels as text and back, and nothing else parses" {
+    let keys: Vec<editor.DocKey> = [note_key(), .Answer { session: model.Id.of<model.id.Session>("s1"), kind: .Distinguish }, .Exercise { message: model.Id.of<model.id.Message>("m1") }]
+    for k in keys { assert editor.DocKey.parse(k.text()) == .Some(k.clone()) }
+    assert note_key().text() == "note/algebra/n1"
+    for bad in ["note/algebra", "answer/s1/wrap", "exercise/", "slide/x", ""] { assert editor.DocKey.parse(bad) == .None }
+}
+
+test "a view's message is read only when it is one of the three" {
+    assert editor.FromView.read("{\"type\":\"ready\"}") == .Some(.Ready)
+    assert editor.FromView.read("{\"type\":\"changed\",\"doc\":\"note/algebra/n1\",\"version\":3,\"text\":\"hi\"}") == .Some(.Changed { doc: note_key(), version: 3, text: "hi" })
+    assert editor.FromView.read("{\"type\":\"kept\",\"doc\":\"note/algebra/n1\",\"anchor\":1,\"head\":2,\"history\":\"h\"}") == .Some(.Kept { doc: note_key(), anchor: 1, head: 2, history: "h" })
+    for bad in ["", "[]", "{\"type\":\"changed\",\"doc\":\"note/algebra/n1\",\"text\":\"no version\"}", "{\"type\":\"run\",\"doc\":\"note/algebra/n1\"}", "{\"type\":\"changed\",\"doc\":\"../etc\",\"version\":1,\"text\":\"x\"}"] {
+        assert editor.FromView.read(bad) == .None
+    }
+}
+
+test "showing a note opens it, and each newer change autosaves it while late and foreign ones are dropped" {
+    let s = editor.State.new()
+    let _ = step(mut s, .Show { place: note_place(), doc: note_doc("<p>a</p>") })
+    let sent = s.take_outgoing()
+    assert sent.len() == 1 && sent[0].0 == note_place()
+    let opened = sent[0].1.encode()
+    assert opened.contains("\"type\":\"open\"") && opened.contains("\"doc\":\"note/algebra/n1\"") && opened.contains("\"format\":\"html\"") && opened.contains("\"title\":\"Week 1\"")
+    let out = step(mut s, .Arrived { place: note_place(), body: "{\"type\":\"changed\",\"doc\":\"note/algebra/n1\",\"version\":2,\"text\":\"<p>ab</p>\"}" })
+    let saved = model.Autosave.Note { class: model.Id.of<model.id.Class>("algebra"), note: model.Id.of<model.id.Note>("n1"), title: model.Text.make<model.limit.NoteTitle>("Week 1"), body: model.Text.make<model.limit.NoteBody>("<p>ab</p>"), format: .Some(.Html) }
+    assert out.take_commands() == [model.Command.Autosave { save: saved }]
+    let late = step(mut s, .Arrived { place: note_place(), body: "{\"type\":\"changed\",\"doc\":\"note/algebra/n1\",\"version\":1,\"text\":\"<p>a</p>\"}" })
+    assert late.is_empty() && s.docs[0].snapshot.text == "<p>ab</p>"
+    let foreign = step(mut s, .Arrived { place: .Larger, body: "{\"type\":\"changed\",\"doc\":\"note/algebra/n1\",\"version\":9,\"text\":\"x\"}" })
+    assert foreign.is_empty() && s.dropped == 1 && s.docs[0].version == 2
+}
+
+test "enlarging and shrinking keep the caret and undo: each view opens from the snapshot the last one kept" {
+    let s = editor.State.new()
+    let _ = step(mut s, .Show { place: note_place(), doc: note_doc("abcdef") })
+    let _ = s.take_outgoing()
+    let _ = step(mut s, .Enlarge { place: note_place() })
+    assert s.take_outgoing() == [(note_place(), editor.ToView.Close { doc: note_key() })]
+    let _ = step(mut s, .Arrived { place: note_place(), body: "{\"type\":\"kept\",\"doc\":\"note/algebra/n1\",\"anchor\":2,\"head\":4,\"history\":\"undo-1\"}" })
+    let opened = s.take_outgoing()
+    assert opened.len() == 1 && opened[0].0 == host.EditorPlace.Larger
+    assert opened[0].1 is .Open { doc } && doc.snapshot == editor.Snapshot { text: "abcdef", anchor: 2, head: 4, history: "undo-1" }
+    let _ = step(mut s, .Shrink)
+    let _ = step(mut s, .Arrived { place: .Larger, body: "{\"type\":\"kept\",\"doc\":\"note/algebra/n1\",\"anchor\":6,\"head\":6,\"history\":\"undo-2\"}" })
+    let back = s.take_outgoing()
+    assert back.len() == 2 && back[0] == (host.EditorPlace.Larger, editor.ToView.Close { doc: note_key() })
+    assert back[1].0 == note_place() && back[1].1 is .Open { doc } && doc.snapshot.head == 6 && doc.snapshot.history == "undo-2"
+    let bad = step(mut s, .Arrived { place: note_place(), body: "{\"type\":\"kept\",\"doc\":\"note/algebra/n1\",\"anchor\":60,\"head\":6,\"history\":\"\"}" })
+    assert bad.is_empty() && s.dropped == 1
+}
+
+priv fn present(s: editor.State) -> Vec<host.Placement> fails { host.SamePlace } {
+    let w = ui.Scene.open<editor.Msg>(16, 400.0, 400.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_larger)
+    host.placements(w.surfaces())?
+}
+
+priv fn draw_larger(s: editor.State, mut v: ui.View<editor.Msg>) { editor.draw(s, model.Desk {}, mut v) }
+
+test "the larger editor draws its place only while it is open" {
+    let s = editor.State.new()
+    assert present(s)?.is_empty()
+    let _ = step(mut s, .Show { place: note_place(), doc: note_doc("x") })
+    let _ = step(mut s, .Enlarge { place: note_place() })
+    let shown = present(s)?
+    assert shown.len() == 1 && shown[0].slot == host.Slot.of(.Editor(.Larger))
+}

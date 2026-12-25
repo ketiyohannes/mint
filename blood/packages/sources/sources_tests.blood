@@ -1,0 +1,68 @@
+namespace sources.sources_tests
+
+priv fn texts(s: model.SourceSection) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in s.blocks { out.push(b.text.clone()) }
+    out
+}
+
+test "a text file becomes paragraphs in parts of thirty, with Electron's ids" {
+    let body: str = "\u{FEFF}First  paragraph\r\nstill first.\r\n \r\n\r\nSecond.\n\n\n"
+    for i in 0..30u64 { body.push("p$i\n\n") }
+    let s = sources.import_text(std.bytes.of_str(body), "/notes/linear_algebra__week1.txt")?
+    assert s.kind == .Text && s.title == "linear algebra week1"
+    assert s.sections.len() == 2
+    assert s.sections[0].label == "Part 1" && s.sections[1].label == "Part 2"
+    assert s.sections[0].blocks[0].id.text() == "s0b0" && s.sections[0].blocks[0].text == "First paragraph still first."
+    assert s.sections[0].blocks[1].text == "Second."
+    assert s.sections[1].id.text() == "s1" && texts(s.sections[1]) == ["p28", "p29"]
+    assert sources.word_count(s.sections.view_of()) == 35
+}
+
+test "text outside ASCII keeps its letters" {
+    let s = sources.import_text(std.bytes.of_str("na\u{EF}ve  caf\u{E9}\r\nnext \u{1F600}"), "r\u{E9}sum\u{E9}_notes.txt")?
+    assert s.title == "r\u{E9}sum\u{E9} notes" && s.sections[0].blocks[0].text == "na\u{EF}ve caf\u{E9} next \u{1F600}"
+}
+
+test "a text file with no text is refused" {
+    let r = try { sources.import_text(std.bytes.of_str(" \n\n\t\n"), "empty.txt")? }
+    assert r is .Err(e) && e.message() == "This file has no text."
+}
+
+test "a PDF is pages ready, then imported one section per page with paragraphs rebuilt" {
+    let page1 = "Linear Maps\nA linear map keeps sums and the infor-\nmation of scalar multiples, which is the whole point of it here.\nIt is short.\nThe next paragraph starts here and runs on for quite a while longer.\n12"
+    let page2 = "• first item\n(b) second item\n3. third item\nPage 13"
+    provide { host.PdfKit.Pages(host.PdfInfo { title: "Microsoft Word - week1.docx", author: "  A.  Teacher " }, [page1, "   ", page2]) } {
+        let ready = sources.open_pdf("/tmp/week1.pdf", "week1.pdf")?
+        assert ready.pages() == 3
+        let s = sources.PdfPages.index(move ready)?
+        assert s.kind == .Pdf && s.title == "week1" && s.author == .Some("A. Teacher")
+        assert s.original == .Some(.File { path: "/tmp/week1.pdf", ext: "pdf" })
+        assert s.sections.len() == 2 && s.sections[0].label == "p. 1" && s.sections[1].label == "p. 3" && s.sections[1].id.text() == "s1"
+        assert texts(s.sections[0]) == ["Linear Maps A linear map keeps sums and the information of scalar multiples, which is the whole point of it here. It is short.", "The next paragraph starts here and runs on for quite a while longer."]
+        assert texts(s.sections[1]) == ["first item", "second item", "third item"]
+        assert s.sections[1].blocks[0].kind == .ListItem
+    }
+    provide { host.PdfKit.Pages(host.PdfInfo { title: "Eigenvalues in practice" }, ["Some text."]) } {
+        let s = sources.PdfPages.index(move sources.open_pdf("/tmp/x.pdf", "x.pdf")?)?
+        assert s.title == "Eigenvalues in practice" && s.author == .None
+    }
+}
+
+test "a scan or another kind of file ends in a clear error before anything is read" {
+    provide { host.PdfKit.Pages(host.PdfInfo {}, ["  ", ""]) } {
+        match move try { sources.open_pdf("/tmp/scan.pdf", "scan.pdf")? } {
+            .Ok(p) => { sources.PdfPages.close(move p); assert false }
+            .Err(e) => assert e.message() == "This PDF has no selectable text (it may be a scan). Try an OCR'd copy."
+        }
+        match move try { sources.open_pdf("/tmp/notes.docx", "notes.docx")? } {
+            .Ok(p) => { sources.PdfPages.close(move p); assert false }
+            .Err(e) => assert e == .NotAPdf
+        }
+    }
+}
+
+test "a fetch that failed reads as net's message" {
+    let e = sources.ImportError.Net { e: net.NetError.Status { host: "example.com", status: 404 } }
+    assert e.message() == "example.com answered HTTP 404."
+}

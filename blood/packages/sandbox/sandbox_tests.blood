@@ -1,0 +1,87 @@
+namespace sandbox.sandbox_tests
+
+priv const PROTOCOL: str = "src/shared/diagramProtocol.ts"
+
+test "isSandboxMessage and isRunnerMessage: every recorded answer" {
+    provide { std.sys.Host } {
+        let diagram = replay.cases(PROTOCOL, "isSandboxMessage")
+        assert diagram.len() == 34
+        for c in diagram {
+            let mint = sandbox.FromDiagram.read(c.args[0]).is_some()
+            std.r#test.assert_msg(c.returns == .Some(std.json.Value.Bool { value: mint }), "isSandboxMessage(${std.json.encode(c.args[0])}): mint says $mint")
+        }
+        let runner = replay.cases(PROTOCOL, "isRunnerMessage")
+        assert runner.len() == 7
+        for c in runner {
+            let mint = sandbox.FromRunner.read(c.args[0]).is_some()
+            std.r#test.assert_msg(c.returns == .Some(std.json.Value.Bool { value: mint }), "isRunnerMessage(${std.json.encode(c.args[0])}): mint says $mint")
+        }
+    }
+}
+
+test "the limits are Electron's SANDBOX_LIMITS" {
+    provide { std.sys.Host } {
+        let limits = replay.constant(PROTOCOL, "SANDBOX_LIMITS")
+        let mint: Vec<(str, u64)> = [("id", sandbox.MAX_ID), ("label", sandbox.MAX_LABEL), ("message", sandbox.MAX_MESSAGE), ("stack", sandbox.MAX_STACK), ("registered", sandbox.MAX_REGISTERED)]
+        assert limits.len() == mint.len()
+        for (name, n) in mint {
+            let got = if limits.get_view(name) is .Some(v) { model.js_number(v.to_owned()) } else { -1.0 }
+            assert got == n.to_f64()
+        }
+    }
+}
+
+test "a code result counts only for the run mint started" {
+    let (first, second) = provide { host.Native.Memory("") } {
+        let w = host.WebView.exercise()
+        let i = host.Inbox.of(w)
+        let runs = (i.start_run(), i.start_run())
+        host.WebView.destroy(move w)
+        runs
+    }
+    let req = sandbox.RunRequest { run: second, language: .Python, code: "print(1)", tests: "", timeout_ms: 5000 }
+    assert req.encode() == "{\"type\":\"run\",\"id\":\"run-2\",\"language\":\"python\",\"code\":\"print(1)\",\"tests\":\"\",\"timeoutMs\":5000}"
+    let body = "{\"type\":\"result\",\"id\":\"run-2\",\"ok\":true,\"output\":[\"1\"],\"tests\":[{\"name\":\"t\",\"pass\":true}]}"
+    assert sandbox.FromRunner.result_for(body, second) == .Some(model.CodeRunResult { ok: true, output: ["1"], tests: [model.TestResult { name: "t", pass: true }] })
+    assert sandbox.FromRunner.result_for(body, first) == .None
+    assert sandbox.FromRunner.result_for("not json", second) == .None
+}
+
+priv fn spec() -> model.DiagramSpec {
+    model.DiagramSpec {
+        engine: .P5
+        title: "A stretch"
+        code: "draw()"
+        elements: [model.DiagramElement { id: "v", label: "vector", description: "" }]
+        params: [model.DiagramParam { id: "angle", label: "Angle", min: 0.0, max: 90.0, step: 1.0, value: 30.0 }]
+        caption: "Drag the slider."
+    }
+}
+
+priv fn step(mut s: sandbox.State, move m: sandbox.Msg) {
+    let cmds = ui.Cmds.new<sandbox.Msg>()
+    let out = model.Outbox.new()
+    sandbox.update(mut s, move m, model.Desk {}, mut cmds, mut out)
+}
+
+test "a diagram loads, takes the tutor's sliders and highlights within what it declared, and drops the rest" {
+    let m = model.Id.of<model.id.Message>("m1")
+    let s = sandbox.State.new()
+    step(mut s, .Show { message: m.clone(), spec: spec() })
+    assert s.take_outgoing() == [(m.clone(), sandbox.ToDiagram.Load { spec: spec() })]
+    step(mut s, .Arrived { message: m.clone(), body: "{\"type\":\"loaded\",\"registered\":[\"v\"]}" })
+    step(mut s, .Set { message: m.clone(), id: "angle", value: 120.0 })
+    step(mut s, .Set { message: m.clone(), id: "speed", value: 1.0 })
+    step(mut s, .Highlight { message: m.clone(), ids: ["v", "w"] })
+    let sent = s.take_outgoing()
+    assert sent == [(m.clone(), sandbox.ToDiagram.Param { id: "angle", value: 90.0 }), (m.clone(), sandbox.ToDiagram.Highlight { ids: ["v"] })]
+    assert sent[0].1.encode() == "{\"type\":\"param\",\"id\":\"angle\",\"value\":90.0}"
+    step(mut s, .Arrived { message: m.clone(), body: "{\"type\":\"element-click\",\"id\":\"v\",\"label\":\"vector\"}" })
+    step(mut s, .Arrived { message: m.clone(), body: "{\"type\":\"element-click\",\"id\":\"ghost\",\"label\":\"x\"}" })
+    step(mut s, .Arrived { message: m.clone(), body: "{\"type\":\"param-changed\",\"id\":\"angle\",\"value\":1e999}" })
+    step(mut s, .Arrived { message: model.Id.of<model.id.Message>("other"), body: "{\"type\":\"ready\"}" })
+    assert s.take_clicks() == [(m.clone(), "v", "vector")]
+    assert s.dropped == 3 && s.diagrams[0].spec.params[0].value == 90.0
+    step(mut s, .Arrived { message: m.clone(), body: "{\"type\":\"error\",\"message\":\"x is not defined\"}" })
+    assert s.diagrams[0].error == .Some("x is not defined")
+}

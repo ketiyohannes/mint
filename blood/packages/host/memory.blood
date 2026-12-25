@@ -1,0 +1,145 @@
+/// In-memory layers of the host's services, for tests that run without a window. They keep what
+/// the live layers would show, so a test can see a view opened, placed, sent to and destroyed.
+namespace host
+
+priv struct MemoryView {
+    id: u64
+    kind: str
+    url: str
+}
+
+priv struct MemoryState {
+    next: u64 = 1
+    views: Vec<host.MemoryView> = []
+    sent: Vec<str> = []
+    events: Vec<host.Event> = []
+    typed_taken: bool = false
+}
+
+priv fn memory_open(mut m: host.MemoryState, kind: str) -> u64 {
+    let id = m.next
+    m.next += 1
+    m.views.push(host.MemoryView { id, kind: kind.clone(), url: "" })
+    id
+}
+
+priv fn memory_destroy(mut m: host.MemoryState, id: u64) { m.views.retain { v => v.id != id } }
+
+priv fn memory_navigate(mut m: host.MemoryState, id: u64, url: str) {
+    for v in mut m.views { if v.id == id { v.url = url.clone() } }
+    m.events.push(.Navigated { view: id, url: url.clone(), title: url.clone(), loading: false, back: false, forward: false })
+}
+
+priv fn memory_read(mut m: host.MemoryState, id: u64) {
+    let url: str = ""
+    for v in m.views { if v.id == id { url = v.url.clone() } }
+    m.events.push(.PageRead { view: id, html: "<html><body>$url</body></html>" })
+}
+
+priv fn memory_next(mut m: host.MemoryState) -> Option<host.Event> {
+    if m.events.is_empty() { return .None }
+    let e = m.events.remove(0) catch { NotFound {} => return .None }
+    .Some(e)
+}
+
+/// Views in memory. `typed` is what the secure field holds until it is first taken. A Browser view
+/// reports each navigation at once, and reads back a page naming its address.
+pub layer host.Native.Memory(move typed: str): host.Native {
+    let state: std.sync.Shared<std.sync.Mutex<host.MemoryState>> = std.sync.Shared.new_mutex(host.MemoryState {})
+    fn open_web(kind: host.WebKind, slot: Option<host.Slot>) -> u64 {
+        let _ = slot
+        std.sync.Shared.with_mutex(state) { mut m => memory_open(mut m, std.text.show(kind)) }
+    }
+    fn open_pdf(path: str, slot: host.Slot) -> u64 {
+        let _ = slot
+        std.sync.Shared.with_mutex(state) { mut m => memory_open(mut m, "pdf:$path") }
+    }
+    fn open_secure(slot: host.Slot) -> u64 {
+        let _ = slot
+        std.sync.Shared.with_mutex(state) { mut m => memory_open(mut m, "secure") }
+    }
+    fn place(view: u64, at: host.Placement) { let _ = view; let _ = at }
+    fn hide(view: u64) { let _ = view }
+    fn send(view: u64, run: u64, body: str) { std.sync.Shared.with_mutex(state) { mut m => m.sent.push("$view/$run:$body") } }
+    fn navigate(view: u64, url: str) { std.sync.Shared.with_mutex(state) { mut m => memory_navigate(mut m, view, url) } }
+    fn go(view: u64, nav: host.Nav) { let _ = view; let _ = nav }
+    fn read_page(view: u64) { std.sync.Shared.with_mutex(state) { mut m => memory_read(mut m, view) } }
+    fn seek(view: u64, seconds: f64) { std.sync.Shared.with_mutex(state) { mut m => m.sent.push("$view/seek:$seconds") } }
+    fn show_page(view: u64, page: u64) { std.sync.Shared.with_mutex(state) { mut m => m.events.push(.PdfPage { view, page }) } }
+    fn take_typed(field: u64, mut into: Vec<u8>) {
+        let _ = field
+        let taken_before = std.sync.Shared.with_mutex(state) { mut m => std.mem.replace(mut m.typed_taken, true) }
+        if !taken_before { into = std.bytes.of_str(typed) }
+    }
+    fn destroy(view: u64) { std.sync.Shared.with_mutex(state) { mut m => memory_destroy(mut m, view) } }
+    fn next() -> Option<host.Event> { std.sync.Shared.with_mutex(state) { mut m => memory_next(mut m) } }
+    fn open_count() -> u64 { std.sync.Shared.with_mutex(state) { mut m => m.views.len() } }
+}
+
+/// PDF text from pages given as text. A path that does not end in `.pdf` is not a PDF, and a
+/// document whose pages are all blank is a scan.
+pub layer host.PdfKit.Pages(move info: host.PdfInfo, move pages: Vec<str>): host.PdfKit {
+    fn open(path: str) -> u64 fails { host.PdfRefused } {
+        if !path.ends_with(".pdf") { fail host.PdfRefused.NotAPdf }
+        let any = false
+        for p in pages { if !p.trim().is_empty() { any = true } }
+        if !any { fail host.PdfRefused.NoText }
+        1
+    }
+    fn info(doc: u64) -> host.PdfInfo {
+        let _ = doc
+        info.clone()
+    }
+    fn page_count(doc: u64) -> u64 { let _ = doc; pages.len() }
+    fn page_text(doc: u64, page: u64) -> str {
+        let _ = doc
+        if page == 0 || page > pages.len() { return "" }
+        pages[page - 1].clone()
+    }
+    fn close(doc: u64) { let _ = doc }
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// A spell checker that knows only `words`, compared without case. Words are runs of ASCII
+/// letters, so its offsets are UTF-16 offsets for ASCII text.
+pub layer host.Spelling.Words(move words: Vec<str>): host.Spelling {
+    fn misspelled(text: str) -> Vec<host.Misspelling> {
+        let out: Vec<host.Misspelling> = []
+        let i: u64 = 0
+        while i < text.len() {
+            if !is_letter(text.byte(i)) { i += 1; continue }
+            let start = i
+            while i < text.len() && is_letter(text.byte(i)) { i += 1 }
+            let part: str = text[start..i].clone()
+            let w = model.ascii_lower(part)
+            let known = false
+            for k in words { if model.ascii_lower(k) == w { known = true } }
+            if !known { out.push(host.Misspelling { start, end: i }) }
+        }
+        out
+    }
+    fn guesses(word: str) -> Vec<str> {
+        let out: Vec<str> = []
+        if word.is_empty() { return out }
+        for k in words { if k.byte(0) == word.byte(0) { out.push(k.clone()) } }
+        out
+    }
+}
+
+/// A menu that always answers `pick`.
+pub layer host.Menus.Pick(move pick: Option<u64>): host.Menus {
+    fn pop_up(items: Vec<host.MenuItem>, x: f32, y: f32) -> Option<u64> {
+        let _ = x
+        let _ = y
+        let .Some(p) = pick else { return .None }
+        if p < items.len() && items[p].enabled { .Some(p) } else { .None }
+    }
+}
+
+/// Counts chimes and sounds none.
+pub layer host.Sound.Count(): host.Sound {
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+    fn chime() { std.sync.Shared.with_mutex(count) { mut n => n += 1 } }
+    fn chimes() -> u64 { std.sync.Shared.with_mutex(count) { mut n => n } }
+}

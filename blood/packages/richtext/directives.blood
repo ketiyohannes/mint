@@ -1,0 +1,160 @@
+/// The directives a tutor may write inside its Markdown, parsed by code and never trusted as
+/// markup, as Electron's \`src/shared/directives.ts\` parses them:
+///
+///     [[cite:<source id>|<section label>|<short exact quote>]]   a chip that opens the source
+///     [[highlight:<element id>]]                                 emphasizes a diagram part
+///     [[set:<parameter id>=<number>]]                            moves a diagram slider
+///     [[offer:quiz|<focus>]]  [[offer:code|<focus>]]  [[offer:diagram|<what to draw>]]
+///
+/// An unknown or malformed directive stays text.
+namespace richtext
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum OfferTool { Quiz, Code, Diagram }
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "type", rename_all: "lowercase", rename_all_fields: "camelCase")
+pub enum Directive {
+    Cite { source_id: str, section: str, quote: str }
+    Highlight { element_id: str }
+    Set { param_id: str, value: f64 }
+    Offer { tool: richtext.OfferTool, arg: str }
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "lowercase")
+pub enum Segment {
+    Text { text: str }
+    Directive { directive: richtext.Directive, raw: str }
+}
+
+/// Longest directive body, in UTF-16 units, as Electron's pattern allows.
+priv const MAX_BODY: u64 = 600
+
+/// Longest offer argument, in UTF-16 units.
+priv const MAX_OFFER_ARG: u64 = 300
+
+priv fn join_from(parts: Vec<str>, from: u64) -> str {
+    let out: str = ""
+    for i in from..parts.len() {
+        if i > from { out.push("|") }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn strip_quote_marks(q: str) -> str {
+    let s = q.clone()
+    if s.starts_with("\"") { s = s[1..].clone() } else if s.starts_with("\u{201C}") { s = s[3..].clone() }
+    if s.ends_with("\"") { s = s[..s.len() - 1].clone() } else if s.ends_with("\u{201D}") { s = s[..s.len() - 3].clone() }
+    s
+}
+
+priv fn is_word(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// \`^\\s*([\\w.-]+)\\s*=\\s*(-?\\d+(?:\\.\\d+)?)\\s*$\`.
+priv fn parse_set(body: str) -> Option<richtext.Directive> {
+    let t = model.js_trim(body)
+    let i: u64 = 0
+    while i < t.len() && is_word(t.byte(i)) { i += 1 }
+    if i == 0 { return .None }
+    let name: str = t[..i].clone()
+    let rest = model.js_trim(t[i..].clone())
+    if !rest.starts_with("=") { return .None }
+    let number = model.js_trim(rest[1..].clone())
+    let k: u64 = 0
+    if number.starts_with("-") { k = 1 }
+    let digits = k
+    while k < number.len() && is_digit(number.byte(k)) { k += 1 }
+    if k == digits { return .None }
+    if k < number.len() && number.byte(k) == '.' {
+        let frac = k + 1
+        k = frac
+        while k < number.len() && is_digit(number.byte(k)) { k += 1 }
+        if k == frac { return .None }
+    }
+    if k != number.len() { return .None }
+    let value = std.num.parse_f64(number) ?? 0.0
+    .Some(.Set { param_id: name, value })
+}
+
+/// One directive's meaning, or \`.None\` when it is not one mint knows.
+pub fn parse_directive(kind: str, body: str) -> Option<richtext.Directive> {
+    if kind == "cite" {
+        let parts = body.split("|")
+        let id = model.js_trim(parts[0])
+        if id.is_empty() { return .None }
+        let section = if parts.len() > 1 { model.js_trim(parts[1]) } else { "" }
+        return .Some(.Cite { source_id: id, section, quote: strip_quote_marks(model.js_trim(join_from(parts, 2))) })
+    }
+    if kind == "highlight" {
+        let id = model.js_trim(body)
+        if id.is_empty() { return .None }
+        return .Some(.Highlight { element_id: id })
+    }
+    if kind == "offer" {
+        let parts = body.split("|")
+        let tool: richtext.OfferTool = match model.ascii_lower(model.js_trim(parts[0])) {
+            "quiz" => .Quiz
+            "code" => .Code
+            "diagram" => .Diagram
+            _ => return .None
+        }
+        return .Some(.Offer { tool, arg: model.clip(model.js_trim(join_from(parts, 1)), MAX_OFFER_ARG) })
+    }
+    if kind == "set" { return parse_set(body) }
+    .None
+}
+
+priv fn kind_at(text: str, at: u64) -> Option<str> {
+    for kind in ["cite", "highlight", "set", "offer"] {
+        if text[at..].starts_with("$kind:") { return .Some(kind.clone()) }
+    }
+    .None
+}
+
+/// The directive written at \`at\`, if Electron's pattern matches there: its kind, body and end.
+priv fn match_at(text: str, at: u64) -> Option<(str, str, u64)> {
+    if !text[at..].starts_with("[[") { return .None }
+    let .Some(kind) = kind_at(text, at + 2) else { return .None }
+    let from = at + 2 + kind.len() + 1
+    let i = from
+    while i < text.len() && text.byte(i) != ']' { i += 1 }
+    if i == from || !text[i..].starts_with("]]") { return .None }
+    let body: str = text[from..i].clone()
+    if model.utf16_len(body) > MAX_BODY { return .None }
+    .Some((kind, body, i + 2))
+}
+
+/// Text split into plain runs and the directives in it.
+pub fn split_directives(text: str) -> Vec<richtext.Segment> {
+    let out: Vec<richtext.Segment> = []
+    let last: u64 = 0
+    let i: u64 = 0
+    while i + 1 < text.len() {
+        let .Some((kind, body, end)) = match_at(text, i) else {
+            i += std.text.decode_char(text, i).len
+            continue
+        }
+        if parse_directive(kind, body) is .Some(d) {
+            if i > last { out.push(.Text { text: text[last..i].clone() }) }
+            out.push(.Directive { directive: d, raw: text[i..end].clone() })
+            last = end
+        }
+        i = end
+    }
+    if last < text.len() { out.push(.Text { text: text[last..].clone() }) }
+    out
+}
+
+/// Only the directives, in order: what services (S08) acts on in a finished reply.
+pub fn extract_directives(text: str) -> Vec<richtext.Directive> {
+    let out: Vec<richtext.Directive> = []
+    for s in split_directives(text) {
+        if s is .Directive { directive, .. } { out.push(directive.clone()) }
+    }
+    out
+}

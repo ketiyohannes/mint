@@ -1,0 +1,162 @@
+namespace host.host_tests
+
+@derive(Copy, Eq, Show)
+priv enum Msg { Nothing }
+
+priv struct Shown { places: Vec<host.Place> }
+
+priv fn draw_places(s: host.host_tests.Shown, mut v: ui.View<host.host_tests.Msg>) {
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+        for i in 0..s.places.len() { host.put(mut v, "slot$i", s.places[i], .Fixed { pt: 100.0 }, .Fixed { pt: 50.0 }) }
+    }
+}
+
+priv fn present(s: host.host_tests.Shown) -> Vec<host.Placement> fails { host.SamePlace } {
+    let w = ui.Scene.open<host.host_tests.Msg>(16, 400.0, 400.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_places)
+    host.placements(w.surfaces())?
+}
+
+priv fn class(s: str) -> model.Id<model.id.Class> { model.Id.of<model.id.Class>(s) }
+
+priv fn message(s: str) -> model.Id<model.id.Message> { model.Id.of<model.id.Message>(s) }
+
+test "each kind's storage, reach and bridge come from the kind" {
+    let b = host.WebKind.Browser.rules()
+    assert b.storage == .Lasting && b.reach == .OpenWeb && b.bridge == .IsolatedReads && b.max_message == 0
+    let v = host.WebKind.Video.rules()
+    assert v.reach == .NoCookiePlayer && v.bridge == .SeekOnly && v.max_message == 0
+    for k in [host.WebKind.Editor, .Importer, .Exercise, .Diagram] {
+        assert k.rules().reach == .Nothing && k.rules().max_message > 0
+    }
+    for k in [host.WebKind.Exercise, .Diagram] {
+        assert k.rules().storage == .PerDocument && k.rules().needs_webrtc_off && k.rules().bridge == .CheckedMessages
+    }
+    assert host.WebKind.Editor.rules().storage == .Nothing && host.WebKind.Importer.rules().storage == .Nothing
+    assert !host.WebKind.Browser.rules().needs_webrtc_off
+}
+
+test "a place keeps its slot, and different places and kinds of place get different slots" {
+    let a = host.Place.Browser { class: class("algebra") }
+    assert host.Slot.of(a) == host.Slot.of(host.Place.Browser { class: class("algebra") })
+    let all = [
+        a,
+        host.Place.Browser { class: class("biology") },
+        host.Place.Video { source: model.Id.of<model.id.Source>("algebra") },
+        host.Place.Diagram { message: message("m1") },
+        host.Place.Editor(.Note { class: class("algebra") }),
+        host.Place.Editor(.Answer { session: model.Id.of<model.id.Session>("s1"), kind: .Explain }),
+        host.Place.Editor(.Answer { session: model.Id.of<model.id.Session>("s1"), kind: .Apply }),
+        host.Place.Editor(.Larger),
+        host.Place.Pdf { source: model.Id.of<model.id.Source>("algebra") },
+        host.Place.Secret { name: .Anthropic },
+    ]
+    for i in 0..all.len() {
+        for j in 0..all.len() {
+            if i != j { assert host.Slot.of(all[i]) != host.Slot.of(all[j]) }
+        }
+    }
+    assert host.Slot.of(all[2]).raw() >> 29 == 2 && host.Slot.of(all[8]).raw() >> 29 == 5
+}
+
+test "the root claims each place once and a slot names its place" {
+    let ps = host.Places.new()
+    let p = host.Place.Diagram { message: message("m1") }
+    let s = ps.claim(p)?
+    assert ps.claim(p)? == s
+    assert ps.place(s) == .Some(p)
+    ps.release(s)
+    assert ps.place(s) == .None
+}
+
+test "placements follow the slots drawn, one view per place" {
+    let a = host.Place.Browser { class: class("algebra") }
+    let b = host.Place.Diagram { message: message("m1") }
+    let shown = present(host.host_tests.Shown { places: [a.clone(), b.clone()] })?
+    assert shown.len() == 2
+    assert shown[0].slot == host.Slot.of(a) && shown[1].slot == host.Slot.of(b)
+    assert shown[0].rect.w == 100.0 && shown[0].rect.h == 50.0 && shown[0].visible
+    assert shown[1].rect.y > shown[0].rect.y
+    let twice = try { present(host.host_tests.Shown { places: [a.clone(), a.clone()] })? }
+    assert twice.err() == .Some(host.SamePlace { slot: host.Slot.of(a) })
+}
+
+test "every view opened is destroyed explicitly, and the Browser tab reports what it shows" {
+    provide { host.Native.Memory("") } {
+        let b = host.WebView.browser(class("algebra"))
+        let v = host.WebView.video(model.Id.of<model.id.Source>("v1"))
+        let e = host.WebView.editor(.Larger)
+        let i = host.WebView.importer()
+        let x = host.WebView.exercise()
+        let d = host.WebView.diagram(message("m1"))
+        let p = host.PdfSlot.open(model.Id.of<model.id.Source>("p1"), "/tmp/a.pdf")
+        assert host.Native.open_count() == 7
+        b.navigate("https://example.com/")
+        b.read_page()
+        let .Some(.Navigated { url, .. }) = host.Native.next() else { assert false; return }
+        assert url == "https://example.com/"
+        let .Some(.PageRead { html, .. }) = host.Native.next() else { assert false; return }
+        assert html.contains("https://example.com/")
+        p.show_page(4)
+        let .Some(.PdfPage { page, .. }) = host.Native.next() else { assert false; return }
+        assert page == 4
+        host.WebView.destroy(move b)
+        host.WebView.destroy(move v)
+        host.WebView.destroy(move e)
+        host.WebView.destroy(move i)
+        host.WebView.destroy(move x)
+        host.WebView.destroy(move d)
+        host.PdfSlot.destroy(move p)
+        assert host.Native.open_count() == 0
+    }
+}
+
+test "the secure field gives what was typed as a secret, once" {
+    provide { host.Native.Memory("sk-ant-marker") } {
+        let f = host.SecureField.open(.Anthropic)
+        let .Some(s) = f.take() else { assert false; return }
+        let typed = s.consume { b => std.text.from_utf8_slice(b) ?? "" }
+        assert typed == "sk-ant-marker"
+        match move f.take() {
+            .Some(again) => { again.discard(); assert false }
+            .None => {}
+        }
+        host.SecureField.destroy(move f)
+    }
+}
+
+test "PDF pages read with joined letters written out, and scans and other files refused" {
+    provide { host.PdfKit.Pages(host.PdfInfo { title: "Linear maps" }, ["The \u{FB01}rst o\u{FB03}ce", "", "e\u{FB00}ect"]) } {
+        let d = host.PdfDoc.open("/tmp/a.pdf")?
+        assert d.pages() == 3 && d.info() == host.PdfInfo { title: "Linear maps", author: "" }
+        assert d.text(1) == "The first office" && d.text(3) == "effect" && d.text(4) == ""
+        host.PdfDoc.close(move d)
+        match move try { host.PdfDoc.open("/tmp/a.docx")? } {
+            .Ok(wrong) => { host.PdfDoc.close(move wrong); assert false }
+            .Err(e) => assert e == .NotAPdf
+        }
+    }
+    provide { host.PdfKit.Pages(host.PdfInfo {}, ["  ", ""]) } {
+        match move try { host.PdfDoc.open("/tmp/scan.pdf")? } {
+            .Ok(wrong) => { host.PdfDoc.close(move wrong); assert false }
+            .Err(e) => assert e == .NoText
+        }
+    }
+}
+
+test "spelling, menus and sound answer through their services" {
+    provide { host.Spelling.Words(["the", "matrix", "Eigen"]) } {
+        assert host.Spelling.misspelled("The matrx eigen") == [host.Misspelling { start: 4, end: 9 }]
+        assert host.Spelling.guesses("mtrx") == ["matrix"]
+    }
+    provide { host.Menus.Pick(.Some(1)) } {
+        assert host.Menus.pop_up([host.MenuItem { label: "a", enabled: true }, host.MenuItem { label: "b", enabled: true }], 0.0, 0.0) == .Some(1)
+        assert host.Menus.pop_up([host.MenuItem { label: "a", enabled: true }, host.MenuItem { label: "b", enabled: false }], 0.0, 0.0) == .None
+    }
+    provide { host.Sound.Count() } {
+        host.Sound.chime()
+        assert host.Sound.chimes() == 1
+    }
+}
