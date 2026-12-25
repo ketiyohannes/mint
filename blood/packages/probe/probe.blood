@@ -195,11 +195,73 @@ pub fn quit_mid_spawn(rt: mint.Runtime, mut link: mint.Link, root: str, spawns: 
     OK
 }
 
-/// `probe roundtrip DIR N` or `probe quit DIR slow|stuck|spawning`.
+/// Trials per pool size in `probe pool DIR`.
+pub const POOL_TRIALS: u64 = 5
+
+priv fn count_text(seen: Vec<model.Event>, from: u64, to: u64, text: str) -> u64 {
+    let n: u64 = 0
+    for e in seen {
+        if e is .Reply { request, text: t, .. } && request.raw >= from && request.raw < to && t == text { n += 1 }
+    }
+    n
+}
+
+priv fn ms(ns: u64) -> str {
+    "${ns / 1_000_000}.${(ns / 100_000) % 10}"
+}
+
+/// How long a fresh job waits while `n` jobs are blocked in read(2) and nothing else is queued,
+/// for n = W, W + 1 and 3W + 2 (W = `Tasks.width()`). Each trial waits until all `n` have
+/// started (`ramp`), then asks for one more and times its first report (`fresh`).
+pub fn pool(rt: mint.Runtime, mut link: mint.Link, root: str) -> u8 needs { mint.Pipe, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
+    let seen: Vec<model.Event> = []
+    let algebra = model.ClassId.of("algebra")
+    if !make_class(root, "algebra") { say("pool: could not create the class"); return FAILED }
+    let _ = link.send(rt, .LoadClass { class: algebra.clone() })
+    if !wait_for(mut link, rt, mut seen, 5_000_000_000, { s => s.any({ e => e is .ClassLoaded { .. } }) }) {
+        say("pool: the class did not load"); return FAILED
+    }
+    let w = std.tasks.Tasks.width()
+    let next: u64 = 1
+    for n in [w, w + 1, 3 * w + 2] {
+        for trial in 1..=POOL_TRIALS {
+            seen.clear()
+            let fds = mint.Fds {}
+            let _ = mint.Pipe.pipe(mut fds)
+            let first = next
+            for _i in 0..n {
+                let _ = link.send(rt, .Ask { class: algebra.clone(), request: model.RequestId { raw: next }, prompt: "say:in;fd:${fds.r}" })
+                next += 1
+            }
+            let asked = std.sys.Clock.now()
+            let all_in = wait_for(mut link, rt, mut seen, 60_000_000_000, { s => count_text(s, first, first + n, "in") == n })
+            let ramp = std.sys.Clock.now() - asked
+            let fresh_id = next
+            next += 1
+            let t0 = std.sys.Clock.now()
+            let _ = link.send(rt, .Ask { class: algebra.clone(), request: model.RequestId { raw: fresh_id }, prompt: "say:fresh" })
+            let ran = wait_for(mut link, rt, mut seen, 60_000_000_000, { s => count_text(s, fresh_id, fresh_id + 1, "fresh") == 1 })
+            let fresh = std.sys.Clock.now() - t0
+            say("pool: width=$w blocked=$n trial=$trial all_started=$all_in ramp_ms=${ms(ramp)} fresh_ran=$ran fresh_ms=${ms(fresh)}")
+            let one: [u8; 1] = [1u8]
+            for _i in 0..n { let _ = mint.Pipe.write(fds.w, one) }
+            let until = std.sys.Clock.now() + 30_000_000_000
+            while rt.jobs_running() > 0 && std.sys.Clock.now() < until {
+                let _ = wait_for(mut link, rt, mut seen, 20_000_000, { _s => false })
+            }
+            let _ = mint.Pipe.close(fds.r)
+            let _ = mint.Pipe.close(fds.w)
+            if rt.jobs_running() > 0 { say("pool: jobs did not end"); return FAILED }
+        }
+    }
+    OK
+}
+
+/// `probe roundtrip DIR N`, `probe quit DIR slow|stuck|spawning` or `probe pool DIR -`.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks, mint.Pipe, services.Signal, fixtures.Raw } {
         let a = std.os.args()
-        if a.len() < 3 { say("usage: probe roundtrip DIR N | probe quit DIR slow|stuck|spawning"); return USAGE }
+        if a.len() < 3 { say("usage: probe roundtrip DIR N | probe quit DIR slow|stuck|spawning | probe pool DIR -"); return USAGE }
         let root = a[1].clone()
         if a[0] == "roundtrip" {
             let n = std.num.parse_u64(a[2]) ?? 0
@@ -221,6 +283,15 @@ pub fn main() -> u8 {
                 rt.close()
             }
             gate.close()
+            return code
+        }
+        if a[0] == "pool" {
+            let code = FAILED
+            provide { services.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider } {
+                let rt = mint.Runtime.open()
+                rt.serve(root) { mut link => { code = pool(rt, mut link, root) } }
+                rt.close()
+            }
             return code
         }
         if a[0] == "quit" && a[2] == "spawning" {
