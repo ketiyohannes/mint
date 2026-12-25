@@ -167,7 +167,7 @@ function scriptRunner(name) {
         }
         const t = hits[0]
         const status = SCRIPT_STATUS[t.status] ?? 'refused'
-        const detail = t.status === 'no gpu' ? 'no Metal device: ' + first(t.detail) : status === 'passed' ? t.asserts + ' asserts, ' + t.ms + ' ms' : first(t.detail)
+        const detail = t.status === 'no gpu' ? (first(t.detail).startsWith('no Metal device') ? '' : 'no Metal device: ') + first(t.detail) : status === 'passed' ? t.asserts + ' asserts, ' + t.ms + ' ms' : first(t.detail)
         out[id] = { status, name: t.name, detail }
       }
       return out
