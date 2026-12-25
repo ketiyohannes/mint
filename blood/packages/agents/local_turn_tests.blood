@@ -109,11 +109,12 @@ priv fn stop_now(seen: std.sync.Shared<std.sync.Mutex<agents.testing.Seen>>, sto
     }
 }
 
-/// Sends SIGKILL to every process still running, as the app's Stop kills a job's groups. The
-/// group leader is enough here: the test processes keep no output open in a child.
-priv fn kill_all(s: std.sync.Shared<std.sync.Mutex<agents.testing.Procs>>) needs { std.sys.Process } {
+/// Sends SIGKILL to every process still running, `reading` too, which is out of the table while
+/// it is read, as the app's Stop kills a job's groups. The group leader is enough here: the test
+/// processes keep no output open in a child.
+priv fn kill_all(s: std.sync.Shared<std.sync.Mutex<agents.testing.Procs>>, reading: u32) needs { std.sys.Process } {
     let pids: Vec<u32> = std.sync.Shared.with_mutex(s) { mut p => {
-        let out: Vec<u32> = []
+        let out: Vec<u32> = [reading]
         for k in p.kids { if k is .Some(c) { out.push(c.pid()) } }
         p.killed = true
         out
@@ -121,15 +122,22 @@ priv fn kill_all(s: std.sync.Shared<std.sync.Mutex<agents.testing.Procs>>) needs
     for pid in pids { let _ = try { std.sys.Process.kill(pid.to_u64(), 9i32)? } }
 }
 
-priv fn is_stopped(seen: std.sync.Shared<std.sync.Mutex<agents.testing.Seen>>, procs: std.sync.Shared<std.sync.Mutex<agents.testing.Procs>>, stop: agents.testing.StopAt, kill_on_stop: bool) -> bool needs { std.sys.Process, std.sys.Clock } {
-    let now = stop_now(seen, stop, born(procs))
-    let killed = std.sync.Shared.with_mutex(procs) { mut p => p.killed }
-    if now && kill_on_stop && !killed { kill_all(procs) }
-    now
+/// With `kill_on_stop`, the stop shows first as the process being killed while the agent reads,
+/// and only then as `stopped()`: the order an agent cannot see coming in the app, where Stop
+/// cancels the job and kills its groups from another thread.
+priv fn is_stopped(seen: std.sync.Shared<std.sync.Mutex<agents.testing.Seen>>, procs: std.sync.Shared<std.sync.Mutex<agents.testing.Procs>>, stop: agents.testing.StopAt, kill_on_stop: bool) -> bool needs { std.sys.Clock } {
+    if kill_on_stop { return std.sync.Shared.with_mutex(procs) { mut p => p.killed } }
+    stop_now(seen, stop, born(procs))
 }
 
-/// A `Turn` over real processes. `kill_on_stop` kills the processes the moment the turn is
-/// stopped, as the app does, so an agent can see its output close instead of `stopped()`.
+priv fn kill_if_stopped(seen: std.sync.Shared<std.sync.Mutex<agents.testing.Seen>>, procs: std.sync.Shared<std.sync.Mutex<agents.testing.Procs>>, stop: agents.testing.StopAt, kill_on_stop: bool, reading: u32) needs { std.sys.Process, std.sys.Clock } {
+    if !kill_on_stop { return }
+    let killed = std.sync.Shared.with_mutex(procs) { mut p => p.killed }
+    if !killed && stop_now(seen, stop, born(procs)) { kill_all(procs, reading) }
+}
+
+/// A `Turn` over real processes. `kill_on_stop` kills the processes once the turn is stopped, as
+/// the app does, before `stopped()` says so, so the agent sees its output close first.
 pub layer agents.Turn.Local(move seen: std.sync.Shared<std.sync.Mutex<agents.testing.Seen>>, move launcher: agents.testing.Launcher, move stop: agents.testing.StopAt, move kill_on_stop: bool): agents.Turn needs { std.sys.Process, std.sys.Clock } {
     let procs: std.sync.Shared<std.sync.Mutex<agents.testing.Procs>> = std.sync.Shared.new_mutex(agents.testing.Procs {})
     defer close_all(move procs)
@@ -179,6 +187,7 @@ pub layer agents.Turn.Local(move seen: std.sync.Shared<std.sync.Mutex<agents.tes
         let until = std.sys.Clock.now() + within_ns
         let before = into.len()
         let out: Result<agents.Read, str> = loop {
+            kill_if_stopped(seen, procs, stop, kill_on_stop, c.pid())
             drain(procs, p.raw, mut c)
             let now = std.sys.Clock.now()
             let step = if now >= until { 0 } else { std.num.min(until - now, 5_000_000) }
