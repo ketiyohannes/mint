@@ -136,6 +136,35 @@ priv fn kill_if_stopped(seen: std.sync.Shared<std.sync.Mutex<agents.testing.Seen
     if !killed && stop_now(seen, stop, born(procs)) { kill_all(procs, reading) }
 }
 
+/// Kills what is left in a process group after its first kill. A process that was forking when
+/// the group was killed can leave a child the signal missed, still in the group; this kills the
+/// members it finds, one pid at a time, until none is left or a second has passed.
+priv fn sweep(pgid: u32) needs { std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 1_000_000_000
+    loop {
+        let members = group_members(pgid)
+        if members.is_empty() || std.sys.Clock.now() >= until { break }
+        for m in members { let _ = try { std.sys.Process.kill(m.to_u64(), 9i32)? } }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// The pids in a process group, as `pgrep -g` lists them.
+priv fn group_members(pgid: u32) -> Vec<u32> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/pgrep")
+    cmd.args.push("-g")
+    cmd.args.push("$pgid")
+    let out = try { std.sys.Process.run_status(cmd)? }
+    let pids: Vec<u32> = []
+    if out is .Ok(o) {
+        for line in std.text.from_utf8_lossy(o.stdout).split("\n") {
+            let n = std.num.parse_u64(line.trim()) ?? 0
+            if n > 0 { pids.push(n.to_u32()) }
+        }
+    }
+    pids
+}
+
 /// A `Turn` over real processes. `kill_on_stop` kills the processes once the turn is stopped, as
 /// the app does, before `stopped()` says so, so the agent sees its output close first.
 pub layer agents.Turn.Local(move seen: std.sync.Shared<std.sync.Mutex<agents.testing.Seen>>, move launcher: agents.testing.Launcher, move stop: agents.testing.StopAt, move kill_on_stop: bool): agents.Turn needs { std.sys.Process, std.sys.Clock } {
@@ -233,7 +262,9 @@ pub layer agents.Turn.Local(move seen: std.sync.Shared<std.sync.Mutex<agents.tes
                 .Err(_) => break .None
             }
         }
+        let pgid = c.pid()
         std.sys.IoChild.abort(move c)
+        sweep(pgid)
         let how = exit ?? std.sys.Exit.Signal { number: 9 }
         let tail = std.sync.Shared.with_mutex(procs) { mut x => x.tails[p.raw].text() }
         std.sync.Shared.with_mutex(seen) { mut t => { t.ends.push(how); t.tails.push(tail) } }
@@ -287,16 +318,7 @@ pub fn gone(pid: u32) -> bool needs { std.sys.Process, std.sys.Clock } {
     }
 }
 
-priv fn group_empty(pgid: u32) -> bool needs { std.sys.Process } {
-    let cmd = std.sys.command("/usr/bin/pgrep")
-    cmd.args.push("-g")
-    cmd.args.push("$pgid")
-    let out = try { std.sys.Process.run_status(cmd)? }
-    match out {
-        .Ok(o) => o.status == std.sys.Exit.Code { code: 1 }
-        .Err(_) => false
-    }
-}
+priv fn group_empty(pgid: u32) -> bool needs { std.sys.Process } { group_members(pgid).is_empty() }
 
 /// The process group of a running process, as `ps` reports it; 0 once it is gone.
 pub fn group_of(pid: u32) -> u32 needs { std.sys.Process } {
