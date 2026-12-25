@@ -1,0 +1,252 @@
+/// The native views themselves, behind services whose live layers S02 writes in Objective-C. Each
+/// view is a linear handle with an explicit `destroy`, which the live layer runs inside its own
+/// autorelease pool (the embed spike found WebKit's processes outlive a view without one), so a
+/// view can be neither forgotten nor destroyed twice.
+namespace host
+
+/// What the Browser tab's toolbar asks of its view.
+@derive(Copy, Eq, Show)
+pub enum Nav { Back, Forward, Reload, Stop }
+
+/// Something dropped on a window.
+@derive(Eq, Show)
+pub enum Dropped {
+    File { path: str }
+    /// A link dragged from a browser.
+    Link { url: str }
+}
+
+/// What the native side reports, read by the root after the host's wake descriptor fires.
+pub enum Event {
+    /// A page sent a message; see `Inbox.check`.
+    Message(host.Arrival)
+    /// A view finished loading a page; its inbox must forget the old one.
+    Loaded { view: u64, page: u64 }
+    /// The Browser tab's page changed.
+    Navigated { view: u64, url: str, title: str, loading: bool, back: bool, forward: bool }
+    /// The Browser tab's page as shown, read from an isolated world.
+    PageRead { view: u64, html: str }
+    /// The view's web content process ended: it crashed or was killed for hanging.
+    Ended { view: u64 }
+    /// The PDF view scrolled to another page.
+    PdfPage { view: u64, page: u64 }
+    /// Files or links were dropped at a point of a window.
+    Dropped { x: f32, y: f32, items: Vec<host.Dropped> }
+}
+
+pub service Native {
+    fn open_web(kind: host.WebKind, slot: Option<host.Slot>) -> u64;
+    fn open_pdf(path: str, slot: host.Slot) -> u64;
+    fn open_secure(slot: host.Slot) -> u64;
+    fn place(view: u64, at: host.Placement);
+    fn hide(view: u64);
+    /// JSON for a page with a bridge, with the run it belongs to (0 for none).
+    fn send(view: u64, run: u64, body: str);
+    fn navigate(view: u64, url: str);
+    fn go(view: u64, nav: host.Nav);
+    fn read_page(view: u64);
+    fn seek(view: u64, seconds: f64);
+    fn show_page(view: u64, page: u64);
+    /// Moves what was typed into `into` and clears the field.
+    fn take_typed(field: u64, mut into: Vec<u8>);
+    fn destroy(view: u64);
+    fn next() -> Option<host.Event>;
+    /// How many views are open; 0 after every one was destroyed.
+    fn open_count() -> u64;
+}
+
+/// Kinds whose pages talk to mint.
+pub trait Talks {}
+impl host.Talks for host.kind.Editor {}
+impl host.Talks for host.kind.Importer {}
+impl host.Talks for host.kind.Exercise {}
+impl host.Talks for host.kind.Diagram {}
+
+/// A web view of kind `K`.
+pub linear struct WebView<K> { priv id: u64 }
+
+priv fn open_kind<K: host.Kind>(slot: Option<host.Slot>) -> host.WebView<K> needs { host.Native } {
+    host.WebView<K> { id: host.Native.open_web(host.Kind.web<K>(), slot) }
+}
+
+pub fn WebView.browser(class: model.Id<model.id.Class>) -> host.WebView<host.kind.Browser> needs { host.Native } {
+    open_kind<host.kind.Browser>(.Some(host.Slot.of(.Browser { class: class.clone() })))
+}
+
+pub fn WebView.video(source: model.Id<model.id.Source>) -> host.WebView<host.kind.Video> needs { host.Native } {
+    open_kind<host.kind.Video>(.Some(host.Slot.of(.Video { source: source.clone() })))
+}
+
+pub fn WebView.editor(place: host.EditorPlace) -> host.WebView<host.kind.Editor> needs { host.Native } {
+    open_kind<host.kind.Editor>(.Some(host.Slot.of(.Editor(place.clone()))))
+}
+
+pub fn WebView.diagram(message: model.Id<model.id.Message>) -> host.WebView<host.kind.Diagram> needs { host.Native } {
+    open_kind<host.kind.Diagram>(.Some(host.Slot.of(.Diagram { message: message.clone() })))
+}
+
+/// The hidden view that runs mint's importers.
+pub fn WebView.importer() -> host.WebView<host.kind.Importer> needs { host.Native } { open_kind<host.kind.Importer>(.None) }
+
+/// The hidden view that runs learner code.
+pub fn WebView.exercise() -> host.WebView<host.kind.Exercise> needs { host.Native } { open_kind<host.kind.Exercise>(.None) }
+
+/// The id events name this view by.
+pub fn WebView.id<K>(w: host.WebView<K>) -> u64 { w.id }
+
+pub fn WebView.place<K>(w: host.WebView<K>, at: host.Placement) needs { host.Native } { host.Native.place(w.id, at) }
+
+pub fn WebView.hide<K>(w: host.WebView<K>) needs { host.Native } { host.Native.hide(w.id) }
+
+/// Sends JSON to the page, for the run given or none.
+pub fn WebView.send<K: host.Talks>(w: host.WebView<K>, run: Option<host.RunId>, body: str) needs { host.Native } {
+    let r: u64 = match run {
+        .Some(id) => id.raw
+        .None => 0
+    }
+    host.Native.send(w.id, r, body)
+}
+
+pub fn WebView.navigate(w: host.WebView<host.kind.Browser>, url: str) needs { host.Native } { host.Native.navigate(w.id, url) }
+
+pub fn WebView.go(w: host.WebView<host.kind.Browser>, nav: host.Nav) needs { host.Native } { host.Native.go(w.id, nav) }
+
+/// Asks for the page as shown; it arrives as `Event.PageRead`.
+pub fn WebView.read_page(w: host.WebView<host.kind.Browser>) needs { host.Native } { host.Native.read_page(w.id) }
+
+pub fn WebView.seek(w: host.WebView<host.kind.Video>, seconds: f64) needs { host.Native } { host.Native.seek(w.id, seconds) }
+
+pub fn WebView.destroy<K>(move w: host.WebView<K>) needs { host.Native } {
+    let host.WebView { id } = move w
+    host.Native.destroy(id)
+}
+
+/// A PDF source's pages, drawn by PDFKit on the slot of `Place.Pdf`.
+pub linear struct PdfSlot { priv id: u64 }
+
+pub fn PdfSlot.open(source: model.Id<model.id.Source>, path: str) -> host.PdfSlot needs { host.Native } {
+    host.PdfSlot { id: host.Native.open_pdf(path, host.Slot.of(.Pdf { source: source.clone() })) }
+}
+
+pub fn PdfSlot.id(p: host.PdfSlot) -> u64 { p.id }
+
+pub fn PdfSlot.place(p: host.PdfSlot, at: host.Placement) needs { host.Native } { host.Native.place(p.id, at) }
+
+/// Scrolls to a page, counted from 1.
+pub fn PdfSlot.show_page(p: host.PdfSlot, page: u64) needs { host.Native } { host.Native.show_page(p.id, page) }
+
+pub fn PdfSlot.destroy(move p: host.PdfSlot) needs { host.Native } {
+    let host.PdfSlot { id } = move p
+    host.Native.destroy(id)
+}
+
+/// The macOS secure field a key is typed into. What it holds leaves it only as a `model.Secret`.
+pub linear struct SecureField { priv id: u64 }
+
+pub fn SecureField.open(name: model.SecretName) -> host.SecureField needs { host.Native } {
+    host.SecureField { id: host.Native.open_secure(host.Slot.of(.Secret { name })) }
+}
+
+pub fn SecureField.place(f: host.SecureField, at: host.Placement) needs { host.Native } { host.Native.place(f.id, at) }
+
+/// What was typed, as a secret, and the field cleared; `.None` when nothing was typed.
+pub fn SecureField.take(f: host.SecureField) -> Option<model.Secret> needs { host.Native } {
+    let bytes: Vec<u8> = []
+    host.Native.take_typed(f.id, mut bytes)
+    if bytes.is_empty() { return .None }
+    .Some(model.Secret.take(mut bytes))
+}
+
+pub fn SecureField.destroy(move f: host.SecureField) needs { host.Native } {
+    let host.SecureField { id } = move f
+    host.Native.destroy(id)
+}
+
+/// Why PDFKit could not read a file.
+@derive(Copy, Eq, Show)
+pub enum PdfRefused {
+    NotAPdf
+    Password
+    /// Pages without a text layer: a scan.
+    NoText
+}
+
+/// PDF text, read by PDFKit on a job's thread.
+pub shareable service PdfKit {
+    fn open(path: str) -> u64 fails { host.PdfRefused };
+    fn page_count(doc: u64) -> u64;
+    fn page_text(doc: u64, page: u64) -> str;
+    fn close(doc: u64);
+}
+
+pub linear struct PdfDoc {
+    priv id: u64
+    priv pages: u64
+}
+
+pub fn PdfDoc.open(path: str) -> host.PdfDoc needs { host.PdfKit } fails { host.PdfRefused } {
+    let id = host.PdfKit.open(path)?
+    host.PdfDoc { id, pages: host.PdfKit.page_count(id) }
+}
+
+pub fn PdfDoc.pages(d: host.PdfDoc) -> u64 { d.pages }
+
+/// A page's text, counted from 1, with PDFKit's joined letters (U+FB00 to U+FB06) written out as
+/// the importer Electron used wrote them, so anchors saved there still match.
+pub fn PdfDoc.text(d: host.PdfDoc, page: u64) -> str needs { host.PdfKit } { host.unfold_ligatures(host.PdfKit.page_text(d.id, page)) }
+
+pub fn PdfDoc.close(move d: host.PdfDoc) needs { host.PdfKit } {
+    let host.PdfDoc { id, pages: _ } = move d
+    host.PdfKit.close(id)
+}
+
+pub fn unfold_ligatures(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let swap: str = match d.c {
+            0xFB00 => "ff"
+            0xFB01 => "fi"
+            0xFB02 => "fl"
+            0xFB03 => "ffi"
+            0xFB04 => "ffl"
+            0xFB05 | 0xFB06 => "st"
+            _ => ""
+        }
+        if swap.is_empty() { out.push(s[i..i + d.len]) } else { out.push(swap) }
+        i += d.len
+    }
+    out
+}
+
+/// A misspelled word, as UTF-16 offsets into the text checked.
+@derive(Copy, Eq, Show)
+pub struct Misspelling {
+    pub start: u64
+    pub end: u64
+}
+
+/// The macOS spell checker, for the chat box.
+pub service Spelling {
+    fn misspelled(text: str) -> Vec<host.Misspelling>;
+    fn guesses(word: str) -> Vec<str>;
+}
+
+@derive(Eq, Show)
+pub struct MenuItem {
+    pub label: str
+    pub enabled: bool
+}
+
+/// A native pop-up menu, such as spelling guesses; answers the index picked.
+pub service Menus {
+    fn pop_up(items: Vec<host.MenuItem>, x: f32, y: f32) -> Option<u64>;
+}
+
+/// The end-of-block chime.
+pub service Sound {
+    fn chime();
+    /// How many chimes sounded since start, so a test can tell one from two.
+    fn chimes() -> u64;
+}
