@@ -1,0 +1,114 @@
+namespace learning.learning_tests
+
+priv const ENGINE: str = "src/main/learning/engine.ts"
+
+/// The recorder's fixed clock (blood/golden/clock.mjs): what \`new Date()\` gave every call.
+priv const FIXED_MS: u64 = 1_767_603_600_000
+
+priv fn number(s: str, from: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for i in from..from + n { v = v * 10 + (s.byte(i) - '0').to_u64() }
+    v
+}
+
+/// Milliseconds since 1970 of a recorded \`Date\` (\`2026-01-01T00:00:00.000Z\`), by Howard
+/// Hinnant's civil-to-days.
+priv fn ms_of(iso: str) -> u64 {
+    let y0 = number(iso, 0, 4)
+    let m = number(iso, 5, 2)
+    let d = number(iso, 8, 2)
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146_097 + doe - 719_468
+    days * 86_400_000 + number(iso, 11, 2) * 3_600_000 + number(iso, 14, 2) * 60_000 + number(iso, 17, 2) * 1000 + number(iso, 20, 3)
+}
+
+/// The \`now\` argument at \`i\`: a recorded date, or the fixed clock when the call left it out.
+priv fn now_arg(c: replay.Case, i: u64) -> u64 {
+    if i >= c.args.len() || replay.tag(c.args[i]) == .Some("undefined") { return FIXED_MS }
+    if c.args[i].get_view("v") is .Some(v) { return ms_of(v.as_str() ?? "") }
+    FIXED_MS
+}
+
+priv fn text_at(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { return x.as_str() ?? "" }
+    ""
+}
+
+priv fn progress(v: std.json.Value) -> model.TopicProgress fails { std.json.Bad } { std.json.decode<model.TopicProgress>(std.json.encode(v))? }
+
+test "the recorder's clock is the moment ms_of reads" {
+    assert model.Stamp.from_unix_ms(FIXED_MS).text() == "2026-01-05T09:00:00.000Z"
+    assert ms_of("2026-01-05T09:00:00.000Z") == FIXED_MS
+}
+
+test "emptyProgress and isMastered: every recorded answer" {
+    provide { std.sys.Host } {
+        let empty = replay.cases(ENGINE, "emptyProgress")
+        assert empty.len() == 11
+        for c in empty {
+            let topic = model.Id.parse<model.id.Topic>(c.args[0].as_str() ?? "") ?? model.Id.of<model.id.Topic>("x")
+            assert learning.empty_progress(topic) == progress(c.returns ?? .Null)?
+        }
+        let mastered = replay.cases(ENGINE, "isMastered")
+        assert mastered.len() == 55
+        for c in mastered {
+            let mint = if replay.tag(c.args[0]) == .Some("undefined") { false } else { learning.is_mastered(progress(c.args[0])?) }
+            std.r#test.assert_msg(c.returns == .Some(std.json.Value.Bool { value: mint }), "isMastered: mint says $mint")
+        }
+    }
+}
+
+test "requireChecks, applyCheck and applyReviewOutcome: every recorded answer" {
+    provide { std.sys.Host } {
+        let required = replay.cases(ENGINE, "requireChecks")
+        assert required.len() == 17
+        for c in required {
+            let checks = std.json.decode<Vec<model.CheckKind>>(std.json.encode(c.args[1]))?
+            let mint = learning.require_checks(progress(c.args[0])?, checks.view_of(), now_arg(c, 2))
+            std.r#test.assert_msg(mint == progress(c.returns ?? .Null)?, "requireChecks: mint gives ${std.json.encode(mint)}")
+        }
+        let checked = replay.cases(ENGINE, "applyCheck")
+        assert checked.len() == 14
+        for c in checked {
+            let kind = std.json.decode<model.CheckKind>(std.json.encode(c.args[1]))?
+            let passed = c.args[2].as_bool() ?? false
+            let id = model.Id.parse<model.id.Session>(text_at(c.args[3], "id")) ?? model.Id.of<model.id.Session>("none")
+            let session_kind = std.json.decode<model.SessionType>("\"${text_at(c.args[3], "type")}\"")?
+            let mint = learning.apply_check(progress(c.args[0])?, kind, passed, id, session_kind, now_arg(c, 4))
+            std.r#test.assert_msg(mint == progress(c.returns ?? .Null)?, "applyCheck: mint gives ${std.json.encode(mint)}")
+        }
+        let reviewed = replay.cases(ENGINE, "applyReviewOutcome")
+        assert reviewed.len() == 2
+        for c in reviewed {
+            let mint = learning.apply_review_outcome(progress(c.args[0])?, c.args[1].as_bool() ?? false, now_arg(c, 2))
+            std.r#test.assert_msg(mint == progress(c.returns ?? .Null)?, "applyReviewOutcome: mint gives ${std.json.encode(mint)}")
+        }
+    }
+}
+
+test "the ladder climbs to sixty days and a fail starts it again" {
+    let p = learning.empty_progress(model.Id.of<model.id.Topic>("t"))
+    let day: u64 = 86_400_000
+    for _ in 0..8u64 { p = learning.apply_review_outcome(p, true, 0) }
+    assert p.review_stage == 5 && p.next_review_at == .Some(model.Stamp.from_unix_ms(60 * day))
+    p = learning.apply_review_outcome(p, false, 0)
+    assert p.review_stage == 0 && p.next_review_at == .Some(model.Stamp.from_unix_ms(day))
+}
+
+test "mastery schedules the first review once, and a lighter depth can master on the spot" {
+    let s = model.Id.of<model.id.Session>("s1")
+    let p = learning.empty_progress(model.Id.of<model.id.Topic>("t"))
+    p = learning.require_checks(p, [.Explain], 0)
+    assert !learning.is_mastered(p) && p.next_review_at == .None
+    p = learning.apply_check(p, .Explain, true, s, .Learn, 1000)
+    assert learning.is_mastered(p) && p.next_review_at == .Some(model.Stamp.from_unix_ms(1000 + 86_400_000))
+    p = learning.apply_check(p, .Apply, true, s, .Learn, 5000)
+    assert p.next_review_at == .Some(model.Stamp.from_unix_ms(1000 + 86_400_000))
+    let review = learning.apply_check(learning.empty_progress(model.Id.of<model.id.Topic>("u")), .Explain, true, s, .Review, 7)
+    assert !review.checks.explain.passed && review.last_studied_at == .Some(model.Stamp.from_unix_ms(7))
+}
