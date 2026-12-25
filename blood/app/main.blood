@@ -1,4 +1,5 @@
-/// The desktop shell: declares the windows and runs the loop. It holds no state of its own.
+/// The desktop shell: declares the windows, runs the loop on the UI thread next to the runtime's
+/// threads, and quits by the deadline. It holds no state of its own.
 namespace mint
 
 pub const WIDTH: f32 = 960.0
@@ -17,17 +18,44 @@ pub fn windows(_s: State, mut sh: ui.app.Shell<WindowId, Msg>) {
 
 pub fn draw_window(_id: WindowId, s: State, mut v: ui.View<Msg>) { draw(s, mut v) }
 
+/// Where the Blood app keeps its data. It is not Electron mint's folder: moving data over is a
+/// later slice's job.
+pub fn data_root() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(std.path.join(home, "Library/Application Support"), "mint-blood")
+}
+
 /// Exit 2 when the main window cannot open, as `ui.run` does: the runner only quits after a
-/// window has existed, so a persistent open failure would otherwise retry forever.
+/// window has existed, so a persistent open failure would otherwise retry forever. Exit 3 when
+/// quit could not confirm that everything was saved.
 pub fn main() -> u8 {
-    provide { ui.WindowHost } {
-        let r = ui.app.Runner.open<WindowId, Msg>()
-        defer r.close()
-        let s = State {}
-        r.wake_now()
-        let running = r.next(mut s, windows, draw_window, update)
-        if r.has_open_error(.Main) { return 2u8 }
-        while running && r.next(mut s, windows, draw_window, update) {}
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks, mint.Pipe, services.Signal, services.Disk.Live, services.Provider.Demo } {
+        let rt = mint.Runtime.open()
+        if !rt.is_open() { rt.close(); return 1u8 }
+        rt.serve(data_root()) { mut link => run_ui(rt, mut link) }
+        rt.close()
         0u8
     }
+}
+
+/// The UI thread: the window loop, the events the state thread sends, and quit. Never returns
+/// while the process lives: quit ends in `Process.exit`.
+pub fn run_ui(rt: mint.Runtime, mut link: mint.Link) needs { ui.WindowHost, mint.Pipe, services.Signal, std.sys.Clock, std.sys.Process } {
+    let r = ui.app.Runner.open<WindowId, Msg>()
+    let s = State {}
+    let wake = rt.wake_fd()
+    let events: Vec<model.Event> = []
+    r.wake_now()
+    let running = r.next(mut s, { st, mut sh => { windows(st, mut sh); sh.fd(wake, .Wake) } }, draw_window, update)
+    let code: u8 = if r.has_open_error(.Main) { 2u8 } else { 0u8 }
+    while running && code == 0u8 {
+        link.drain(rt, mut events)
+        for e in move std.mem.take(mut events) { let _ = r.send(mut s, .Main, .Event { e }, update) }
+        let _ = link.send_all(rt, mut s.out)
+        running = r.next(mut s, { st, mut sh => { windows(st, mut sh); sh.fd(wake, .Wake) } }, draw_window, update)
+    }
+    r.close()
+    let report = link.quit(rt, std.sys.Clock.now() + QUIT_DEADLINE_NS, mut events)
+    if code == 0u8 && !report.complete() { code = 3u8 }
+    std.sys.Process.exit(code)
 }

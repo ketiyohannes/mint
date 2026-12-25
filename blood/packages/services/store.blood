@@ -1,0 +1,235 @@
+/// The state the state thread owns: which classes are loaded, which answers are still wanted,
+/// and the text waiting to be saved. Every change to disk goes through `Disk`, and every job
+/// result goes through `Store.accept`, the one place that drops results nobody wants any more.
+namespace services
+
+/// The disk as the state thread sees it. Saves are atomic: a reader sees the old file or the new
+/// one, never a mix.
+pub shareable service Disk {
+    fn save(path: str, bytes: [u8]) fails { services.DiskError }
+    fn make_dir(path: str) fails { services.DiskError }
+    fn remove_tree(path: str) fails { services.DiskError }
+    fn exists(path: str) -> bool
+}
+
+@derive(Eq, Show)
+pub struct DiskError { pub path: str }
+
+/// The real disk. `std.fs_ops.write_atomic` writes a sibling temp file, syncs it and renames it.
+pub layer Disk.Live: services.Disk needs { std.os.Libc, std.sys.Fs } {
+    fn save(path: str, bytes: [u8]) fails { services.DiskError } {
+        let r = try { std.fs_ops.write_atomic(path, bytes)? }
+        if r.is_err() { fail services.DiskError { path: path.clone() } }
+    }
+    fn make_dir(path: str) fails { services.DiskError } {
+        let r = try { std.sys.Fs.make_dir_all(path)? }
+        if r.is_err() { fail services.DiskError { path: path.clone() } }
+    }
+    fn remove_tree(path: str) fails { services.DiskError } {
+        let r = try { std.sys.Fs.remove_tree(path)? }
+        if r.is_err() { fail services.DiskError { path: path.clone() } }
+    }
+    fn exists(path: str) -> bool { std.sys.Fs.exists(path) ?? false }
+}
+
+/// The slow work a command starts. It runs on a job thread and reports back as `JobReport`s.
+@derive(Eq, Show)
+pub enum Job {
+    Answer { key: model.RequestKey, prompt: str }
+}
+
+/// What applying one command produced: events for the interface, a job to start, and requests
+/// whose jobs should be cancelled.
+@derive(Eq, Show)
+pub struct Step {
+    pub events: Vec<model.Event> = []
+    pub start: Option<services.Job> = .None
+    pub cancel: Vec<model.RequestKey> = []
+}
+
+@derive(Eq, Show)
+priv struct Live {
+    key: model.RequestKey
+    text: str
+}
+
+@derive(Eq, Show)
+priv struct Draft {
+    doc: model.DocKey
+    text: str
+}
+
+pub struct Store {
+    priv root: str
+    priv loaded: Vec<model.ClassId> = []
+    /// Requests whose results are still wanted, with the text that has arrived so far.
+    priv live: Vec<services.Live> = []
+    /// The newest unsaved text of each document.
+    priv dirty: Vec<services.Draft> = []
+}
+
+pub fn Store.open(root: str) -> services.Store { services.Store { root: root.clone() } }
+
+pub fn Store.class_dir(st: services.Store, class: model.ClassId) -> str {
+    std.path.join(std.path.join(st.root, "classes"), class.text())
+}
+
+pub fn Store.doc_path(st: services.Store, doc: model.DocKey) -> str {
+    std.path.join(std.path.join(st.class_dir(doc.class), "docs"), "${doc.name()}.txt")
+}
+
+pub fn Store.reply_path(st: services.Store, key: model.RequestKey) -> str {
+    std.path.join(std.path.join(st.class_dir(key.class), "replies"), "${key.request.raw}.txt")
+}
+
+pub fn Store.is_loaded(st: services.Store, class: model.ClassId) -> bool { st.loaded.contains(class) }
+
+pub fn Store.is_live(st: services.Store, key: model.RequestKey) -> bool { find_live(st, key) < st.live.len() }
+
+pub fn Store.live_keys(st: services.Store) -> Vec<model.RequestKey> {
+    let out: Vec<model.RequestKey> = []
+    for l in st.live { out.push(l.key.clone()) }
+    out
+}
+
+pub fn Store.has_dirty(st: services.Store) -> bool { !st.dirty.is_empty() }
+
+priv fn find_live(st: services.Store, key: model.RequestKey) -> u64 {
+    for i in 0..st.live.len() {
+        if st.live[i].key == key { return i }
+    }
+    st.live.len()
+}
+
+priv fn take_live(mut st: services.Store, key: model.RequestKey) -> Option<str> {
+    let i = find_live(st, key)
+    if i == st.live.len() { return .None }
+    let gone = st.live.remove(i) catch { NotFound {} => return .None }
+    .Some(gone.text)
+}
+
+pub fn Store.apply(mut st: services.Store, move cmd: model.Command) -> services.Step needs { services.Disk } {
+    let step = services.Step {}
+    match move cmd {
+        .LoadClass { class } => {
+            let file = std.path.join(st.class_dir(class), "class.json")
+            if services.Disk.exists(file) {
+                if !st.loaded.contains(class) { st.loaded.push(class.clone()) }
+                step.events.push(.ClassLoaded { class })
+            } else {
+                step.events.push(.ClassLoadFailed { class })
+            }
+        }
+        .DeleteClass { class } => {
+            st.loaded.retain { c => c != class }
+            st.dirty.retain { d => d.doc.class != class }
+            let gone: Vec<services.Live> = []
+            let kept: Vec<services.Live> = []
+            for l in move std.mem.take(mut st.live) {
+                if l.key.class == class { gone.push(move l) } else { kept.push(move l) }
+            }
+            st.live = move kept
+            for l in gone { step.cancel.push(l.key.clone()) }
+            let dir = st.class_dir(class)
+            let removed = try { services.Disk.remove_tree(dir)? }
+            if removed.is_err() { step.events.push(.Refused { what: .DiskFailed, class: class.clone() }) }
+            step.events.push(.ClassDeleted { class })
+        }
+        .Ask { class, request, prompt } => {
+            if !st.loaded.contains(class) {
+                step.events.push(.Refused { what: .ClassNotLoaded, class })
+            } else {
+                let key = model.RequestKey { class, request }
+                if find_live(st, key) == st.live.len() {
+                    st.live.push(services.Live { key: key.clone(), text: "" })
+                    step.start = .Some(.Answer { key, prompt })
+                }
+            }
+        }
+        .Stop { class, request } => {
+            let key = model.RequestKey { class: class.clone(), request }
+            match take_live(mut st, key) {
+                .Some(kept) => {
+                    let saved = save_reply(st, key, kept)
+                    if !saved { step.events.push(.Refused { what: .DiskFailed, class: class.clone() }) }
+                    step.cancel.push(key.clone())
+                    step.events.push(.Stopped { class, request, kept })
+                }
+                .None => step.events.push(.Refused { what: .UnknownRequest, class })
+            }
+        }
+        .SaveText { doc, text } => {
+            if !st.loaded.contains(doc.class) {
+                step.events.push(.Refused { what: .ClassNotLoaded, class: doc.class.clone() })
+            } else {
+                for d in mut st.dirty {
+                    if d.doc == doc {
+                        d.text = move text
+                        return step
+                    }
+                }
+                st.dirty.push(services.Draft { doc, text })
+            }
+        }
+        .Ping { seq } => step.events.push(.Pong { seq })
+    }
+    step
+}
+
+priv fn save_reply(st: services.Store, key: model.RequestKey, text: str) -> bool needs { services.Disk } {
+    let path = st.reply_path(key)
+    let r = try {
+        services.Disk.make_dir(std.path.parent(path) ?? st.root.clone())?
+        services.Disk.save(path, std.bytes.of_str(text))?
+    }
+    r.is_ok()
+}
+
+/// The one place a job result is checked: it reaches the interface only while its class is
+/// loaded and its request is still wanted. A result for a deleted class or a stopped request is
+/// dropped here, before it can touch disk.
+pub fn Store.accept(mut st: services.Store, move r: model.JobReport) -> Option<model.Event> needs { services.Disk } {
+    let model.JobReport { key, output } = move r
+    let i = find_live(st, key)
+    if i == st.live.len() { return .None }
+    match move output {
+        .Text { text } => {
+            st.live[i].text.push(text)
+            .Some(.Reply { class: key.class, request: key.request, text })
+        }
+        .Done => {
+            let text = take_live(mut st, key) ?? ""
+            if save_reply(st, key, text) {
+                .Some(.ReplyDone { class: key.class, request: key.request })
+            } else {
+                .Some(.ReplyFailed { class: key.class, request: key.request })
+            }
+        }
+        .Failed => {
+            let _ = take_live(mut st, key)
+            .Some(.ReplyFailed { class: key.class, request: key.request })
+        }
+    }
+}
+
+/// Writes the newest text of every document that changed since the last flush, oldest change
+/// first. A document whose save fails stays dirty, so the next flush tries again.
+pub fn Store.flush(mut st: services.Store) -> Vec<model.Event> needs { services.Disk } {
+    let out: Vec<model.Event> = []
+    let failed: Vec<services.Draft> = []
+    for d in move std.mem.take(mut st.dirty) {
+        let path = st.doc_path(d.doc)
+        let r = try {
+            services.Disk.make_dir(std.path.parent(path) ?? st.root.clone())?
+            services.Disk.save(path, std.bytes.of_str(d.text))?
+        }
+        if r.is_ok() {
+            out.push(.Saved { doc: d.doc })
+        } else {
+            out.push(.Refused { what: .DiskFailed, class: d.doc.class.clone() })
+            failed.push(move d)
+        }
+    }
+    st.dirty = move failed
+    out
+}

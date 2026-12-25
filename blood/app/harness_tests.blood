@@ -1,0 +1,76 @@
+namespace mint.runtime_tests
+
+// Helpers the runtime proofs share. The calling test thread plays the UI thread: it owns the
+// `Link` and waits on the wake pipe with `Link.wait`, as `Shell.fd` does in a window.
+
+priv fn class(name: str) -> model.ClassId { model.ClassId.of(name) }
+
+priv fn doc(c: str, name: str) -> model.DocKey { model.DocKey.of(class(c), name) }
+
+priv fn key(c: str, request: u64) -> model.RequestKey { model.RequestKey { class: class(c), request: model.RequestId { raw: request } } }
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+/// Creates the folder and `class.json` of a class, so `LoadClass` finds it.
+priv fn make_class(root: str, name: str) needs { std.sys.Fs } {
+    let dir = std.path.join(std.path.join(root, "classes"), name)
+    let _ = try { std.sys.Fs.make_dir_all(dir)? }
+    let _ = try { std.sys.write_text(std.path.join(dir, "class.json"), "{}")? }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "<missing>" }
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Pumps and drains until `want` has arrived, or `timeout_ns` passes. Every event lands in `seen`.
+priv fn await_event(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, want: model.Event, timeout_ns: u64) -> bool needs {
+    mint.Pipe, std.sys.Clock
+} {
+    let until = now() + timeout_ns
+    loop {
+        if seen.contains(want) { return true }
+        if now() > until { return false }
+        link.pump(rt)
+        if link.wait(rt, 20i32) { link.drain(rt, mut seen) }
+    }
+}
+
+/// Sends `Ping`, waits for its `Pong`, and answers the round trip in nanoseconds, or `.None`.
+priv fn ping(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, seq: u64, timeout_ns: u64) -> Option<u64> needs {
+    mint.Pipe, std.sys.Clock
+} {
+    let start = now()
+    let _ = link.send(rt, .Ping { seq })
+    if await_event(mut link, rt, mut seen, .Pong { seq }, timeout_ns) { .Some(now() - start) } else { .None }
+}
+
+/// Loads a class through the runtime and checks it loaded.
+priv fn load(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, name: str) -> bool needs { mint.Pipe, std.sys.Clock } {
+    let _ = link.send(rt, .LoadClass { class: class(name) })
+    await_event(mut link, rt, mut seen, .ClassLoaded { class: class(name) }, 5_000_000_000)
+}
+
+/// The text of every `Reply` for `k`, in order.
+priv fn replies(seen: Vec<model.Event>, k: model.RequestKey) -> str {
+    let out: str = ""
+    for e in seen {
+        if e is .Reply { class, request, text } && class == k.class && request == k.request { out.push(text) }
+    }
+    out
+}
+
+priv fn count_replies(seen: Vec<model.Event>, k: model.RequestKey) -> u64 {
+    let n: u64 = 0
+    for e in seen {
+        if e is .Reply { class, request, .. } && class == k.class && request == k.request { n += 1 }
+    }
+    n
+}
+
+priv fn sorted(move v: Vec<u64>) -> Vec<u64> {
+    let s = move v
+    s.sort()
+    s
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }

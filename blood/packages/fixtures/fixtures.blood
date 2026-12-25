@@ -1,0 +1,130 @@
+/// Test-only stand-ins for the runtime's slow parts: a provider that follows a script written
+/// in its prompt, and a disk whose saves can be held. Never linked into the app.
+namespace fixtures
+
+/// libc's `read`. A job blocked here holds its thread and never sees cancellation: the worst
+/// case for a stalled job.
+pub shareable extern service Raw {
+    fn read(fd: i32, mut b: [u8]) -> i64 = "read"
+}
+
+/// A program that ignores SIGTERM and writes nothing until it is killed.
+pub fn stubborn_child() -> Vec<str> {
+    ["/usr/bin/perl", "-e", "$$SIG{TERM} = 'IGNORE'; $$| = 1; sleep 3600"]
+}
+
+/// Answers by running the steps in the prompt, separated by `;`:
+/// - `say:TEXT` reports TEXT;
+/// - `fd:N` blocks in libc `read` on descriptor N until a byte arrives, ignoring cancellation;
+/// - `child` starts `stubborn_child` and blocks reading its output until it dies;
+/// - `flood:N` reports N pieces of text as fast as the queue takes them;
+/// - `wait` waits for cancellation and returns.
+pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Process, fixtures.Raw } {
+    fn answer(prompt: str, ctx: services.JobCtx) fails { services.JobFailed } {
+        for step in prompt.split(";") {
+            if step.starts_with("say:") {
+                ctx.say(step[4..])
+            } else if step.starts_with("fd:") {
+                let fd = std.num.parse_u64(step[3..]) ?? 0
+                let b: [u8; 1] = [0u8]
+                let _ = fixtures.Raw.read(fd.to_i32(), mut b)
+            } else if step == "child" {
+                let child = ctx.spawn(stubborn_child()) catch { std.sys.IoError { .. } => fail services.JobFailed {} }
+                let out = std.bytes.Bytes.new()
+                loop {
+                    let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
+                    if n == 0 { break }
+                }
+                std.sys.IoChild.abort(move child)
+            } else if step.starts_with("flood:") {
+                let n = std.num.parse_u64(step[6..]) ?? 0
+                for _i in 0..n { ctx.say("x") }
+            } else if step == "wait" {
+                while !ctx.pause(1_000_000_000) {}
+                return
+            }
+        }
+    }
+}
+
+priv struct GateState {
+    held: bool = false
+    entered: u64 = 0
+    left: u64 = 0
+    delay_ns: u64 = 0
+    /// Only saves whose path contains this are held or delayed.
+    only: str = ""
+}
+
+/// Holds or delays the saves of `SlowDisk`. Every handle shares one state.
+pub struct Gate { priv state: std.sync.Shared<std.sync.Mutex<fixtures.GateState>> }
+
+pub fn Gate.new() -> fixtures.Gate { fixtures.Gate { state: std.sync.Shared.new_mutex(fixtures.GateState {}) } }
+
+pub fn Gate.share(g: fixtures.Gate) -> fixtures.Gate { fixtures.Gate { state: g.state.share() } }
+
+pub fn Gate.close(move g: fixtures.Gate) {
+    let fixtures.Gate { state } = move g
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Holds every later save whose path contains `only` until `release`.
+pub fn Gate.hold(g: fixtures.Gate, only: str) {
+    std.sync.Shared.with_mutex(g.state) { mut s => { s.held = true; s.only = only.clone() } }
+}
+
+pub fn Gate.release(g: fixtures.Gate) { std.sync.Shared.with_mutex(g.state) { mut s => s.held = false } }
+
+/// Makes every later save whose path contains `only` take at least `ns`.
+pub fn Gate.delay(g: fixtures.Gate, only: str, ns: u64) {
+    std.sync.Shared.with_mutex(g.state) { mut s => { s.delay_ns = ns; s.only = only.clone() } }
+}
+
+/// How many saves have started.
+pub fn Gate.entered(g: fixtures.Gate) -> u64 { std.sync.Shared.with_mutex(g.state) { mut s => s.entered } }
+
+/// How many saves have finished.
+pub fn Gate.left(g: fixtures.Gate) -> u64 { std.sync.Shared.with_mutex(g.state) { mut s => s.left } }
+
+/// Waits until at least `n` saves have started, polling for up to `timeout_ns`.
+pub fn Gate.wait_entered(g: fixtures.Gate, n: u64, timeout_ns: u64) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    let until = std.sys.Clock.now() + timeout_ns
+    while g.entered() < n {
+        if std.sys.Clock.now() > until { return false }
+        let _ = std.tasks.sleep(std.time.nanos(200_000)) catch { std.tasks.Cancelled {} => () }
+    }
+    true
+}
+
+priv fn pass(g: fixtures.Gate, path: str) needs { std.tasks.Tasks, std.sys.Clock } {
+    let (gated, delay) = std.sync.Shared.with_mutex(g.state) { mut s =>
+        s.entered += 1
+        let hit = s.only.is_empty() || path.contains(s.only)
+        (hit, if hit { s.delay_ns } else { 0 })
+    }
+    if gated {
+        let start = std.sys.Clock.now()
+        while is_held(g) {
+            let _ = std.tasks.sleep(std.time.nanos(200_000)) catch { std.tasks.Cancelled {} => () }
+        }
+        while std.sys.Clock.now() - start < delay {
+            let _ = std.tasks.sleep(std.time.nanos(500_000)) catch { std.tasks.Cancelled {} => () }
+        }
+    }
+}
+
+priv fn is_held(g: fixtures.Gate) -> bool { std.sync.Shared.with_mutex(g.state) { mut s => s.held } }
+
+priv fn passed(g: fixtures.Gate) { std.sync.Shared.with_mutex(g.state) { mut s => s.left += 1 } }
+
+/// The real disk, with saves a `Gate` can hold or slow down.
+pub layer SlowDisk(move gate: fixtures.Gate): services.Disk needs { services.Disk, std.tasks.Tasks, std.sys.Clock } {
+    defer fixtures.Gate.close(move gate)
+    fn save(path: str, bytes: [u8]) fails { services.DiskError } {
+        pass(gate, path)
+        let r = try { services.Disk.save(path, bytes)? }
+        passed(gate)
+        if r.is_err() { fail services.DiskError { path: path.clone() } }
+    }
+    ..
+}

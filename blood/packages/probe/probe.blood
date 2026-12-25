@@ -1,0 +1,110 @@
+/// Test-only binary that runs the real runtime as its own process, for the proofs a test runner
+/// cannot show: round trips through `Runner.open_headless` and `Shell.fd` (needs Metal), and
+/// quit measured from outside. Never linked into the app. Run it through `scripts/roundtrip`
+/// and `scripts/quit`.
+namespace probe
+
+/// Exit codes shared with the scripts.
+pub const OK: u8 = 0u8
+pub const FAILED: u8 = 1u8
+pub const USAGE: u8 = 64u8
+pub const NO_GPU: u8 = 10u8
+
+priv fn say(line: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? }
+}
+
+/// One Runner turn with the wake pipe declared, then every event that arrived goes through
+/// `Runner.send` into the root state. Answers the events, for the caller to look at.
+priv fn turn(mut r: ui.app.Runner<mint.WindowId, mint.Msg>, mut s: mint.State, mut link: mint.Link, rt: mint.Runtime) -> Vec<model.Event> needs {
+    ui.WindowHost, mint.Pipe
+} {
+    let wake = rt.wake_fd()
+    let _ = r.next(mut s, { st, mut sh => { mint.windows(st, mut sh); sh.fd(wake, .Wake) } }, mint.draw_window, mint.update)
+    let got: Vec<model.Event> = []
+    link.drain(rt, mut got)
+    for e in got { let _ = r.send(mut s, .Main, .Event { e: e.clone() }, mint.update) }
+    let _ = link.send_all(rt, mut s.out)
+    got
+}
+
+/// `n` Ping round trips with the UI thread inside `Runner.next`, woken by `Shell.fd` on the
+/// wake pipe, then an Ask whose streamed answer must reach the chat's state.
+pub fn roundtrip(rt: mint.Runtime, mut link: mint.Link, root: str, n: u64) -> u8 needs {
+    ui.WindowHost, mint.Pipe, std.sys.Clock, std.sys.Stdio, std.sys.Fs
+} {
+    let r = ui.app.Runner.open_headless<mint.WindowId, mint.Msg>(.Scale1x)
+    r.set_quit_policy(.Explicit)
+    let s = mint.State { screen: .Study, chat: chat.State { class: .Some(model.ClassId.of("algebra")) } }
+    r.wake_now()
+    let _ = turn(mut r, mut s, mut link, rt)
+    if !r.is_open(.Main) {
+        r.close()
+        say("roundtrip: no Metal device; the headless window did not open")
+        return NO_GPU
+    }
+    let times: Vec<u64> = []
+    let turns: u64 = 0
+    for seq in 1..=n {
+        let start = std.sys.Clock.now()
+        let _ = link.send(rt, .Ping { seq })
+        let back = false
+        while !back && std.sys.Clock.now() - start < 2_000_000_000 {
+            turns += 1
+            for e in turn(mut r, mut s, mut link, rt) {
+                if e is .Pong { seq: got } && got == seq { back = true }
+            }
+        }
+        if !back { r.close(); say("roundtrip: Pong $seq never came back"); return FAILED }
+        times.push(std.sys.Clock.now() - start)
+    }
+    times.sort()
+    say("roundtrip (Runner.open_headless, Shell.fd on the wake pipe): trips=$n median_us=${times[n / 2] / 1000} p99_us=${times[n * 99 / 100] / 1000} max_us=${times[n - 1] / 1000} runner_turns=$turns")
+
+    let dir = std.path.join(std.path.join(root, "classes"), "algebra")
+    let _ = try { std.sys.Fs.make_dir_all(dir)? }
+    let _ = try { std.sys.write_text(std.path.join(dir, "class.json"), "{}")? }
+    let _ = link.send(rt, .LoadClass { class: model.ClassId.of("algebra") })
+    let cmds = ui.Cmds.new<mint.Msg>()
+    let asked = false
+    let done = false
+    let start = std.sys.Clock.now()
+    while !done && std.sys.Clock.now() - start < 10_000_000_000 {
+        for e in turn(mut r, mut s, mut link, rt) {
+            if e is .ClassLoaded { .. } && !asked {
+                mint.update(mut s, .Chat { m: .Ask }, mut cmds)
+                let _ = link.send_all(rt, mut s.out)
+                asked = true
+            }
+            if e is .ReplyDone { .. } { done = true }
+        }
+    }
+    r.close()
+    if !done || s.chat.reply != services.DEMO_REPLY {
+        say("roundtrip: the demo answer did not reach the chat state: '${s.chat.reply}'")
+        return FAILED
+    }
+    say("roundtrip: the demo answer reached the chat state through Runner.send (${s.chat.reply.len()} bytes)")
+    OK
+}
+
+/// `probe roundtrip DIR N` or `probe quit DIR MODE`.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks, mint.Pipe, services.Signal, fixtures.Raw } {
+        let a = std.os.args()
+        if a.len() < 3 { say("usage: probe roundtrip DIR N | probe quit DIR MODE"); return USAGE }
+        let root = a[1].clone()
+        if a[0] == "roundtrip" {
+            let n = std.num.parse_u64(a[2]) ?? 0
+            if n == 0 { return USAGE }
+            let code = FAILED
+            provide { services.Disk.Live, services.Provider.Demo } {
+                let rt = mint.Runtime.open()
+                rt.serve(root) { mut link => { code = roundtrip(rt, mut link, root, n) } }
+                rt.close()
+            }
+            return code
+        }
+        USAGE
+    }
+}

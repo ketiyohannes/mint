@@ -1,0 +1,169 @@
+/// Jobs: the slow work a command starts. A job runs on a thread of its own and reports through
+/// its `JobCtx`. It may block or ignore cancellation; the state thread never waits for it and
+/// drops whatever it sends once its request is no longer wanted.
+namespace services
+
+/// libc's `kill`, for signalling a child's whole process group. `std.sys.Process.kill` refuses
+/// negative pids, which is how POSIX names a group.
+pub shareable extern service Signal {
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+}
+
+pub const SIGKILL: i32 = 9i32
+pub const SIGTERM: i32 = 15i32
+
+/// A child process a job started, in a process group of its own.
+@derive(Copy, Eq, Show)
+priv struct ChildEntry {
+    job: u64
+    pgid: u32
+}
+
+/// Every child process jobs have started and not yet reaped, so Stop and quit can signal them
+/// even while the job that started one is blocked.
+pub struct Children {
+    priv entries: Vec<services.ChildEntry> = []
+    priv keys: Vec<model.RequestKey> = []
+}
+
+pub fn Children.new() -> services.Children { services.Children {} }
+
+pub fn Children.len(c: services.Children) -> u64 { c.entries.len() }
+
+pub fn Children.add(mut c: services.Children, job: u64, move key: model.RequestKey, pgid: u32) {
+    c.entries.push(services.ChildEntry { job, pgid })
+    c.keys.push(key)
+}
+
+pub fn Children.remove(mut c: services.Children, pgid: u32) {
+    let i: u64 = 0
+    while i < c.entries.len() {
+        if c.entries[i].pgid == pgid {
+            let _ = c.entries.remove(i) catch { NotFound {} => break }
+            let _ = c.keys.remove(i) catch { NotFound {} => break }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// The process groups of one job, or of every job when `job` is `.None`.
+pub fn Children.groups(c: services.Children, job: Option<u64>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for e in c.entries {
+        if job is .Some(j) && j != e.job { continue }
+        out.push(e.pgid)
+    }
+    out
+}
+
+pub fn Children.groups_of(c: services.Children, key: model.RequestKey) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..c.entries.len() {
+        if c.keys[i] == key { out.push(c.entries[i].pgid) }
+    }
+    out
+}
+
+/// Sends `sig` to each process group.
+pub fn signal_groups(groups: Vec<u32>, sig: i32) needs { services.Signal } {
+    for g in groups {
+        if g > 0 { let _ = services.Signal.kill(0i32 - g.to_i32(), sig) }
+    }
+}
+
+/// True while any process of the group is alive.
+pub fn group_alive(pgid: u32) -> bool needs { services.Signal } {
+    pgid > 0 && services.Signal.kill(0i32 - pgid.to_i32(), 0i32) == 0i32
+}
+
+/// What a job holds while it runs: where its reports go, its cancel signal, and the registry its
+/// child processes go into. The runtime builds it and closes it when the job returns.
+pub linear struct JobCtx {
+    priv id: u64
+    priv key: model.RequestKey
+    priv cancel: std.tasks.CancelSource
+    priv reports: std.sync.Sink<model.JobReport>
+    priv bell: std.sync.Sink<()>
+    priv children: std.sync.Shared<std.sync.Mutex<services.Children>>
+}
+
+pub fn JobCtx.open(
+    id: u64,
+    move key: model.RequestKey,
+    move cancel: std.tasks.CancelSource,
+    move reports: std.sync.Sink<model.JobReport>,
+    move bell: std.sync.Sink<()>,
+    move children: std.sync.Shared<std.sync.Mutex<services.Children>>,
+) -> services.JobCtx {
+    services.JobCtx { id, key, cancel, reports, bell, children }
+}
+
+pub fn JobCtx.key(c: services.JobCtx) -> model.RequestKey { c.key.clone() }
+
+/// Sends one report and wakes the state thread. Blocks while the report queue is full, which
+/// slows only this job.
+pub fn JobCtx.report(c: services.JobCtx, move output: model.JobOutput) {
+    let _ = c.reports.send(model.JobReport { key: c.key.clone(), output })
+    let _ = c.bell.try_send(())
+}
+
+pub fn JobCtx.say(c: services.JobCtx, text: str) { c.report(.Text { text: text.clone() }) }
+
+pub fn JobCtx.cancelled(c: services.JobCtx) -> bool { c.cancel.is_cancelled() }
+
+/// Waits up to `ns`, returning early with `true` once the job is cancelled.
+pub fn JobCtx.pause(c: services.JobCtx, ns: u64) -> bool needs { std.tasks.Tasks } {
+    std.tasks.CancelToken.wait_timeout(c.cancel.token(), ns)
+}
+
+/// Starts a child process in its own process group and registers it, so Stop and quit can
+/// signal it while this job is blocked reading from it.
+pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let pgid = child.pid()
+    std.sync.Shared.with_mutex(c.children) { mut reg => reg.add(c.id, c.key.clone(), pgid) }
+    child
+}
+
+/// Ends the job: kills any child it left running, unregisters its children and frees its
+/// handles. The runtime calls this after the job returns, then reports `Done` or `Failed`.
+pub fn JobCtx.close(move c: services.JobCtx, ok: bool) needs { services.Signal } {
+    let services.JobCtx { id, key, cancel, reports, bell, children } = move c
+    let left = std.sync.Shared.with_mutex(children) { mut reg => reg.groups(.Some(id)) }
+    signal_groups(left.clone(), SIGKILL)
+    std.sync.Shared.with_mutex(children) { mut reg => { for g in left { reg.remove(g) } } }
+    let _ = reports.send(model.JobReport { key, output: if ok { .Done } else { .Failed } })
+    let _ = bell.try_send(())
+    std.sync.Sink.release(move reports)
+    std.sync.Sink.release(move bell)
+    std.sync.Shared.release_mutex(move children)
+    cancel.close()
+}
+
+/// A job's failure, as the job reports it.
+@derive(Copy, Eq, Show)
+pub struct JobFailed {}
+
+/// Who answers a prompt. The Demo layer is the offline answer mint ships with; later slices add
+/// Codex and Claude.
+pub shareable service Provider {
+    fn answer(prompt: str, ctx: services.JobCtx) fails { services.JobFailed }
+}
+
+pub const DEMO_REPLY: str = "This is the demo tutor. Try the next step on your own first, then check it against the worked example."
+
+/// Streams a fixed answer a word at a time, stopping as soon as the job is cancelled.
+pub layer Provider.Demo: services.Provider needs { std.tasks.Tasks } {
+    fn answer(prompt: str, ctx: services.JobCtx) fails { services.JobFailed } {
+        let _ = prompt
+        let first = true
+        for word in DEMO_REPLY.split(" ") {
+            if ctx.pause(20_000_000) { return }
+            ctx.say(if first { word.clone() } else { " $word" })
+            first = false
+        }
+    }
+}
