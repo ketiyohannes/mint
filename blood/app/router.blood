@@ -1,0 +1,63 @@
+/// Holds intents aimed at a class that is not loaded yet, asks for the load once, and releases
+/// them in the order they came, exactly once, when the state thread reports the class loaded.
+namespace mint
+
+@derive(Eq, Show)
+pub struct Router {
+    priv loaded: Vec<model.ClassId> = []
+    priv loading: Vec<model.ClassId> = []
+    priv held: Vec<model.Intent> = []
+}
+
+pub fn Router.new() -> mint.Router { mint.Router {} }
+
+/// The intent to deliver now, or `.None` when it is held for its class to load.
+pub fn Router.take(mut r: mint.Router, move i: model.Intent, mut out: model.Outbox) -> Option<model.Intent> {
+    let class = i.class()
+    if r.loaded.contains(class) { return .Some(move i) }
+    if !r.loading.contains(class) {
+        r.loading.push(class.clone())
+        out.send(.LoadClass { class })
+    }
+    r.held.push(move i)
+    .None
+}
+
+/// The intents an event releases, in the order they were held. A class that failed to load or
+/// was deleted discards its held intents, so nothing for it is delivered later.
+pub fn Router.on_event(mut r: mint.Router, e: model.Event) -> Vec<model.Intent> {
+    match e {
+        .ClassLoaded { class } => {
+            forget(mut r.loading, class)
+            if !r.loaded.contains(class) { r.loaded.push(class.clone()) }
+            release(mut r, class, true)
+        }
+        .ClassLoadFailed { class } | .ClassDeleted { class } => {
+            forget(mut r.loading, class)
+            forget(mut r.loaded, class)
+            let _ = release(mut r, class, false)
+            []
+        }
+        _ => []
+    }
+}
+
+pub fn Router.held_count(r: mint.Router) -> u64 { r.held.len() }
+
+priv fn forget(mut ids: Vec<model.ClassId>, class: model.ClassId) {
+    ids.retain { c => c != class }
+}
+
+priv fn release(mut r: mint.Router, class: model.ClassId, keep: bool) -> Vec<model.Intent> {
+    let out: Vec<model.Intent> = []
+    let rest: Vec<model.Intent> = []
+    for i in move std.mem.take(mut r.held) {
+        if i.class() == class {
+            if keep { out.push(move i) }
+        } else {
+            rest.push(move i)
+        }
+    }
+    r.held = move rest
+    out
+}

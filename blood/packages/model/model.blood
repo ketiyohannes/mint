@@ -1,0 +1,151 @@
+/// The words every package shares: ids, the commands the interface sends to the state thread, the
+/// events it sends back, and the intents one feature aims at another. Nothing here touches a
+/// thread, a window or the disk.
+namespace model
+
+/// The longest id or document name accepted. Ids name folders and files, so they stay short.
+pub const MAX_NAME: u64 = 64
+
+/// True when `s` can name a folder or file on every platform: 1 to `MAX_NAME` bytes of lowercase
+/// ASCII letters, digits, `-` and `_`, so no id can climb out of its class folder.
+pub fn is_safe_name(s: str) -> bool {
+    if s.is_empty() || s.len() > MAX_NAME { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// A class, and the name of its folder on disk.
+@derive(Eq, Hash, Show)
+pub struct ClassId { priv raw: str }
+
+pub fn ClassId.parse(s: str) -> Option<model.ClassId> {
+    if is_safe_name(s) { .Some(model.ClassId { raw: s.clone() }) } else { .None }
+}
+
+pub fn ClassId.text(c: model.ClassId) -> str { c.raw.clone() }
+
+/// One streamed answer the interface asked for. The interface picks it, so it can stop the
+/// answer before the state thread has seen it start.
+@derive(Copy, Eq, Hash, Show)
+pub struct RequestId { pub raw: u64 }
+
+/// A document the learner types into, named within its class.
+@derive(Eq, Hash, Show)
+pub struct DocKey {
+    pub class: model.ClassId
+    priv name: str
+}
+
+pub fn DocKey.parse(move class: model.ClassId, name: str) -> Option<model.DocKey> {
+    if is_safe_name(name) { .Some(model.DocKey { class, name: name.clone() }) } else { .None }
+}
+
+pub fn DocKey.name(d: model.DocKey) -> str { d.name.clone() }
+
+/// A class and one of its requests: the pair every job result carries.
+@derive(Eq, Hash, Show)
+pub struct RequestKey {
+    pub class: model.ClassId
+    pub request: model.RequestId
+}
+
+/// What the interface asks the state thread to do. The state thread applies them one at a time,
+/// in the order they were sent.
+@derive(Eq, Show)
+pub enum Command {
+    /// Read the class from disk; answered by `ClassLoaded` or `ClassLoadFailed`.
+    LoadClass { class: model.ClassId }
+    /// Remove the class folder and stop everything still running for it.
+    DeleteClass { class: model.ClassId }
+    /// Start an answer to `prompt`; its text streams back as `Reply` events.
+    Ask { class: model.ClassId, request: model.RequestId, prompt: str }
+    /// Stop an answer. What arrived before the stop is kept.
+    Stop { class: model.ClassId, request: model.RequestId }
+    /// The latest text of a document. Only the newest one per document matters.
+    SaveText { doc: model.DocKey, text: str }
+    /// Answered by `Pong` with the same number once every earlier command is applied.
+    Ping { seq: u64 }
+}
+
+/// The document a command overwrites, when a newer command for the same document makes it
+/// pointless to apply.
+pub fn Command.coalesce_key(c: model.Command) -> Option<model.DocKey> {
+    match c {
+        .SaveText { doc, .. } => .Some(doc.clone())
+        _ => .None
+    }
+}
+
+/// Why the state thread did not apply a command.
+@derive(Copy, Eq, Show)
+pub enum Refusal { ClassNotLoaded, UnknownRequest, DiskFailed }
+
+/// What the state thread tells the interface.
+@derive(Eq, Show)
+pub enum Event {
+    ClassLoaded { class: model.ClassId }
+    ClassLoadFailed { class: model.ClassId }
+    ClassDeleted { class: model.ClassId }
+    /// A piece of an answer, in order.
+    Reply { class: model.ClassId, request: model.RequestId, text: str }
+    ReplyDone { class: model.ClassId, request: model.RequestId }
+    ReplyFailed { class: model.ClassId, request: model.RequestId }
+    /// The answer was stopped; `kept` is everything that arrived before, and is on disk.
+    Stopped { class: model.ClassId, request: model.RequestId, kept: str }
+    Saved { doc: model.DocKey }
+    Refused { what: model.Refusal, class: model.ClassId }
+    Pong { seq: u64 }
+}
+
+/// A request from one feature to another. The root delivers it once its class is loaded.
+@derive(Eq, Show)
+pub enum Intent {
+    /// Open a lesson of the class in the lessons feature.
+    RevealLesson { class: model.ClassId, lesson: u64 }
+}
+
+pub fn Intent.class(i: model.Intent) -> model.ClassId {
+    match i {
+        .RevealLesson { class, .. } => class.clone()
+    }
+}
+
+/// Where a feature's `update` puts what it wants beyond its own state: commands for the state
+/// thread and intents for other features. The root empties it after every message.
+@derive(Eq, Show)
+pub struct Outbox {
+    priv commands: Vec<model.Command> = []
+    priv intents: Vec<model.Intent> = []
+}
+
+pub fn Outbox.new() -> model.Outbox { model.Outbox {} }
+
+pub fn Outbox.send(mut o: model.Outbox, move c: model.Command) { o.commands.push(move c) }
+
+pub fn Outbox.intend(mut o: model.Outbox, move i: model.Intent) { o.intents.push(move i) }
+
+pub fn Outbox.is_empty(o: model.Outbox) -> bool { o.commands.is_empty() && o.intents.is_empty() }
+
+pub fn Outbox.take_commands(mut o: model.Outbox) -> Vec<model.Command> { std.mem.take(mut o.commands) }
+
+pub fn Outbox.take_intents(mut o: model.Outbox) -> Vec<model.Intent> { std.mem.take(mut o.intents) }
+
+/// What a job reports. The runtime adds `Done` or `Failed` when the job returns.
+@derive(Eq, Show)
+pub enum JobOutput {
+    Text { text: str }
+    Done
+    Failed
+}
+
+/// One message from a job. It names its class and request, so the state thread can drop it
+/// when either is gone.
+@derive(Eq, Show)
+pub struct JobReport {
+    pub key: model.RequestKey
+    pub output: model.JobOutput
+}
