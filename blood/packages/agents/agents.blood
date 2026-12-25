@@ -1,7 +1,7 @@
 /// The tutors mint can ask: an `Agent` runs one turn, checks that it can run, and lists the
-/// models it offers. Demo is the offline agent every test runs on; Codex and Claude are S06's,
-/// as layers of the same service that start the user's own `codex` and `claude` through
-/// `Turn.start`. Nothing here starts either.
+/// models it offers. Demo is the offline agent every test runs on. Codex (codex.blood) drives the
+/// user's own `codex app-server`; every harness that starts a process goes through `agents.drive`
+/// (drive.blood), the one place that starts, reads, writes, times out, notices Stop and ends it.
 ///
 /// How a turn reaches its job, and how Stop reaches the agent. `services.Provider.answer`
 /// (services/jobs.blood) runs on a job's thread with a `services.JobCtx`. S08 provides
@@ -9,8 +9,10 @@
 /// `JobCtx.cancelled`, `wait` is `JobCtx.pause`, and `start` is `JobCtx.spawn`, which registers
 /// the process group before the agent can block on it. Stop cancels the job and then kills every
 /// group the job registered, so an agent sees Stop either as `stopped()` turning true between
-/// steps or as its process's output ending while it reads. There is no `stop` method: nothing
-/// can call into an agent that is blocked on its own thread. Either way the agent fails with
+/// reads or as its process's output closing while it reads. `agents.drive` reads in short slices
+/// and asks `stopped()` before it reads again and before it treats closed output as a crash, so
+/// Stop is noticed even if nobody kills the process. There is no `stop` method: nothing can call
+/// into an agent that is blocked on its own thread. Either way the agent fails with
 /// `AgentError.Stopped`, and the runtime answers the request `Stopped`, keeping the text said.
 namespace agents
 
@@ -18,8 +20,8 @@ namespace agents
 @derive(Eq, Show)
 pub enum Files {
     Nothing
-    /// Only inside the class folder, by real path, so a link cannot lead out of it.
-    ClassFolder { root: str }
+    /// Only inside the request's `folder`, by real path, so a link cannot lead out of it.
+    ClassFolder
 }
 
 /// What a turn may fetch.
@@ -46,6 +48,23 @@ pub struct Limits {
     pub web: agents.Web
 }
 
+/// How hard a harness should think about a turn.
+@derive(Copy, Eq, Show)
+pub enum Effort {
+    Low
+    Medium
+    High
+}
+
+/// The word Codex and Claude both take for an effort.
+pub fn Effort.word(e: agents.Effort) -> str {
+    match e {
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+    }
+}
+
 /// One turn of one job. Every turn carries everything it needs: mint never asks a harness to
 /// remember anything between turns.
 @derive(Eq, Show)
@@ -56,11 +75,19 @@ pub struct Request {
     pub prompt: str
     /// The model to ask for; empty means the harness's own default.
     pub model: str
+    /// The class folder, absolute: the harness runs in it, and `Files.ClassFolder` reads only
+    /// inside it.
+    pub folder: str
+    /// Empty means the harness's own default.
+    pub effort: Option<agents.Effort> = .None
+    /// The most agent loop turns the harness may take; empty means its own limit.
+    pub max_turns: Option<u64> = .None
     /// The JSON schema a structured answer must match.
     pub schema: Option<str> = .None
     pub limits: agents.Limits
     /// The answer Demo gives, computed by the job from the real inputs, so every job can run
-    /// offline (CLAUDE.md: every state-changing job has one).
+    /// offline (CLAUDE.md: every state-changing job has one). Empty means the job has none, and
+    /// Demo says so.
     pub demo: str
 }
 
@@ -105,7 +132,26 @@ pub fn AgentError.failure(e: agents.AgentError) -> model.Failure {
 @derive(Copy, Eq, Hash, Show)
 pub struct ProcId { pub raw: u64 }
 
+/// What one `Turn.read` saw before its deadline.
+@derive(Copy, Eq, Show)
+pub enum Read {
+    /// This many bytes were added to the buffer.
+    Arrived(u64)
+    /// The process closed its output, or was killed.
+    Closed
+    /// Nothing came in time.
+    Silent
+}
+
+/// How many bytes of a process's stderr a `Turn` keeps: the end of it, where a crash says why.
+pub const STDERR_TAIL_BYTES: u64 = 16_384
+
 /// The job a turn runs in.
+///
+/// Whoever implements it must keep draining each process's stderr while the agent reads its
+/// stdout, at least once per `read`, keeping only the last `STDERR_TAIL_BYTES` (`agents.Tail`
+/// does that). A process that writes a lot to stderr otherwise blocks on a full pipe and stops
+/// answering. S08 implements it over `services.JobCtx`.
 pub shareable service Turn {
     /// Streams a piece of the answer.
     fn say(text: str);
@@ -115,14 +161,44 @@ pub shareable service Turn {
     /// Waits up to `ns`, returning early with true once the turn is stopped.
     fn wait(ns: u64) -> bool;
     /// Starts a harness in a clean environment, in its own process group, registered so Stop
-    /// can kill it.
+    /// can kill it. `env` is the whole environment: nothing is inherited. `cwd` is absolute.
     fn start(argv: Vec<str>, env: Vec<(str, str)>, cwd: str) -> agents.ProcId fails { agents.AgentError };
-    /// Reads what the process wrote; 0 once it closed its output or was killed.
-    fn read(p: agents.ProcId, mut into: std.bytes.Bytes) -> u64 fails { agents.AgentError };
+    /// Waits up to `within_ns` for the process to write to stdout, and adds what it wrote to
+    /// `into`. Returns at once when something arrives or the output is closed.
+    fn read(p: agents.ProcId, mut into: std.bytes.Bytes, within_ns: u64) -> agents.Read fails { agents.AgentError };
     fn write(p: agents.ProcId, bytes: [u8]) fails { agents.AgentError };
-    /// Ends the process, whether it exited or not.
-    fn end(p: agents.ProcId);
+    /// The end of what the process wrote to stderr, at most `STDERR_TAIL_BYTES`, as lossy
+    /// UTF-8. Still readable after `end`.
+    fn stderr(p: agents.ProcId) -> str;
+    /// Ends the process, whether it exited or not: closes its stdin, gives it up to `grace_ns` to
+    /// exit by itself, reads what is left of its stderr, then kills its whole process group and
+    /// reaps it. Says how it ended; a process that was killed reads as signal 9.
+    fn end(p: agents.ProcId, grace_ns: u64) -> std.sys.Exit;
 }
+
+/// The end of a stream, at most `cap` bytes: what a `Turn` keeps of a process's stderr.
+pub struct Tail {
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv cap: u64 = agents.STDERR_TAIL_BYTES
+}
+
+pub fn Tail.new(cap: u64) -> agents.Tail { agents.Tail { cap } }
+
+/// Adds `more`, dropping the oldest bytes past the cap.
+pub fn Tail.push(mut t: agents.Tail, more: [u8]) {
+    if more.len() >= t.cap {
+        t.bytes.clear()
+        t.bytes.push_bytes(more[more.len() - t.cap..])
+        return
+    }
+    let total = t.bytes.len() + more.len()
+    if total > t.cap { t.bytes.consume(total - t.cap) }
+    t.bytes.push_bytes(more)
+}
+
+pub fn Tail.len(t: agents.Tail) -> u64 { t.bytes.len() }
+
+pub fn Tail.text(t: agents.Tail) -> str { std.text.from_utf8_lossy(t.bytes.view_of()) }
 
 pub shareable service Agent {
     fn run(req: agents.Request) -> agents.Answer fails { agents.AgentError };
@@ -161,17 +237,19 @@ pub fn demo_pieces(text: str) -> Vec<str> {
 }
 
 /// The offline, scripted agent. It never pretends to be a model: Settings labels it Demo.
+/// What Demo answers a job that has no demo answer, as Electron's demo runtime does.
+pub const DEMO_NONE: str = "Demo mode has no scripted answer for this request."
+
 pub layer agents.Agent.Demo: agents.Agent needs { agents.Turn } {
     fn run(req: agents.Request) -> agents.Answer fails { agents.AgentError } {
         if agents.Turn.stopped() { fail agents.AgentError.Stopped }
-        if !req.demo.is_empty() {
-            for piece in demo_pieces(req.demo) {
-                if agents.Turn.stopped() { fail agents.AgentError.Stopped }
-                agents.Turn.say(piece)
-                let _ = agents.Turn.wait(DEMO_DELAY_NS)
-            }
+        let text = if req.demo.is_empty() { DEMO_NONE.clone() } else { req.demo.clone() }
+        for piece in demo_pieces(text) {
+            if agents.Turn.stopped() { fail agents.AgentError.Stopped }
+            agents.Turn.say(piece)
+            let _ = agents.Turn.wait(DEMO_DELAY_NS)
         }
-        agents.Answer { text: req.demo.clone() }
+        agents.Answer { text }
     }
     fn check() -> agents.Check { agents.Check { ok: true, message: "Demo mode is offline and scripted. Answers are not from a model." } }
     fn models() -> Vec<model.ModelOption> fails { agents.AgentError } { [] }
@@ -202,15 +280,24 @@ pub layer agents.Turn.Script(move into: std.sync.Shared<std.sync.Mutex<agents.Tr
         let _ = cwd
         fail agents.AgentError.Unavailable { message: "This test turn starts no process." }
     }
-    fn read(p: agents.ProcId, mut into_bytes: std.bytes.Bytes) -> u64 fails { agents.AgentError } {
+    fn read(p: agents.ProcId, mut into_bytes: std.bytes.Bytes, within_ns: u64) -> agents.Read fails { agents.AgentError } {
         let _ = p
         let _ = into_bytes
-        0
+        let _ = within_ns
+        agents.Read.Closed
     }
     fn write(p: agents.ProcId, bytes: [u8]) fails { agents.AgentError } {
         let _ = p
         let _ = bytes
         fail agents.AgentError.Failed { message: "This test turn has no process." }
     }
-    fn end(p: agents.ProcId) { let _ = p }
+    fn stderr(p: agents.ProcId) -> str {
+        let _ = p
+        ""
+    }
+    fn end(p: agents.ProcId, grace_ns: u64) -> std.sys.Exit {
+        let _ = p
+        let _ = grace_ns
+        std.sys.Exit.Unknown
+    }
 }
