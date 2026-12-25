@@ -14,6 +14,9 @@ pub fn stubborn_child() -> Vec<str> {
     ["/usr/bin/perl", "-e", "$$SIG{TERM} = 'IGNORE'; $$| = 1; sleep 300"]
 }
 
+/// A program that prints the folder it runs in, then every variable of its environment, sorted.
+pub fn env_child() -> Vec<str> { ["/usr/bin/perl", "-e", "use Cwd; print getcwd(), qq(\n); print qq($$_=$$ENV{$$_}\n) for sort keys %ENV"] }
+
 /// A program that writes one line and exits at once.
 pub fn quick_child() -> Vec<str> { ["/usr/bin/perl", "-e", "print qq(done\n)"] }
 
@@ -23,6 +26,7 @@ pub fn quick_child() -> Vec<str> { ["/usr/bin/perl", "-e", "print qq(done\n)"] }
 /// - `child` starts `stubborn_child` and blocks reading its output until it dies; `child:MARK`
 ///   adds MARK to its arguments, so a `Gate` can pick its spawn out;
 /// - `quick` starts `quick_child`, reads its output until it exits, and ends it;
+/// - `env:DIR` starts `env_child` in DIR with only `MINT_GIVEN` set, and reports what it printed;
 /// - `flood:N` reports N pieces of text as fast as the queue takes them;
 /// - `wait` waits for cancellation and returns; `stopped` waits for it and goes on;
 /// - `fail:TEXT` fails with TEXT written for the learner; `crash:TEXT` fails with TEXT as an
@@ -41,7 +45,7 @@ pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Pro
             } else if step == "child" || step.starts_with("child:") {
                 let argv = stubborn_child()
                 if step != "child" { argv.push(step[6..].clone()) }
-                let child = ctx.spawn(argv) catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
+                let child = ctx.spawn(argv, services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
                 let out = std.bytes.Bytes.new()
                 loop {
                     let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
@@ -49,13 +53,24 @@ pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Pro
                 }
                 ctx.end_child(move child)
             } else if step == "quick" {
-                let child = ctx.spawn(quick_child()) catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
+                let child = ctx.spawn(quick_child(), services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
                 let out = std.bytes.Bytes.new()
                 loop {
                     let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
                     if n == 0 { break }
                 }
                 ctx.end_child(move child)
+            } else if step.starts_with("env:") {
+                let env = services.ChildEnv.empty()
+                env.set("MINT_GIVEN", "only this")
+                let child = ctx.spawn(env_child(), env, step[4..].clone()) catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
+                let out = std.bytes.Bytes.new()
+                loop {
+                    let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
+                    if n == 0 { break }
+                }
+                ctx.end_child(move child)
+                ctx.say(std.bytes.Bytes.into_str_lossy(move out))
             } else if step.starts_with("flood:") {
                 let n = std.num.parse_u64(step[6..]) ?? 0
                 for _i in 0..n { ctx.say("x") }
@@ -164,8 +179,8 @@ priv fn passed(g: fixtures.Gate) { std.sync.Shared.with_mutex(g.state) { mut s =
 /// with spaces) after the process has started and before the job gets it back to register.
 pub layer HeldSpawner(move gate: fixtures.Gate): services.Spawner needs { services.Spawner, std.tasks.Tasks, std.sys.Clock } {
     defer fixtures.Gate.close(move gate)
-    fn spawn(argv: Vec<str>) -> std.sys.IoChild fails { std.sys.IoError } {
-        let io = services.Spawner.spawn(argv)?
+    fn spawn(argv: Vec<str>, env: services.ChildEnv, cwd: str) -> std.sys.IoChild fails { std.sys.IoError } {
+        let io = services.Spawner.spawn(argv, env, cwd)?
         let pid = io.pid()
         std.sync.Shared.with_mutex(gate.state) { mut s => s.pids.push(pid) }
         pass(gate, std.text.join(argv, " "))

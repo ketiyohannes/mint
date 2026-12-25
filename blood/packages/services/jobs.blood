@@ -59,14 +59,41 @@ pub const SIGTERM: i32 = 15i32
 /// Starts the child processes of jobs. A service, so a test can hold a spawn at the moment the
 /// process exists and is not yet registered.
 pub shareable service Spawner {
-    fn spawn(argv: Vec<str>) -> std.sys.IoChild fails { std.sys.IoError }
+    fn spawn(argv: Vec<str>, env: services.ChildEnv, cwd: str) -> std.sys.IoChild fails { std.sys.IoError }
 }
 
-/// Starts `argv` in a process group of its own, with its standard streams piped.
+/// The whole environment of a child: nothing of mint's own reaches it unless it is named here,
+/// so a harness never sees mint's variables by accident.
+@derive(Eq, Show)
+pub struct ChildEnv { priv vars: Vec<(str, str)> = [] }
+
+/// An environment with nothing in it.
+pub fn ChildEnv.empty() -> services.ChildEnv { services.ChildEnv {} }
+
+/// Adds or replaces `key`.
+pub fn ChildEnv.set(mut e: services.ChildEnv, key: str, value: str) {
+    e.vars.retain { kv => kv.0 != key }
+    e.vars.push((key.clone(), value.clone()))
+}
+
+/// `KEY=VALUE` lines, as the child gets them. A key that is empty or holds `=`, or a NUL
+/// anywhere, makes the spawn fail as invalid.
+pub fn ChildEnv.lines(e: services.ChildEnv) -> Vec<str> {
+    let out: Vec<str> = []
+    for kv in e.vars { out.push("${kv.0}=${kv.1}") }
+    out
+}
+
+/// Starts `argv` in a process group of its own, with its standard streams piped, in folder
+/// `cwd` with exactly the environment `env`. An empty or relative `cwd` is refused: it would
+/// mean mint's own folder.
 pub layer Spawner.Live: services.Spawner needs { std.sys.Process } {
-    fn spawn(argv: Vec<str>) -> std.sys.IoChild fails { std.sys.IoError } {
+    fn spawn(argv: Vec<str>, env: services.ChildEnv, cwd: str) -> std.sys.IoChild fails { std.sys.IoError } {
+        if !cwd.starts_with("/") { fail std.sys.io(std.sys.IoKind.Invalid, cwd) }
         let cmd = std.sys.command(argv[0])
         for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+        cmd.env = .Some(env.lines())
+        std.sys.in_dir(mut cmd, cwd)
         std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     }
 }
@@ -226,17 +253,18 @@ pub fn Child.read_stdout_some(mut c: services.Child, mut into: std.bytes.Bytes) 
     c.io.read_stdout_some(mut into)?
 }
 
-/// Starts a child process in its own process group and registers it, so Stop and quit can
+/// Starts a child process in its own process group and registers it, in folder `cwd` with
+/// exactly the environment `env` and nothing inherited from mint, so Stop and quit can
 /// signal it while this job is blocked reading from it. Refused once the job is cancelled or quit
 /// has begun; a child that finishes starting after either is killed and reaped here.
 ///
 /// Stop cancels the job before it reads the registry, and both steps here read the cancel under
 /// the registry's lock, so either Stop finds the child registered or this step finds the job
 /// cancelled. Quit closes the registry and waits for `starting` to reach 0 the same way.
-pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>) -> services.Child needs { services.Spawner, services.Signal, std.sys.Process } fails { std.sys.IoError, services.SpawnRefused } {
+pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>, env: services.ChildEnv, cwd: str) -> services.Child needs { services.Spawner, services.Signal, std.sys.Process } fails { std.sys.IoError, services.SpawnRefused } {
     let admitted = std.sync.Shared.with_mutex(c.children) { mut reg => reg.admit(c.cancel.is_cancelled()) }
     if !admitted { fail services.SpawnRefused {} }
-    let started = try { services.Spawner.spawn(argv)? }
+    let started = try { services.Spawner.spawn(argv, env, cwd)? }
     let io = match move started {
         .Ok(io) => io
         .Err(e) => {
