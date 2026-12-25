@@ -134,3 +134,116 @@ test "a release downloads past 25 MiB with no time limit, and only when it is th
     let (r, _) = run_release(net.Script { saves: [.Ok(off_site)] }, length, digest)
     assert r is .Err(.Refused { why: .NotARelease { .. } })
 }
+
+// What curl gives a meaning to in the lines `Hop.config` writes: a `resolve` entry that starts
+// with `-` (forget the entry, then look the name up), `+` (an entry that expires) or `*` (every
+// host), a quote or a backslash inside a quoted value, and a line break, which starts another
+// option. None may come from a link.
+
+priv fn options() -> Vec<str> { ["url", "resolve", "connect-timeout", "max-filesize", "max-time", "speed-limit", "speed-time", "user-agent", "header"] }
+
+/// Why `config` could make curl do something other than fetch `at` from its pin, or "".
+priv fn config_broken(config: str, at: policy.WebAddress) -> str {
+    if !config.ends_with("\n") { return "no line break after the last option: $config" }
+    let urls: u64 = 0
+    let resolves: u64 = 0
+    let body = config[..config.len() - 1].clone()
+    for line in body.split("\n") {
+        let eq = line.find(" = ") ?? line.len()
+        if eq == line.len() { return "not an option: $line" }
+        let name = line[..eq].clone()
+        let value = line[eq + 3..].clone()
+        if !options().contains(name) { return "unknown option $name in $line" }
+        if !value.starts_with("\"") {
+            for i in 0..value.len() {
+                if value.byte(i) < '0' || value.byte(i) > '9' { return "unquoted value that is not a number: $line" }
+            }
+            continue
+        }
+        if value.len() < 2 || !value.ends_with("\"") { return "unterminated value: $line" }
+        let inner = value[1..value.len() - 1].clone()
+        for i in 0..inner.len() {
+            let b = inner.byte(i)
+            if b == '"' || b == '\\' || b < 0x20 || b == 0x7f { return "byte $b inside a quoted value: $line" }
+        }
+        if name == "url" {
+            urls += 1
+            let .Ok(back) = try policy.WebAddress.parse(inner) else { return "url does not parse: $line" }
+            if back != at { return "url names ${back.text()}, not ${at.text()}" }
+        }
+        if name == "resolve" {
+            resolves += 1
+            let .Name { name: host } = at.host() else { return "a resolve line for an IP address: $line" }
+            let first = inner.byte(0)
+            if first == '-' || first == '+' || first == '*' || first == '[' { return "resolve entry starts with $first: $line" }
+            if !inner.starts_with("$host:${at.port()}:") { return "resolve entry is not for $host: $line" }
+        }
+    }
+    if urls != 1 { return "$urls url lines" }
+    if resolves > 1 { return "$resolves resolve lines" }
+    ""
+}
+
+priv fn hostile_pieces() -> Vec<str> {
+    [
+        "-", "+", "*", "\"", "\\", "\n", "\r", "\t", " ", "#", "[", "]", ":", ",", "=", "a", "b", "0", "9", ".", "_",
+        "%22", "%5c", "%0a", "%2d", "%2a", "url = ", "-K", "@", "?", "/", "'", "$$", "{", "}", "example.com", "x-"
+    ]
+}
+
+@overflow(wrap)
+priv fn next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33
+}
+
+priv fn hostile_link(mut state: u64) -> str {
+    let p = hostile_pieces()
+    let out = if next(mut state) % 2 == 0 { "http://" } else { "https://" }
+    for _i in 0..1 + next(mut state) % 6 { out.push(p[next(mut state) % p.len()]) }
+    if next(mut state) % 3 == 0 { out.push(":8080") }
+    out.push("/")
+    for _i in 0..next(mut state) % 6 { out.push(p[next(mut state) % p.len()]) }
+    out
+}
+
+/// Imports `at` with a resolver that knows only its name, and answers curl's config.
+priv fn config_of(at: policy.WebAddress) -> (bool, str) {
+    let name = if at.host() is .Name { name } { name } else { "" }
+    let s = std.sync.Shared.new_mutex(net.Script { replies: [ok(200, "93.184.215.14", "", "x")] })
+    let r = provide { net.Dns.Table([(name, ["93.184.215.14"])]), net.Curl.Scripted(s.share()) } { try net.import(at) }
+    let after = std.sync.Shared.with_mutex(s) { mut x => x.clone() }
+    std.sync.Shared.release_mutex(move s)
+    (r is .Ok(_) || r is .Err(.PinIgnored { .. }), if after.configs.is_empty() { "" } else { after.configs[0].clone() })
+}
+
+test "every line curl reads is one option holding plain data, whatever a link's host and path hold" (seed: u64) {
+    let state = seed + 7
+    let imported: u64 = 0
+    for _i in 0..600u64 {
+        let text = hostile_link(mut state)
+        let .Ok(at) = try policy.WebAddress.parse(text) else { continue }
+        let (done, config) = config_of(at)
+        std.r#test.assert_msg(done && !config.is_empty(), "$text was accepted but not fetched")
+        let broken = config_broken(config, at)
+        std.r#test.assert_msg(broken.is_empty(), "$text: $broken")
+        imported += 1
+    }
+    assert imported > 0
+}
+
+test "a host that starts with a hyphen never reaches curl's resolve line" {
+    let s = std.sync.Shared.new_mutex(net.Script { replies: [ok(200, "93.184.215.14", "", "x")] })
+    let r = provide { net.Dns.Table([("-x.example.com", ["93.184.215.14"])]), net.Curl.Scripted(s.share()) } {
+        try {
+            let a = match try { policy.WebAddress.parse("http://-x.example.com:18099/")? } {
+                .Ok(a) => a
+                .Err(why) => fail net.NetError.Refused { why }
+            }
+            net.import(a)?
+        }
+    }
+    let after = std.sync.Shared.with_mutex(s) { mut x => x.clone() }
+    std.sync.Shared.release_mutex(move s)
+    std.r#test.assert_msg(message(r) == "Blocked: -x.example.com is not a valid site name." && after.configs.is_empty(), "${message(r)}; configs=${after.configs}")
+}
