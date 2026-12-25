@@ -20,3 +20,7 @@ node node_modules/vitest/vitest.mjs run --config blood/packages/model/testdata/g
 ```
 
 Ids and times change on every run; the tests do not depend on them.
+
+`unknown/` holds two files written by hand with keys mint does not know at several depths (a
+newer mint's fields), for `unknown_tests.blood`: they must survive edits, insertions, removals
+and reordering, and a number Blood would write as `200.0` must stay `200`.
