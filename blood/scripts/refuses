@@ -13,7 +13,10 @@ Checks, in a scratch workspace holding a copy of packages/model and one package 
     message type fails `blood check` with the rejection named next to it;
   - a snippet that consumes a secret properly passes;
   - model.Command, model.Event and every feature's Msg derive Eq and Show, which is why none
-    of them can hold a Secret.
+    of them can hold a Secret;
+  - in a second scratch workspace holding model, store and services: a new op added to
+    model.Op does not compile until services answers it, because services dispatches every
+    op by name with no wildcard arm.
 
 Env: BLOOD (path to the blood binary; default: blood on PATH, then ~/.blood/bin/blood).
 Exit: 0 every refusal holds, 1 one does not, 2 usage or missing toolchain.
@@ -135,5 +138,35 @@ for pair in packages/model/command.blood:Command packages/model/event.blood:Even
     fi
 done
 
+# A new op must not compile until services places it: its dispatch names every op.
+dispatch="$scratch/dispatch"
+for p in model store services; do
+    mkdir -p "$dispatch/packages/$p"
+    for f in packages/$p/*.blood; do
+        case "$f" in *_tests.blood | */package.blood) ;; *) cp "$f" "$dispatch/packages/$p/" ;; esac
+    done
+done
+printf 'Package { name: "model" }\n' > "$dispatch/packages/model/package.blood"
+cp packages/store/package.blood "$dispatch/packages/store/package.blood"
+cp packages/services/package.blood "$dispatch/packages/services/package.blood"
+cp "$scratch/workspace.blood" "$scratch/package.lock" "$dispatch/"
+dispatch_check() { (cd "$dispatch" && "$blood" check 2>&1 || true); }
+if dispatch_check | grep -q '^ok: check'; then
+    echo "ok: model, store and services check on their own"
+else
+    dispatch_check | head -n 8
+    echo "refuses: the dispatch control does not check" >&2
+    failed=1
+fi
+perl -0pi -e 's/(pub enum UpdatesOp \{.*?    Install\n)\}/$1    Rollback\n}/s' "$dispatch/packages/model/command.blood"
+out=$(dispatch_check)
+if printf '%s\n' "$out" | grep -E 'rejected non_exhaustive_match' | grep -q 'services\.'; then
+    echo "ok: a new op services does not answer is refused: $(printf '%s\n' "$out" | grep -E 'rejected non_exhaustive_match' | head -n 1 | sed 's/ at packages.*//' | cut -c1-140)"
+else
+    printf '%s\n' "$out" | head -n 8
+    echo "refuses: a new op compiled although services never answers it" >&2
+    failed=1
+fi
+
 [ "$failed" -eq 0 ] || exit 1
-printf '\nok: every way to leak a Secret is refused\n'
+printf '\nok: every way to leak a Secret is refused, and no op can be left unanswered\n'
