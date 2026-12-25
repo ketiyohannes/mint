@@ -20,11 +20,142 @@ priv fn ended_child(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mi
 }
 
 test "a child the job has ended leaves the registry before its process is reaped" {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, services.Signal, services.Disk.Live, fixtures.ScriptProvider, fixtures.Raw } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, services.Signal, services.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
         let dir = std.r#test.TempDir.with_prefix("mint-child-ended")?
         let rt = mint.Runtime.open()
         rt.serve(dir.path()) { mut link => ended_child(mut link, rt, dir.path()) }
         rt.close()
+        dir.close()?
+    }
+}
+
+// A spawn in progress: the process exists and its job has not registered it yet. Stop and quit
+// must still end it, and a job that is already stopped must not start one.
+
+/// True while process `pid` exists, a zombie included.
+priv fn alive(pid: u32) -> bool needs { services.Signal } { pid > 0 && services.Signal.kill(pid.to_i32(), 0i32) == 0i32 }
+
+/// Waits up to `timeout_ns` for process `pid` to be gone and reaped.
+priv fn gone_within(pid: u32, timeout_ns: u64) -> bool needs { services.Signal, std.sys.Clock, std.tasks.Tasks } {
+    let until = now() + timeout_ns
+    while alive(pid) {
+        if now() > until { return false }
+        let _ = std.tasks.sleep(std.time.millis(2)) catch { std.tasks.Cancelled {} => return false }
+    }
+    true
+}
+
+/// Kills what a failing run left behind, before its asserts, so no test leaves a process.
+priv fn kill_leftovers(pids: Vec<u32>) needs { services.Signal } {
+    for p in pids {
+        if alive(p) { let _ = services.Signal.kill(0i32 - p.to_i32(), services.SIGKILL) }
+    }
+}
+
+priv fn stop_mid_spawn(mut link: mint.Link, rt: mint.Runtime, root: str, spawns: fixtures.Gate) needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, services.Signal
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    spawns.hold("held")
+    let k = key("algebra", 1)
+    let _ = link.send(rt, .Ask { class: k.class.clone(), request: k.request, prompt: "child:held" })
+    assert spawns.wait_entered(1, 5_000_000_000)
+    let pid = spawns.pids()[0]
+    let _ = link.send(rt, .Stop { class: k.class.clone(), request: k.request })
+    let stopped = await_event(mut link, rt, mut seen, .Stopped { class: k.class.clone(), request: k.request, kept: "" }, 5_000_000_000)
+    spawns.release()
+    let gone = gone_within(pid, 3_000_000_000)
+    kill_leftovers([pid])
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    assert stopped
+    assert gone
+    assert rt.child_count() == 0
+}
+
+test "a Stop while the child is started but not registered still ends the child" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, services.Signal, services.Disk.Live, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-stop-spawn")?
+        let gate = fixtures.Gate.new()
+        provide { services.Spawner.Live, fixtures.HeldSpawner(gate.share()), fixtures.ScriptProvider } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => stop_mid_spawn(mut link, rt, dir.path(), gate) }
+            rt.close()
+        }
+        gate.close()
+        dir.close()?
+    }
+}
+
+priv fn stopped_before_spawn(mut link: mint.Link, rt: mint.Runtime, root: str, spawns: fixtures.Gate) needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, services.Signal
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    let k = key("algebra", 1)
+    let _ = link.send(rt, .Ask { class: k.class.clone(), request: k.request, prompt: "say:waiting;stopped;child:late" })
+    assert await_event(mut link, rt, mut seen, .Reply { class: k.class.clone(), request: k.request, text: "waiting" }, 5_000_000_000)
+    let _ = link.send(rt, .Stop { class: k.class.clone(), request: k.request })
+    let stopped = await_event(mut link, rt, mut seen, .Stopped { class: k.class.clone(), request: k.request, kept: "waiting" }, 5_000_000_000)
+    // The job now goes on to its spawn: it must end without starting anything.
+    let until = now() + 3_000_000_000
+    while rt.jobs_running() > 0 && spawns.entered() == 0 && now() < until {
+        let _ = std.tasks.sleep(std.time.millis(2)) catch { std.tasks.Cancelled {} => break }
+    }
+    let started = spawns.pids()
+    kill_leftovers(started)
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    assert stopped
+    assert started.is_empty()
+}
+
+test "a job that is stopped before it spawns cannot start a child" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, services.Signal, services.Disk.Live, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-stopped-spawn")?
+        let gate = fixtures.Gate.new()
+        provide { services.Spawner.Live, fixtures.HeldSpawner(gate.share()), fixtures.ScriptProvider } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => stopped_before_spawn(mut link, rt, dir.path(), gate) }
+            rt.close()
+        }
+        gate.close()
+        dir.close()?
+    }
+}
+
+priv fn quit_mid_spawn(mut link: mint.Link, rt: mint.Runtime, root: str, spawns: fixtures.Gate) needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, services.Signal
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    // The job gets its child back to register 800 ms after it started, while quit runs.
+    spawns.delay("held", 800_000_000)
+    let k = key("algebra", 1)
+    let _ = link.send(rt, .Ask { class: k.class.clone(), request: k.request, prompt: "child:held" })
+    assert spawns.wait_entered(1, 5_000_000_000)
+    let pid = spawns.pids()[0]
+    let out = model.Outbox.new()
+    let report = link.quit(rt, mut out, now() + mint.QUIT_DEADLINE_NS, mut seen)
+    // The app exits here, so the child must already be on its way out.
+    let gone = gone_within(pid, 1_000_000_000)
+    kill_leftovers([pid])
+    assert report.complete()
+    assert gone
+}
+
+test "quit ends a child that is started but not registered when quit begins" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, services.Signal, services.Disk.Live, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-quit-spawn")?
+        let gate = fixtures.Gate.new()
+        provide { services.Spawner.Live, fixtures.HeldSpawner(gate.share()), fixtures.ScriptProvider } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => quit_mid_spawn(mut link, rt, dir.path(), gate) }
+            rt.close()
+        }
+        gate.close()
         dir.close()?
     }
 }

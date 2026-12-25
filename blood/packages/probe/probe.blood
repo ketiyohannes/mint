@@ -159,16 +159,47 @@ pub fn quit(rt: mint.Runtime, mut link: mint.Link, root: str, gate: fixtures.Gat
     say("quitting")
     let out = model.Outbox.new()
     let report = link.quit(rt, mut out, std.sys.Clock.now() + mint.QUIT_DEADLINE_NS, mut seen)
-    say("quit: elapsed_ms=${report.elapsed_ns / 1_000_000} handed_over=${report.handed_over} confirmed=${report.confirmed} saved=${report.saved}")
+    say("quit: elapsed_ms=${report.elapsed_ns / 1_000_000} handed_over=${report.handed_over} confirmed=${report.confirmed} saved=${report.saved} children_ended=${report.children_ended}")
     std.sys.Process.exit(if report.complete() { OK } else { mint.QUIT_INCOMPLETE })
     OK
 }
 
-/// `probe roundtrip DIR N` or `probe quit DIR slow|stuck`.
+/// How long after its spawn `probe quit DIR spawning` hands the job its child to register.
+pub const SPAWN_HOLD_NS: u64 = 800_000_000
+
+/// Quits while a job's child has started and the job has not registered it yet: the job gets it
+/// back `SPAWN_HOLD_NS` after the spawn, while quit runs. Prints the child's pid as its group, so
+/// scripts/quit checks from outside that nothing outlives the exit.
+pub fn quit_mid_spawn(rt: mint.Runtime, mut link: mint.Link, root: str, spawns: fixtures.Gate) -> u8 needs {
+    mint.Pipe, services.Signal, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+} {
+    let seen: Vec<model.Event> = []
+    let algebra = model.ClassId.of("algebra")
+    if !make_class(root, "algebra") { say("quit: could not create the class"); return FAILED }
+    let _ = link.send(rt, .LoadClass { class: algebra.clone() })
+    if !wait_for(mut link, rt, mut seen, 5_000_000_000, { s => s.any({ e => e is .ClassLoaded { .. } }) }) {
+        say("quit: the class did not load"); return FAILED
+    }
+    spawns.delay("held", SPAWN_HOLD_NS)
+    let _ = link.send(rt, .Ask { class: algebra.clone(), request: model.RequestId { raw: 1 }, prompt: "child:held" })
+    if !spawns.wait_entered(1, 5_000_000_000) { say("quit: the child did not start"); return FAILED }
+    let groups: str = ""
+    for p in spawns.pids() { groups.push(" $p") }
+    say("quit: spawning=1 registered=${rt.child_count()} hold_ms=${SPAWN_HOLD_NS / 1_000_000}")
+    say("child_groups:$groups")
+    say("quitting")
+    let out = model.Outbox.new()
+    let report = link.quit(rt, mut out, std.sys.Clock.now() + mint.QUIT_DEADLINE_NS, mut seen)
+    say("quit: elapsed_ms=${report.elapsed_ns / 1_000_000} handed_over=${report.handed_over} confirmed=${report.confirmed} saved=${report.saved} children_ended=${report.children_ended}")
+    std.sys.Process.exit(if report.complete() { OK } else { mint.QUIT_INCOMPLETE })
+    OK
+}
+
+/// `probe roundtrip DIR N` or `probe quit DIR slow|stuck|spawning`.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks, mint.Pipe, services.Signal, fixtures.Raw } {
         let a = std.os.args()
-        if a.len() < 3 { say("usage: probe roundtrip DIR N | probe quit DIR slow|stuck"); return USAGE }
+        if a.len() < 3 { say("usage: probe roundtrip DIR N | probe quit DIR slow|stuck|spawning"); return USAGE }
         let root = a[1].clone()
         if a[0] == "roundtrip" {
             let n = std.num.parse_u64(a[2]) ?? 0
@@ -184,12 +215,23 @@ pub fn main() -> u8 {
         if a[0] == "quit" && (a[2] == "slow" || a[2] == "stuck") {
             let code = FAILED
             let gate = fixtures.Gate.new()
-            provide { services.Disk.Live, fixtures.SlowDisk(gate.share()), fixtures.ScriptProvider } {
+            provide { services.Disk.Live, fixtures.SlowDisk(gate.share()), services.Spawner.Live, fixtures.ScriptProvider } {
                 let rt = mint.Runtime.open()
                 rt.serve(root) { mut link => { code = quit(rt, mut link, root, gate, a[2] == "stuck") } }
                 rt.close()
             }
             gate.close()
+            return code
+        }
+        if a[0] == "quit" && a[2] == "spawning" {
+            let code = FAILED
+            let spawns = fixtures.Gate.new()
+            provide { services.Disk.Live, services.Spawner.Live, fixtures.HeldSpawner(spawns.share()), fixtures.ScriptProvider } {
+                let rt = mint.Runtime.open()
+                rt.serve(root) { mut link => { code = quit_mid_spawn(rt, mut link, root, spawns) } }
+                rt.close()
+            }
+            spawns.close()
             return code
         }
         USAGE

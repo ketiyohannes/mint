@@ -12,6 +12,21 @@ pub shareable extern service Signal {
 pub const SIGKILL: i32 = 9i32
 pub const SIGTERM: i32 = 15i32
 
+/// Starts the child processes of jobs. A service, so a test can hold a spawn at the moment the
+/// process exists and is not yet registered.
+pub shareable service Spawner {
+    fn spawn(argv: Vec<str>) -> std.sys.IoChild fails { std.sys.IoError }
+}
+
+/// Starts `argv` in a process group of its own, with its standard streams piped.
+pub layer Spawner.Live: services.Spawner needs { std.sys.Process } {
+    fn spawn(argv: Vec<str>) -> std.sys.IoChild fails { std.sys.IoError } {
+        let cmd = std.sys.command(argv[0])
+        for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    }
+}
+
 /// A child process a job started, in a process group of its own.
 @derive(Copy, Eq, Show)
 priv struct ChildEntry {
@@ -20,15 +35,49 @@ priv struct ChildEntry {
 }
 
 /// Every child process jobs have started and not yet reaped, so Stop and quit can signal them
-/// even while the job that started one is blocked.
+/// even while the job that started one is blocked. Spawns go through it in two steps under its
+/// lock, never held across the spawn itself: `admit` before, `register` after.
 pub struct Children {
     priv entries: Vec<services.ChildEntry> = []
     priv keys: Vec<model.RequestKey> = []
+    /// Set by quit: no child may start any more.
+    priv closed: bool = false
+    /// Spawns admitted and not yet registered or killed.
+    priv starting: u64 = 0
 }
 
 pub fn Children.new() -> services.Children { services.Children {} }
 
 pub fn Children.len(c: services.Children) -> u64 { c.entries.len() }
+
+/// Closes the registry to new children. A spawn already admitted kills its own child when it
+/// finishes, before it stops counting as `starting`, so once that is 0 nothing is left to start.
+pub fn Children.close(mut c: services.Children) { c.closed = true }
+
+/// How many spawns are admitted and not yet registered or killed.
+pub fn Children.starting(c: services.Children) -> u64 { c.starting }
+
+/// Lets a spawn begin unless the registry is closed or the job is cancelled.
+priv fn Children.admit(mut c: services.Children, cancelled: bool) -> bool {
+    if c.closed || cancelled { return false }
+    c.starting += 1
+    true
+}
+
+/// Finishes an admitted spawn. If the registry closed or the job was cancelled meanwhile, the
+/// child is killed here, under the lock, before the spawn stops counting, and is not registered.
+priv fn Children.register(mut c: services.Children, job: u64, move key: model.RequestKey, pgid: u32, cancelled: bool) -> bool needs { services.Signal } {
+    c.starting -= 1
+    if c.closed || cancelled {
+        signal_groups([pgid], SIGKILL)
+        return false
+    }
+    c.add(job, key, pgid)
+    true
+}
+
+/// Gives back an admitted spawn that started nothing.
+priv fn Children.abandon(mut c: services.Children) { c.starting -= 1 }
 
 priv fn Children.add(mut c: services.Children, job: u64, move key: model.RequestKey, pgid: u32) {
     c.entries.push(services.ChildEntry { job, pgid })
@@ -134,15 +183,35 @@ pub fn Child.read_stdout_some(mut c: services.Child, mut into: std.bytes.Bytes) 
 }
 
 /// Starts a child process in its own process group and registers it, so Stop and quit can
-/// signal it while this job is blocked reading from it.
-pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>) -> services.Child needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command(argv[0])
-    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
-    let io = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+/// signal it while this job is blocked reading from it. Refused once the job is cancelled or quit
+/// has begun; a child that finishes starting after either is killed and reaped here.
+///
+/// Stop cancels the job before it reads the registry, and both steps here read the cancel under
+/// the registry's lock, so either Stop finds the child registered or this step finds the job
+/// cancelled. Quit closes the registry and waits for `starting` to reach 0 the same way.
+pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>) -> services.Child needs { services.Spawner, services.Signal, std.sys.Process } fails { std.sys.IoError, services.SpawnRefused } {
+    let admitted = std.sync.Shared.with_mutex(c.children) { mut reg => reg.admit(c.cancel.is_cancelled()) }
+    if !admitted { fail services.SpawnRefused {} }
+    let started = try { services.Spawner.spawn(argv)? }
+    let io = match move started {
+        .Ok(io) => io
+        .Err(e) => {
+            std.sync.Shared.with_mutex(c.children) { mut reg => reg.abandon() }
+            fail e
+        }
+    }
     let pgid = io.pid()
-    std.sync.Shared.with_mutex(c.children) { mut reg => reg.add(c.id, c.key.clone(), pgid) }
+    let kept = std.sync.Shared.with_mutex(c.children) { mut reg => reg.register(c.id, c.key.clone(), pgid, c.cancel.is_cancelled()) }
+    if !kept {
+        std.sys.IoChild.abort(move io)
+        fail services.SpawnRefused {}
+    }
     services.Child { io, pgid }
 }
+
+/// A job may not start a child: it was stopped, or the app is quitting.
+@derive(Copy, Eq, Show)
+pub struct SpawnRefused {}
 
 /// Ends a child, whether it exited or not: unregisters its group, then kills what is left of the
 /// group and reaps it. Until the reap the group id cannot be reused, so unregistering first

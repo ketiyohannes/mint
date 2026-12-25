@@ -20,11 +20,12 @@ pub fn quick_child() -> Vec<str> { ["/usr/bin/perl", "-e", "print qq(done\n)"] }
 /// Answers by running the steps in the prompt, separated by `;`:
 /// - `say:TEXT` reports TEXT;
 /// - `fd:N` blocks in libc `read` on descriptor N until a byte arrives, ignoring cancellation;
-/// - `child` starts `stubborn_child` and blocks reading its output until it dies;
+/// - `child` starts `stubborn_child` and blocks reading its output until it dies; `child:MARK`
+///   adds MARK to its arguments, so a `Gate` can pick its spawn out;
 /// - `quick` starts `quick_child`, reads its output until it exits, and ends it;
 /// - `flood:N` reports N pieces of text as fast as the queue takes them;
-/// - `wait` waits for cancellation and returns.
-pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Process, fixtures.Raw } {
+/// - `wait` waits for cancellation and returns; `stopped` waits for it and goes on.
+pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Process, fixtures.Raw, services.Spawner, services.Signal } {
     fn answer(prompt: str, ctx: services.JobCtx) fails { services.JobFailed } {
         for step in prompt.split(";") {
             if step.starts_with("say:") {
@@ -33,8 +34,10 @@ pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Pro
                 let fd = std.num.parse_u64(step[3..]) ?? 0
                 let b: [u8; 1] = [0u8]
                 let _ = fixtures.Raw.read(fd.to_i32(), mut b)
-            } else if step == "child" {
-                let child = ctx.spawn(stubborn_child()) catch { std.sys.IoError { .. } => fail services.JobFailed {} }
+            } else if step == "child" || step.starts_with("child:") {
+                let argv = stubborn_child()
+                if step != "child" { argv.push(step[6..].clone()) }
+                let child = ctx.spawn(argv) catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed {} }
                 let out = std.bytes.Bytes.new()
                 loop {
                     let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
@@ -42,7 +45,7 @@ pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Pro
                 }
                 ctx.end_child(move child)
             } else if step == "quick" {
-                let child = ctx.spawn(quick_child()) catch { std.sys.IoError { .. } => fail services.JobFailed {} }
+                let child = ctx.spawn(quick_child()) catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed {} }
                 let out = std.bytes.Bytes.new()
                 loop {
                     let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
@@ -55,6 +58,8 @@ pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Pro
             } else if step == "wait" {
                 while !ctx.pause(1_000_000_000) {}
                 return
+            } else if step == "stopped" {
+                while !ctx.pause(1_000_000_000) {}
             }
         }
     }
@@ -67,6 +72,8 @@ priv struct GateState {
     delay_ns: u64 = 0
     /// Only saves whose path contains this are held or delayed.
     only: str = ""
+    /// The pids `HeldSpawner` started, in order.
+    pids: Vec<u32> = []
 }
 
 /// Holds or delays the saves of `SlowDisk`. Every handle shares one state.
@@ -92,6 +99,9 @@ pub fn Gate.release(g: fixtures.Gate) { std.sync.Shared.with_mutex(g.state) { mu
 pub fn Gate.delay(g: fixtures.Gate, only: str, ns: u64) {
     std.sync.Shared.with_mutex(g.state) { mut s => { s.delay_ns = ns; s.only = only.clone() } }
 }
+
+/// Every pid `HeldSpawner` has started.
+pub fn Gate.pids(g: fixtures.Gate) -> Vec<u32> { std.sync.Shared.with_mutex(g.state) { mut s => s.pids.clone() } }
 
 /// How many saves have started.
 pub fn Gate.entered(g: fixtures.Gate) -> u64 { std.sync.Shared.with_mutex(g.state) { mut s => s.entered } }
@@ -129,6 +139,20 @@ priv fn pass(g: fixtures.Gate, path: str) needs { std.tasks.Tasks, std.sys.Clock
 priv fn is_held(g: fixtures.Gate) -> bool { std.sync.Shared.with_mutex(g.state) { mut s => s.held } }
 
 priv fn passed(g: fixtures.Gate) { std.sync.Shared.with_mutex(g.state) { mut s => s.left += 1 } }
+
+/// The real spawner, holding or slowing each spawn a `Gate` picks (by its arguments, joined
+/// with spaces) after the process has started and before the job gets it back to register.
+pub layer HeldSpawner(move gate: fixtures.Gate): services.Spawner needs { services.Spawner, std.tasks.Tasks, std.sys.Clock } {
+    defer fixtures.Gate.close(move gate)
+    fn spawn(argv: Vec<str>) -> std.sys.IoChild fails { std.sys.IoError } {
+        let io = services.Spawner.spawn(argv)?
+        let pid = io.pid()
+        std.sync.Shared.with_mutex(gate.state) { mut s => s.pids.push(pid) }
+        pass(gate, std.text.join(argv, " "))
+        passed(gate)
+        io
+    }
+}
 
 /// The real disk, with saves a `Gate` can hold or slow down.
 pub layer SlowDisk(move gate: fixtures.Gate): services.Disk needs { services.Disk, std.tasks.Tasks, std.sys.Clock } {

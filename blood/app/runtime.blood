@@ -239,9 +239,11 @@ priv fn settle(rt: mint.Runtime, mut st: services.Store, mut running: Vec<mint.R
 } {
     let services.Step { events, start, cancel } = move step
     for key in cancel {
+        // Cancel before reading the registry: a spawn in progress then either is registered
+        // already, and signalled here, or finds the job cancelled and kills its own child.
+        release_running(mut running, key, true)
         let groups = std.sync.Shared.with_mutex(rt.children) { mut reg => reg.groups_of(key) }
         services.signal_groups(groups, services.SIGTERM)
-        release_running(mut running, key, true)
     }
     for e in move events { emit(rt, move e) }
     let .Some(job) = move start else { return next_job }
@@ -434,10 +436,12 @@ pub struct QuitReport {
     pub confirmed: bool = false
     /// Every save succeeded. False whenever `confirmed` is false.
     pub saved: bool = false
+    /// No child was still being started at the end, and every child registered was killed.
+    pub children_ended: bool = false
     pub elapsed_ns: u64 = 0
 }
 
-pub fn QuitReport.complete(r: mint.QuitReport) -> bool { r.handed_over && r.confirmed && r.saved }
+pub fn QuitReport.complete(r: mint.QuitReport) -> bool { r.handed_over && r.confirmed && r.saved && r.children_ended }
 
 /// The UI thread's end of the runtime. Commands wait here, in order, until the command queue
 /// has room; the newest text of a document replaces its older unsent text in place, so a burst
@@ -556,6 +560,12 @@ priv fn Link.send_pending(mut l: mint.Link, rt: mint.Runtime) -> bool {
     l.pending.is_empty()
 }
 
+/// Sleeps on the UI thread without touching the wake pipe.
+priv fn nap_ms(ms: i32) needs { mint.Pipe } {
+    let none = mint.PollFd { fd: -1i32 }
+    let _ = mint.Pipe.poll(mut none, 0u32, ms)
+}
+
 /// Waits up to `timeout_ms` for the wake pipe. In a window, `Shell.fd` does this instead.
 pub fn Link.wait(l: mint.Link, rt: mint.Runtime, timeout_ms: i32) -> bool needs { mint.Pipe } {
     let _ = l
@@ -601,6 +611,8 @@ pub fn Link.quit(mut l: mint.Link, rt: mint.Runtime, mut out: model.Outbox, dead
     let started = std.sys.Clock.now()
     let report = mint.QuitReport {}
     rt.quitting.store(true, std.sync.Ordering.Release)
+    // No child may start from here on, even while the state thread is stuck in a save.
+    std.sync.Shared.with_mutex(rt.children) { mut reg => reg.close() }
     let lost = l.send_all(rt, mut out) > 0
     loop {
         l.pump(rt)
@@ -630,8 +642,14 @@ pub fn Link.quit(mut l: mint.Link, rt: mint.Runtime, mut out: model.Outbox, dead
             break
         }
     }
-    let groups = std.sync.Shared.with_mutex(rt.children) { mut reg => reg.groups(.None) }
+    // A spawn admitted before the close kills its own child before it stops counting, so wait
+    // for those: once none is starting, every child left is registered and killed below.
+    while std.sync.Shared.with_mutex(rt.children, { mut reg => reg.starting() }) > 0 && std.sys.Clock.now() < deadline_ns {
+        nap_ms(1i32)
+    }
+    let (groups, starting) = std.sync.Shared.with_mutex(rt.children) { mut reg => (reg.groups(.None), reg.starting()) }
     services.signal_groups(groups, services.SIGKILL)
+    report.children_ended = starting == 0
     if lost { report.handed_over = false }
     report.elapsed_ns = std.sys.Clock.now() - started
     report

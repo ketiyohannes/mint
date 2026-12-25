@@ -4,15 +4,17 @@
 # jobs blocked in read(2) (more than the pool has threads), a child that ignores SIGTERM, a save
 # in progress and newer text for two documents, then quits as the app does. The wall time runs
 # from the probe's "quitting" line to its exit. Stuck runs hold that save forever: quit must
-# still end by the deadline and exit 3 to say the save did not complete. Opens no window.
+# still end by the deadline and exit 3 to say the save did not complete. Spawn runs quit while a
+# job's child has started and is not registered yet: it must not outlive the exit. Opens no window.
 set -eu
 
 usage() {
     cat <<'TXT'
-usage: blood/scripts/quit [--runs K] [--stuck-runs K] [--limit-ms MS] [--no-build]
+usage: blood/scripts/quit [--runs K] [--stuck-runs K] [--spawn-runs K] [--limit-ms MS] [--no-build]
 
   --runs K        quits with a slow save (default: 5)
   --stuck-runs K  quits with a save that never finishes (default: 2)
+  --spawn-runs K  quits while a child is started and not yet registered (default: 2)
   --limit-ms MS   the most a quit may take, from the request to the exit (default: 3000)
   --no-build      reuse blood/out/mint-probe
 
@@ -22,6 +24,7 @@ TXT
 
 runs=5
 stuck=2
+spawn=2
 limit=3000
 build=1
 while [ $# -gt 0 ]; do
@@ -29,12 +32,13 @@ while [ $# -gt 0 ]; do
         -h | --help) usage; exit 0 ;;
         --runs) [ $# -ge 2 ] || { usage >&2; exit 2; }; runs=$2; shift 2 ;;
         --stuck-runs) [ $# -ge 2 ] || { usage >&2; exit 2; }; stuck=$2; shift 2 ;;
+        --spawn-runs) [ $# -ge 2 ] || { usage >&2; exit 2; }; spawn=$2; shift 2 ;;
         --limit-ms) [ $# -ge 2 ] || { usage >&2; exit 2; }; limit=$2; shift 2 ;;
         --no-build) build=0; shift ;;
         *) echo "quit: unknown argument '$1'" >&2; usage >&2; exit 2 ;;
     esac
 done
-for n in "$runs" "$stuck" "$limit"; do
+for n in "$runs" "$stuck" "$spawn" "$limit"; do
     case "$n" in '' | *[!0-9]* | 0?*) echo "quit: numbers must be non-negative integers" >&2; exit 2 ;; esac
 done
 
@@ -81,7 +85,7 @@ run_one() {
         my $until = time + 0.5;
         while (@left && time < $until) { @left = grep { kill(0, -$_) } @left; select(undef, undef, undef, 0.01) if @left }
         my $text = "";
-        for my $doc ("draft", "notes") {
+        for my $doc (defined $final ? ("draft", "notes") : ()) {
             my $path = "$dir/classes/algebra/docs/$doc.txt";
             my $got = "";
             if (open(my $f, "<:raw", $path)) { local $/; $got = <$f>; close $f }
@@ -92,6 +96,7 @@ run_one() {
         printf "%s: wall_ms=%d exit=%d children=%d children_left=%d%s\n", $label, $wall, $code, scalar @groups, scalar @left, $text;
         my $ok = $wall < $limit && @groups > 0 && !@left;
         if ($mode eq "slow") { $ok &&= $code == 0 && $text eq " draft=final notes=final" }
+        elsif ($mode eq "spawning") { $ok &&= $code == 0 }
         else { $ok &&= $code == 3 && defined $report && $report =~ /confirmed=false saved=false/ && $text ne " draft=final notes=final" }
         exit($ok ? 0 : 1);
     ' out/mint-probe "$1" "$2" "$limit" "$3"
@@ -112,5 +117,12 @@ while [ "$i" -le "$stuck" ]; do
     rm -rf "$dir"
     i=$((i + 1))
 done
+i=1
+while [ "$i" -le "$spawn" ]; do
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/mint-quit.XXXXXX")
+    run_one "$dir" spawning "run $i (child not yet registered)" || failed=1
+    rm -rf "$dir"
+    i=$((i + 1))
+done
 if [ "$failed" -ne 0 ]; then echo "quit: a run failed" >&2; exit 1; fi
-echo "ok: $runs quit(s) with a slow save and $stuck with a stuck save, each under ${limit} ms"
+echo "ok: $runs quit(s) with a slow save, $stuck with a stuck save and $spawn with a child not yet registered, each under ${limit} ms"
