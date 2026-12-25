@@ -47,10 +47,20 @@ pub struct PollFd {
     pub revents: i16 = 0i16
 }
 
-/// What the UI thread sends the state thread.
-priv enum Inbox {
+/// What the UI thread sends the state thread. A secret travels here, beside the commands and
+/// never inside one, from `Link.save_secret` to the secret store.
+priv linear enum Inbox {
     Cmd { c: model.Command }
+    Secret { request: model.RequestId, name: model.SecretName, secret: model.Secret }
     Quit
+}
+
+/// Ends an item nobody will apply, wiping a secret in it.
+priv fn drop_inbox(move i: mint.Inbox) {
+    match move i {
+        .Secret { secret, .. } => secret.discard()
+        .Cmd { .. } | .Quit => {}
+    }
 }
 
 /// What the state thread sends the UI thread.
@@ -77,10 +87,10 @@ priv struct Launched {
 /// The queues and the wake pipe. One per process; every thread borrows it.
 pub struct Runtime {
     priv cmd: std.sync.Channel<mint.Inbox>
-    priv reports: std.sync.Channel<model.JobReport>
+    priv reports: std.sync.Channel<services.JobReport>
     /// Held for the runtime's life and shared with each job. A channel closes when its last
     /// `Sink` goes, so without these the first job to end would close `reports` and `bell`.
-    priv report_sink: std.sync.Sink<model.JobReport>
+    priv report_sink: std.sync.Sink<services.JobReport>
     priv bell_sink: std.sync.Sink<()>
     priv ev: std.sync.Channel<mint.Outgoing>
     priv bell: std.sync.Channel<()>
@@ -104,7 +114,7 @@ pub struct Runtime {
 pub fn Runtime.open() -> mint.Runtime needs { mint.Pipe } {
     let fds = mint.Fds {}
     let _ = mint.Pipe.pipe(mut fds)
-    let reports = std.sync.Channel.new<model.JobReport>(REPORT_CAP)
+    let reports = std.sync.Channel.new<services.JobReport>(REPORT_CAP)
     let bell = std.sync.Channel.new<()>(1)
     let report_sink = reports.sink()
     let bell_sink = bell.sink()
@@ -153,7 +163,7 @@ pub fn Runtime.close(move rt: mint.Runtime) needs { mint.Pipe } {
     let mint.Runtime { cmd, reports, report_sink, bell_sink, ev, bell, launch, wake_r, wake_w, armed: _, unsent: _, children, jobs: _, quitting: _ } = move rt
     std.sync.Sink.release(move report_sink)
     std.sync.Sink.release(move bell_sink)
-    std.sync.Channel.close_drain(move cmd) { move _i => {} }
+    std.sync.Channel.close_drain(move cmd) { move i => drop_inbox(move i) }
     std.sync.Channel.close_drain(move reports) { move _r => {} }
     std.sync.Channel.close_drain(move ev) { move _e => {} }
     std.sync.Channel.release(move bell)
@@ -169,7 +179,7 @@ pub fn Runtime.close(move rt: mint.Runtime) needs { mint.Pipe } {
 /// without joining. `@inline` keeps `ui` on the calling thread, where it may use the window host.
 @inline
 pub fn Runtime.serve(rt: mint.Runtime, root: str, ui: |mut mint.Link| -> ()) needs {
-    std.tasks.Tasks, services.Disk, services.Provider, services.Signal, mint.Pipe, std.sys.Clock
+    std.tasks.Tasks, store.Disk, store.SecretStore, services.Provider, services.Signal, mint.Pipe, std.sys.Clock
 } {
     scope {
         let state = fork { state_main(rt, root) }
@@ -194,12 +204,12 @@ priv fn stamp() -> model.Stamp needs { std.sys.Clock } {
 }
 
 priv struct Running {
-    key: model.JobKey
+    key: services.JobKey
     cancel: std.tasks.CancelSource
 }
 
 priv fn state_main(rt: mint.Runtime, root: str) needs {
-    std.tasks.Tasks, services.Disk, services.Signal, mint.Pipe, std.sys.Clock
+    std.tasks.Tasks, store.Disk, store.SecretStore, services.Signal, mint.Pipe, std.sys.Clock
 } {
     let st = services.Store.open(root)
     let running: Vec<mint.Running> = []
@@ -216,6 +226,10 @@ priv fn state_main(rt: mint.Runtime, root: str) needs {
             match move item {
                 .Cmd { c } => {
                     let step = st.apply(move c, stamp())
+                    next_job = settle(rt, mut st, mut running, move step, next_job)
+                }
+                .Secret { request, name, secret } => {
+                    let step = st.save_secret(request, name, move secret)
                     next_job = settle(rt, mut st, mut running, move step, next_job)
                 }
                 .Quit => { quit = true; break }
@@ -253,7 +267,7 @@ priv fn state_main(rt: mint.Runtime, root: str) needs {
 /// Carries out one applied command: its events go to the UI, its cancels reach their jobs and
 /// their children, and its job goes to the job host.
 priv fn settle(rt: mint.Runtime, mut st: services.Store, mut running: Vec<mint.Running>, move step: services.Step, next_job: u64) -> u64 needs {
-    services.Disk, services.Signal, mint.Pipe, std.sys.Clock
+    store.Disk, services.Signal, mint.Pipe, std.sys.Clock
 } {
     let services.Step { events, start, cancel } = move step
     for key in cancel {
@@ -276,10 +290,16 @@ priv fn settle(rt: mint.Runtime, mut st: services.Store, mut running: Vec<mint.R
             close_launch(move e)
             release_running(mut running, key, true)
             let busy: model.Failure = .Internal { cause: "too many jobs are waiting to start" }
-            for ev in move st.accept(model.JobReport { key: key.clone(), output: .Failed { failure: busy } }, stamp()) { emit(rt, move ev) }
+            for ev in move st.accept(services.JobReport { key: key.clone(), output: .Failed { failure: busy } }, stamp()) { emit(rt, move ev) }
         }
     }
     next_job + 1
+}
+
+priv fn close_inbox(move e: std.sync.SendError<mint.Inbox>) {
+    match move e {
+        .Full { item } | .Closed { item } => drop_inbox(move item)
+    }
 }
 
 priv fn close_launch(move e: std.sync.SendError<mint.Launch>) {
@@ -290,7 +310,7 @@ priv fn close_launch(move e: std.sync.SendError<mint.Launch>) {
     if move l is .Start { cancel, .. } { cancel.close() }
 }
 
-priv fn release_running(mut running: Vec<mint.Running>, key: model.JobKey, cancel: bool) {
+priv fn release_running(mut running: Vec<mint.Running>, key: services.JobKey, cancel: bool) {
     let i: u64 = 0
     while i < running.len() {
         if running[i].key == key {
@@ -322,7 +342,7 @@ priv fn wake_ui(rt: mint.Runtime) needs { mint.Pipe } {
 /// Quit, on the state thread: stop every answer (keeping what arrived), ask children to leave,
 /// save every document, then kill the children still there. Reports whether everything saved.
 priv fn quit_state(rt: mint.Runtime, mut st: services.Store, move running: Vec<mint.Running>) needs {
-    std.tasks.Tasks, services.Disk, services.Signal, mint.Pipe, std.sys.Clock
+    std.tasks.Tasks, store.Disk, store.SecretStore, services.Signal, mint.Pipe, std.sys.Clock
 } {
     let started = std.sys.Clock.now()
     let saved = true
@@ -413,7 +433,11 @@ priv fn run_job(rt: mint.Runtime, move waiting: std.sync.Shared<std.sync.Mutex<V
         let services.Job.Answer { key, prompt } = move job
         let ctx = services.JobCtx.open(slot, move key, move cancel, rt.report_sink.share(), rt.bell_sink.share(), rt.children.share())
         let r = try { services.Provider.answer(prompt, ctx)? }
-        ctx.close(r.is_ok())
+        let failure: Option<model.Failure> = match move r {
+            .Ok(_) => .None
+            .Err(e) => .Some(e.failure)
+        }
+        ctx.close(move failure)
     }
     match rt.launch.send(.Reap { slot }) {
         .Ok(_) => {}
@@ -515,6 +539,28 @@ pub fn Link.send(mut l: mint.Link, rt: mint.Runtime, move c: model.Command) -> m
     .Queued
 }
 
+/// Hands a secret from the secure field to the state thread, which saves it in the secret store
+/// and answers `request` like any other request. It does not wait behind unsent commands: with
+/// no room in the queue it is wiped here and `Refused`, and the caller tells the learner.
+pub fn Link.save_secret(mut l: mint.Link, rt: mint.Runtime, request: model.RequestId, name: model.SecretName, move secret: model.Secret) -> mint.Taken {
+    l.pump(rt)
+    match rt.cmd.try_send(.Secret { request, name, secret }) {
+        .Ok(_) => {
+            let _ = rt.bell.try_send(())
+            .Queued
+        }
+        .Err(e) => {
+            let back = match move e {
+                .Full { item } => item
+                .Closed { item } => item
+            }
+            drop_inbox(move back)
+            l.refused += 1
+            .Refused
+        }
+    }
+}
+
 /// Sends every root command waiting in `out`. Answers how many were refused.
 priv fn Link.send_all(mut l: mint.Link, rt: mint.Runtime, mut out: model.Outbox) -> u64 {
     let refused: u64 = 0
@@ -570,7 +616,11 @@ priv fn Link.send_pending(mut l: mint.Link, rt: mint.Runtime) -> bool {
                     .Full { item } => item
                     .Closed { item } => item
                 }
-                if move back is .Cmd { c } { rest.push(move c) }
+                match move back {
+                    .Cmd { c } => rest.push(move c)
+                    .Secret { secret, .. } => secret.discard()
+                    .Quit => {}
+                }
             }
         }
     }
@@ -650,7 +700,7 @@ pub fn Link.quit(mut l: mint.Link, rt: mint.Runtime, mut out: model.Outbox, dead
         loop {
             match rt.cmd.try_send(.Quit) {
                 .Ok(_) => { report.handed_over = true; break }
-                .Err(_) => {}
+                .Err(e) => close_inbox(move e)
             }
             if std.sys.Clock.now() >= deadline_ns { break }
             let _ = l.wait(rt, 2i32)
@@ -670,6 +720,11 @@ pub fn Link.quit(mut l: mint.Link, rt: mint.Runtime, mut out: model.Outbox, dead
         }
     }
     report.children_ended = end_children(rt, deadline_ns)
+    // The state thread did not get through its queue in time. The process exits next, so take
+    // what it will never apply, and wipe any secret waiting there.
+    if !report.confirmed {
+        while (rt.cmd.try_recv()).ok() is .Some(i) { drop_inbox(move i) }
+    }
     if lost { report.handed_over = false }
     report.elapsed_ns = std.sys.Clock.now() - started
     report

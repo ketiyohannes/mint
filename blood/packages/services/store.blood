@@ -1,47 +1,17 @@
 /// The state the state thread owns: which classes are loaded, which requests are still wanted,
-/// and the interface state waiting to be saved. Every change to disk goes through `Disk`, and every job
-/// result goes through `Store.accept`, the one place that drops results nobody wants any more.
+/// and the interface state waiting to be saved. Every change to disk goes through `store.Disk`,
+/// and every job result goes through `Store.accept`, the one place that drops results nobody
+/// wants any more.
+///
+/// Every `Command.Ask` it applies is answered exactly once: at once when it is refused, fails or
+/// is done, or later from `accept` or a stop when it starts a job. A request still running when
+/// it is stopped, its class deleted or the app quit is answered `Stopped` then.
 namespace services
-
-/// The disk as the state thread sees it. Saves are atomic: a reader sees the old file or the new
-/// one, never a mix.
-pub shareable service Disk {
-    fn save(path: str, bytes: [u8]) fails { services.DiskError }
-    fn make_dir(path: str) fails { services.DiskError }
-    fn remove_tree(path: str) fails { services.DiskError }
-    fn exists(path: str) -> bool
-    fn read_text(path: str) -> str fails { services.DiskError }
-}
-
-@derive(Eq, Show)
-pub struct DiskError { pub path: str }
-
-/// The real disk. `std.fs_ops.write_atomic` writes a sibling temp file, syncs it and renames it.
-pub layer Disk.Live: services.Disk needs { std.os.Libc, std.sys.Fs } {
-    fn save(path: str, bytes: [u8]) fails { services.DiskError } {
-        let r = try { std.fs_ops.write_atomic(path, bytes)? }
-        if r.is_err() { fail services.DiskError { path: path.clone() } }
-    }
-    fn make_dir(path: str) fails { services.DiskError } {
-        let r = try { std.sys.Fs.make_dir_all(path)? }
-        if r.is_err() { fail services.DiskError { path: path.clone() } }
-    }
-    fn remove_tree(path: str) fails { services.DiskError } {
-        let r = try { std.sys.Fs.remove_tree(path)? }
-        if r.is_err() { fail services.DiskError { path: path.clone() } }
-    }
-    fn exists(path: str) -> bool { std.sys.Fs.exists(path) ?? false }
-    fn read_text(path: str) -> str fails { services.DiskError } {
-        let r: Option<str> = try std.sys.Fs.read_text(path)
-        let .Some(text) = move r else { fail services.DiskError { path: path.clone() } }
-        text
-    }
-}
 
 /// The slow work a command starts. It runs on a job thread and reports back as `JobReport`s.
 @derive(Eq, Show)
 pub enum Job {
-    Answer { key: model.JobKey, prompt: str }
+    Answer { key: services.JobKey, prompt: str }
 }
 
 /// What applying one command produced: events for the interface, a job to start, and jobs to
@@ -50,7 +20,7 @@ pub enum Job {
 pub struct Step {
     pub events: Vec<model.Event> = []
     pub start: Option<services.Job> = .None
-    pub cancel: Vec<model.JobKey> = []
+    pub cancel: Vec<services.JobKey> = []
 }
 
 /// A chat reply still wanted, with the text that has arrived so far.
@@ -61,10 +31,12 @@ priv struct Live {
     text: str
 }
 
-priv fn Live.key(l: services.Live) -> model.JobKey { .Request { class: l.class.clone(), request: l.request } }
+priv fn Live.key(l: services.Live) -> services.JobKey { .Request { class: l.class.clone(), request: l.request } }
 
+@derive(Eq, Show)
 pub struct Store {
     priv root: str
+    priv classes: store.ClassStore
     priv loaded: Vec<model.Id<model.id.Class>> = []
     priv live: Vec<services.Live> = []
     priv ui: model.Ui = model.Ui {}
@@ -72,12 +44,9 @@ pub struct Store {
     priv dirty: Vec<model.UiDoc> = []
 }
 
-pub fn Store.open(root: str) -> services.Store { services.Store { root: root.clone() } }
+pub fn Store.open(root: str) -> services.Store { services.Store { root: root.clone(), classes: store.ClassStore.open(root) } }
 
-pub fn Store.class_dir(st: services.Store, class: model.Id<model.id.Class>) -> str {
-    let name: str = class.text().to_owned()
-    std.path.join(std.path.join(st.root, "classes"), name)
-}
+pub fn Store.class_dir(st: services.Store, class: model.Id<model.id.Class>) -> str { st.classes.dir(class) }
 
 /// Where one interface document is saved.
 pub fn Store.ui_path(st: services.Store, doc: model.UiDoc) -> str {
@@ -93,8 +62,8 @@ pub fn Store.reply_path(st: services.Store, class: model.Id<model.id.Class>, req
 
 pub fn Store.is_loaded(st: services.Store, class: model.Id<model.id.Class>) -> bool { st.loaded.contains(class) }
 
-pub fn Store.live_keys(st: services.Store) -> Vec<model.JobKey> {
-    let out: Vec<model.JobKey> = []
+pub fn Store.live_keys(st: services.Store) -> Vec<services.JobKey> {
+    let out: Vec<services.JobKey> = []
     for l in st.live { out.push(l.key()) }
     out
 }
@@ -132,10 +101,18 @@ priv fn reply_part(class: model.Id<model.id.Class>, request: model.RequestId, te
 }
 
 /// Applies one command. `now` is the time any record it writes carries.
-pub fn Store.apply(mut st: services.Store, move cmd: model.Command, now: model.Stamp) -> services.Step needs { services.Disk } {
+pub fn Store.apply(mut st: services.Store, move cmd: model.Command, now: model.Stamp) -> services.Step needs { store.Disk, store.SecretStore } {
     let step = services.Step {}
     match move cmd {
-        .Ask { request, op } => ask(mut st, mut step, request, move op, now),
+        .Ask { request, op } => {
+            // Ids are the interface's to keep unique (`Outbox.ask` does). A second request with
+            // the id of one still running gets its own answer and leaves that one alone.
+            if find_live(st, request) < st.live.len() {
+                answer(mut step, request, .Failed { failure: .Internal { cause: "request ${request.raw} is already running" } })
+            } else {
+                ask(mut st, mut step, request, move op, now)
+            }
+        }
         .Stop { request } => {
             // A request that is not live was answered already, or never asked: it gets nothing more.
             let .Some(l) = take_live(mut st, request) else { return step }
@@ -156,26 +133,171 @@ pub fn Store.apply(mut st: services.Store, move cmd: model.Command, now: model.S
     step
 }
 
-priv fn ask(mut st: services.Store, mut step: services.Step, request: model.RequestId, move op: model.Op, now: model.Stamp) needs { services.Disk } {
+/// What an op names besides its class, which must exist for it to apply.
+@derive(Eq, Show)
+priv enum Named {
+    Source(model.Id<model.id.Source>)
+    Session(model.Id<model.id.Session>)
+    Thread(model.Id<model.id.Thread>)
+    Message { thread: model.Id<model.id.Thread>, message: model.Id<model.id.Message> }
+    Note(model.Id<model.id.Note>)
+    Explorable(model.Id<model.id.Explorable>)
+}
+
+priv fn Named.refusal(n: services.Named) -> model.Refusal {
+    match n {
+        .Source(_) => .SourceGone
+        .Session(_) => .SessionGone
+        .Thread(_) => .ThreadGone
+        .Message { .. } => .ItemGone
+        .Note(_) => .NoteGone
+        .Explorable(_) => .DiagramGone
+    }
+}
+
+priv fn some<T>(move o: Option<T>, wrap: (move T) -> services.Named) -> Vec<services.Named> {
+    match move o {
+        .Some(x) => [wrap(move x)]
+        .None => []
+    }
+}
+
+/// Whether `n` is among the records of `class`.
+priv fn has_named(st: services.Store, class: model.Id<model.id.Class>, n: services.Named) -> bool needs { store.Disk } fails {
+    store.DiskError, store.Corrupt, store.NoClass
+} {
+    match n {
+        .Source(id) => st.classes.state<Vec<model.SourceMeta>>(class, .Sources, [])?.value.any({ x => x.id == id })
+        .Session(id) => st.classes.state<Vec<model.Session>>(class, .Sessions, [])?.value.any({ x => x.id == id })
+        .Thread(id) => st.classes.state<Vec<model.Thread>>(class, .Threads, [])?.value.any({ x => x.id == id })
+        .Message { thread, message } => st.classes.state<Vec<model.Thread>>(class, .Threads, [])?.value.any({ x => x.id == thread && x.messages.any({ m => m.id == message }) })
+        .Note(id) => st.classes.state<Vec<model.NoteDoc>>(class, .Notes, [])?.value.any({ x => x.id == id })
+        .Explorable(id) => st.classes.state<Vec<model.Explorable>>(class, .Explorables, [])?.value.any({ x => x.id == id })
+    }
+}
+
+/// Answers the request when its class or anything else it names is gone, and says so. Nothing
+/// changes either way.
+priv fn refused(st: services.Store, mut step: services.Step, request: model.RequestId, class: model.Id<model.id.Class>, named: Vec<services.Named>) -> bool needs {
+    store.Disk
+} {
+    if !st.classes.has(class) {
+        answer(mut step, request, .Refused { refusal: .ClassGone })
+        return true
+    }
+    for n in named {
+        let found = has_named(st, class, n) catch {
+            store.NoClass { .. } => { answer(mut step, request, .Refused { refusal: .ClassGone }); return true }
+            store.Corrupt { path, why } => { answer(mut step, request, .Failed { failure: .Internal { cause: "$path is corrupt: $why" } }); return true }
+            store.DiskError { path } => { answer(mut step, request, .Failed { failure: .Internal { cause: "could not read $path" } }); return true }
+        }
+        if !found {
+            answer(mut step, request, .Refused { refusal: n.refusal() })
+            return true
+        }
+    }
+    false
+}
+
+/// An op this build has the type of and not the work: answered as failed, never as done.
+priv fn not_built(mut step: services.Step, request: model.RequestId, op: str) {
+    answer(mut step, request, .Failed { failure: .Internal { cause: "$op is not in this build yet" } })
+}
+
+/// Dispatches by service, and within each by op, with no case left to a wildcard: a new op does
+/// not compile until it is placed here.
+priv fn ask(mut st: services.Store, mut step: services.Step, request: model.RequestId, move op: model.Op, now: model.Stamp) needs { store.Disk, store.SecretStore } {
     match move op {
-        .Classes(.Load { class }) => {
-            let file = std.path.join(st.class_dir(class), "class.json")
-            let read = try { services.Disk.read_text(file)? }
-            let .Ok(text) = move read else { answer(mut step, request, .Refused { refusal: .ClassGone }); return }
-            let decoded = try { std.json.decode<model.ClassMeta>(text)? }
-            let .Ok(meta) = move decoded else {
-                answer(mut step, request, .Failed { failure: .Internal { cause: "unreadable $file" } })
+        .Settings(o) => settings_op(mut st, mut step, request, move o)
+        .Updates(o) => updates_op(mut step, request, o)
+        .Classes(o) => classes_op(mut st, mut step, request, move o, now)
+        .Sources(o) => sources_op(mut st, mut step, request, move o)
+        .Intake(o) => intake_op(mut st, mut step, request, move o)
+        .Sessions(o) => sessions_op(mut st, mut step, request, move o)
+        .Chat(o) => chat_op(mut st, mut step, request, move o)
+        .Threads(o) => threads_op(mut st, mut step, request, move o)
+        .Notebook(o) => notebook_op(mut st, mut step, request, move o)
+        .Diagrams(o) => diagrams_op(mut st, mut step, request, move o)
+    }
+}
+
+/// What Settings shows: the settings file, whether a key is kept and where the data lives.
+priv fn settings_view(st: services.Store) -> model.SettingsView needs { store.Disk, store.SecretStore } fails { store.DiskError, store.Corrupt } {
+    let s = store.Settings.open(st.root)?
+    model.SettingsView { settings: s.get().to_owned(), has_anthropic_key: store.SecretStore.has(.Anthropic), data_dir: st.root.clone() }
+}
+
+/// Answers with the settings as they are now, and sends them to every window.
+priv fn answer_settings(st: services.Store, mut step: services.Step, request: model.RequestId, reply_with_view: bool) needs { store.Disk, store.SecretStore } {
+    let view = settings_view(st) catch {
+        store.Corrupt { path, why } => { answer(mut step, request, .Failed { failure: .Internal { cause: "$path is corrupt: $why" } }); return }
+        store.DiskError { path } => { answer(mut step, request, .Failed { failure: .Internal { cause: "could not read $path" } }); return }
+    }
+    answer(mut step, request, .Done { reply: if reply_with_view { .Settings(view.clone()) } else { .Nothing } })
+    step.events.push(.Settings { view })
+}
+
+priv fn settings_op(mut st: services.Store, mut step: services.Step, request: model.RequestId, move o: model.SettingsOp) needs { store.Disk, store.SecretStore } {
+    match move o {
+        .Get => {
+            let view = settings_view(st) catch {
+                store.Corrupt { path, why } => { answer(mut step, request, .Failed { failure: .Internal { cause: "$path is corrupt: $why" } }); return }
+                store.DiskError { path } => { answer(mut step, request, .Failed { failure: .Internal { cause: "could not read $path" } }); return }
+            }
+            answer(mut step, request, .Done { reply: .Settings(view) })
+        }
+        .Update { patch } => {
+            let s = store.Settings.open(st.root) catch {
+                store.Corrupt { path, why } => { answer(mut step, request, .Failed { failure: .Internal { cause: "$path is corrupt: $why" } }); return }
+                store.DiskError { path } => { answer(mut step, request, .Failed { failure: .Internal { cause: "could not read $path" } }); return }
+            }
+            s.patch(patch) catch {
+                store.DiskError { path } => { answer(mut step, request, .Failed { failure: .Internal { cause: "could not write $path" } }); return }
+            }
+            answer_settings(st, mut step, request, true)
+        }
+        .ForgetSecret { name } => {
+            let r = try { store.SecretStore.forget(name)? }
+            if r.is_err() {
+                answer(mut step, request, .Failed { failure: .Learner { message: store.SECRET_REFUSED_TEXT } })
                 return
             }
-            if meta.id != class {
-                answer(mut step, request, .Failed { failure: .Internal { cause: "$file names another class" } })
-                return
+            answer_settings(st, mut step, request, false)
+        }
+        .TestProvider { .. } => not_built(mut step, request, "settings.testProvider")
+        .Models { .. } => not_built(mut step, request, "settings.models")
+    }
+}
+
+priv fn updates_op(mut step: services.Step, request: model.RequestId, o: model.UpdatesOp) {
+    match o {
+        .Status => not_built(mut step, request, "updates.status")
+        .Check => not_built(mut step, request, "updates.check")
+        .Download => not_built(mut step, request, "updates.download")
+        .Install => not_built(mut step, request, "updates.install")
+    }
+}
+
+priv fn classes_op(mut st: services.Store, mut step: services.Step, request: model.RequestId, move o: model.ClassesOp, now: model.Stamp) needs { store.Disk } {
+    match move o {
+        .List => not_built(mut step, request, "classes.list")
+        .Start { .. } => not_built(mut step, request, "classes.start")
+        .Update { class, .. } => {
+            if refused(st, mut step, request, class, []) { return }
+            not_built(mut step, request, "classes.update")
+        }
+        .Load { class } => {
+            let meta = st.classes.meta(class) catch {
+                store.NoClass { .. } => { answer(mut step, request, .Refused { refusal: .ClassGone }); return }
+                store.Corrupt { path, why } => { answer(mut step, request, .Failed { failure: .Internal { cause: "$path is corrupt: $why" } }); return }
+                store.DiskError { path } => { answer(mut step, request, .Failed { failure: .Internal { cause: "could not read $path" } }); return }
             }
             if !st.loaded.contains(class) { st.loaded.push(class.clone()) }
-            step.events.push(.ClassLoaded { bundle: model.ClassBundle.new(meta) })
+            step.events.push(.ClassLoaded { bundle: model.ClassBundle.new(meta.value) })
             answer(mut step, request, .Done { reply: .Class(class) })
         }
-        .Classes(.Remove { class }) => {
+        .Remove { class } => {
+            if refused(st, mut step, request, class, []) { return }
             // Its requests stop whether or not the folder goes: the learner asked to be rid of it.
             // Each is answered here, before the delete's own answer, so none waits for ever.
             let gone: Vec<services.Live> = []
@@ -185,13 +307,12 @@ priv fn ask(mut st: services.Store, mut step: services.Step, request: model.Requ
             }
             st.live = move kept
             for l in gone { step.cancel.push(l.key()) }
-            let dir = st.class_dir(class)
-            let removed = try { services.Disk.remove_tree(dir)? }
+            let removed = try { st.classes.remove(class)? }
             if removed.is_err() {
                 // The class is still on disk and comes back at the next start, so it stays
                 // loaded, nothing claims it was deleted, and its stopped requests keep their text.
                 for l in move gone { stop_keeping(st, mut step, l, now) }
-                answer(mut step, request, .Failed { failure: .Internal { cause: "could not remove $dir" } })
+                answer(mut step, request, .Failed { failure: .Internal { cause: "could not remove ${st.class_dir(class)}" } })
             } else {
                 for l in gone { answer(mut step, l.request, .Stopped) }
                 st.loaded.retain { c => c != class }
@@ -201,24 +322,125 @@ priv fn ask(mut st: services.Store, mut step: services.Step, request: model.Requ
                 answer(mut step, request, .Done { reply: .Nothing })
             }
         }
-        .Chat(.Send { class, message, .. }) => {
-            if !st.loaded.contains(class) {
-                answer(mut step, request, .Refused { refusal: .ClassGone })
-            } else if message.is_blank() {
-                answer(mut step, request, .Refused { refusal: .EmptyChatMessage })
-            } else if find_live(st, request) == st.live.len() {
-                st.live.push(services.Live { class: class.clone(), request, text: "" })
-                step.events.push(.Stream { request, piece: .Thread(services.reply_thread(request)) })
-                step.start = .Some(.Answer { key: .Request { class, request }, prompt: message.text().to_owned() })
-            }
-        }
-        _ => answer(mut step, request, .Failed { failure: .Internal { cause: "this build does not handle that request" } })
     }
+}
+
+priv fn sources_op(mut st: services.Store, mut step: services.Step, request: model.RequestId, move o: model.SourcesOp) needs { store.Disk } {
+    let (named, name): (Vec<services.Named>, str) = match o {
+        .AddFiles { .. } => ([], "sources.addFiles")
+        .AddLinks { .. } => ([], "sources.addLinks")
+        .AddPage { .. } => ([], "sources.addPage")
+        .Get { source, .. } => ([.Source(source.clone())], "sources.get")
+        .Original { source, .. } => ([.Source(source.clone())], "sources.original")
+        .Remove { source, .. } => ([.Source(source.clone())], "sources.remove")
+        .SetTranscript { source, .. } => ([.Source(source.clone())], "sources.setTranscript")
+        .ProposeTrusted { .. } => ([], "sources.proposeTrusted")
+        .ResolveProposals { .. } => ([], "sources.resolveProposals")
+        .RefreshContents { .. } => ([], "sources.refreshContents")
+        .StopQuick { .. } => ([], "quick.stop")
+        .ResumeQuick { .. } => ([], "quick.resume")
+    }
+    if refused(st, mut step, request, o.class(), named) { return }
+    not_built(mut step, request, name)
+}
+
+priv fn intake_op(mut st: services.Store, mut step: services.Step, request: model.RequestId, move o: model.IntakeOp) needs { store.Disk } {
+    let name: str = match o {
+        .ResolveCurriculum { .. } => "intake.resolveCurriculum"
+        .AutoPlan { .. } => "intake.autoPlan"
+        .RemoveTopic { .. } => "intake.removeTopic"
+    }
+    if refused(st, mut step, request, o.class(), []) { return }
+    not_built(mut step, request, name)
+}
+
+priv fn sessions_op(mut st: services.Store, mut step: services.Step, request: model.RequestId, move o: model.SessionsOp) needs { store.Disk } {
+    let (named, name): (Vec<services.Named>, str) = match o {
+        .SetPhase { session, .. } => ([.Session(session.clone())], "sessions.setPhase")
+        .SubmitCheck { session, .. } => ([.Session(session.clone())], "sessions.submitCheck")
+        .Finish { session, .. } => ([.Session(session.clone())], "sessions.finish")
+        .Abandon { session, .. } => ([.Session(session.clone())], "sessions.abandon")
+        .Open { session, .. } => (some(session.clone(), { move id => .Session(id) }), "sessions.open")
+    }
+    if refused(st, mut step, request, o.class(), named) { return }
+    not_built(mut step, request, name)
+}
+
+priv fn chat_op(mut st: services.Store, mut step: services.Step, request: model.RequestId, move o: model.ChatOp) needs { store.Disk } {
+    match move o {
+        .Send { class, thread, message, .. } => {
+            if refused(st, mut step, request, class, some(thread, { move id => .Thread(id) })) { return }
+            if message.is_blank() {
+                answer(mut step, request, .Refused { refusal: .EmptyChatMessage })
+                return
+            }
+            st.live.push(services.Live { class: class.clone(), request, text: "" })
+            step.events.push(.Stream { request, piece: .Thread(services.reply_thread(request)) })
+            step.start = .Some(.Answer { key: .Request { class, request }, prompt: message.text().to_owned() })
+        }
+        .Answer { class, thread, message, .. } => {
+            if refused(st, mut step, request, class, [.Thread(thread.clone()), .Message { thread, message }]) { return }
+            not_built(mut step, request, "chat.answer")
+        }
+        .Tool { class, thread, .. } => {
+            if refused(st, mut step, request, class, some(thread, { move id => .Thread(id) })) { return }
+            not_built(mut step, request, "chat.command")
+        }
+    }
+}
+
+priv fn threads_op(mut st: services.Store, mut step: services.Step, request: model.RequestId, move o: model.ThreadsOp) needs { store.Disk } {
+    let (named, name): (Vec<services.Named>, str) = match o {
+        .Create { session, .. } => (some(session.clone(), { move id => .Session(id) }), "threads.create")
+        .Send { thread, .. } => ([.Thread(thread.clone())], "threads.send")
+        .MoreHelp { thread, .. } => ([.Thread(thread.clone())], "threads.moreHelp")
+        .SetPinned { thread, .. } => ([.Thread(thread.clone())], "threads.setPinned")
+        .Remove { thread, .. } => ([.Thread(thread.clone())], "threads.remove")
+    }
+    if refused(st, mut step, request, o.class(), named) { return }
+    not_built(mut step, request, name)
+}
+
+priv fn notebook_op(mut st: services.Store, mut step: services.Step, request: model.RequestId, move o: model.NotebookOp) needs { store.Disk } {
+    let (named, name): (Vec<services.Named>, str) = match o {
+        .Annotate { .. } => ([], "notebook.annotate")
+        .RemoveAnnotation { .. } => ([], "notebook.removeAnnotation")
+        .CreateNote { .. } => ([], "notes.create")
+        .RemoveNote { note, .. } => ([.Note(note.clone())], "notes.remove")
+        .NoteFromThread { thread, .. } => ([.Thread(thread.clone())], "notes.fromThread")
+        .ProposeTerm { .. } => ([], "glossary.propose")
+    }
+    if refused(st, mut step, request, o.class(), named) { return }
+    not_built(mut step, request, name)
+}
+
+priv fn diagrams_op(mut st: services.Store, mut step: services.Step, request: model.RequestId, move o: model.DiagramsOp) needs { store.Disk } {
+    let (named, name): (Vec<services.Named>, str) = match o {
+        .Repair { explorable, .. } => ([.Explorable(explorable.clone())], "diagrams.repair")
+    }
+    if refused(st, mut step, request, o.class(), named) { return }
+    not_built(mut step, request, name)
+}
+
+/// Saves a secret from the secure field. Not a command, so no message holds the secret: the
+/// root hands it to the runtime, which hands it here. The request is answered like any other,
+/// then every window gets the new settings view. The secret is wiped whether or not it is kept.
+pub fn Store.save_secret(st: services.Store, request: model.RequestId, name: model.SecretName, move secret: model.Secret) -> services.Step needs {
+    store.Disk, store.SecretStore
+} {
+    let step = services.Step {}
+    let r = try { store.SecretStore.save(name, move secret)? }
+    if r.is_err() {
+        answer(mut step, request, .Failed { failure: .Learner { message: store.SECRET_REFUSED_TEXT } })
+        return step
+    }
+    answer_settings(st, mut step, request, false)
+    step
 }
 
 /// Answers a request that was live and is stopped, keeping the text it produced: `Stopped` once
 /// the text is saved, `Failed` when it cannot be.
-priv fn stop_keeping(st: services.Store, mut step: services.Step, l: services.Live, now: model.Stamp) needs { services.Disk } {
+priv fn stop_keeping(st: services.Store, mut step: services.Step, l: services.Live, now: model.Stamp) needs { store.Disk } {
     if save_reply(st, l.class, l.request, l.text) {
         step.events.push(reply_part(l.class, l.request, l.text, now))
         answer(mut step, l.request, .Stopped)
@@ -227,11 +449,11 @@ priv fn stop_keeping(st: services.Store, mut step: services.Step, l: services.Li
     }
 }
 
-priv fn save_reply(st: services.Store, class: model.Id<model.id.Class>, request: model.RequestId, text: str) -> bool needs { services.Disk } {
+priv fn save_reply(st: services.Store, class: model.Id<model.id.Class>, request: model.RequestId, text: str) -> bool needs { store.Disk } {
     let path = st.reply_path(class, request)
     let r = try {
-        services.Disk.make_dir(std.path.parent(path) ?? st.root.clone())?
-        services.Disk.save(path, std.bytes.of_str(text))?
+        store.Disk.make_dir(std.path.parent(path) ?? st.root.clone())?
+        store.Disk.save(path, std.bytes.of_str(text))?
     }
     r.is_ok()
 }
@@ -239,8 +461,8 @@ priv fn save_reply(st: services.Store, class: model.Id<model.id.Class>, request:
 /// The one place a job result is checked: it reaches the interface only while its request is
 /// still wanted, so a result for a deleted class or a stopped request is dropped here, before
 /// it can touch disk.
-pub fn Store.accept(mut st: services.Store, move r: model.JobReport, now: model.Stamp) -> Vec<model.Event> needs { services.Disk } {
-    let model.JobReport { key, output } = move r
+pub fn Store.accept(mut st: services.Store, move r: services.JobReport, now: model.Stamp) -> Vec<model.Event> needs { store.Disk } {
+    let services.JobReport { key, output } = move r
     let out: Vec<model.Event> = []
     let .Request { request, .. } = key else { return out }
     let i = find_live(st, request)
@@ -273,14 +495,14 @@ pub fn Store.accept(mut st: services.Store, move r: model.JobReport, now: model.
 
 /// Writes every interface document that changed since the last flush. One whose save fails
 /// stays dirty, so the next flush tries again; only failures are reported.
-pub fn Store.flush(mut st: services.Store) -> Vec<model.Event> needs { services.Disk } {
+pub fn Store.flush(mut st: services.Store) -> Vec<model.Event> needs { store.Disk } {
     let out: Vec<model.Event> = []
     let failed: Vec<model.UiDoc> = []
     for d in move std.mem.take(mut st.dirty) {
         let path = st.ui_path(d)
         let r = try {
-            services.Disk.make_dir(std.path.join(st.root, "interface"))?
-            services.Disk.save(path, std.bytes.of_str(st.ui.encode(d)))?
+            store.Disk.make_dir(std.path.join(st.root, "interface"))?
+            store.Disk.save(path, std.bytes.of_str(st.ui.encode(d)))?
         }
         if r.is_err() {
             out.push(.SaveFailed { key: d.file(), failure: .Internal { cause: "could not write $path" } })
