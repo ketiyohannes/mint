@@ -395,3 +395,51 @@ test "each state record names the file that holds it, and asking for another fil
         })
     }
 }
+
+/// `/bin/chmod mode path`; true when it worked.
+priv fn chmod(mode: str, path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args.push(mode.clone())
+    cmd.args.push(path.clone())
+    let r: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    r.is_some()
+}
+
+priv fn meta_disk_error(cs: store.ClassStore, id: model.Id<model.id.Class>) -> bool needs { store.Disk } {
+    let _ = cs.meta(id) catch { store.DiskError { .. } => return true, store.Corrupt { .. } | store.NoClass { .. } => return false }
+    false
+}
+
+priv fn save_disk_error<T: std.Json>(mut d: store.Doc<T>) -> bool needs { store.Disk } {
+    let _ = d.save() catch { store.DiskError { .. } => return true, store.NoClass { .. } => return false }
+    false
+}
+
+/// Checks a class whose folder mint may not read, its permissions given back before any check
+/// fails, so the folder can always be removed.
+priv fn unreadable(root: str) needs { std.sys.Fs, std.sys.Process, store.Disk } fails { store.DiskError, store.ClassExists, store.Corrupt, store.NoClass } {
+    let cs = store.ClassStore.open(root)
+    let id = made(cs, "shut")?
+    let notes = cs.state<Vec<model.NoteDoc>>(id, .Notes, [])?
+    let shut = chmod("000", cs.dir(id))
+    let has = cs.has(id)
+    let meta = meta_disk_error(cs, id)
+    let save = save_disk_error(mut notes)
+    let listed: Option<Vec<model.Id<model.id.Class>>> = try cs.list()
+    let opened = chmod("700", cs.dir(id))
+    assert shut && opened
+    assert has
+    assert meta
+    assert save
+    assert listed == .Some([id.clone()])
+    assert cs.meta(id)?.value.title == "Class shut"
+}
+
+test "a class folder mint may not read is never taken for a deleted class: its reads and writes fail as disk errors" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-shut")?
+        let r: Option<()> = try unreadable(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
