@@ -203,7 +203,7 @@ priv fn state_main(rt: mint.Runtime, root: str) needs {
                 .Quit => { quit = true; break }
             }
         }
-        // A read-modify-write, so it cannot miss the UI thread's announcement: see `Link.pump`.
+        // A read-modify-write, so it cannot miss the UI thread's announcement (`Link.pump`).
         if n > 0 && rt.unsent.swap(false, std.sync.Ordering.AcqRel) { wake_ui(rt) }
         let m: u64 = 0
         while m < BATCH && !quit {
@@ -517,12 +517,19 @@ pub fn Link.turn(mut l: mint.Link, rt: mint.Runtime, mut s: mint.State, deliver:
     }
 }
 
-/// Moves pending commands into the command queue, oldest first, until it is full.
+/// Moves pending commands into the command queue, oldest first, until it is full. When some must
+/// wait, it says so in `unsent` and tries once more: a read-modify-write before the retry, so if
+/// the state thread made room after the first try, the retry sees that room, and if it makes room
+/// after the retry, its own swap of `unsent` sees this one and wakes the UI thread.
 priv fn Link.pump(mut l: mint.Link, rt: mint.Runtime) {
-    if l.pending.is_empty() { return }
-    // Announced before trying, as a read-modify-write: if the state thread makes room after a
-    // send below finds the queue full, its own swap of `unsent` sees this one and wakes us.
+    if l.send_pending(rt) { return }
     let _ = rt.unsent.swap(true, std.sync.Ordering.AcqRel)
+    let _ = l.send_pending(rt)
+}
+
+/// One pass of `pump`. Answers whether nothing is left waiting.
+priv fn Link.send_pending(mut l: mint.Link, rt: mint.Runtime) -> bool {
+    if l.pending.is_empty() { return true }
     let sent: u64 = 0
     let rest: Vec<model.Command> = []
     let full = false
@@ -546,6 +553,7 @@ priv fn Link.pump(mut l: mint.Link, rt: mint.Runtime) {
     }
     l.pending = move rest
     if sent > 0 { let _ = rt.bell.try_send(()) }
+    l.pending.is_empty()
 }
 
 /// Waits up to `timeout_ms` for the wake pipe. In a window, `Shell.fd` does this instead.
