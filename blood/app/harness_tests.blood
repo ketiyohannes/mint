@@ -74,3 +74,51 @@ priv fn sorted(move v: Vec<u64>) -> Vec<u64> {
 }
 
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// Waits until every job has been joined and every report it sent has been applied: the state
+/// thread finishes the batch it is in before it reads the next command, so a Pong sent after
+/// the report queue empties comes after the last report.
+priv fn settle_jobs(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, timeout_ns: u64) -> bool needs { mint.Pipe, std.sys.Clock } {
+    let until = now() + timeout_ns
+    while rt.jobs_running() > 0 || rt.reports_waiting() > 0 {
+        if now() > until { return false }
+        if link.wait(rt, 5i32) { link.drain(rt, mut seen) }
+    }
+    ping(mut link, rt, mut seen, 999_999, timeout_ns).is_some()
+}
+
+/// How many of `keys` have reported `partial` so far.
+priv fn partials(seen: Vec<model.Event>, keys: Vec<model.RequestKey>) -> u64 {
+    let n: u64 = 0
+    for k in keys { if replies(seen, k) == "partial" { n += 1 } }
+    n
+}
+
+priv fn stopped_kept(seen: Vec<model.Event>, k: model.RequestKey) -> Option<str> {
+    for e in seen {
+        if e is .Stopped { class, request, kept } && class == k.class && request == k.request { return .Some(kept.clone()) }
+    }
+    .None
+}
+
+/// True when some event for `k` came after its `Stopped`.
+priv fn anything_after_stop(seen: Vec<model.Event>, k: model.RequestKey) -> bool {
+    let stopped = false
+    for e in seen {
+        let mine = match e {
+            .Reply { class, request, .. } | .ReplyDone { class, request } | .ReplyFailed { class, request } => class == k.class && request == k.request
+            .Stopped { class, request, .. } => {
+                if class == k.class && request == k.request { stopped = true }
+                false
+            }
+            _ => false
+        }
+        if mine && stopped { return true }
+    }
+    false
+}
+
+priv fn write_bytes(fd: i32, n: u64) needs { mint.Pipe } {
+    let one: [u8; 1] = [1u8]
+    for _i in 0..n { let _ = mint.Pipe.write(fd, one) }
+}

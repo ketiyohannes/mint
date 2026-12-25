@@ -86,6 +86,8 @@ pub struct Runtime {
     /// True while a wake byte is unread, so the pipe never holds more than one.
     priv armed: std.sync.Atomic<bool>
     priv children: std.sync.Shared<std.sync.Mutex<services.Children>>
+    /// Jobs forked and not yet joined.
+    priv jobs: std.sync.Atomic<u64>
 }
 
 pub fn Runtime.open() -> mint.Runtime needs { mint.Pipe } {
@@ -101,6 +103,7 @@ pub fn Runtime.open() -> mint.Runtime needs { mint.Pipe } {
         wake_w: fds.w
         armed: std.sync.Atomic.new(false)
         children: std.sync.Shared.new_mutex(services.Children.new())
+        jobs: std.sync.Atomic.new(0u64)
     }
 }
 
@@ -117,12 +120,18 @@ pub fn Runtime.child_count(rt: mint.Runtime) -> u64 {
     std.sync.Shared.with_mutex(rt.children) { mut reg => reg.len() }
 }
 
+/// How many jobs are running or waiting for a thread.
+pub fn Runtime.jobs_running(rt: mint.Runtime) -> u64 { rt.jobs.load(std.sync.Ordering.Acquire) }
+
+/// How many job reports wait for the state thread.
+pub fn Runtime.reports_waiting(rt: mint.Runtime) -> u64 { rt.reports.len() }
+
 pub fn Runtime.child_groups(rt: mint.Runtime) -> Vec<u32> {
     std.sync.Shared.with_mutex(rt.children) { mut reg => reg.groups(.None) }
 }
 
 pub fn Runtime.close(move rt: mint.Runtime) needs { mint.Pipe } {
-    let mint.Runtime { cmd, reports, ev, bell, launch, wake_r, wake_w, armed: _, children } = move rt
+    let mint.Runtime { cmd, reports, ev, bell, launch, wake_r, wake_w, armed: _, children, jobs: _ } = move rt
     std.sync.Channel.close_drain(move cmd) { move _i => {} }
     std.sync.Channel.close_drain(move reports) { move _r => {} }
     std.sync.Channel.close_drain(move ev) { move _e => {} }
@@ -320,11 +329,12 @@ priv fn job_host(rt: mint.Runtime) needs { std.tasks.Tasks, services.Provider, s
                     slot
                 }
                 .Reap { slot } => {
-                    tasks = reap(mut slots, move tasks, slot)
+                    tasks = reap(rt, mut slots, move tasks, slot)
                     0
                 }
             }
             if start > 0 {
+                let _ = rt.jobs.fetch_add(1u64, std.sync.Ordering.AcqRel)
                 let t = fork { let mine = waiting.share(); run_job(rt, move mine, start) }
                 slots.push(start)
                 tasks.push_linear(move t)
@@ -336,18 +346,20 @@ priv fn job_host(rt: mint.Runtime) needs { std.tasks.Tasks, services.Provider, s
 }
 
 /// Joins the task in `slot`, which has reported its end, and keeps the others.
-priv fn reap(mut slots: Vec<u64>, move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>, slot: u64) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+priv fn reap(rt: mint.Runtime, mut slots: Vec<u64>, move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>, slot: u64) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let done: u64 = 0
     let kept = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
     let kept_slots: Vec<u64> = []
     loop {
         let t = tasks.pop_linear() catch { NotFound {} => break }
         let s = slots.pop() ?? 0
-        if s == slot { t.join_ok() } else { kept_slots.push(s); kept.push_linear(move t) }
+        if s == slot { t.join_ok(); done += 1 } else { kept_slots.push(s); kept.push_linear(move t) }
     }
     match move Vec.into_empty(move tasks) {
         .Ok(_) => {}
         .Err(rest) => rest.drain_with { move t => t.join_ok() }
     }
+    let _ = rt.jobs.fetch_sub(done, std.sync.Ordering.AcqRel)
     slots = move kept_slots
     kept
 }
