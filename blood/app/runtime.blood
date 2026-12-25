@@ -3,8 +3,9 @@
 /// state thread, and the state thread never blocks on a job.
 ///
 /// UI thread  --cmd-->  state thread  --launch-->  job host --fork--> jobs
-///     ^                  |   ^                                        |
-///     +---ev + wake pipe-+   +----------------reports-----------------+
+///     ^                  |   ^  |                                     |
+///     +---ev + wake pipe-+   |  +--doomed--> killer                   |
+///                            +----------------reports-----------------+
 namespace mint
 
 /// How many commands the UI thread may have in flight to the state thread.
@@ -19,6 +20,9 @@ pub const EVENT_CAP: u64 = 1024
 priv const BATCH: u64 = 64
 /// How long quit waits for children to leave after SIGTERM before it kills them.
 pub const QUIT_GRACE_NS: u64 = 500_000_000
+/// How long Stop and deleting a class give a job's children to leave after SIGTERM before those
+/// still there are killed, as Electron's Codex client does.
+pub const TERM_GRACE_NS: u64 = 2_000_000_000
 /// The whole quit, from the request to the process exit, must fit in this.
 pub const QUIT_DEADLINE_NS: u64 = 2_500_000_000
 
@@ -77,6 +81,14 @@ priv enum Launch {
     Reap { slot: u64 }
 }
 
+/// Children of a stopped job that were sent SIGTERM, to be killed at `at_ns` if their job still
+/// has them registered then.
+priv struct Doomed {
+    key: services.JobKey
+    groups: Vec<u32>
+    at_ns: u64
+}
+
 /// A job handed to a forked task, waiting for it to start.
 priv struct Launched {
     slot: u64
@@ -104,6 +116,11 @@ pub struct Runtime {
     /// else would wake it.
     priv unsent: std.sync.Atomic<bool>
     priv children: std.sync.Shared<std.sync.Mutex<services.Children>>
+    /// What the killer thread will kill, and its bell. The state thread only adds to the list
+    /// and tries the bell, so a Stop never waits for a child to leave.
+    priv doomed: std.sync.Shared<std.sync.Mutex<Vec<mint.Doomed>>>
+    priv doom_bell: std.sync.Channel<()>
+    priv term_grace_ns: u64
     /// Jobs forked and not yet joined.
     priv jobs: std.sync.Atomic<u64>
     /// Set by `Link.quit`. The state thread then saves only once, when it reaches the quit, so a
@@ -111,7 +128,11 @@ pub struct Runtime {
     priv quitting: std.sync.Atomic<bool>
 }
 
-pub fn Runtime.open() -> mint.Runtime needs { mint.Pipe } {
+pub fn Runtime.open() -> mint.Runtime needs { mint.Pipe } { mint.Runtime.open_with(TERM_GRACE_NS) }
+
+/// A runtime whose Stop and class deletion kill children `term_grace_ns` after SIGTERM, for a
+/// test that needs children to outlive a Stop.
+pub fn Runtime.open_with(term_grace_ns: u64) -> mint.Runtime needs { mint.Pipe } {
     let fds = mint.Fds {}
     let _ = mint.Pipe.pipe(mut fds)
     let reports = std.sync.Channel.new<services.JobReport>(REPORT_CAP)
@@ -131,6 +152,9 @@ pub fn Runtime.open() -> mint.Runtime needs { mint.Pipe } {
         armed: std.sync.Atomic.new(false)
         unsent: std.sync.Atomic.new(false)
         children: std.sync.Shared.new_mutex(services.Children.new())
+        doomed: std.sync.Shared.new_mutex<Vec<mint.Doomed>>([])
+        doom_bell: std.sync.Channel.new<()>(1)
+        term_grace_ns
         jobs: std.sync.Atomic.new(0u64)
         quitting: std.sync.Atomic.new(false)
     }
@@ -160,7 +184,7 @@ pub fn Runtime.child_groups(rt: mint.Runtime) -> Vec<u32> {
 }
 
 pub fn Runtime.close(move rt: mint.Runtime) needs { mint.Pipe } {
-    let mint.Runtime { cmd, reports, report_sink, bell_sink, ev, bell, launch, wake_r, wake_w, armed: _, unsent: _, children, jobs: _, quitting: _ } = move rt
+    let mint.Runtime { cmd, reports, report_sink, bell_sink, ev, bell, launch, wake_r, wake_w, armed: _, unsent: _, children, doomed, doom_bell, term_grace_ns: _, jobs: _, quitting: _ } = move rt
     std.sync.Sink.release(move report_sink)
     std.sync.Sink.release(move bell_sink)
     std.sync.Channel.close_drain(move cmd) { move i => drop_inbox(move i) }
@@ -169,6 +193,8 @@ pub fn Runtime.close(move rt: mint.Runtime) needs { mint.Pipe } {
     std.sync.Channel.release(move bell)
     std.sync.Channel.close_drain(move launch) { move l => { if move l is .Start { cancel, .. } { cancel.close() } } }
     std.sync.Shared.release_mutex(move children)
+    std.sync.Shared.release_mutex(move doomed)
+    std.sync.Channel.release(move doom_bell)
     let _ = mint.Pipe.close(wake_r)
     let _ = mint.Pipe.close(wake_w)
 }
@@ -184,11 +210,14 @@ pub fn Runtime.serve(rt: mint.Runtime, root: str, ui: |mut mint.Link| -> ()) nee
     scope {
         let state = fork { state_main(rt, root) }
         let host = fork { job_host(rt) }
+        let late = fork { killer(rt) }
         let link = mint.Link {}
         ui(mut link)
         std.sync.Channel.close(rt.cmd)
         std.sync.Channel.close(rt.bell)
         state.join_ok()
+        std.sync.Channel.close(rt.doom_bell)
+        late.join_ok()
         std.sync.Channel.close(rt.reports)
         std.sync.Channel.close(rt.launch)
         host.join_ok()
@@ -278,7 +307,8 @@ priv fn settle(rt: mint.Runtime, mut st: services.Store, mut running: Vec<mint.R
         // already, and signalled here, or finds the job cancelled and kills its own child.
         release_running(mut running, key, true)
         let groups = std.sync.Shared.with_mutex(rt.children) { mut reg => reg.groups_of(key) }
-        services.signal_groups(groups, services.SIGTERM)
+        services.signal_groups(groups.clone(), services.SIGTERM)
+        if !groups.is_empty() { doom(rt, key, groups) }
     }
     for e in move events { emit(rt, move e) }
     let .Some(job) = move start else { return next_job }
@@ -326,6 +356,13 @@ priv fn release_running(mut running: Vec<mint.Running>, key: services.JobKey, ca
     }
 }
 
+/// Has the killer thread kill `groups` after the grace period, if `key`'s job still has them.
+priv fn doom(rt: mint.Runtime, key: services.JobKey, groups: Vec<u32>) needs { std.sys.Clock } {
+    let at_ns = std.sys.Clock.now() + rt.term_grace_ns
+    std.sync.Shared.with_mutex(rt.doomed) { mut d => d.push(mint.Doomed { key: key.clone(), groups: groups.clone(), at_ns }) }
+    let _ = rt.doom_bell.try_send(())
+}
+
 /// Sends one event to the UI thread and makes sure a wake byte is waiting for it.
 priv fn emit(rt: mint.Runtime, move o: model.Event) needs { mint.Pipe } { send_out(rt, .Event { e: o }) }
 
@@ -368,6 +405,44 @@ priv fn quit_state(rt: mint.Runtime, mut st: services.Store, move running: Vec<m
     services.signal_groups(groups, services.SIGKILL)
     for r in move running { r.cancel.close() }
     send_out(rt, .QuitDone { saved })
+}
+
+// ---- the killer ----
+
+/// Kills the children Stop and class deletion sent SIGTERM, once their grace period is over,
+/// unless their job has unregistered them: an unregistered group may have been reaped, and its
+/// id given to another process. Sleeps until the earliest one is due or the state thread adds
+/// one; ends when `serve` closes its bell.
+priv fn killer(rt: mint.Runtime) needs { services.Signal, std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        let due = std.sync.Shared.with_mutex(rt.doomed) { mut d =>
+            let ready: Vec<mint.Doomed> = []
+            let later: Vec<mint.Doomed> = []
+            for x in move std.mem.take(mut d) { if x.at_ns <= now { ready.push(x) } else { later.push(x) } }
+            d = move later
+            ready
+        }
+        for x in due {
+            let _ = std.sync.Shared.with_mutex(rt.children) { mut reg => reg.signal_held(x.key, x.groups, services.SIGKILL) }
+        }
+        let next = std.sync.Shared.with_mutex(rt.doomed) { mut d =>
+            let first: Option<u64> = .None
+            for x in d { if first is .Some(f) && f <= x.at_ns { continue }; first = .Some(x.at_ns) }
+            first
+        }
+        let after = std.sys.Clock.now()
+        let wait_ns = match next {
+            .Some(at) => if at > after { at - after } else { 0 }
+            .None => 3_600_000_000_000
+        }
+        if wait_ns == 0 { continue }
+        match rt.doom_bell.recv_timeout(wait_ns) {
+            .Ok(_) => {}
+            .Err(.Timeout) => {}
+            .Err(.Closed) => break
+        }
+    }
 }
 
 // ---- the job host ----

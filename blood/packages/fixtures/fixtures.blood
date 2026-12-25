@@ -43,9 +43,30 @@ pub fn stubborn_child() -> Vec<str> {
     ["/usr/bin/perl", "-e", "$$SIG{TERM} = 'IGNORE'; $$| = 1; print qq(ready\n); sleep 300"]
 }
 
-/// What [[fixtures.stubborn_child]] writes once it ignores SIGTERM, and what the `child` step
-/// reports then.
+/// A program that says `ready` and then waits until a signal ends it; SIGTERM does, as it ends
+/// most programs.
+pub fn ordinary_child() -> Vec<str> { ["/usr/bin/perl", "-e", "$$| = 1; print qq(ready\n); sleep 300"] }
+
+/// What [[fixtures.stubborn_child]] and [[fixtures.ordinary_child]] write once they are set up,
+/// and what the `child` and `ordinary` steps report then.
 pub const CHILD_READY: str = "ready"
+
+/// Starts `argv` as the job's child, reports [[fixtures.CHILD_READY]] when the child says it,
+/// and blocks reading its output until it dies.
+priv fn run_child(ctx: services.JobCtx, argv: Vec<str>) needs { std.sys.Process, services.Spawner, services.Signal } fails { services.JobFailed } {
+    let child = ctx.spawn(argv, services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
+    let out = std.bytes.Bytes.new()
+    let ready = false
+    loop {
+        let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        if !ready && (out.to_str() ?? "").contains("$CHILD_READY\n") {
+            ready = true
+            ctx.say(CHILD_READY)
+        }
+    }
+    ctx.end_child(move child)
+}
 
 /// A program that prints the folder it runs in, then every variable of its environment, sorted.
 pub fn env_child() -> Vec<str> { ["/usr/bin/perl", "-e", "use Cwd; print getcwd(), qq(\n); print qq($$_=$$ENV{$$_}\n) for sort keys %ENV"] }
@@ -60,6 +81,7 @@ pub fn quick_child() -> Vec<str> { ["/usr/bin/perl", "-e", "print qq(done\n)"] }
 ///   SIGTERM, and blocks reading its output until it dies; `child:MARK` adds MARK to its
 ///   arguments, so a `Gate` can pick its spawn out. Until that report, a test cannot tell a
 ///   stubborn child from one SIGTERM still ends;
+/// - `ordinary` does the same with `ordinary_child`, which SIGTERM ends;
 /// - `quick` starts `quick_child`, reads its output until it exits, and ends it;
 /// - `env:DIR` starts `env_child` in DIR with only `MINT_GIVEN` set, and reports what it printed;
 /// - `flood:N` reports N pieces of text as fast as the queue takes them;
@@ -80,18 +102,9 @@ pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Pro
             } else if step == "child" || step.starts_with("child:") {
                 let argv = stubborn_child()
                 if step != "child" { argv.push(step[6..].clone()) }
-                let child = ctx.spawn(argv, services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
-                let out = std.bytes.Bytes.new()
-                let ready = false
-                loop {
-                    let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
-                    if n == 0 { break }
-                    if !ready && (out.to_str() ?? "").contains("$CHILD_READY\n") {
-                        ready = true
-                        ctx.say(CHILD_READY)
-                    }
-                }
-                ctx.end_child(move child)
+                run_child(ctx, argv)?
+            } else if step == "ordinary" {
+                run_child(ctx, ordinary_child())?
             } else if step == "quick" {
                 let child = ctx.spawn(quick_child(), services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
                 let out = std.bytes.Bytes.new()
