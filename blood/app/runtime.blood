@@ -88,6 +88,9 @@ pub struct Runtime {
     priv children: std.sync.Shared<std.sync.Mutex<services.Children>>
     /// Jobs forked and not yet joined.
     priv jobs: std.sync.Atomic<u64>
+    /// Set by `Link.quit`. The state thread then saves only once, when it reaches the quit, so a
+    /// slow disk costs one save per document instead of one per batch of queued edits.
+    priv quitting: std.sync.Atomic<bool>
 }
 
 pub fn Runtime.open() -> mint.Runtime needs { mint.Pipe } {
@@ -104,6 +107,7 @@ pub fn Runtime.open() -> mint.Runtime needs { mint.Pipe } {
         armed: std.sync.Atomic.new(false)
         children: std.sync.Shared.new_mutex(services.Children.new())
         jobs: std.sync.Atomic.new(0u64)
+        quitting: std.sync.Atomic.new(false)
     }
 }
 
@@ -131,7 +135,7 @@ pub fn Runtime.child_groups(rt: mint.Runtime) -> Vec<u32> {
 }
 
 pub fn Runtime.close(move rt: mint.Runtime) needs { mint.Pipe } {
-    let mint.Runtime { cmd, reports, ev, bell, launch, wake_r, wake_w, armed: _, children, jobs: _ } = move rt
+    let mint.Runtime { cmd, reports, ev, bell, launch, wake_r, wake_w, armed: _, children, jobs: _, quitting: _ } = move rt
     std.sync.Channel.close_drain(move cmd) { move _i => {} }
     std.sync.Channel.close_drain(move reports) { move _r => {} }
     std.sync.Channel.close_drain(move ev) { move _e => {} }
@@ -206,7 +210,9 @@ priv fn state_main(rt: mint.Runtime, root: str) needs {
             if st.accept(move r) is .Some(e) { emit(rt, move e) }
             if ended { release_running(mut running, key, false) }
         }
-        for e in move st.flush() { emit(rt, move e) }
+        if !rt.quitting.load(std.sync.Ordering.Acquire) {
+            for e in move st.flush() { emit(rt, move e) }
+        }
         if quit {
             quit_state(rt, mut st, move running)
             return
@@ -550,6 +556,7 @@ pub fn Link.quit(mut l: mint.Link, rt: mint.Runtime, deadline_ns: u64, mut into:
 } {
     let started = std.sys.Clock.now()
     let report = mint.QuitReport {}
+    rt.quitting.store(true, std.sync.Ordering.Release)
     loop {
         l.pump(rt)
         if l.pending.is_empty() { break }

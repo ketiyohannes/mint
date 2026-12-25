@@ -1,0 +1,116 @@
+#!/bin/sh
+# Proof 7, measured from outside the process: quit in the worst case ends within the limit,
+# saves the last text and leaves no child behind. Each run starts out/mint-probe, which sets up
+# jobs blocked in read(2) (more than the pool has threads), a child that ignores SIGTERM, a save
+# in progress and newer text for two documents, then quits as the app does. The wall time runs
+# from the probe's "quitting" line to its exit. Stuck runs hold that save forever: quit must
+# still end by the deadline and exit 3 to say the save did not complete. Opens no window.
+set -eu
+
+usage() {
+    cat <<'TXT'
+usage: blood/scripts/quit [--runs K] [--stuck-runs K] [--limit-ms MS] [--no-build]
+
+  --runs K        quits with a slow save (default: 5)
+  --stuck-runs K  quits with a save that never finishes (default: 2)
+  --limit-ms MS   the most a quit may take, from the request to the exit (default: 3000)
+  --no-build      reuse blood/out/mint-probe
+
+Exit: 0 every run passed, 1 a run failed, 2 usage.
+TXT
+}
+
+runs=5
+stuck=2
+limit=3000
+build=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h | --help) usage; exit 0 ;;
+        --runs) [ $# -ge 2 ] || { usage >&2; exit 2; }; runs=$2; shift 2 ;;
+        --stuck-runs) [ $# -ge 2 ] || { usage >&2; exit 2; }; stuck=$2; shift 2 ;;
+        --limit-ms) [ $# -ge 2 ] || { usage >&2; exit 2; }; limit=$2; shift 2 ;;
+        --no-build) build=0; shift ;;
+        *) echo "quit: unknown argument '$1'" >&2; usage >&2; exit 2 ;;
+    esac
+done
+for n in "$runs" "$stuck" "$limit"; do
+    case "$n" in '' | *[!0-9]* | 0?*) echo "quit: numbers must be non-negative integers" >&2; exit 2 ;; esac
+done
+
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$here"
+if [ "$build" -eq 1 ]; then
+    blood=${BLOOD:-}
+    if [ -z "$blood" ]; then
+        if command -v blood >/dev/null 2>&1; then blood=blood
+        elif [ -x "$HOME/.blood/bin/blood" ]; then blood="$HOME/.blood/bin/blood"
+        else echo "quit: blood not found; install 0.0.22 or set BLOOD" >&2; exit 2
+        fi
+    fi
+    mkdir -p out
+    "$blood" build probe.main -o out/mint-probe
+fi
+[ -x out/mint-probe ] || { echo "quit: out/mint-probe is missing; drop --no-build" >&2; exit 1; }
+
+# One run: prints what it saw and exits non-zero on any failure.
+run_one() {
+    perl -MTime::HiRes=time -MPOSIX -e '
+        use strict; use warnings;
+        $| = 1;
+        my ($probe, $dir, $mode, $limit, $label) = @ARGV;
+        my $pid = open(my $out, "-|", $probe, "quit", $dir, $mode) or die "start: $!";
+        # Kill the probe first: closing its pipe would otherwise wait for it forever.
+        $SIG{ALRM} = sub { kill "KILL", $pid; print "$label: no exit after 60s\n"; POSIX::_exit(1) };
+        alarm 60;
+        my ($start, @groups, $final, $report);
+        while (my $line = <$out>) {
+            $start = time if $line eq "quitting\n";
+            @groups = split " ", $1 if $line =~ /^child_groups:(.*)$/;
+            $final = $1 if $line =~ /^final_text: (.*)$/;
+            $report = $line if $line =~ /^quit: elapsed_ms=/;
+            print "  $line" if $line =~ /^quit: /;
+        }
+        close $out;
+        my $code = $? >> 8;
+        my $end = time;
+        defined $start or do { print "$label: the probe never quit (exit $code)\n"; exit 1 };
+        my $wall = int(($end - $start) * 1000);
+        # A killed child can stay a zombie for a moment until launchd reaps it.
+        my @left = @groups;
+        my $until = time + 0.5;
+        while (@left && time < $until) { @left = grep { kill(0, -$_) } @left; select(undef, undef, undef, 0.01) if @left }
+        my $text = "";
+        for my $doc ("draft", "notes") {
+            my $path = "$dir/classes/algebra/docs/$doc.txt";
+            my $got = "";
+            if (open(my $f, "<:raw", $path)) { local $/; $got = <$f>; close $f }
+            my $want = $final // "";
+            utf8::encode($want) if utf8::is_utf8($want);
+            $text .= " $doc=" . ($got eq $want ? "final" : "stale");
+        }
+        printf "%s: wall_ms=%d exit=%d children=%d children_left=%d%s\n", $label, $wall, $code, scalar @groups, scalar @left, $text;
+        my $ok = $wall < $limit && @groups > 0 && !@left;
+        if ($mode eq "slow") { $ok &&= $code == 0 && $text eq " draft=final notes=final" }
+        else { $ok &&= $code == 3 && defined $report && $report =~ /confirmed=false saved=false/ && $text ne " draft=final notes=final" }
+        exit($ok ? 0 : 1);
+    ' out/mint-probe "$1" "$2" "$limit" "$3"
+}
+
+failed=0
+i=1
+while [ "$i" -le "$runs" ]; do
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/mint-quit.XXXXXX")
+    run_one "$dir" slow "run $i (slow save)" || failed=1
+    rm -rf "$dir"
+    i=$((i + 1))
+done
+i=1
+while [ "$i" -le "$stuck" ]; do
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/mint-quit.XXXXXX")
+    run_one "$dir" stuck "run $i (save never finishes)" || failed=1
+    rm -rf "$dir"
+    i=$((i + 1))
+done
+if [ "$failed" -ne 0 ]; then echo "quit: a run failed" >&2; exit 1; fi
+echo "ok: $runs quit(s) with a slow save and $stuck with a stuck save, each under ${limit} ms"

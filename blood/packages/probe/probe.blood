@@ -88,11 +88,80 @@ pub fn roundtrip(rt: mint.Runtime, mut link: mint.Link, root: str, n: u64) -> u8
     OK
 }
 
-/// `probe roundtrip DIR N` or `probe quit DIR MODE`.
+/// How long each gated save takes in `probe quit DIR slow`.
+pub const SLOW_SAVE_NS: u64 = 600_000_000
+/// The text the learner typed last, which must be on disk after quit.
+pub const FINAL_TEXT: str = "final text, typed while the save was stalled: é ✓ 🙂"
+
+priv fn wait_for(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, timeout_ns: u64, done: |Vec<model.Event>| -> bool) -> bool needs {
+    mint.Pipe, std.sys.Clock
+} {
+    let until = std.sys.Clock.now() + timeout_ns
+    loop {
+        if done(seen) { return true }
+        if std.sys.Clock.now() > until { return false }
+        link.pump(rt)
+        if link.wait(rt, 20i32) { link.drain(rt, mut seen) }
+    }
+}
+
+/// Sets up the worst case for quit, then quits and exits exactly as the app does. Jobs blocked
+/// in libc `read` (more than the pool has threads) ignore cancellation, one job's child ignores
+/// SIGTERM, a save is in progress, and newer text for two documents waits behind it. With
+/// `stuck` that save never finishes.
+pub fn quit(rt: mint.Runtime, mut link: mint.Link, root: str, gate: fixtures.Gate, stuck: bool) -> u8 needs {
+    mint.Pipe, services.Signal, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+} {
+    let seen: Vec<model.Event> = []
+    let algebra = model.ClassId.of("algebra")
+    let dir = std.path.join(std.path.join(root, "classes"), "algebra")
+    let _ = try { std.sys.Fs.make_dir_all(dir)? }
+    let _ = try { std.sys.write_text(std.path.join(dir, "class.json"), "{}")? }
+    let _ = link.send(rt, .LoadClass { class: algebra.clone() })
+    if !wait_for(mut link, rt, mut seen, 5_000_000_000, { s => s.any({ e => e is .ClassLoaded { .. } }) }) {
+        say("quit: the class did not load"); return FAILED
+    }
+    let never = mint.Fds {}
+    let _ = mint.Pipe.pipe(mut never)
+    let stalled = std.tasks.Tasks.width() * 3 + 2
+    for i in 1..=stalled {
+        let _ = link.send(rt, .Ask { class: algebra.clone(), request: model.RequestId { raw: i }, prompt: "say:part $i;fd:${never.r}" })
+    }
+    let _ = link.send(rt, .Ask { class: algebra.clone(), request: model.RequestId { raw: stalled + 1 }, prompt: "say:child;child" })
+    let all = stalled + 1
+    let ready = wait_for(mut link, rt, mut seen, 10_000_000_000, { s =>
+        let n: u64 = 0
+        for e in s { if e is .Reply { .. } { n += 1 } }
+        n == all && rt.child_count() == 1
+    })
+    if !ready { say("quit: the jobs did not all start"); return FAILED }
+    if stuck { gate.hold("docs") } else { gate.delay("docs", SLOW_SAVE_NS) }
+    let entered = gate.entered()
+    let _ = link.send(rt, .SaveText { doc: model.DocKey.of(algebra.clone(), "draft"), text: "first draft" })
+    if !gate.wait_entered(entered + 1, 5_000_000_000) { say("quit: the save did not start"); return FAILED }
+    for i in 0..600u64 {
+        let name = if i % 2 == 0 { "draft" } else { "notes" }
+        let _ = link.send(rt, .SaveText { doc: model.DocKey.of(algebra.clone(), name), text: "rev $i" })
+    }
+    let _ = link.send(rt, .SaveText { doc: model.DocKey.of(algebra.clone(), "draft"), text: FINAL_TEXT })
+    let _ = link.send(rt, .SaveText { doc: model.DocKey.of(algebra.clone(), "notes"), text: FINAL_TEXT })
+    let groups: str = ""
+    for g in rt.child_groups() { groups.push(" $g") }
+    say("quit: stalled_jobs=$stalled width=${std.tasks.Tasks.width()} jobs_running=${rt.jobs_running()} in_flight=${rt.in_flight()} unsent=${link.pending()} save=${if stuck { "stuck" } else { "slow" }}")
+    say("child_groups:$groups")
+    say("final_text: $FINAL_TEXT")
+    say("quitting")
+    let report = link.quit(rt, std.sys.Clock.now() + mint.QUIT_DEADLINE_NS, mut seen)
+    say("quit: elapsed_ms=${report.elapsed_ns / 1_000_000} handed_over=${report.handed_over} confirmed=${report.confirmed} saved=${report.saved}")
+    std.sys.Process.exit(if report.complete() { OK } else { mint.QUIT_INCOMPLETE })
+    OK
+}
+
+/// `probe roundtrip DIR N` or `probe quit DIR slow|stuck`.
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks, mint.Pipe, services.Signal, fixtures.Raw } {
         let a = std.os.args()
-        if a.len() < 3 { say("usage: probe roundtrip DIR N | probe quit DIR MODE"); return USAGE }
+        if a.len() < 3 { say("usage: probe roundtrip DIR N | probe quit DIR slow|stuck"); return USAGE }
         let root = a[1].clone()
         if a[0] == "roundtrip" {
             let n = std.num.parse_u64(a[2]) ?? 0
@@ -103,6 +172,17 @@ pub fn main() -> u8 {
                 rt.serve(root) { mut link => { code = roundtrip(rt, mut link, root, n) } }
                 rt.close()
             }
+            return code
+        }
+        if a[0] == "quit" && (a[2] == "slow" || a[2] == "stuck") {
+            let code = FAILED
+            let gate = fixtures.Gate.new()
+            provide { services.Disk.Live, fixtures.SlowDisk(gate.share()), fixtures.ScriptProvider } {
+                let rt = mint.Runtime.open()
+                rt.serve(root) { mut link => { code = quit(rt, mut link, root, gate, a[2] == "stuck") } }
+                rt.close()
+            }
+            gate.close()
             return code
         }
         USAGE
