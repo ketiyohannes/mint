@@ -7,13 +7,13 @@ priv fn stall_count() -> u64 needs { std.tasks.Tasks } { std.tasks.Tasks.width()
 
 /// Stops every request, timing each acknowledgement, and checks that a Ping is still answered
 /// promptly. Answers the slowest acknowledgement in nanoseconds.
-priv fn stop_all(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, keys: Vec<model.RequestKey>) -> u64 needs {
+priv fn stop_all(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, keys: Vec<Key>) -> u64 needs {
     mint.Pipe, std.sys.Clock
 } {
     let slowest: u64 = 0
     for k in keys {
         let start = now()
-        let _ = link.send(rt, .Stop { class: k.class.clone(), request: k.request })
+        let _ = link.send(rt, stop(k))
         let want_any = await_stopped(mut link, rt, mut seen, k, 2_000_000_000)
         assert want_any
         let t = now() - start
@@ -26,26 +26,15 @@ priv fn stop_all(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Even
     slowest
 }
 
-priv fn await_stopped(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, k: model.RequestKey, timeout_ns: u64) -> bool needs { mint.Pipe, std.sys.Clock } {
-    let until = now() + timeout_ns
-    while stopped_kept(seen, k).is_none() {
-        if now() > until { return false }
-        let _ = link.wait(rt, 20i32)
-        step(mut link, rt, mut seen)
-    }
-    true
-}
-
 /// Checks what each stopped request kept: exactly the text that arrived before its Stop, also
 /// on disk, and nothing after it.
-priv fn check_kept(seen: Vec<model.Event>, keys: Vec<model.RequestKey>, root: str) needs { std.sys.Fs } {
-    let st = services.Store.open(root)
+priv fn check_kept(seen: Vec<model.Event>, keys: Vec<Key>, root: str) needs { std.sys.Fs } {
     for k in keys {
         let kept = stopped_kept(seen, k) ?? "<none>"
         assert kept == "" || kept == "partial"
         assert !anything_after_stop(seen, k)
         assert replies(seen, k) == kept
-        assert read(st.reply_path(k)) == kept
+        assert reply_file(root, k) == kept
     }
 }
 
@@ -58,10 +47,10 @@ priv fn c_stalls(mut link: mint.Link, rt: mint.Runtime, root: str) needs {
     let fds = mint.Fds {}
     assert mint.Pipe.pipe(mut fds) == 0i32
     let n = stall_count()
-    let keys: Vec<model.RequestKey> = []
+    let keys: Vec<Key> = []
     for i in 1..=n {
         keys.push(key("algebra", i))
-        let _ = link.send(rt, .Ask { class: class("algebra"), request: model.RequestId { raw: i }, prompt: "say:partial;fd:${fds.r};say:late" })
+        let _ = link.send(rt, ask(key("algebra", i), "say:partial;fd:${fds.r};say:late"))
     }
     // The first jobs to get a thread report and then block in read(2), holding their threads.
     let until = now() + 5_000_000_000
@@ -74,9 +63,9 @@ priv fn c_stalls(mut link: mint.Link, rt: mint.Runtime, root: str) needs {
     let slowest = stop_all(mut link, rt, mut seen, keys)
     assert slowest < 500_000_000
     // A job asked for now cannot start until a stalled thread frees: see the report.
-    let _ = link.send(rt, .Ask { class: class("algebra"), request: model.RequestId { raw: 9999 }, prompt: "say:fresh" })
+    let _ = link.send(rt, ask(key("algebra", 9999), "say:fresh"))
     write_bytes(fds.w, n)
-    assert await_event(mut link, rt, mut seen, .ReplyDone { class: class("algebra"), request: model.RequestId { raw: 9999 } }, 10_000_000_000)
+    assert await_event(mut link, rt, mut seen, done(key("algebra", 9999)), 10_000_000_000)
     assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
     check_kept(seen, keys, root)
     say("stop, jobs blocked in read(2): stalled=$n width=${std.tasks.Tasks.width()} reported_before_stop=$ran slowest_stop_ack_us=${slowest / 1000}")
@@ -101,10 +90,10 @@ priv fn child_stalls(mut link: mint.Link, rt: mint.Runtime, root: str) needs {
     make_class(root, "algebra")
     assert load(mut link, rt, mut seen, "algebra")
     let n = stall_count()
-    let keys: Vec<model.RequestKey> = []
+    let keys: Vec<Key> = []
     for i in 1..=n {
         keys.push(key("algebra", i))
-        let _ = link.send(rt, .Ask { class: class("algebra"), request: model.RequestId { raw: i }, prompt: "say:partial;child;say:late" })
+        let _ = link.send(rt, ask(key("algebra", i), "say:partial;child;say:late"))
     }
     // Every job reports, then blocks reading a child that ignores SIGTERM.
     let until = now() + 20_000_000_000
@@ -123,8 +112,8 @@ priv fn child_stalls(mut link: mint.Link, rt: mint.Runtime, root: str) needs {
     assert rt.jobs_running() == n
     // A new job still gets a thread and finishes while the others stay stalled.
     let start = now()
-    let _ = link.send(rt, .Ask { class: class("algebra"), request: model.RequestId { raw: 9999 }, prompt: "say:fresh" })
-    assert await_event(mut link, rt, mut seen, .ReplyDone { class: class("algebra"), request: model.RequestId { raw: 9999 } }, 5_000_000_000)
+    let _ = link.send(rt, ask(key("algebra", 9999), "say:fresh"))
+    assert await_event(mut link, rt, mut seen, done(key("algebra", 9999)), 5_000_000_000)
     let fresh = now() - start
     assert fresh < 1_000_000_000
     assert replies(seen, key("algebra", 9999)) == "fresh"
@@ -158,17 +147,17 @@ priv fn stop_during_save(mut link: mint.Link, rt: mint.Runtime, root: str, disk:
     let seen: Vec<model.Event> = []
     make_class(root, "algebra")
     assert load(mut link, rt, mut seen, "algebra")
-    disk.delay("docs", SAVE_NS)
+    disk.delay("interface", SAVE_NS)
     let times: Vec<u64> = []
     for t in 1..=STOP_TRIALS {
         let k = key("algebra", t)
-        let _ = link.send(rt, .Ask { class: k.class.clone(), request: k.request, prompt: "say:partial;wait" })
-        assert await_event(mut link, rt, mut seen, .Reply { class: k.class.clone(), request: k.request, text: "partial" }, 5_000_000_000)
+        let _ = link.send(rt, ask(k, "say:partial;wait"))
+        assert await_event(mut link, rt, mut seen, delta(k, "partial"), 5_000_000_000)
         let entered = disk.entered()
-        let _ = link.send(rt, .SaveText { doc: doc("algebra", "draft"), text: "rev $t" })
+        let _ = link.send(rt, draft("algebra", "draft", "rev $t"))
         assert disk.wait_entered(entered + 1, 5_000_000_000)
         let start = now()
-        let _ = link.send(rt, .Stop { class: k.class.clone(), request: k.request })
+        let _ = link.send(rt, stop(k))
         assert await_stopped(mut link, rt, mut seen, k, 5_000_000_000)
         times.push(now() - start)
     }

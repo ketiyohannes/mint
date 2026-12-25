@@ -14,15 +14,36 @@ priv fn say(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln(line) }
 }
 
-/// Creates the folder and `class.json` of a class, so `LoadClass` finds it.
+priv fn algebra() -> model.Id<model.id.Class> { model.Id.of<model.id.Class>("algebra") }
+
+/// Creates the folder and `class.json` of a class, so loading it finds it.
 priv fn make_class(root: str, name: str) -> bool needs { std.sys.Fs } {
     let dir = std.path.join(std.path.join(root, "classes"), name)
+    let meta = model.ClassMeta.new(model.Id.of<model.id.Class>(name), name, model.Stamp.from_unix_ms(0), [], 0.0)
     let r = try {
         std.sys.Fs.make_dir_all(dir)?
-        std.sys.write_text(std.path.join(dir, "class.json"), "{}")?
+        std.sys.write_text(std.path.join(dir, "class.json"), std.json.encode(meta))?
     }
     r.is_ok()
 }
+
+/// Request ids the probe picks itself start here, clear of the root outbox's own.
+priv const LOAD_REQUEST: u64 = 1_000_000
+
+priv fn load_algebra() -> model.Command { .Ask { request: model.RequestId { raw: LOAD_REQUEST }, op: .Classes(.Load { class: algebra() }) } }
+
+/// A chat reply whose text is `prompt`, the script `fixtures.ScriptProvider` follows.
+priv fn ask(request: u64, prompt: str) -> model.Command {
+    let send = model.ChatOp.Send { class: algebra(), thread: .None, message: model.Text.make<model.limit.Message>(prompt), study: .None, minutes: .None }
+    .Ask { request: model.RequestId { raw: request }, op: .Chat(send) }
+}
+
+/// The draft of the algebra chat named `name`, which scripts/quit reads back.
+priv fn draft(name: str, text: str) -> model.Command {
+    .Ui { change: .ChatDraft { class: algebra(), thread: .Some(model.Id.of<model.id.Thread>(name)), text: text.clone() } }
+}
+
+priv fn is_loaded(e: model.Event) -> bool { e is .ClassLoaded { bundle } && bundle.meta.id == algebra() }
 
 /// One Runner turn with the wake pipe declared, then the app's own `Link.turn`, delivering
 /// through `Runner.send`. Answers the events, for the caller to look at.
@@ -46,7 +67,7 @@ pub fn roundtrip(rt: mint.Runtime, mut link: mint.Link, root: str, n: u64) -> u8
 } {
     let r = ui.app.Runner.open_headless<mint.WindowId, mint.Msg>(.Scale1x)
     r.set_quit_policy(.Explicit)
-    let s = mint.State { screen: .Study, chat: chat.State { class: .Some(model.ClassId.of("algebra")) } }
+    let s = mint.State { screen: .Study, chat: chat.State { class: .Some(algebra()) } }
     r.wake_now()
     let _ = turn(mut r, mut s, mut link, rt)
     if !r.is_open(.Main) {
@@ -73,17 +94,17 @@ pub fn roundtrip(rt: mint.Runtime, mut link: mint.Link, root: str, n: u64) -> u8
     say("roundtrip (Runner.open_headless, Shell.fd on the wake pipe): trips=$n median_us=${times[n / 2] / 1000} p99_us=${times[n * 99 / 100] / 1000} max_us=${times[n - 1] / 1000} runner_turns=$turns")
 
     if !make_class(root, "algebra") { r.close(); say("roundtrip: could not create the class"); return FAILED }
-    let _ = link.send(rt, .LoadClass { class: model.ClassId.of("algebra") })
+    let _ = link.send(rt, load_algebra())
     let asked = false
     let done = false
     let start = std.sys.Clock.now()
     while !done && std.sys.Clock.now() - start < 10_000_000_000 {
         for e in turn(mut r, mut s, mut link, rt) {
-            if e is .ClassLoaded { .. } && !asked {
+            if is_loaded(e) && !asked {
                 let _ = r.send(mut s, .Main, .Chat { m: .Ask }, mint.update)
                 asked = true
             }
-            if e is .ReplyDone { .. } { done = true }
+            if e is .Answer { outcome: .Done { reply: .Thread(_) }, .. } { done = true }
         }
     }
     r.close()
@@ -121,36 +142,35 @@ pub fn quit(rt: mint.Runtime, mut link: mint.Link, root: str, gate: fixtures.Gat
     mint.Pipe, services.Signal, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks
 } {
     let seen: Vec<model.Event> = []
-    let algebra = model.ClassId.of("algebra")
     if !make_class(root, "algebra") { say("quit: could not create the class"); return FAILED }
-    let _ = link.send(rt, .LoadClass { class: algebra.clone() })
-    if !wait_for(mut link, rt, mut seen, 5_000_000_000, { s => s.any({ e => e is .ClassLoaded { .. } }) }) {
+    let _ = link.send(rt, load_algebra())
+    if !wait_for(mut link, rt, mut seen, 5_000_000_000, { s => s.any({ e => is_loaded(e) }) }) {
         say("quit: the class did not load"); return FAILED
     }
     let never = mint.Fds {}
     let _ = mint.Pipe.pipe(mut never)
     let stalled = std.tasks.Tasks.width() * 3 + 2
     for i in 1..=stalled {
-        let _ = link.send(rt, .Ask { class: algebra.clone(), request: model.RequestId { raw: i }, prompt: "say:part $i;fd:${never.r}" })
+        let _ = link.send(rt, ask(i, "say:part $i;fd:${never.r}"))
     }
-    let _ = link.send(rt, .Ask { class: algebra.clone(), request: model.RequestId { raw: stalled + 1 }, prompt: "say:child;child" })
+    let _ = link.send(rt, ask(stalled + 1, "say:child;child"))
     let all = stalled + 1
     let ready = wait_for(mut link, rt, mut seen, 10_000_000_000, { s =>
         let n: u64 = 0
-        for e in s { if e is .Reply { .. } { n += 1 } }
+        for e in s { if e is .Stream { piece: .Delta(_), .. } { n += 1 } }
         n == all && rt.child_count() == 1
     })
     if !ready { say("quit: the jobs did not all start"); return FAILED }
-    if stuck { gate.hold("docs") } else { gate.delay("docs", SLOW_SAVE_NS) }
+    if stuck { gate.hold("interface") } else { gate.delay("interface", SLOW_SAVE_NS) }
     let entered = gate.entered()
-    let _ = link.send(rt, .SaveText { doc: model.DocKey.of(algebra.clone(), "draft"), text: "first draft" })
+    let _ = link.send(rt, draft("draft", "first draft"))
     if !gate.wait_entered(entered + 1, 5_000_000_000) { say("quit: the save did not start"); return FAILED }
     for i in 0..600u64 {
         let name = if i % 2 == 0 { "draft" } else { "notes" }
-        let _ = link.send(rt, .SaveText { doc: model.DocKey.of(algebra.clone(), name), text: "rev $i" })
+        let _ = link.send(rt, draft(name, "rev $i"))
     }
-    let _ = link.send(rt, .SaveText { doc: model.DocKey.of(algebra.clone(), "draft"), text: FINAL_TEXT })
-    let _ = link.send(rt, .SaveText { doc: model.DocKey.of(algebra.clone(), "notes"), text: FINAL_TEXT })
+    let _ = link.send(rt, draft("draft", FINAL_TEXT))
+    let _ = link.send(rt, draft("notes", FINAL_TEXT))
     let groups: str = ""
     for g in rt.child_groups() { groups.push(" $g") }
     say("quit: stalled_jobs=$stalled width=${std.tasks.Tasks.width()} jobs_running=${rt.jobs_running()} reports_waiting=${rt.reports_waiting()} in_flight=${rt.in_flight()} unsent=${link.pending()} unsent_bytes=${link.pending_bytes()} peak_unsent=${link.peak_pending()} refused=${link.refused()} save=${if stuck { "stuck" } else { "slow" }}")
@@ -174,14 +194,13 @@ pub fn quit_mid_spawn(rt: mint.Runtime, mut link: mint.Link, root: str, spawns: 
     mint.Pipe, services.Signal, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks
 } {
     let seen: Vec<model.Event> = []
-    let algebra = model.ClassId.of("algebra")
     if !make_class(root, "algebra") { say("quit: could not create the class"); return FAILED }
-    let _ = link.send(rt, .LoadClass { class: algebra.clone() })
-    if !wait_for(mut link, rt, mut seen, 5_000_000_000, { s => s.any({ e => e is .ClassLoaded { .. } }) }) {
+    let _ = link.send(rt, load_algebra())
+    if !wait_for(mut link, rt, mut seen, 5_000_000_000, { s => s.any({ e => is_loaded(e) }) }) {
         say("quit: the class did not load"); return FAILED
     }
     spawns.delay("held", SPAWN_HOLD_NS)
-    let _ = link.send(rt, .Ask { class: algebra.clone(), request: model.RequestId { raw: 1 }, prompt: "child:held" })
+    let _ = link.send(rt, ask(1, "child:held"))
     if !spawns.wait_entered(1, 5_000_000_000) { say("quit: the child did not start"); return FAILED }
     let groups: str = ""
     for p in spawns.pids() { groups.push(" $p") }
@@ -201,7 +220,7 @@ pub const POOL_TRIALS: u64 = 5
 priv fn count_text(seen: Vec<model.Event>, from: u64, to: u64, text: str) -> u64 {
     let n: u64 = 0
     for e in seen {
-        if e is .Reply { request, text: t, .. } && request.raw >= from && request.raw < to && t == text { n += 1 }
+        if e is .Stream { request, piece: .Delta(t) } && request.raw >= from && request.raw < to && t == text { n += 1 }
     }
     n
 }
@@ -215,10 +234,9 @@ priv fn ms(ns: u64) -> str {
 /// started (`ramp`), then asks for one more and times its first report (`fresh`).
 pub fn pool(rt: mint.Runtime, mut link: mint.Link, root: str) -> u8 needs { mint.Pipe, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.tasks.Tasks } {
     let seen: Vec<model.Event> = []
-    let algebra = model.ClassId.of("algebra")
     if !make_class(root, "algebra") { say("pool: could not create the class"); return FAILED }
-    let _ = link.send(rt, .LoadClass { class: algebra.clone() })
-    if !wait_for(mut link, rt, mut seen, 5_000_000_000, { s => s.any({ e => e is .ClassLoaded { .. } }) }) {
+    let _ = link.send(rt, load_algebra())
+    if !wait_for(mut link, rt, mut seen, 5_000_000_000, { s => s.any({ e => is_loaded(e) }) }) {
         say("pool: the class did not load"); return FAILED
     }
     let w = std.tasks.Tasks.width()
@@ -230,7 +248,7 @@ pub fn pool(rt: mint.Runtime, mut link: mint.Link, root: str) -> u8 needs { mint
             let _ = mint.Pipe.pipe(mut fds)
             let first = next
             for _i in 0..n {
-                let _ = link.send(rt, .Ask { class: algebra.clone(), request: model.RequestId { raw: next }, prompt: "say:in;fd:${fds.r}" })
+                let _ = link.send(rt, ask(next, "say:in;fd:${fds.r}"))
                 next += 1
             }
             let asked = std.sys.Clock.now()
@@ -239,7 +257,7 @@ pub fn pool(rt: mint.Runtime, mut link: mint.Link, root: str) -> u8 needs { mint
             let fresh_id = next
             next += 1
             let t0 = std.sys.Clock.now()
-            let _ = link.send(rt, .Ask { class: algebra.clone(), request: model.RequestId { raw: fresh_id }, prompt: "say:fresh" })
+            let _ = link.send(rt, ask(fresh_id, "say:fresh"))
             let ran = wait_for(mut link, rt, mut seen, 60_000_000_000, { s => count_text(s, fresh_id, fresh_id + 1, "fresh") == 1 })
             let fresh = std.sys.Clock.now() - t0
             say("pool: width=$w blocked=$n trial=$trial all_started=$all_in ramp_ms=${ms(ramp)} fresh_ran=$ran fresh_ms=${ms(fresh)}")

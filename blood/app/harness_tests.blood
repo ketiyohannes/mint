@@ -3,19 +3,73 @@ namespace mint.runtime_tests
 // Helpers the runtime proofs share. The calling test thread plays the UI thread: it owns the
 // `Link` and waits on the wake pipe with `Link.wait`, as `Shell.fd` does in a window.
 
-priv fn class(name: str) -> model.ClassId { model.ClassId.of(name) }
+priv fn class(name: str) -> model.Id<model.id.Class> { model.Id.of<model.id.Class>(name) }
 
-priv fn doc(c: str, name: str) -> model.DocKey { model.DocKey.of(class(c), name) }
+/// A request of a class, as the tests name them. Request ids are unique across classes.
+@derive(Eq, Show)
+priv struct Key {
+    class: model.Id<model.id.Class>
+    request: model.RequestId
+}
 
-priv fn key(c: str, request: u64) -> model.RequestKey { model.RequestKey { class: class(c), request: model.RequestId { raw: request } } }
+priv fn key(c: str, request: u64) -> Key { Key { class: class(c), request: model.RequestId { raw: request } } }
+
+/// Asks for a chat reply whose text is `prompt`, the script `fixtures.ScriptProvider` follows.
+priv fn ask(k: Key, prompt: str) -> model.Command {
+    let send = model.ChatOp.Send { class: k.class.clone(), thread: .None, message: model.Text.make<model.limit.Message>(prompt), study: .None, minutes: .None }
+    .Ask { request: k.request, op: .Chat(send) }
+}
+
+priv fn stop(k: Key) -> model.Command { .Stop { request: k.request } }
+
+/// The draft of chat `name` of class `c`: interface state, saved by the state thread.
+priv fn draft(c: str, name: str, text: str) -> model.Command {
+    .Ui { change: .ChatDraft { class: class(c), thread: .Some(model.Id.of<model.id.Thread>(name)), text: text.clone() } }
+}
+
+/// The draft of chat `name` of class `c` as saved on disk.
+priv fn saved_draft(root: str, c: str, name: str) -> str needs { std.sys.Fs } {
+    let path = services.Store.open(root).ui_path(.Drafts)
+    let v = std.json.Value.parse(read(path)) ?? std.json.Value.Null
+    model.Drafts.read(v).chat_text(class(c), .Some(model.Id.of<model.id.Thread>(name)))
+}
+
+priv fn reply_file(root: str, k: Key) -> str needs { std.sys.Fs } { read(services.Store.open(root).reply_path(k.class, k.request)) }
+
+priv fn delta(k: Key, text: str) -> model.Event { .Stream { request: k.request, piece: .Delta(text.clone()) } }
+
+priv fn done(k: Key) -> model.Event { .Answer { request: k.request, outcome: .Done { reply: .Thread(services.reply_thread(k.request)) } } }
+
+priv fn stopped(k: Key) -> model.Event { .Answer { request: k.request, outcome: .Stopped } }
+
+priv fn deleted(name: str) -> model.Event { .ClassDeleted { class: class(name) } }
+
+/// A request id of its own for each class name, so loads and deletes never share one with a
+/// test's own requests.
+priv fn name_code(name: str) -> u64 {
+    let h: u64 = 1469598103
+    for i in 0..name.len() { h = (h * 31 + name.byte(i).to_u64()) % 999_983 }
+    h
+}
+
+priv fn load_request(name: str) -> model.RequestId { model.RequestId { raw: 1_000_000 + name_code(name) } }
+
+priv fn delete_request(name: str) -> model.RequestId { model.RequestId { raw: 2_000_000 + name_code(name) } }
+
+priv fn delete(mut link: mint.Link, rt: mint.Runtime, name: str) -> model.RequestId {
+    let request = delete_request(name)
+    let _ = link.send(rt, .Ask { request, op: .Classes(.Remove { class: class(name) }) })
+    request
+}
 
 priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
 
-/// Creates the folder and `class.json` of a class, so `LoadClass` finds it.
+/// Creates the folder and `class.json` of a class, so loading it finds it.
 priv fn make_class(root: str, name: str) needs { std.sys.Fs } {
     let dir = std.path.join(std.path.join(root, "classes"), name)
+    let meta = model.ClassMeta.new(class(name), name, model.Stamp.from_unix_ms(0), [], 0.0)
     let _ = try { std.sys.Fs.make_dir_all(dir)? }
-    let _ = try { std.sys.write_text(std.path.join(dir, "class.json"), "{}")? }
+    let _ = try { std.sys.write_text(std.path.join(dir, "class.json"), std.json.encode(meta))? }
 }
 
 priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "<missing>" }
@@ -41,6 +95,30 @@ priv fn await_event(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.E
     }
 }
 
+/// Turns until the class `name` has loaded, or `timeout_ns` passes.
+priv fn await_loaded(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, name: str, timeout_ns: u64) -> bool needs {
+    mint.Pipe, std.sys.Clock
+} {
+    let until = now() + timeout_ns
+    loop {
+        if seen.any({ e => e is .ClassLoaded { bundle } && bundle.meta.id == class(name) }) { return true }
+        if now() > until { return false }
+        let _ = link.wait(rt, 20i32)
+        step(mut link, rt, mut seen)
+    }
+}
+
+/// Turns until `k` has been answered `Stopped`, with the text it kept, or `timeout_ns` passes.
+priv fn await_stopped(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, k: Key, timeout_ns: u64) -> bool needs { mint.Pipe, std.sys.Clock } {
+    let until = now() + timeout_ns
+    while stopped_kept(seen, k).is_none() {
+        if now() > until { return false }
+        let _ = link.wait(rt, 20i32)
+        step(mut link, rt, mut seen)
+    }
+    true
+}
+
 /// Sends `Ping`, waits for its `Pong`, and answers the round trip in nanoseconds, or `.None`.
 priv fn ping(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, seq: u64, timeout_ns: u64) -> Option<u64> needs {
     mint.Pipe, std.sys.Clock
@@ -50,25 +128,27 @@ priv fn ping(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, 
     if await_event(mut link, rt, mut seen, .Pong { seq }, timeout_ns) { .Some(now() - start) } else { .None }
 }
 
-/// Loads a class through the runtime and checks it loaded.
+/// Loads a class through the runtime and checks it loaded and its request was answered.
 priv fn load(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, name: str) -> bool needs { mint.Pipe, std.sys.Clock } {
-    let _ = link.send(rt, .LoadClass { class: class(name) })
-    await_event(mut link, rt, mut seen, .ClassLoaded { class: class(name) }, 5_000_000_000)
+    let request = load_request(name)
+    let _ = link.send(rt, .Ask { request, op: .Classes(.Load { class: class(name) }) })
+    await_loaded(mut link, rt, mut seen, name, 5_000_000_000)
+        && await_event(mut link, rt, mut seen, .Answer { request, outcome: .Done { reply: .Class(class(name)) } }, 5_000_000_000)
 }
 
-/// The text of every `Reply` for `k`, in order.
-priv fn replies(seen: Vec<model.Event>, k: model.RequestKey) -> str {
+/// The text streamed for `k`, in order.
+priv fn replies(seen: Vec<model.Event>, k: Key) -> str {
     let out: str = ""
     for e in seen {
-        if e is .Reply { class, request, text } && class == k.class && request == k.request { out.push(text) }
+        if e is .Stream { request, piece: .Delta(text) } && request == k.request { out.push(text) }
     }
     out
 }
 
-priv fn count_replies(seen: Vec<model.Event>, k: model.RequestKey) -> u64 {
+priv fn count_replies(seen: Vec<model.Event>, k: Key) -> u64 {
     let n: u64 = 0
     for e in seen {
-        if e is .Reply { class, request, .. } && class == k.class && request == k.request { n += 1 }
+        if e is .Stream { request, piece: .Delta(_) } && request == k.request { n += 1 }
     }
     n
 }
@@ -95,32 +175,39 @@ priv fn settle_jobs(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.E
 }
 
 /// How many of `keys` have reported `partial` so far.
-priv fn partials(seen: Vec<model.Event>, keys: Vec<model.RequestKey>) -> u64 {
+priv fn partials(seen: Vec<model.Event>, keys: Vec<Key>) -> u64 {
     let n: u64 = 0
     for k in keys { if replies(seen, k) == "partial" { n += 1 } }
     n
 }
 
-priv fn stopped_kept(seen: Vec<model.Event>, k: model.RequestKey) -> Option<str> {
+/// What `k` kept when it was stopped: the text of its reply's message, which the state thread
+/// sends just before answering `Stopped`. `.None` until both have arrived.
+priv fn stopped_kept(seen: Vec<model.Event>, k: Key) -> Option<str> {
+    let thread = services.reply_thread(k.request)
+    let kept: Option<str> = .None
     for e in seen {
-        if e is .Stopped { class, request, kept } && class == k.class && request == k.request { return .Some(kept.clone()) }
+        if e is .ClassPart { part: .Message { thread: t, message }, .. } && t == thread { kept = .Some(message.text.clone()) }
+        if e == stopped(k) { return kept }
     }
     .None
 }
 
+/// True when the event is about request `r`: a piece of it, its answer, or its message.
+priv fn names_request(e: model.Event, r: model.RequestId) -> bool {
+    match e {
+        .Stream { request, .. } | .Answer { request, .. } => request == r
+        .ClassPart { part: .Message { thread, .. }, .. } => thread == services.reply_thread(r)
+        _ => false
+    }
+}
+
 /// True when some event for `k` came after its `Stopped`.
-priv fn anything_after_stop(seen: Vec<model.Event>, k: model.RequestKey) -> bool {
-    let stopped = false
+priv fn anything_after_stop(seen: Vec<model.Event>, k: Key) -> bool {
+    let stopped_at = false
     for e in seen {
-        let mine = match e {
-            .Reply { class, request, .. } | .ReplyDone { class, request } | .ReplyFailed { class, request } => class == k.class && request == k.request
-            .Stopped { class, request, .. } => {
-                if class == k.class && request == k.request { stopped = true }
-                false
-            }
-            _ => false
-        }
-        if mine && stopped { return true }
+        if e == stopped(k) { stopped_at = true; continue }
+        if stopped_at && names_request(e, k.request) { return true }
     }
     false
 }
@@ -130,17 +217,17 @@ priv fn write_bytes(fd: i32, n: u64) needs { mint.Pipe } {
     for _i in 0..n { let _ = mint.Pipe.write(fd, one) }
 }
 
-/// True when any event names `c` after its `ClassDeleted`, apart from refusals.
-priv fn anything_after_delete(seen: Vec<model.Event>, c: model.ClassId) -> bool {
-    let deleted = false
+/// True when any event names class `c`, or one of its `requests`, after its `ClassDeleted`.
+priv fn anything_after_delete(seen: Vec<model.Event>, c: model.Id<model.id.Class>, requests: Vec<model.RequestId>) -> bool {
+    let deleted_at = false
     for e in seen {
-        if e is .ClassDeleted { class } && class == c { deleted = true; continue }
+        if e is .ClassDeleted { class } && class == c { deleted_at = true; continue }
         let mine = match e {
-            .Reply { class, .. } | .ReplyDone { class, .. } | .ReplyFailed { class, .. } | .Stopped { class, .. } | .ClassLoaded { class } => class == c
-            .Saved { doc } => doc.class == c
-            _ => false
+            .ClassLoaded { bundle } => bundle.meta.id == c
+            .ClassPart { class, .. } => class == c
+            _ => requests.any({ r => names_request(e, r) })
         }
-        if mine && deleted { return true }
+        if mine && deleted_at { return true }
     }
     false
 }
