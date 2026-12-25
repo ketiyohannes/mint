@@ -1,0 +1,204 @@
+namespace store.profile_tests
+
+priv const SUPPORT: str = "/Users/learner/Library/Application Support"
+
+/// The profile's folder, data folder and Keychain name, or `.None` when there is no profile.
+priv fn seen(packaged: bool) -> Option<(str, str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(p) = store.Profile.pick(packaged) else { return .None }
+    .Some((p.folder(), p.data(), p.keychain()))
+}
+
+priv fn env(pairs: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from(pairs)? }
+
+test "[F-002.1] a source build keeps its data in a profile of its own, beside the shipped app's" {
+    let home = env([("HOME", "/Users/learner")])?
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Fixed(home) } {
+            assert seen(true) == .Some(("$SUPPORT/mint-blood", "$SUPPORT/mint-blood/data", "com.ketiyohannes.mint.blood"))
+            assert seen(false) == .Some(("$SUPPORT/mint-blood-dev", "$SUPPORT/mint-blood-dev/data", "com.ketiyohannes.mint.blood.dev"))
+        }
+    }
+}
+
+priv fn overrides(tmp: str) needs { std.sys.Fs } fails { std.Malformed } {
+    let base = std.sys.Fs.resolve(tmp) ?? tmp.clone()
+    let _ = try { std.sys.Fs.make_dir_all(std.path.join(tmp, "q"))? }
+    let cwd = std.sys.Fs.resolve(".") ?? "."
+    let shipped: Option<(str, str, str)> = .Some(("$SUPPORT/mint-blood", "$SUPPORT/mint-blood/data", "com.ketiyohannes.mint.blood"))
+    provide { std.sys.Env.Fixed(env([("HOME", "/Users/learner"), ("MINT_DEV_PROFILE", "0")])?) } {
+        assert seen(false) == shipped
+        assert seen(true) == shipped
+    }
+    provide { std.sys.Env.Fixed(env([("HOME", "/Users/learner"), ("MINT_DEV_PROFILE", "1")])?) } {
+        assert seen(false) == .Some(("$SUPPORT/mint-blood-dev", "$SUPPORT/mint-blood-dev/data", "com.ketiyohannes.mint.blood.dev"))
+    }
+    let custom: Option<(str, str, str)> = .Some(("$base/p", "$base/p/data", "com.ketiyohannes.mint.blood:$base/p/data"))
+    provide { std.sys.Env.Fixed(env([("HOME", "/Users/learner"), ("MINT_USER_DATA", "$tmp/p")])?) } {
+        assert seen(false) == custom
+        assert seen(true) == custom
+    }
+    provide { std.sys.Env.Fixed(env([("MINT_USER_DATA", "$tmp/q/../p/.")])?) } {
+        assert seen(false) == custom
+    }
+    provide { std.sys.Env.Fixed(env([("HOME", "/Users/learner"), ("MINT_DATA_DIR", "$tmp/d")])?) } {
+        assert seen(true) == .Some(("$SUPPORT/mint-blood", "$base/d", "com.ketiyohannes.mint.blood:$base/d"))
+        assert seen(false) == .Some(("$SUPPORT/mint-blood-dev", "$base/d", "com.ketiyohannes.mint.blood:$base/d"))
+    }
+    provide { std.sys.Env.Fixed(env([("MINT_USER_DATA", "$tmp/p"), ("MINT_DATA_DIR", "$tmp/q/../d")])?) } {
+        assert seen(false) == .Some(("$base/p", "$base/d", "com.ketiyohannes.mint.blood:$base/d"))
+    }
+    provide { std.sys.Env.Fixed(env([("HOME", "/Users/learner"), ("MINT_USER_DATA", "relative/p")])?) } {
+        assert seen(true) == .Some(("$cwd/relative/p", "$cwd/relative/p/data", "com.ketiyohannes.mint.blood:$cwd/relative/p/data"))
+    }
+    provide { std.sys.Env.Fixed(env([("HOME", "/Users/learner"), ("MINT_USER_DATA", ""), ("MINT_DATA_DIR", "")])?) } {
+        assert seen(true) == shipped
+    }
+    provide { std.sys.Env.Fixed(env([("MINT_DATA_DIR", "$tmp/d")])?) } {
+        assert seen(true) == .None
+    }
+    provide { std.sys.Env.Fixed(env([("HOME", "")])?) } {
+        assert seen(true) == .None
+        assert seen(false) == .None
+    }
+    provide { std.sys.Env.Empty } {
+        assert seen(true) == .None
+    }
+}
+
+test "[F-002.2] MINT_USER_DATA, MINT_DATA_DIR and MINT_DEV_PROFILE=0 choose the folders, each spelling of one folder giving one profile" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-profile")?
+        let r: Option<()> = try overrides(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+priv fn in_use(p: store.Profile) -> bool needs { std.sys.Fs } {
+    let l = p.lock() catch { store.InUse { .. } => return true, store.DiskError { .. } => return false }
+    l.release()
+    false
+}
+
+priv fn refused(p: store.Profile) -> bool needs { std.sys.Fs } {
+    let l = p.lock() catch { store.DiskError { .. } => return true, store.InUse { .. } => return false }
+    l.release()
+    false
+}
+
+priv fn profile_in(folder: str) -> Option<store.Profile> needs { std.sys.Fs } fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(env([("MINT_USER_DATA", folder.clone())])?) } { store.Profile.pick(true) }
+}
+
+priv fn twice(tmp: str) needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError, store.InUse, store.DiskError } {
+    let found = profile_in(std.path.join(tmp, "a/profile"))?
+    let .Some(p) = move found else { assert false; return }
+    assert !(std.sys.Fs.exists(p.folder()) ?? false)
+    let held = p.lock()?
+    let st: Option<std.sys.Stat> = try std.sys.Fs.stat(p.folder())
+    let busy = in_use(p)
+    held.release()
+    assert busy
+    let .Some(made) = st else { assert false; return }
+    assert made.kind is .Dir && (made.mode & 0o777) == 0o700
+    let again = p.lock()?
+    let still = in_use(p)
+    again.release()
+    assert still
+    assert !in_use(p)
+}
+
+test "a profile's lock keeps a second copy out until it is released, in a folder only the learner can read" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-lock")?
+        let r: Option<()> = try twice(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+priv fn planted(tmp: str) needs { std.sys.Fs } fails { std.Malformed, std.sys.IoError } {
+    let found = profile_in(std.path.join(tmp, "profile"))?
+    let .Some(p) = move found else { assert false; return }
+    std.sys.Fs.make_dir_all(p.folder())?
+    let elsewhere = std.path.join(tmp, "elsewhere")
+    let link = std.path.join(p.folder(), store.LOCK_FILE)
+    std.sys.Fs.symlink(elsewhere, link)?
+    assert refused(p)
+    assert !(std.sys.Fs.exists(elsewhere) ?? true)
+}
+
+test "a symbolic link where the lock file goes is refused and never followed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-link")?
+        let r: Option<()> = try planted(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+/// perl at its fixed path, with no environment, running `script` on `args`.
+priv fn perl(script: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/perl")
+    cmd.args.push("-e")
+    cmd.args.push(script.clone())
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.env = .Some([])
+    cmd
+}
+
+/// Locks the file it is given as another process would, prints `locked` and waits to be killed.
+priv const HOLD: str = r#"use Fcntl qw(:flock); open(my $f, '>>', $ARGV[0]) or exit 2; flock($f, LOCK_EX | LOCK_NB) or exit 1; $| = 1; print "locked\n"; sleep 60"#
+
+/// Exits 0 when it can take the lock at once, 1 when someone holds it.
+priv const TRY: str = r"use Fcntl qw(:flock); open(my $f, '>>', $ARGV[0]) or exit 2; exit(flock($f, LOCK_EX | LOCK_NB) ? 0 : 1)"
+
+/// What `TRY` says of the lock file: `0` free, `1` held.
+priv fn other_can_lock(path: str) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(perl(TRY, [path.clone()]), std.sys.SpawnOptions.piped())?
+    match child.wait()? {
+        .Code { code } => code
+        .Signal { .. } | .Unknown => 9
+    }
+}
+
+priv fn across(tmp: str) needs { std.sys.Fs, std.sys.Process } fails { std.Malformed, std.sys.IoError, store.InUse, store.DiskError } {
+    let found = profile_in(std.path.join(tmp, "profile"))?
+    let .Some(p) = move found else { assert false; return }
+    let path = std.path.join(p.folder(), store.LOCK_FILE)
+    let held = p.lock()?
+    let busy: Option<u8> = try other_can_lock(path)
+    held.release()
+    assert busy == .Some(1)
+    assert other_can_lock(path)? == 0
+
+    let holder = std.sys.spawn_io(perl(HOLD, [path.clone()]), std.sys.SpawnOptions.piped())?
+    let out = std.bytes.Bytes.new()
+    let _ = try holder.read_stdout_within(mut out, 10_000_000_000)
+    let started = out.to_str() ?? ""
+    let blocked = in_use(p)
+    holder.abort()
+    assert started == "locked\n"
+    assert blocked
+    let after = p.lock()?
+    after.release()
+
+    let mine = p.lock()?
+    let sleep = std.sys.command("/bin/sleep")
+    sleep.args.push("60")
+    let spawned = try std.sys.spawn_io(sleep, std.sys.SpawnOptions.piped())
+    mine.release()
+    let .Ok(child) = move spawned else { assert false; return }
+    let free: Option<u8> = try other_can_lock(path)
+    child.abort()
+    assert free == .Some(0)
+}
+
+test "the lock is seen by another process, freed when its holder is killed, and never inherited by a child mint starts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-procs")?
+        let r: Option<()> = try across(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
