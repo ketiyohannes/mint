@@ -1,0 +1,117 @@
+/// The few JavaScript conversions Electron's checks rely on, so values it accepted and the way
+/// it clipped or rounded them stay the same here.
+namespace model
+
+/// JavaScript's `Number(v)` for a JSON value: NaN where JavaScript gives NaN.
+pub fn js_number(v: std.json.Value) -> f64 {
+    match v {
+        .Null => 0.0
+        .Bool { value } => if value { 1.0 } else { 0.0 }
+        .Number { value } => std.num.parse_f64(value.text) ?? std.f64.NAN
+        .Str { value } => js_number_text(value)
+        .List { items } => {
+            if items.len() == 0 { return 0.0 }
+            if items.len() > 1 { return std.f64.NAN }
+            match items[0] {
+                .Str { value } => js_number_text(value)
+                .Number { value } => std.num.parse_f64(value.text) ?? std.f64.NAN
+                .Null => 0.0
+                .List { .. } => model.js_number(items[0])
+                .Bool { .. } | .Object { .. } => std.f64.NAN
+            }
+        }
+        .Object { .. } => std.f64.NAN
+    }
+}
+
+/// `Number(s)` for text: blank is 0, otherwise a decimal literal or `Infinity`, else NaN.
+pub fn js_number_text(s: str) -> f64 {
+    let t = s.trim()
+    if t.is_empty() { return 0.0 }
+    if t == "Infinity" || t == "+Infinity" { return std.f64.INFINITY }
+    if t == "-Infinity" { return 0.0 - std.f64.INFINITY }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        let ok = (c >= '0' && c <= '9') || c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-'
+        if !ok { return std.f64.NAN }
+    }
+    std.num.parse_f64(t) ?? std.f64.NAN
+}
+
+pub fn is_finite(x: f64) -> bool { !x.is_nan() && x != std.f64.INFINITY && x != 0.0 - std.f64.INFINITY }
+
+/// `Math.round`: halves go up, towards positive infinity.
+pub fn js_round(x: f64) -> f64 {
+    let f = (x + 0.5).floor()
+    if f == 0.0 && x < 0.0 { 0.0 } else { f }
+}
+
+/// How many UTF-16 code units JavaScript counts in `s` (`s.length`).
+pub fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() { n += if c >= 0x10000 { 2 } else { 1 } }
+    n
+}
+
+/// `s.slice(0, max)` as Electron clips text: the first `max` UTF-16 code units. A character
+/// that would be split in half is left out whole, because a Blood string cannot hold half of one.
+pub fn clip(s: str, max: u64) -> str {
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let w: u64 = if d.c >= 0x10000 { 2 } else { 1 }
+        if units + w > max { return s[0..i].clone() }
+        units += w
+        i += d.len
+    }
+    s.clone()
+}
+
+/// `s.trim().slice(0, max)`, the way most of Electron's arguments are cleaned.
+pub fn clip_trimmed(s: str, max: u64) -> str {
+    let t: str = model.js_trim(s)
+    model.clip(t, max)
+}
+
+/// Whether JavaScript's `\s` and `trim` count the character as white space.
+pub fn is_js_space(c: u32) -> bool {
+    c == 0x20 || (c >= 0x09 && c <= 0x0D) || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+/// `s.trim()`, with JavaScript's idea of white space.
+pub fn js_trim(s: str) -> str {
+    let start: u64 = s.len()
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !model.is_js_space(d.c) {
+            if start == s.len() { start = i }
+            end = i + d.len
+        }
+        i += d.len
+    }
+    if start >= end { return "" }
+    s[start..end].clone()
+}
+
+/// `s.replace(/\s+/g, ' ').trim().slice(0, max)`, how Electron cleans short labels and choices.
+pub fn squash(s: str, max: u64) -> str {
+    let out: str = ""
+    let space = false
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if model.is_js_space(d.c) {
+            if !space { out.push(" ") }
+            space = true
+        } else {
+            out.push(s[i..i + d.len])
+            space = false
+        }
+        i += d.len
+    }
+    model.clip(model.js_trim(out), max)
+}

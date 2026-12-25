@@ -1,0 +1,158 @@
+namespace model.unknown_tests
+
+priv const DIR: str = "packages/model/testdata/unknown"
+
+priv fn raw(name: str) -> std.json.Value needs { std.sys.Fs } {
+    std.json.Value.parse(std.sys.Fs.read_text(std.path.join(DIR, name)) ?? "") ?? std.json.Value.Null
+}
+
+priv fn value_of<T: std.Json>(x: T) -> std.json.Value { std.json.Value.parse(std.json.encode(x)) ?? std.json.Value.Null }
+
+/// The value at `path` in `v`: object keys, or list indexes written as numbers.
+priv fn at(v: std.json.Value, path: [str]) -> std.json.Value {
+    let cur = v.clone()
+    for p in path {
+        let index: Option<u64> = try std.num.parse_u64(p)
+        let next = match index {
+            .Some(i) => cur.at_view(i)
+            .None => cur.get_view(p)
+        }
+        let .Some(n) = next else { return std.json.Value.Str { value: "<absent>" } }
+        cur = n.to_owned()
+    }
+    cur
+}
+
+priv fn parse(t: str) -> std.json.Value { std.json.Value.parse(t) ?? std.json.Value.Null }
+
+priv fn has(v: std.json.Value, path: [str], key: str) -> bool { at(v, path).get_view(key) is .Some(_) }
+
+priv fn keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    out
+}
+
+priv fn thread() -> model.Thread needs { std.sys.Fs } {
+    std.json.decode<model.Thread>(raw("thread.json").encode()) ?? model.Thread {
+        id: model.Id.of<model.id.Thread>("none"), class_id: model.Id.of<model.id.Class>("none"), anchor: .General {}, title: "", messages: [],
+        rung: .Pointer, pinned: false, created_at: model.Stamp.from_unix_ms(0), updated_at: model.Stamp.from_unix_ms(0)
+    }
+}
+
+test "the files hold keys mint does not know, which decoding drops" {
+    provide { std.sys.Host } {
+        let r = raw("thread.json")
+        let before = value_of(thread())
+        assert has(r, [], "futureFlag") && !has(before, [], "futureFlag")
+        assert has(r, ["messages", "1", "widget"], "seed") && !has(before, ["messages", "1", "widget"], "seed")
+        assert thread().messages.len() == 3
+    }
+}
+
+test "a record written back unchanged is the file as read, byte for byte" {
+    provide { std.sys.Host } {
+        let r = raw("thread.json")
+        let before = value_of(thread())
+        assert model.keep_unknown(r, before, before).encode() == r.encode()
+    }
+}
+
+test "edits at several depths keep every unknown key, each after the key it followed" {
+    provide { std.sys.Host } {
+        let r = raw("thread.json")
+        let t = thread()
+        let before = value_of(t)
+        t.title = "Vectors and arrows"
+        t.messages[1].text = "An arrow with a length and a direction."
+        if t.messages[1].widget is .Some(.Quiz { title, questions, choices }) {
+            let qs = questions.clone()
+            qs[0].prompt = "Which is a vector?"
+            t.messages[1].widget = .Some(.Quiz { title: title.clone(), questions: qs, choices: choices.clone() })
+        }
+        let out = model.keep_unknown(r, before, value_of(t))
+        assert at(out, ["title"]) == std.json.Value.Str { value: "Vectors and arrows" }
+        assert keys(out)[3] == "title" && keys(out)[4] == "futureFlag"
+        assert at(out, ["anchor", "mood"]) == std.json.Value.Str { value: "curious" }
+        assert at(out, ["messages", "1", "text"]) == std.json.Value.Str { value: "An arrow with a length and a direction." }
+        assert at(out, ["messages", "1", "tokens"]).encode() == "200"
+        assert at(out, ["messages", "1", "widget", "seed"]).encode() == "42"
+        assert at(out, ["messages", "1", "widget", "questions", "0", "difficulty"]).encode() == "3"
+        assert at(out, ["messages", "1", "widget", "questions", "0", "prompt"]) == std.json.Value.Str { value: "Which is a vector?" }
+        assert at(out, ["messages", "0", "reactions", "0"]) == std.json.Value.Str { value: "thumbs-up" }
+        assert at(out, ["syncedAt"]) == std.json.Value.Str { value: "2026-11-03T00:00:00.000Z" }
+        // What mint reads from the result is exactly the edited record.
+        assert std.json.decode<model.Thread>(out.encode())? == t
+    }
+}
+
+test "messages moved, added and removed: unknown keys follow their message by id, and leave with it" {
+    provide { std.sys.Host } {
+        let r = raw("thread.json")
+        let t = thread()
+        let before = value_of(t)
+        let m1 = t.messages[0].clone()
+        let m2 = t.messages[1].clone()
+        let m4 = model.ThreadMessage { id: model.Id.of<model.id.Message>("m4"), role: .Tutor, text: "Anytime.", at: model.Stamp.from_unix_ms(0) }
+        t.messages = [m2, m1, m4]
+        let out = model.keep_unknown(r, before, value_of(t))
+        assert at(out, ["messages", "0", "id"]) == std.json.Value.Str { value: "m2" }
+        assert at(out, ["messages", "0", "tokens"]).encode() == "200"
+        assert at(out, ["messages", "1", "reactions", "0"]) == std.json.Value.Str { value: "thumbs-up" }
+        assert keys(at(out, ["messages", "2"])) == ["id", "role", "text", "at"]
+        assert !out.encode().contains("pinnedBy")
+        assert std.json.decode<model.Thread>(out.encode())? == t
+    }
+}
+
+test "a known optional the edit cleared stays cleared, while its unknown neighbour stays" {
+    provide { std.sys.Host } {
+        let r = raw("thread.json")
+        let t = thread()
+        let before = value_of(t)
+        assert t.messages[0].error == .Some(true)
+        t.messages[0].error = .None
+        let out = model.keep_unknown(r, before, value_of(t))
+        assert !has(out, ["messages", "0"], "error")
+        assert has(out, ["messages", "0"], "reactions")
+    }
+}
+
+test "a number Blood respells keeps the file's spelling until it changes" {
+    provide { std.sys.Host } {
+        let r = raw("class.json")
+        let meta = std.json.decode<model.ClassMeta>(r.encode())?
+        let before = value_of(meta)
+        // Blood writes the f64 hue as 200.0; the file says 200.
+        assert at(before, ["hue"]).encode() != "200"
+        meta.title = "Linear algebra, again"
+        let out = model.keep_unknown(r, before, value_of(meta))
+        assert at(out, ["hue"]).encode() == "200"
+        assert at(out, ["colour"]) == std.json.Value.Str { value: "teal" }
+        assert at(out, ["mission", "deadline"]) == std.json.Value.Str { value: "spring" }
+        meta.hue = 120.5
+        let moved = model.keep_unknown(r, before, value_of(meta))
+        assert at(moved, ["hue"]).encode() == "120.5"
+    }
+}
+
+test "list elements without an id are matched by value, then by their own position if it is free" {
+    let r = parse("[{\"topicId\":\"a\",\"x\":1,\"note\":\"keep a\"},{\"topicId\":\"b\",\"x\":2,\"note\":\"keep b\"}]")
+    let before = parse("[{\"topicId\":\"a\",\"x\":1},{\"topicId\":\"b\",\"x\":2}]")
+    let swapped = parse("[{\"topicId\":\"b\",\"x\":3},{\"topicId\":\"a\",\"x\":1}]")
+    assert model.keep_unknown(r, before, swapped).encode() == "[{\"topicId\":\"b\",\"x\":3,\"note\":\"keep b\"},{\"topicId\":\"a\",\"x\":1,\"note\":\"keep a\"}]"
+    let rp = parse("[{\"v\":1,\"u\":true},{\"v\":2,\"u\":false}]")
+    let bp = parse("[{\"v\":1},{\"v\":2}]")
+    let edited = parse("[{\"v\":7},{\"v\":2}]")
+    assert model.keep_unknown(rp, bp, edited).encode() == "[{\"v\":7,\"u\":true},{\"v\":2,\"u\":false}]"
+    // Its position taken by a moved element, a changed element is new: guessing would attach
+    // another element's unknown keys to it.
+    let moved = parse("[{\"v\":2},{\"v\":5}]")
+    assert model.keep_unknown(rp, bp, moved).encode() == "[{\"v\":2,\"u\":false},{\"v\":5}]"
+}
+
+test "same_meaning reads numbers by value and objects whatever their key order" {
+    assert model.same_meaning(parse("{\"a\":1,\"b\":[1.0,\"x\"]}"), parse("{\"b\":[1,\"x\"],\"a\":1.0}"))
+    assert !model.same_meaning(parse("{\"a\":null}"), parse("{}"))
+    assert !model.same_meaning(parse("[1,2]"), parse("[2,1]"))
+}

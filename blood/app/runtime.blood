@@ -187,8 +187,14 @@ pub fn Runtime.serve(rt: mint.Runtime, root: str, ui: |mut mint.Link| -> ()) nee
 
 // ---- the state thread ----
 
+/// The wall-clock time, as the records the state thread writes carry it.
+priv fn stamp() -> model.Stamp needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    model.Stamp.from_unix_ms(if ns > 0 { ns.to_u64() / 1_000_000 } else { 0 })
+}
+
 priv struct Running {
-    key: model.RequestKey
+    key: model.JobKey
     cancel: std.tasks.CancelSource
 }
 
@@ -209,7 +215,7 @@ priv fn state_main(rt: mint.Runtime, root: str) needs {
             n += 1
             match move item {
                 .Cmd { c } => {
-                    let step = st.apply(move c)
+                    let step = st.apply(move c, stamp())
                     next_job = settle(rt, mut st, mut running, move step, next_job)
                 }
                 .Quit => { quit = true; break }
@@ -224,9 +230,9 @@ priv fn state_main(rt: mint.Runtime, root: str) needs {
                 .Err(_) => break
             }
             m += 1
-            let ended = r.output is .Done | .Failed
+            let ended = r.output is .Done | .Failed { .. }
             let key = r.key.clone()
-            if st.accept(move r) is .Some(e) { emit(rt, move e) }
+            for e in move st.accept(move r, stamp()) { emit(rt, move e) }
             if ended { release_running(mut running, key, false) }
         }
         if !rt.quitting.load(std.sync.Ordering.Acquire) {
@@ -247,7 +253,7 @@ priv fn state_main(rt: mint.Runtime, root: str) needs {
 /// Carries out one applied command: its events go to the UI, its cancels reach their jobs and
 /// their children, and its job goes to the job host.
 priv fn settle(rt: mint.Runtime, mut st: services.Store, mut running: Vec<mint.Running>, move step: services.Step, next_job: u64) -> u64 needs {
-    services.Disk, services.Signal, mint.Pipe
+    services.Disk, services.Signal, mint.Pipe, std.sys.Clock
 } {
     let services.Step { events, start, cancel } = move step
     for key in cancel {
@@ -269,8 +275,8 @@ priv fn settle(rt: mint.Runtime, mut st: services.Store, mut running: Vec<mint.R
         .Err(e) => {
             close_launch(move e)
             release_running(mut running, key, true)
-            let ended = st.accept(model.JobReport { key: key.clone(), output: .Failed })
-            if move ended is .Some(ev) { emit(rt, move ev) }
+            let busy: model.Failure = .Internal { cause: "too many jobs are waiting to start" }
+            for ev in move st.accept(model.JobReport { key: key.clone(), output: .Failed { failure: busy } }, stamp()) { emit(rt, move ev) }
         }
     }
     next_job + 1
@@ -284,7 +290,7 @@ priv fn close_launch(move e: std.sync.SendError<mint.Launch>) {
     if move l is .Start { cancel, .. } { cancel.close() }
 }
 
-priv fn release_running(mut running: Vec<mint.Running>, key: model.RequestKey, cancel: bool) {
+priv fn release_running(mut running: Vec<mint.Running>, key: model.JobKey, cancel: bool) {
     let i: u64 = 0
     while i < running.len() {
         if running[i].key == key {
@@ -321,14 +327,15 @@ priv fn quit_state(rt: mint.Runtime, mut st: services.Store, move running: Vec<m
     let started = std.sys.Clock.now()
     let saved = true
     for key in st.live_keys() {
-        let step = st.apply(.Stop { class: key.class.clone(), request: key.request })
-        if step.events.any({ e => e is .Refused { .. } }) { saved = false }
+        let .Some(request) = key.request() else { continue }
+        let step = st.apply(.Stop { request }, stamp())
+        if step.events.any({ e => e is .Answer { outcome: .Failed { .. }, .. } }) { saved = false }
         let _ = settle(rt, mut st, mut running, move step, 0)
     }
     let groups = std.sync.Shared.with_mutex(rt.children) { mut reg => reg.groups(.None) }
     services.signal_groups(groups.clone(), services.SIGTERM)
     for e in move st.flush() {
-        if e is .Refused { .. } { saved = false }
+        if e is .SaveFailed { .. } { saved = false }
         emit(rt, move e)
     }
     if st.has_dirty() { saved = false }
@@ -471,7 +478,7 @@ pub fn Link.pending(l: mint.Link) -> u64 { l.pending.len() }
 /// The bytes of text held in unsent commands.
 pub fn Link.pending_bytes(l: mint.Link) -> u64 {
     let n: u64 = 0
-    for c in l.pending { if c is .SaveText { text, .. } { n += text.len() } }
+    for c in l.pending { if c is .Ui { change: .ChatDraft { text, .. } } { n += text.len() } }
     n
 }
 

@@ -1,0 +1,181 @@
+namespace model.desk_tests
+
+priv const COURSE: str = "packages/model/testdata/electron/course"
+
+priv fn read_file<T: std.Json>(path: str, move fallback: T) -> T needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(COURSE, path)) ?? ""
+    let r = try { std.json.decode<T>(text)? }
+    match move r {
+        .Ok(t) => t
+        .Err(_) => fallback
+    }
+}
+
+/// Electron's course class, every part from its own files.
+priv fn course() -> Option<model.ClassBundle> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(COURSE, "class.json")) ?? ""
+    let decoded = try { std.json.decode<model.ClassMeta>(text)? }
+    let .Ok(meta) = move decoded else { return .None }
+    let b = model.ClassBundle.new(meta)
+    b.sources = read_file("state/sources.json", [])
+    b.source_proposals = read_file("state/proposals.json", [])
+    b.diagnostic = read_file("state/diagnostic.json", .None)
+    b.curriculum = read_file("state/curriculum.json", .None)
+    b.curriculum_proposals = read_file("state/curriculumProposals.json", [])
+    b.progress = read_file("state/progress.json", model.IdMap.new())
+    b.sessions = read_file("state/sessions.json", [])
+    b.threads = read_file("state/threads.json", [])
+    b.annotations = read_file("state/annotations.json", [])
+    b.records = read_file("state/records.json", [])
+    b.glossary = read_file("state/glossary.json", [])
+    b.notes = read_file("state/notes.json", [])
+    b.explorables = read_file("state/explorables.json", [])
+    b.help_events = read_file("state/helpEvents.json", [])
+    b.independence.history = read_file("state/independenceHistory.json", [])
+    let topics = model.all_topics(b.curriculum)
+    if topics.len() > 0 { b.next_topic_id = .Some(topics[0].id.clone()) }
+    .Some(b)
+}
+
+priv fn part(b: model.ClassBundle, move p: model.ClassPart) -> model.Event { .ClassPart { class: b.meta.id.clone(), part: p } }
+
+test "every part the course has is real: the proof below starts from a full class" {
+    provide { std.sys.Host } {
+        let .Some(b) = course() else { assert false; return }
+        assert b.sources.len() > 0 && b.sessions.len() > 0 && b.threads.len() >= 3 && b.notes.len() >= 2
+        assert b.curriculum is .Some(_) && b.progress.len() > 0 && b.explorables.len() > 0
+        assert b.annotations.len() > 0 && b.records.len() > 0 && b.glossary.len() > 0 && b.help_events.len() > 0
+        assert b.threads[0].messages.len() >= 4
+    }
+}
+
+test "loading a class and applying its ClassPart events equals loading the final class" {
+    provide { std.sys.Host } {
+        let .Some(fin) = course() else { assert false; return }
+        // An older copy of the class: every part differs from the final one, a different way each.
+        let old = fin.clone()
+        old.meta.title = "Old title"
+        old.sources = []
+        old.source_proposals = []
+        old.diagnostic = .None
+        old.curriculum = .None
+        old.curriculum_proposals = []
+        old.progress = model.IdMap.new()
+        old.sessions = []
+        let _ = try old.threads[0].messages.pop()
+        old.threads[0].messages[1].text = "an earlier version of this message"
+        let _ = try old.threads.remove(1)
+        old.threads[1].title = "Old chat title"
+        old.threads[1].pinned = !fin.threads[2].pinned
+        let gone = fin.threads[3].clone()
+        gone.id = model.Id.of<model.id.Thread>("thread_gone")
+        old.threads.push(gone)
+        old.annotations = []
+        old.records = []
+        old.glossary = []
+        old.notes[0].body = "an older body"
+        let _ = try old.notes.pop()
+        let stale = fin.notes[0].clone()
+        stale.id = model.Id.of<model.id.Note>("note_gone")
+        old.notes.push(stale)
+        old.explorables = []
+        old.independence = model.IndependenceState.none()
+        old.help_events = []
+        old.next_topic_id = .None
+        assert old != fin
+
+        let d = model.Desk {}
+        d.apply(.ClassLoaded { bundle: old.clone() })
+        let t0 = fin.threads[0].clone()
+        let events: Vec<model.Event> = [
+            part(fin, .Meta(fin.meta.clone())),
+            part(fin, .Sources(fin.sources.clone())),
+            part(fin, .SourceProposals(fin.source_proposals.clone())),
+            part(fin, .Diagnostic(fin.diagnostic.clone())),
+            part(fin, .Curriculum(fin.curriculum.clone())),
+            part(fin, .CurriculumProposals(fin.curriculum_proposals.clone())),
+            part(fin, .Progress(fin.progress.clone())),
+            part(fin, .Session(fin.sessions[0].clone())),
+            // A changed message is replaced where it is; a new one is appended.
+            part(fin, .Message { thread: t0.id.clone(), message: t0.messages[1].clone() }),
+            part(fin, .Message { thread: t0.id.clone(), message: t0.messages[t0.messages.len() - 1].clone() }),
+            part(fin, .ThreadHead { thread: fin.threads[2].id.clone(), title: fin.threads[2].title.clone(), rung: fin.threads[2].rung, pinned: fin.threads[2].pinned, updated_at: fin.threads[2].updated_at.clone() }),
+            part(fin, .ThreadRemoved(model.Id.of<model.id.Thread>("thread_gone"))),
+            part(fin, .Thread(fin.threads[1].clone())),
+            part(fin, .Annotations(fin.annotations.clone())),
+            part(fin, .Records(fin.records.clone())),
+            part(fin, .Glossary(fin.glossary.clone())),
+            part(fin, .Note(fin.notes[0].clone())),
+            part(fin, .Note(fin.notes[1].clone())),
+            part(fin, .NoteRemoved(model.Id.of<model.id.Note>("note_gone"))),
+            part(fin, .Explorable(fin.explorables[0].clone())),
+            part(fin, .Independence(fin.independence.clone())),
+            part(fin, .HelpEvents(fin.help_events.clone())),
+            part(fin, .Next { topic: fin.next_topic_id.clone(), reviews_due: fin.reviews_due.clone() }),
+        ]
+        for e in move events { d.apply(move e) }
+        // A thread removed from the middle comes back at the end: compare by id order of `fin`.
+        let .Some(got) = d.class else { assert false; return }
+        assert got.threads.len() == fin.threads.len()
+        let moved = got.threads.clone()
+        let reordered: Vec<model.Thread> = []
+        for t in fin.threads {
+            for m in moved { if m.id == t.id { reordered.push(m.clone()) } }
+        }
+        let same = got.clone()
+        same.threads = reordered
+        assert same == fin
+    }
+}
+
+test "a whole thread part adds a chat, and parts for another class change nothing" {
+    provide { std.sys.Host } {
+        let .Some(fin) = course() else { assert false; return }
+        let old = fin.clone()
+        let _ = try old.threads.remove(1)
+        let d = model.Desk {}
+        d.apply(.ClassLoaded { bundle: old.clone() })
+        d.apply(.ClassPart { class: model.Id.of<model.id.Class>("other"), part: .Thread(fin.threads[1].clone()) })
+        assert d.class == .Some(old.clone())
+        d.apply(part(fin, .Thread(fin.threads[1].clone())))
+        let .Some(got) = d.class else { assert false; return }
+        assert got.threads.len() == fin.threads.len()
+        assert got.threads[got.threads.len() - 1] == fin.threads[1]
+        d.apply(part(fin, .SessionRemoved(fin.sessions[0].id.clone())))
+        d.apply(part(fin, .ExplorableRemoved(fin.explorables[0].id.clone())))
+        let .Some(after) = d.class else { assert false; return }
+        assert after.sessions.is_empty() && after.explorables.is_empty()
+    }
+}
+
+test "deleting the open class empties the desk and forgets its interface state" {
+    let c = model.Id.of<model.id.Class>("algebra")
+    let d = model.Desk { class: .Some(model.ClassBundle.new(model.ClassMeta.new(c, "Algebra", model.Stamp.from_unix_ms(0), [], 0.0))) }
+    let save = d.change(.ChatDraft { class: c.clone(), thread: .None, text: "half a question" })
+    assert save.coalesce_key() == .Some("ui/chat/algebra/")
+    assert d.ui.drafts.chat_text(c, .None) == "half a question"
+    d.apply(.ClassDeleted { class: c.clone() })
+    assert d.class is .None
+    assert d.ui.drafts.chat_text(c, .None) == ""
+}
+
+test "background progress is kept while it runs, and a failure only when nobody awaits it" {
+    let c = model.Id.of<model.id.Class>("algebra")
+    let d = model.Desk {}
+    let job = model.JobId { raw: 7 }
+    d.apply(.Progress { progress: model.Progress { class: c.clone(), job, label: "Importing", state: .Running, notice: false } })
+    assert d.progress.len() == 1
+    d.apply(.Progress { progress: model.Progress { class: c.clone(), job, label: "Importing", state: .Done, notice: false } })
+    assert d.progress.is_empty()
+    d.apply(.Progress { progress: model.Progress { class: c.clone(), job, label: "Importing", state: .Error { failure: .Learner { message: "No readable text was found in that source." } }, notice: true } })
+    assert d.progress.len() == 1
+}
+
+test "a quick-course part being written streams by class and part and leaves the desk alone" {
+    let c = model.Id.of<model.id.Class>("quick")
+    let d = model.Desk { class: .Some(model.ClassBundle.new(model.ClassMeta.new(c, "Quick", model.Stamp.from_unix_ms(0), [], 0.0))) }
+    let before = d.clone()
+    d.apply(.Writing { class: c.clone(), part: model.Id.of<model.id.Part>("p2"), piece: .Delta("Eigenvectors keep") })
+    d.apply(.Writing { class: c.clone(), part: model.Id.of<model.id.Part>("p2"), piece: .Reset })
+    assert d == before
+}

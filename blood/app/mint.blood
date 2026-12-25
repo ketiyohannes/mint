@@ -1,5 +1,7 @@
 /// The root of the app: one state for every window, and the messages that change it. Features
-/// own their slice and are lifted here with `View.scope` and `Cmds.scope`. Feature packages never
+/// own their slice and are lifted here with `View.scope` and `Cmds.scope`. What they all show
+/// lives in one `model.Desk`, which the root keeps from the state thread's events and lends to
+/// each feature's `draw` and `update`. Feature packages never
 /// use each other: what one wants from another travels as a `model.Intent` that the root holds
 /// until its class is loaded, then delivers.
 namespace mint
@@ -31,8 +33,10 @@ pub struct State {
     pub shell: shell.State = shell.State {}
     pub chat: chat.State = chat.State {}
     pub lessons: lessons.State = lessons.State {}
+    pub desk: model.Desk = model.Desk {}
     pub intents: mint.Router = mint.Router.new()
-    /// Commands waiting for the runtime to hand them to the state thread.
+    /// Commands waiting for the runtime to hand them to the state thread. Kept for the life of
+    /// the app, so the request ids it hands out never repeat.
     pub out: model.Outbox = model.Outbox.new()
     /// Commands the runtime refused, so the learner knows those actions did not happen.
     pub refused: u64 = 0
@@ -55,8 +59,8 @@ pub fn draw(s: State, mut v: ui.View<Msg>) {
                         for r in shell.regions(s.shell) {
                             v.col(r.key(), r.frame()) { mut v =>
                                 match r {
-                                    .Main => v.scope("chat", |move m: chat.Msg| -> Msg { .Chat { m } }, |mut c| { chat.draw(s.chat, mut c) })
-                                    .Side => v.scope("lessons", |move m: lessons.Msg| -> Msg { .Lessons { m } }, |mut c| { lessons.draw(s.lessons, mut c) })
+                                    .Main => v.scope("chat", |move m: chat.Msg| -> Msg { .Chat { m } }, |mut c| { chat.draw(s.chat, s.desk, mut c) })
+                                    .Side => v.scope("lessons", |move m: lessons.Msg| -> Msg { .Lessons { m } }, |mut c| { lessons.draw(s.lessons, s.desk, mut c) })
                                 }
                             }
                         }
@@ -81,6 +85,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Event { e } => {
             chat.on_event(mut s.chat, e)
             let released = s.intents.on_event(e)
+            s.desk.apply(move e)
             for i in move released { deliver(mut s, move i, mut cmds) }
         }
     }
@@ -97,13 +102,13 @@ priv fn enter_shell(mut s: State, m: shell.Msg, mut cmds: ui.Cmds<Msg>) {
 
 priv fn enter_chat(mut s: State, move m: chat.Msg, mut cmds: ui.Cmds<Msg>) {
     let c = ui.Cmds.new<chat.Msg>()
-    chat.update(mut s.chat, move m, mut c, mut s.out)
+    chat.update(mut s.chat, move m, s.desk, mut c, mut s.out)
     c.drain { move e => cmds.push(e.map(|move m: chat.Msg| -> Msg { .Chat { m } })) }
 }
 
 priv fn enter_lessons(mut s: State, move m: lessons.Msg, mut cmds: ui.Cmds<Msg>) {
     let c = ui.Cmds.new<lessons.Msg>()
-    lessons.update(mut s.lessons, move m, mut c, mut s.out)
+    lessons.update(mut s.lessons, move m, s.desk, mut c, mut s.out)
     c.drain { move e => cmds.push(e.map(|move m: lessons.Msg| -> Msg { .Lessons { m } })) }
 }
 
@@ -128,6 +133,8 @@ priv fn route(mut s: State, mut cmds: ui.Cmds<Msg>) {
 /// The one place that knows which feature an intent is for.
 priv fn deliver(mut s: State, move i: model.Intent, mut cmds: ui.Cmds<Msg>) {
     match move i {
-        .RevealLesson { class, lesson } => enter_lessons(mut s, .Reveal { class, lesson }, mut cmds)
+        .RevealLesson { class, session } => enter_lessons(mut s, .Reveal { class, session }, mut cmds)
+        // The features these are for are later slices'; until they exist nothing receives them.
+        .OpenSource { .. } | .ShowTab { .. } | .RunTool { .. } | .Quote { .. } => {}
     }
 }

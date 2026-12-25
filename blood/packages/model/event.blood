@@ -1,0 +1,220 @@
+/// What the state thread tells the interface: the one answer to each request, the pieces of a
+/// streamed reply, the class as it changes, and background progress.
+namespace model
+
+@derive(Eq, Show)
+pub enum Event {
+    /// The one answer to `Command.Ask` with this request.
+    Answer { request: model.RequestId, outcome: model.Outcome }
+    /// A piece of a reply still streaming for this request.
+    Stream { request: model.RequestId, piece: model.StreamPiece }
+    /// The whole class, once, when it loads.
+    ClassLoaded { bundle: model.ClassBundle }
+    /// One part of a loaded class changed. Small: a reply to a long chat sends that message,
+    /// not the chat.
+    ClassPart { class: model.Id<model.id.Class>, part: model.ClassPart }
+    ClassDeleted { class: model.Id<model.id.Class> }
+    /// A piece of the quick-course part being written, which no request waits on. Typed by class
+    /// and part, where Electron spelled them into a stream id (`quick:<class>:<part>`).
+    Writing { class: model.Id<model.id.Class>, part: model.Id<model.id.Part>, piece: model.WritingPiece }
+    /// The sidebar's list changed.
+    Classes { list: Vec<model.ClassSummary> }
+    Settings { view: model.SettingsView }
+    Progress { progress: model.Progress }
+    Update { status: model.UpdateStatus }
+    /// Interface state or an autosave could not be written; it stays queued and is tried again.
+    SaveFailed { key: str, failure: model.Failure }
+    Pong { seq: u64 }
+}
+
+/// How a request ended.
+@derive(Eq, Show)
+pub enum Outcome {
+    Done { reply: model.Reply }
+    /// Not attempted: the state thread found a reason in what it holds.
+    Refused { refusal: model.Refusal }
+    /// Attempted, and it went wrong.
+    Failed { failure: model.Failure }
+    /// Stopped by `Command.Stop`; what it produced before is kept.
+    Stopped
+}
+
+/// What a finished request gives back. Records the class already holds come as `ClassPart`
+/// events first; the reply names them by id instead of copying them.
+@derive(Eq, Show)
+pub enum Reply {
+    Nothing
+    Settings(model.SettingsView)
+    TestedProvider { ok: bool, message: str }
+    Models { models: Vec<model.ModelOption>, error: Option<str> }
+    Classes(Vec<model.ClassSummary>)
+    Class(model.Id<model.id.Class>)
+    /// Sources added, and what went wrong with each of the others.
+    Added { sources: Vec<model.Id<model.id.Source>>, errors: Vec<str> }
+    Source(model.Id<model.id.Source>)
+    SourceDoc(model.SourceDoc)
+    /// The original file of a PDF; `.None` for other kinds.
+    Original(Option<str>)
+    Session(model.Id<model.id.Session>)
+    Thread(model.Id<model.id.Thread>)
+    Note(model.Id<model.id.Note>)
+    Term { accepted: bool, feedback: str, term: Option<model.Id<model.id.Term>> }
+    Explorable(model.Id<model.id.Explorable>)
+    Update(model.UpdateStatus)
+}
+
+/// A model a harness offers.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ModelOption {
+    /// The id passed to the harness.
+    pub id: str
+    pub label: str
+    pub description: str
+    @std.Json(omit_empty: true) pub is_default: Option<bool> = .None
+}
+
+@derive(Eq, Show)
+pub enum StreamPiece {
+    /// Sent once, first, so the interface knows the chat before the reply finishes.
+    Thread(model.Id<model.id.Thread>)
+    Delta(str)
+    /// Forget the text so far for this request (a malformed turn is being retried).
+    Reset
+}
+
+@derive(Eq, Show)
+pub enum WritingPiece {
+    Delta(str)
+    /// Forget the text so far for this part (it is being written again).
+    Reset
+}
+
+/// A job the learner did not ask to wait on: an import, a plan, a course being written.
+@derive(Copy, Eq, Hash, Show)
+pub struct JobId { pub raw: u64 }
+
+@derive(Eq, Show)
+pub enum ProgressState {
+    Running
+    Done
+    Error { failure: model.Failure }
+}
+
+@derive(Eq, Show)
+pub struct Progress {
+    pub class: model.Id<model.id.Class>
+    pub job: model.JobId
+    pub label: str
+    pub state: model.ProgressState
+    /// A failure nobody awaits, shown as a notice.
+    pub notice: bool
+}
+
+/// One part of a loaded class: the unit `ClassPart` replaces.
+@derive(Eq, Show)
+pub enum ClassPart {
+    Meta(model.ClassMeta)
+    Sources(Vec<model.SourceMeta>)
+    SourceProposals(Vec<model.SourceProposal>)
+    Diagnostic(Option<model.Diagnostic>)
+    Curriculum(Option<model.Curriculum>)
+    CurriculumProposals(Vec<model.CurriculumProposal>)
+    Contents(Option<model.Contents>)
+    QuickCourse(Option<model.QuickCourse>)
+    Progress(model.IdMap<model.id.Topic, model.TopicProgress>)
+    /// A session, new or changed.
+    Session(model.Session)
+    SessionRemoved(model.Id<model.id.Session>)
+    /// A chat, new or replaced whole.
+    Thread(model.Thread)
+    /// A chat's own fields changed; its messages stay.
+    ThreadHead { thread: model.Id<model.id.Thread>, title: str, rung: model.Rung, pinned: bool, updated_at: model.Stamp }
+    /// One message of a chat, new (appended) or changed (replaced in place).
+    Message { thread: model.Id<model.id.Thread>, message: model.ThreadMessage }
+    ThreadRemoved(model.Id<model.id.Thread>)
+    Annotations(Vec<model.Annotation>)
+    Records(Vec<model.LearningRecord>)
+    Glossary(Vec<model.GlossaryTerm>)
+    Note(model.NoteDoc)
+    NoteRemoved(model.Id<model.id.Note>)
+    Explorable(model.Explorable)
+    ExplorableRemoved(model.Id<model.id.Explorable>)
+    Independence(model.IndependenceState)
+    HelpEvents(Vec<model.HelpEvent>)
+    /// What to study next, and which lessons are due for review.
+    Next { topic: Option<model.Id<model.id.Topic>>, reviews_due: Vec<model.Id<model.id.Topic>> }
+}
+
+/// `part` laid over the bundle.
+pub fn ClassBundle.apply(mut b: model.ClassBundle, move part: model.ClassPart) {
+    match move part {
+        .Meta(m) => b.meta = m
+        .Sources(s) => b.sources = s
+        .SourceProposals(s) => b.source_proposals = s
+        .Diagnostic(d) => b.diagnostic = d
+        .Curriculum(c) => b.curriculum = c
+        .CurriculumProposals(c) => b.curriculum_proposals = c
+        .Contents(c) => b.contents = c
+        .QuickCourse(q) => b.quick_course = q
+        .Progress(p) => b.progress = p
+        .Session(s) => {
+            for i in 0..b.sessions.len() {
+                if b.sessions[i].id == s.id { b.sessions[i] = s; return }
+            }
+            b.sessions.push(s)
+        }
+        .SessionRemoved(id) => b.sessions.retain { s => s.id != id }
+        .Thread(t) => {
+            for i in 0..b.threads.len() {
+                if b.threads[i].id == t.id { b.threads[i] = t; return }
+            }
+            b.threads.push(t)
+        }
+        .ThreadHead { thread, title, rung, pinned, updated_at } => {
+            for t in mut b.threads {
+                if t.id == thread {
+                    t.title = title
+                    t.rung = rung
+                    t.pinned = pinned
+                    t.updated_at = updated_at
+                    return
+                }
+            }
+        }
+        .Message { thread, message } => {
+            let id = message.id.clone()
+            let ti = b.threads.len()
+            for i in 0..b.threads.len() { if b.threads[i].id == thread { ti = i } }
+            if ti == b.threads.len() { return }
+            let n = b.threads[ti].messages.len()
+            let at = n
+            for i in 0..n { if b.threads[ti].messages[i].id == id { at = i } }
+            if at < n { b.threads[ti].messages[at] = message } else { b.threads[ti].messages.push(message) }
+        }
+        .ThreadRemoved(id) => b.threads.retain { t => t.id != id }
+        .Annotations(a) => b.annotations = a
+        .Records(r) => b.records = r
+        .Glossary(g) => b.glossary = g
+        .Note(n) => {
+            for i in 0..b.notes.len() {
+                if b.notes[i].id == n.id { b.notes[i] = n; return }
+            }
+            b.notes.push(n)
+        }
+        .NoteRemoved(id) => b.notes.retain { n => n.id != id }
+        .Explorable(e) => {
+            for i in 0..b.explorables.len() {
+                if b.explorables[i].id == e.id { b.explorables[i] = e; return }
+            }
+            b.explorables.push(e)
+        }
+        .ExplorableRemoved(id) => b.explorables.retain { e => e.id != id }
+        .Independence(s) => b.independence = s
+        .HelpEvents(h) => b.help_events = h
+        .Next { topic, reviews_due } => {
+            b.next_topic_id = topic
+            b.reviews_due = reviews_due
+        }
+    }
+}

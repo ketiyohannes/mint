@@ -3,9 +3,15 @@
 namespace mint
 
 @derive(Eq, Show)
+priv struct Loading {
+    class: model.Id<model.id.Class>
+    request: model.RequestId
+}
+
+@derive(Eq, Show)
 pub struct Router {
-    priv loaded: Vec<model.ClassId> = []
-    priv loading: Vec<model.ClassId> = []
+    priv loaded: Vec<model.Id<model.id.Class>> = []
+    priv loading: Vec<mint.Loading> = []
     priv held: Vec<model.Intent> = []
 }
 
@@ -13,28 +19,38 @@ pub fn Router.new() -> mint.Router { mint.Router {} }
 
 /// The intent to deliver now, or `.None` when it is held for its class to load.
 pub fn Router.take(mut r: mint.Router, move i: model.Intent, mut out: model.Outbox) -> Option<model.Intent> {
-    let class = i.class()
+    let class: model.Id<model.id.Class> = i.class().to_owned()
     if r.loaded.contains(class) { return .Some(move i) }
-    if !r.loading.contains(class) {
-        r.loading.push(class.clone())
-        out.send(.LoadClass { class })
+    if !r.loading.any({ l => l.class == class }) {
+        let request = out.ask(.Classes(.Load { class: class.clone() }))
+        r.loading.push(mint.Loading { class: class.clone(), request })
     }
     r.held.push(move i)
     .None
 }
 
-/// The intents an event releases, in the order they were held. A class that failed to load or
-/// was deleted discards its held intents, so nothing for it is delivered later.
+/// The intents an event releases, in the order they were held. A class whose load was refused
+/// or failed, or that was deleted, discards its held intents, so nothing for it arrives later.
 pub fn Router.on_event(mut r: mint.Router, e: model.Event) -> Vec<model.Intent> {
     match e {
-        .ClassLoaded { class } => {
-            forget(mut r.loading, class)
+        .ClassLoaded { bundle } => {
+            let class = bundle.meta.id.clone()
+            r.loading.retain { l => l.class != class }
             if !r.loaded.contains(class) { r.loaded.push(class.clone()) }
             release(mut r, class, true)
         }
-        .ClassLoadFailed { class } | .ClassDeleted { class } => {
-            forget(mut r.loading, class)
-            forget(mut r.loaded, class)
+        .Answer { request, outcome } => {
+            if outcome is .Done { .. } { return [] }
+            let found: Option<model.Id<model.id.Class>> = .None
+            for l in r.loading { if l.request == request { found = .Some(l.class.clone()) } }
+            let .Some(class) = found else { return [] }
+            r.loading.retain { l => l.request != request }
+            let _ = release(mut r, class, false)
+            []
+        }
+        .ClassDeleted { class } => {
+            r.loading.retain { l => l.class != class }
+            r.loaded.retain { c => c != class }
             let _ = release(mut r, class, false)
             []
         }
@@ -44,11 +60,7 @@ pub fn Router.on_event(mut r: mint.Router, e: model.Event) -> Vec<model.Intent> 
 
 pub fn Router.held_count(r: mint.Router) -> u64 { r.held.len() }
 
-priv fn forget(mut ids: Vec<model.ClassId>, class: model.ClassId) {
-    ids.retain { c => c != class }
-}
-
-priv fn release(mut r: mint.Router, class: model.ClassId, keep: bool) -> Vec<model.Intent> {
+priv fn release(mut r: mint.Router, class: model.Id<model.id.Class>, keep: bool) -> Vec<model.Intent> {
     let out: Vec<model.Intent> = []
     let rest: Vec<model.Intent> = []
     for i in move std.mem.take(mut r.held) {

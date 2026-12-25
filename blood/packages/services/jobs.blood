@@ -39,7 +39,7 @@ priv struct ChildEntry {
 /// lock, never held across the spawn itself: `admit` before, `register` after.
 pub struct Children {
     priv entries: Vec<services.ChildEntry> = []
-    priv keys: Vec<model.RequestKey> = []
+    priv keys: Vec<model.JobKey> = []
     /// Set by quit: no child may start any more.
     priv closed: bool = false
     /// Spawns admitted and not yet registered or killed.
@@ -66,7 +66,7 @@ priv fn Children.admit(mut c: services.Children, cancelled: bool) -> bool {
 
 /// Finishes an admitted spawn. If the registry closed or the job was cancelled meanwhile, the
 /// child is killed here, under the lock, before the spawn stops counting, and is not registered.
-priv fn Children.register(mut c: services.Children, job: u64, move key: model.RequestKey, pgid: u32, cancelled: bool) -> bool needs { services.Signal } {
+priv fn Children.register(mut c: services.Children, job: u64, move key: model.JobKey, pgid: u32, cancelled: bool) -> bool needs { services.Signal } {
     c.starting -= 1
     if c.closed || cancelled {
         signal_groups([pgid], SIGKILL)
@@ -79,7 +79,7 @@ priv fn Children.register(mut c: services.Children, job: u64, move key: model.Re
 /// Gives back an admitted spawn that started nothing.
 priv fn Children.abandon(mut c: services.Children) { c.starting -= 1 }
 
-priv fn Children.add(mut c: services.Children, job: u64, move key: model.RequestKey, pgid: u32) {
+priv fn Children.add(mut c: services.Children, job: u64, move key: model.JobKey, pgid: u32) {
     c.entries.push(services.ChildEntry { job, pgid })
     c.keys.push(key)
 }
@@ -106,7 +106,7 @@ pub fn Children.groups(c: services.Children, job: Option<u64>) -> Vec<u32> {
     out
 }
 
-pub fn Children.groups_of(c: services.Children, key: model.RequestKey) -> Vec<u32> {
+pub fn Children.groups_of(c: services.Children, key: model.JobKey) -> Vec<u32> {
     let out: Vec<u32> = []
     for i in 0..c.entries.len() {
         if c.keys[i] == key { out.push(c.entries[i].pgid) }
@@ -130,7 +130,7 @@ pub fn group_alive(pgid: u32) -> bool needs { services.Signal } {
 /// child processes go into. The runtime builds it and closes it when the job returns.
 pub linear struct JobCtx {
     priv id: u64
-    priv key: model.RequestKey
+    priv key: model.JobKey
     priv cancel: std.tasks.CancelSource
     priv reports: std.sync.Sink<model.JobReport>
     priv bell: std.sync.Sink<()>
@@ -139,7 +139,7 @@ pub linear struct JobCtx {
 
 pub fn JobCtx.open(
     id: u64,
-    move key: model.RequestKey,
+    move key: model.JobKey,
     move cancel: std.tasks.CancelSource,
     move reports: std.sync.Sink<model.JobReport>,
     move bell: std.sync.Sink<()>,
@@ -148,7 +148,7 @@ pub fn JobCtx.open(
     services.JobCtx { id, key, cancel, reports, bell, children }
 }
 
-pub fn JobCtx.key(c: services.JobCtx) -> model.RequestKey { c.key.clone() }
+pub fn JobCtx.key(c: services.JobCtx) -> model.JobKey { c.key.clone() }
 
 /// Sends one report and wakes the state thread. Blocks while the report queue is full, which
 /// slows only this job.
@@ -229,7 +229,8 @@ pub fn JobCtx.close(move c: services.JobCtx, ok: bool) needs { services.Signal }
     let left = std.sync.Shared.with_mutex(children) { mut reg => reg.groups(.Some(id)) }
     signal_groups(left.clone(), SIGKILL)
     std.sync.Shared.with_mutex(children) { mut reg => { for g in left { reg.remove(g) } } }
-    let _ = reports.send(model.JobReport { key, output: if ok { .Done } else { .Failed } })
+    let output: model.JobOutput = if ok { .Done } else { .Failed { failure: .Internal { cause: "the job failed" } } }
+    let _ = reports.send(model.JobReport { key, output })
     let _ = bell.try_send(())
     std.sync.Sink.release(move reports)
     std.sync.Sink.release(move bell)

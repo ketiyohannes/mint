@@ -12,14 +12,14 @@ priv fn late_after_delete(mut link: mint.Link, rt: mint.Runtime, root: str) need
     assert load(mut link, rt, mut seen, "doomed")
     let gate = new_pipe()
     let k = key("doomed", 1)
-    let _ = link.send(rt, .Ask { class: class("doomed"), request: k.request, prompt: "say:early;fd:${gate.r};say:late" })
-    assert await_event(mut link, rt, mut seen, .Reply { class: class("doomed"), request: k.request, text: "early" }, 5_000_000_000)
-    let _ = link.send(rt, .DeleteClass { class: class("doomed") })
-    assert await_event(mut link, rt, mut seen, .ClassDeleted { class: class("doomed") }, 5_000_000_000)
+    let _ = link.send(rt, ask(k, "say:early;fd:${gate.r};say:late"))
+    assert await_event(mut link, rt, mut seen, delta(k, "early"), 5_000_000_000)
+    let _ = delete(mut link, rt, "doomed")
+    assert await_event(mut link, rt, mut seen, deleted("doomed"), 5_000_000_000)
     assert !exists(dir_of(root, "doomed"))
     write_bytes(gate.w, 1)
     assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
-    assert !anything_after_delete(seen, class("doomed"))
+    assert !anything_after_delete(seen, class("doomed"), [k.request])
     assert replies(seen, k) == "early"
     assert !exists(dir_of(root, "doomed"))
     close_pipe(gate)
@@ -45,11 +45,11 @@ priv fn queued_before_delete(mut link: mint.Link, rt: mint.Runtime, root: str, d
     assert load(mut link, rt, mut seen, "other")
     let gate = new_pipe()
     let k = key("doomed", 1)
-    let _ = link.send(rt, .Ask { class: class("doomed"), request: k.request, prompt: "fd:${gate.r};say:late-1;say:late-2" })
+    let _ = link.send(rt, ask(k, "fd:${gate.r};say:late-1;say:late-2"))
     // Hold the state thread inside a save of another class.
-    disk.hold("other")
+    disk.hold("interface")
     let entered = disk.entered()
-    let _ = link.send(rt, .SaveText { doc: doc("other", "draft"), text: "hello" })
+    let _ = link.send(rt, draft("other", "draft", "hello"))
     assert disk.wait_entered(entered + 1, 5_000_000_000)
     // The job finishes while the state thread is held: its three reports wait in the queue.
     write_bytes(gate.w, 1)
@@ -59,15 +59,15 @@ priv fn queued_before_delete(mut link: mint.Link, rt: mint.Runtime, root: str, d
     }
     assert rt.reports_waiting() == 3
     // The delete is queued behind the save; commands are applied before queued reports.
-    let _ = link.send(rt, .DeleteClass { class: class("doomed") })
+    let _ = delete(mut link, rt, "doomed")
     disk.release()
-    assert await_event(mut link, rt, mut seen, .ClassDeleted { class: class("doomed") }, 5_000_000_000)
+    assert await_event(mut link, rt, mut seen, deleted("doomed"), 5_000_000_000)
     assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
     assert count_replies(seen, k) == 0
-    assert !anything_after_delete(seen, class("doomed"))
-    assert !seen.any({ e => e is .ReplyDone { class, .. } && class == k.class })
+    assert !anything_after_delete(seen, class("doomed"), [k.request])
+    assert !seen.any({ e => e is .Answer { request, .. } && request == k.request })
     assert !exists(dir_of(root, "doomed"))
-    assert read(std.path.join(dir_of(root, "other"), "docs/draft.txt")) == "hello"
+    assert saved_draft(root, "other", "draft") == "hello"
     close_pipe(gate)
 }
 
@@ -94,21 +94,21 @@ priv fn other_class_survives(mut link: mint.Link, rt: mint.Runtime, root: str) n
     let g1 = new_pipe()
     let g2 = new_pipe()
     let gone = key("doomed", 1)
-    let live = key("kept", 1)
-    let _ = link.send(rt, .Ask { class: class("doomed"), request: gone.request, prompt: "say:a;fd:${g1.r};say:b" })
-    let _ = link.send(rt, .Ask { class: class("kept"), request: live.request, prompt: "say:a;fd:${g2.r};say:b" })
-    assert await_event(mut link, rt, mut seen, .Reply { class: class("doomed"), request: gone.request, text: "a" }, 5_000_000_000)
-    assert await_event(mut link, rt, mut seen, .Reply { class: class("kept"), request: live.request, text: "a" }, 5_000_000_000)
-    let _ = link.send(rt, .DeleteClass { class: class("doomed") })
-    assert await_event(mut link, rt, mut seen, .ClassDeleted { class: class("doomed") }, 5_000_000_000)
+    let live = key("kept", 2)
+    let _ = link.send(rt, ask(gone, "say:a;fd:${g1.r};say:b"))
+    let _ = link.send(rt, ask(live, "say:a;fd:${g2.r};say:b"))
+    assert await_event(mut link, rt, mut seen, delta(gone, "a"), 5_000_000_000)
+    assert await_event(mut link, rt, mut seen, delta(live, "a"), 5_000_000_000)
+    let _ = delete(mut link, rt, "doomed")
+    assert await_event(mut link, rt, mut seen, deleted("doomed"), 5_000_000_000)
     write_bytes(g1.w, 1)
     write_bytes(g2.w, 1)
-    assert await_event(mut link, rt, mut seen, .ReplyDone { class: class("kept"), request: live.request }, 5_000_000_000)
+    assert await_event(mut link, rt, mut seen, done(live), 5_000_000_000)
     assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
     assert replies(seen, live) == "ab"
-    assert read(services.Store.open(root).reply_path(live)) == "ab"
+    assert reply_file(root, live) == "ab"
     assert replies(seen, gone) == "a"
-    assert !anything_after_delete(seen, class("doomed"))
+    assert !anything_after_delete(seen, class("doomed"), [gone.request])
     assert !exists(dir_of(root, "doomed"))
     close_pipe(g1)
     close_pipe(g2)
@@ -130,11 +130,11 @@ priv fn delete_fails(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fix
     assert load(mut link, rt, mut seen, "doomed")
     let gate = new_pipe()
     let k = key("doomed", 1)
-    let _ = link.send(rt, .Ask { class: class("doomed"), request: k.request, prompt: "say:early;fd:${gate.r};say:late" })
-    assert await_event(mut link, rt, mut seen, .Reply { class: class("doomed"), request: k.request, text: "early" }, 5_000_000_000)
+    let _ = link.send(rt, ask(k, "say:early;fd:${gate.r};say:late"))
+    assert await_event(mut link, rt, mut seen, delta(k, "early"), 5_000_000_000)
     disk.fail_removes("doomed")
-    let _ = link.send(rt, .DeleteClass { class: class("doomed") })
-    let refused = await_event(mut link, rt, mut seen, .Refused { what: .DiskFailed, class: class("doomed") }, 5_000_000_000)
+    let _ = delete(mut link, rt, "doomed")
+    let refused = await_event(mut link, rt, mut seen, .Answer { request: delete_request("doomed"), outcome: .Failed { failure: .Internal { cause: "could not remove ${dir_of(root, "doomed")}" } } }, 5_000_000_000)
     // A Pong after the delete means every event the delete produced has arrived.
     let after = ping(mut link, rt, mut seen, 1, 5_000_000_000).is_some()
     write_bytes(gate.w, 1)
@@ -142,14 +142,14 @@ priv fn delete_fails(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fix
     close_pipe(gate)
     assert refused
     assert after
-    assert !seen.contains(.ClassDeleted { class: class("doomed") })
+    assert !seen.contains(deleted("doomed"))
     assert exists(dir_of(root, "doomed"))
     // Its request was still cancelled, and what the job sent after the delete was dropped.
     assert replies(seen, k) == "early"
-    assert !seen.any({ e => e == model.Event.ReplyDone { class: k.class.clone(), request: k.request } || e == model.Event.ReplyFailed { class: k.class.clone(), request: k.request } })
+    assert !seen.any({ e => e is .Answer { request, .. } && request == k.request })
 }
 
-test "a delete whose folder removal fails is refused, does not claim the class is gone, and still drops its results" {
+test "a delete whose folder removal fails is answered as failed, does not claim the class is gone, and still drops its results" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, services.Signal, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
         let dir = std.r#test.TempDir.with_prefix("mint-delete-fails")?
         let gate = fixtures.Gate.new()

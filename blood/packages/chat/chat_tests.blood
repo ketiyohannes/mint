@@ -1,24 +1,50 @@
 namespace chat.chat_tests
 
-test "asking without a class only counts; with one it sends a command" {
-    let s = chat.State {}
-    let cmds = ui.Cmds.new<chat.Msg>()
-    let out = model.Outbox.new()
-    chat.update(mut s, .Ask, mut cmds, mut out)
-    assert s.asked == 1 && out.is_empty()
-    let .Some(c) = model.ClassId.parse("algebra") else { assert false; return }
-    s.class = .Some(c.clone())
-    chat.update(mut s, .Ask, mut cmds, mut out)
-    assert out.take_commands() == [model.Command.Ask { class: c.clone(), request: model.RequestId { raw: 2 }, prompt: "Explain the next step" }]
-    chat.update(mut s, .ShowLesson { lesson: 4 }, mut cmds, mut out)
-    assert out.take_intents() == [model.Intent.RevealLesson { class: c, lesson: 4 }]
+priv fn meta(name: str) -> model.ClassMeta {
+    model.ClassMeta.new(model.Id.of<model.id.Class>(name), "Linear algebra", model.Stamp.from_unix_ms(0), [], 0.0)
 }
 
-test "replies for another class are ignored" {
-    let .Some(a) = model.ClassId.parse("a") else { assert false; return }
-    let .Some(b) = model.ClassId.parse("b") else { assert false; return }
-    let s = chat.State { class: .Some(a.clone()) }
-    chat.on_event(mut s, .Reply { class: b, request: model.RequestId { raw: 1 }, text: "no" })
-    chat.on_event(mut s, .Reply { class: a, request: model.RequestId { raw: 1 }, text: "yes" })
+test "asking without a class only counts; with one it asks for a reply with an id from the outbox" {
+    let s = chat.State {}
+    let d = model.Desk {}
+    let cmds = ui.Cmds.new<chat.Msg>()
+    let out = model.Outbox.new()
+    chat.update(mut s, .Ask, d, mut cmds, mut out)
+    assert s.asked == 1 && out.is_empty()
+    let c = model.Id.of<model.id.Class>("algebra")
+    s.class = .Some(c.clone())
+    chat.update(mut s, .Ask, d, mut cmds, mut out)
+    let send = model.ChatOp.Send { class: c.clone(), thread: .None, message: model.Text.make<model.limit.Message>(chat.PROMPT), study: .None, minutes: .None }
+    assert out.take_commands() == [model.Command.Ask { request: model.RequestId { raw: 1 }, op: .Chat(send) }]
+    assert s.requests == [model.RequestId { raw: 1 }]
+    chat.update(mut s, .ShowLesson { lesson: 4 }, d, mut cmds, mut out)
+    assert out.take_intents() == [model.Intent.RevealLesson { class: c, session: model.Id.of<model.id.Session>("lesson-4") }]
+}
+
+test "update reads the lent desk: a lesson button reveals the class's open lesson" {
+    let c = model.Id.of<model.id.Class>("algebra")
+    let m = meta("algebra")
+    m.open_lesson_id = .Some(model.Id.of<model.id.Session>("s9"))
+    let d = model.Desk { class: .Some(model.ClassBundle.new(m)) }
+    let s = chat.State { class: .Some(c.clone()) }
+    let cmds = ui.Cmds.new<chat.Msg>()
+    let out = model.Outbox.new()
+    chat.update(mut s, .ShowLesson { lesson: 1 }, d, mut cmds, mut out)
+    assert out.take_intents() == [model.Intent.RevealLesson { class: c, session: model.Id.of<model.id.Session>("s9") }]
+}
+
+test "only the text streamed for this chat's own requests is kept" {
+    let s = chat.State { class: .Some(model.Id.of<model.id.Class>("a")), requests: [model.RequestId { raw: 2 }] }
+    chat.on_event(mut s, .Stream { request: model.RequestId { raw: 1 }, piece: .Delta("no") })
+    chat.on_event(mut s, .Stream { request: model.RequestId { raw: 2 }, piece: .Delta("yes") })
+    chat.on_event(mut s, .Stream { request: model.RequestId { raw: 2 }, piece: .Thread(model.Id.of<model.id.Thread>("t")) })
     assert s.reply == "yes"
+}
+
+test "the heading comes from the desk once the class has loaded" {
+    let s = chat.State { class: .Some(model.Id.of<model.id.Class>("algebra")) }
+    assert chat.heading(s, model.Desk {}) == "Loading algebra"
+    let d = model.Desk { class: .Some(model.ClassBundle.new(meta("algebra"))) }
+    assert chat.heading(s, d) == "Linear algebra"
+    assert chat.heading(chat.State {}, d) == "No class"
 }
