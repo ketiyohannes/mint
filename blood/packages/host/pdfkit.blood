@@ -1,0 +1,56 @@
+/// The live PDFKit layer. PDFKit runs in C on the calling thread, a job's thread, and the C side
+/// keeps each open document in a table by id, so a closed id, or one never opened, reads as an
+/// empty document instead of crashing; see native/macos/pdfkit.m.
+namespace host
+
+pub shareable extern service PdfKitSys {
+    /// The document's id, or -1 for a file that is not a PDF, -2 for one that needs a password,
+    /// -3 for one with no text on any page.
+    fn open(path: [u8]) -> i64 = "mint_host_pdf_open"
+    fn page_count(doc: u64) -> u64 = "mint_host_pdf_page_count"
+    /// These two answer text as `pdf_text` reads it.
+    fn page_text(doc: u64, page: u64, mut buf: [u8]) -> u64 = "mint_host_pdf_page_text"
+    fn attribute(doc: u64, field: u64, mut buf: [u8]) -> u64 = "mint_host_pdf_info"
+    fn again(mut buf: [u8]) -> u64 = "mint_host_again"
+    fn close(doc: u64) = "mint_host_pdf_close"
+    /// How many documents are open, so a test can see each one closed.
+    fn open_count() -> u64 = "mint_host_pdf_open_count"
+}
+
+/// Most pages' text fits in one call.
+priv const PAGE_BUFFER: u64 = 16_384
+
+/// Text a C entry answered into `buf`, `n` bytes in all. Text longer than `buf` waits on this
+/// thread, and `again` fetches it into a buffer of its size.
+priv fn pdf_text(move buf: Vec<u8>, n: u64) -> str needs { host.PdfKitSys } {
+    if n > buf.len() {
+        buf = Vec.zeroed_u8(n)
+        if host.PdfKitSys.again(mut buf) != n { return "" }
+    }
+    buf.truncate(n)
+    std.text.from_utf8(buf) ?? ""
+}
+
+priv fn info_field(doc: u64, field: u64) -> str needs { host.PdfKitSys } {
+    let buf = Vec.zeroed_u8(256)
+    let n = host.PdfKitSys.attribute(doc, field, mut buf)
+    pdf_text(move buf, n)
+}
+
+pub layer host.PdfKit.Live: host.PdfKit needs { host.PdfKitSys } {
+    fn open(path: str) -> u64 fails { host.PdfRefused } {
+        let r = host.PdfKitSys.open(std.bytes.of_str(path).view_of())
+        if r > 0 { return r.to_u64() }
+        if r == -2 { fail host.PdfRefused.Password }
+        if r == -3 { fail host.PdfRefused.NoText }
+        fail host.PdfRefused.NotAPdf
+    }
+    fn info(doc: u64) -> host.PdfInfo { host.PdfInfo { title: info_field(doc, 0), author: info_field(doc, 1) } }
+    fn page_count(doc: u64) -> u64 { host.PdfKitSys.page_count(doc) }
+    fn page_text(doc: u64, page: u64) -> str {
+        let buf = Vec.zeroed_u8(PAGE_BUFFER)
+        let n = host.PdfKitSys.page_text(doc, page, mut buf)
+        pdf_text(move buf, n)
+    }
+    fn close(doc: u64) { host.PdfKitSys.close(doc) }
+}

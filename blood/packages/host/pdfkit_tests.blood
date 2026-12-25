@@ -1,0 +1,86 @@
+namespace host.pdfkit_tests
+
+/// A PDF's text as today's importer reads it, recorded by blood/golden/pdf.mjs.
+priv struct Recorded {
+    file: str
+    pages: Vec<str>
+    title: str
+    author: str
+    /// Set when opening threw; `password` says the importer called it a password.
+    throws: bool
+    password: bool
+}
+
+/// The blood/ folder, found from the working directory up, as replay finds golden answers.
+priv fn blood_root() -> str needs { std.sys.Fs, std.r#test.Asserts } {
+    let start = std.path.resolve(".") ?? "."
+    loop (dir: str = start.clone()) {
+        if std.sys.Fs.exists(std.path.join(dir, "golden/pdf/answers.json")) ?? false { return dir }
+        let up = std.path.parent(dir) ?? ""
+        if up.is_empty() {
+            std.r#test.fail_msg("no golden/pdf/answers.json in $start or any folder above it")
+            return ""
+        }
+        continue(up)
+    }
+}
+
+/// A path named in the answers, which are relative to the repository.
+priv fn repo_path(rel: str) -> str needs { std.sys.Fs, std.r#test.Asserts } {
+    std.path.join(std.path.parent(blood_root()) ?? "", rel)
+}
+
+priv fn text_at(v: std.json.Value, k: str) -> str {
+    let .Some(x) = v.get_view(k) else { return "" }
+    x.as_str() ?? ""
+}
+
+priv fn recorded() -> Vec<host.pdfkit_tests.Recorded> needs { std.sys.Fs, std.r#test.Asserts } {
+    let text = std.sys.Fs.read_text(std.path.join(blood_root(), "golden/pdf/answers.json")) ?? ""
+    let all = std.json.Value.parse(text) ?? std.json.Value.Null
+    let out: Vec<host.pdfkit_tests.Recorded> = []
+    let .Some(files) = all.get_view("files") else {
+        std.r#test.fail_msg("golden/pdf/answers.json has no files")
+        return out
+    }
+    for i in 0..files.len() {
+        let .Some(f) = files.at_view(i) else { continue }
+        let pages: Vec<str> = []
+        if f.get_view("pages") is .Some(ps) {
+            for j in 0..ps.len() {
+                if ps.at_view(j) is .Some(p) { pages.push(p.as_str() ?? "") }
+            }
+        }
+        out.push(host.pdfkit_tests.Recorded {
+            file: text_at(f, "file")
+            pages
+            title: text_at(f, "title")
+            author: text_at(f, "author")
+            throws: f.get_view("throws") is .Some(_)
+            password: if f.get_view("password") is .Some(p) { p.as_bool() ?? false } else { false }
+        })
+    }
+    if out.len() < 4 { std.r#test.fail_msg("golden/pdf/answers.json records ${out.len()} files, not 4") }
+    out
+}
+
+priv fn find(all: Vec<host.pdfkit_tests.Recorded>, name: str) -> host.pdfkit_tests.Recorded needs { std.r#test.Asserts } {
+    for r in all { if r.file.ends_with(name) { return r.clone() } }
+    std.r#test.fail_msg("golden/pdf/answers.json does not record $name")
+    host.pdfkit_tests.Recorded { file: "", pages: [], title: "", author: "", throws: true, password: false }
+}
+
+test "PDFKit reads eigen.pdf and the owner-only fixture page by page as today's importer does" {
+    provide { std.sys.Host, host.PdfKitSys, host.PdfKit.Live } {
+        for name in ["eigen.pdf", "owner-only.pdf"] {
+            let want = find(recorded(), name)
+            assert !want.throws && want.pages.len() > 0
+            let doc = host.PdfDoc.open(repo_path(want.file))?
+            assert doc.pages() == want.pages.len()
+            for p in 0..want.pages.len() { std.r#test.assert_eq("$name page ${p + 1}", doc.text(p + 1), want.pages[p]) }
+            let info = doc.info()
+            assert info.title == want.title && info.author == want.author
+            host.PdfDoc.close(move doc)
+        }
+    }
+}
