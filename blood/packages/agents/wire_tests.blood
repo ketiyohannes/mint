@@ -1,0 +1,134 @@
+namespace agents.wire_tests
+
+priv fn raws(mut p: agents.Peer) -> Vec<str> {
+    let out: Vec<str> = []
+    while p.next() is .Some(f) {
+        match f {
+            .Line { raw, .. } => out.push(raw.clone())
+            .TooLong => out.push("<too long>")
+        }
+    }
+    out
+}
+
+test "the peer frames partial lines, several lines per read, CRLF and blank lines" {
+    let p = agents.Peer.new(agents.LINE_LIMIT)
+    p.feed("{\"a\":")
+    assert raws(mut p).is_empty()
+    p.feed("1}\n{\"b\":2}\r\n\n{\"c\"")
+    assert raws(mut p) == ["{\"a\":1}", "{\"b\":2}"]
+    p.feed(":3}\n")
+    assert raws(mut p) == ["{\"c\":3}"]
+    p.feed("{\"tail\":true}")
+    assert raws(mut p).is_empty()
+    let last = p.finish()
+    assert last is .Some(.Line { .. })
+    assert p.finish() == .None && p.waiting() == 0
+}
+
+test "the peer joins a character split across reads before decoding it" {
+    let p = agents.Peer.new(agents.LINE_LIMIT)
+    let bytes = std.bytes.of_str("{\"t\":\"héllo ✓ 😀\"}\n")
+    let cut = std.bytes.find_byte(bytes, 0, bytes.len(), 0xa9u8)
+    p.feed(bytes[0..cut])
+    assert raws(mut p).is_empty()
+    p.feed(bytes[cut..])
+    let got = p.next()
+    assert got is .Some(.Line { .. })
+    if got is .Some(.Line { value, .. }) { assert value.get_view("t").is_some() && (value.get_view("t") ?? std.json.Value.Null).as_str() == .Some("héllo ✓ 😀") }
+    let emoji = std.bytes.of_str("{\"t\":\"😀\"}\n")
+    for i in 0..emoji.len() { p.feed(emoji[i..i + 1]) }
+    assert raws(mut p) == ["{\"t\":\"😀\"}"]
+}
+
+test "the peer skips lines that are not JSON objects, and reads bad UTF-8 as U+FFFD" {
+    let p = agents.Peer.new(agents.LINE_LIMIT)
+    p.feed("not json\n[1,2]\n\"str\"\n42\n{\"ok\":1}\n{broken\n   \n")
+    assert raws(mut p) == ["{\"ok\":1}"]
+    let bad: Vec<u8> = b"{\"t\":\"a\xffb\"}\n"
+    p.feed(bad)
+    assert raws(mut p) == ["{\"t\":\"a\u{fffd}b\"}"]
+}
+
+test "a line with no end stops at the limit and frees what it held" {
+    let p = agents.Peer.new(64)
+    let chunk: str = "{\"x\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    p.feed(chunk)
+    assert raws(mut p).is_empty()
+    p.feed(chunk)
+    assert raws(mut p) == ["<too long>"]
+    assert p.waiting() == 0
+    p.feed("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n{\"y\":1}\n")
+    assert raws(mut p) == ["<too long>", "{\"y\":1}"]
+    let exact = agents.Peer.new(9)
+    exact.feed("{\"y\":123}\n{\"y\":1234}\n")
+    assert raws(mut exact) == ["{\"y\":123}", "<too long>"]
+}
+
+test "a long line is scanned for its end once, however it is cut" {
+    let p = agents.Peer.new(agents.LINE_LIMIT)
+    let piece: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    p.feed("{\"x\":\"")
+    for _ in 0..4096 {
+        p.feed(piece)
+        assert p.next() == .None
+    }
+    p.feed("\"}\n")
+    let got = p.next()
+    assert got is .Some(.Line { .. }) && p.waiting() == 0
+}
+
+priv fn parsed(line: str) -> std.json.Value { std.json.Value.parse(line) ?? std.json.Value.Null }
+
+test "messages are told apart as jsonrpc.ts tells them" {
+    assert agents.Rpc.of(parsed("{\"id\":7,\"method\":\"item/tool/call\",\"params\":{\"a\":1}}")) == agents.Rpc.Request { id: "7", method: "item/tool/call", params: parsed("{\"a\":1}") }
+    assert agents.Rpc.of(parsed("{\"id\":\"srv-1\",\"method\":\"x\"}")) == agents.Rpc.Request { id: "\"srv-1\"", method: "x", params: std.json.Value.Null }
+    assert agents.Rpc.of(parsed("{\"method\":\"turn/started\",\"params\":{}}")) == agents.Rpc.Notification { method: "turn/started", params: parsed("{}") }
+    assert agents.Rpc.of(parsed("{\"id\":3,\"result\":{\"ok\":true}}")) == agents.Rpc.Result { id: "3", value: parsed("{\"ok\":true}") }
+    assert agents.Rpc.of(parsed("{\"id\":3}")) == agents.Rpc.Result { id: "3", value: std.json.Value.Null }
+    assert agents.Rpc.of(parsed("{\"id\":4,\"error\":{\"code\":42,\"message\":\"nope\",\"data\":{}}}")) == agents.Rpc.Error { id: "4", code: 42, message: "nope" }
+    assert agents.Rpc.of(parsed("{\"id\":4,\"error\":{}}")) == agents.Rpc.Error { id: "4", code: -32603, message: "Unknown error" }
+    assert agents.Rpc.of(parsed("{\"id\":4,\"error\":\"flat\"}")) == agents.Rpc.Result { id: "4", value: std.json.Value.Null }
+    assert agents.Rpc.of(parsed("{\"id\":null,\"method\":\"n\"}")) == agents.Rpc.Notification { method: "n", params: std.json.Value.Null }
+    assert agents.Rpc.of(parsed("{\"method\":5,\"id\":true}")) == agents.Rpc.Other
+    assert agents.Rpc.of(parsed("{\"jsonrpc\":\"2.0\"}")) == agents.Rpc.Other
+}
+
+test "lines sent carry no jsonrpc field and quote what they carry" {
+    assert agents.rpc_request(1, "initialize", "{\"a\":1}") == "{\"id\":1,\"method\":\"initialize\",\"params\":{\"a\":1}}"
+    assert agents.rpc_request(2, "x", "") == "{\"id\":2,\"method\":\"x\"}"
+    assert agents.rpc_notify("initialized", "") == "{\"method\":\"initialized\"}"
+    assert agents.rpc_result("\"srv-1\"", "{}") == "{\"id\":\"srv-1\",\"result\":{}}"
+    assert agents.rpc_error("9", -32601, "Method not supported: a\"b") == "{\"id\":9,\"error\":{\"code\":-32601,\"message\":\"Method not supported: a\\\"b\"}}"
+    assert agents.json_str("line\nbreak \"q\" \\") == "\"line\\nbreak \\\"q\\\" \\\\\""
+}
+
+test "a surrogate pair split across two pieces arrives whole" {
+    let c = agents.Carry.new()
+    assert c.take("ab\\ud83d") == "ab"
+    assert c.take("\\ude00cd") == "😀cd"
+    assert c.flush() == ""
+    assert c.take("\\uD83D") == ""
+    assert c.take("\\uDE00") == "😀"
+    assert c.take("x\\\\ud83d") == "x\\ud83d"
+    assert c.take("plain") == "plain"
+}
+
+test "a half that never finds its pair becomes U+FFFD" {
+    let c = agents.Carry.new()
+    assert c.take("ab\\ud83d") == "ab"
+    assert c.flush() == "\u{fffd}"
+    assert c.take("x\\ud83d") == "x"
+    assert c.take("y") == "\u{fffd}y"
+    assert c.take("\\ude00") == "\u{fffd}"
+}
+
+test "colour codes are removed from stderr and only its last lines are kept" {
+    assert agents.strip_ansi("\u{1b}[31mERROR\u{1b}[0m fake codex: simulated crash") == "ERROR fake codex: simulated crash"
+    assert agents.strip_ansi("keep \u{1b}[ and \u{1b}x") == "keep \u{1b}[ and \u{1b}x"
+    let tail: str = ""
+    for i in 0..25 { tail.push("line $i\r\n\n") }
+    let reason = agents.stderr_reason(tail)
+    assert reason.starts_with("line 5\nline 6") && reason.ends_with("line 24") && reason.split("\n").len() == 20
+    assert agents.stderr_reason("") == ""
+}
