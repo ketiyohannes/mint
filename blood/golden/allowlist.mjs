@@ -2,6 +2,8 @@
 // on every input the unit tests gave it; "tests" keeps only the calls a test file makes itself,
 // for functions whose other callers pass state that a single run makes up (paths, times, ids).
 // "html" answers are stored as a tree of elements and text, so markup formatting is not compared.
+// To replay a function on more inputs than the tests give it, list them in
+// blood/golden/inputs/<module path>.mjs (see blood/scripts/golden --help), not here.
 
 export const MODULES = [
   { path: 'src/main/sources/net.ts', fns: ['dispositionFileName', 'isPrivateAddress', 'domainOf', 'isDomainAllowed'] },
