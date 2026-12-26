@@ -5,10 +5,18 @@ namespace mint.runtime_tests
 // point of the UI thread taking the first one, and nothing follows it until the UI thread sees
 // it. The UI thread turns only on a wake: a lost one leaves the second Pong in the queue with no
 // byte in the pipe, and the round times out.
+//
+// Rounds run for a fixed time rather than a fixed count, so a slow machine runs fewer of them
+// instead of running out of time, and the test fails unless enough rounds were racy to mean
+// something. Run with `drain_out` resetting `armed` after it reads the queue, it lost a wake
+// after 4.5 s on an idle M-series Mac and after 2.2 s under `taskpolicy -b` with three threads.
 
-priv const ROUNDS: u64 = 200_000
+/// How long the rounds run.
+priv const BUDGET_NS: u64 = 8_000_000_000
+/// The fewest racy rounds that count as a test.
+priv const MIN_SPLIT: u64 = 2_000
 
-priv fn rounds(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
+priv fn rounds(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.r#test.Asserts } {
     let seen: Vec<model.Event> = []
     make_class(root, "algebra")
     assert load(mut link, rt, mut seen, "algebra")
@@ -21,7 +29,8 @@ priv fn rounds(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pi
     let split: u64 = 0
     let slowest: u64 = 0
     let start = now()
-    for k in 0..ROUNDS {
+    let k: u64 = 0
+    while now() - start < BUDGET_NS {
         let last = model.Event.Pong { seq: 2 * k + 1 }
         let t0 = now()
         let _ = link.send(rt, .Ping { seq: 2 * k })
@@ -43,12 +52,14 @@ priv fn rounds(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pi
         let t = now() - t0
         if t > slowest { slowest = t }
         seen.clear()
+        k += 1
     }
     let _ = link.send(rt, stop(key("algebra", 1)))
     assert (await_stopped(mut link, rt, mut seen, key("algebra", 1), 5_000_000_000) && stopped_kept(seen, key("algebra", 1)) == .Some(""))
     assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
-    say("wake pipe: rounds=$ROUNDS split=$split lost=$lost slowest_round_us=${slowest / 1000} total_ms=${(now() - start) / 1_000_000}")
+    say("wake pipe: rounds=$k split=$split lost=$lost slowest_round_us=${slowest / 1000} total_ms=${(now() - start) / 1_000_000}")
     assert lost == 0
+    std.r#test.assert_msg(split >= MIN_SPLIT, "only $split of $k rounds were racy")
 }
 
 test "the UI thread is woken for every event, even one sent while it is taking the previous one" {
