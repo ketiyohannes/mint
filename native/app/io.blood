@@ -19,7 +19,7 @@ pub fn run_io(dir: mint.store.DataDir, request: IoRequest) -> Msg needs { std.sy
         .LoadClass(class_id) => load_class(dir, class_id),
         .CreateClass(meta) => written(.Some(meta.id.clone()), try write(dir, request)),
         .WriteClass(meta) => written(.Some(meta.id.clone()), try write(dir, request)),
-        .DeleteClass(class_id) => written(.Some(class_id.clone()), try write(dir, request)),
+        .DeleteClass(class_id) => delete_one(dir, class_id),
         .WriteState { class_id, .. } => written(.Some(class_id.clone()), try write(dir, request)),
         .ExpandFolder { class_id, paths } => {
             let expanded = mint.sources.expand_paths(paths)
@@ -49,7 +49,6 @@ priv fn write(dir: mint.store.DataDir, request: IoRequest) needs { std.sys.Fs, s
         match request {
             .CreateClass(meta) => dir.create_class(meta.clone())?,
             .WriteClass(meta) => dir.write_class(meta.clone())?,
-            .DeleteClass(class_id) => dir.delete_class(class_id)?,
             .WriteState { class_id, file } => dir.write_state_file(class_id, file.clone())?,
             _ => {},
         }
@@ -58,6 +57,19 @@ priv fn write(dir: mint.store.DataDir, request: IoRequest) needs { std.sys.Fs, s
         mint.store.Error.ClassGone { .. } => fail StoreFailure { message: CLASS_GONE_MESSAGE },
         mint.store.Error.InvalidId { id } => fail StoreFailure { message: unexpected("invalid id ${id}") },
         mint.store.Error.NoHome => fail StoreFailure { message: unexpected("there is no home folder to keep data in") },
+    }
+}
+
+/// Removes a class's folder. One already gone counts as deleted.
+priv fn delete_one(dir: mint.store.DataDir, class_id: str) -> Msg needs { std.sys.Fs } {
+    try {
+        dir.delete_class(class_id)?
+        .ClassDeleted { class_id: class_id.clone() }
+    } catch {
+        std.sys.IoError { kind, path } => .DeleteFailed { class_id: class_id.clone(), message: "${kind} at ${path}" },
+        mint.store.Error.ClassGone { .. } => .ClassDeleted { class_id: class_id.clone() },
+        mint.store.Error.InvalidId { id } => .DeleteFailed { class_id: class_id.clone(), message: "invalid id ${id}" },
+        mint.store.Error.NoHome => .DeleteFailed { class_id: class_id.clone(), message: "there is no home folder to keep data in" },
     }
 }
 
@@ -71,29 +83,44 @@ priv fn save_key(key: str) -> Msg needs { ui.desktop.CredentialHost } {
     }
 }
 
-/// Settings, whether a key is saved, and every class with what its list row needs.
+/// Settings, whether a key is saved, and every class with what its list row needs. Settings and
+/// each class are read on their own: a failed read is reported and costs only itself.
 pub fn boot(dir: mint.store.DataDir) -> Msg needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost } {
     let seed = seed_from(std.sys.Random.bytes(8) ?? [])
     let has_key = mint.store.has_api_key()
-    match try read_all(dir) {
-        .Ok((settings, classes)) => .Booted(Boot { settings, has_key, classes, seed, error: .None }),
-        .Err(e) => .Booted(Boot { settings: mint.model.Settings.defaults(), has_key, classes: [], seed, error: .Some(e.message) }),
+    let problems: Vec<str> = []
+    let read = try dir.read_settings()
+    let settings_read = read.is_ok()
+    let settings = match move read {
+        .Ok(settings) => settings,
+        .Err(e) => {
+            problems.push("Your settings could not be read, so changes to them will not be saved this time (${e.kind} at ${e.path}).")
+            mint.model.Settings.defaults()
+        },
     }
+    let classes: Vec<ClassListing> = []
+    match try dir.list_classes() {
+        .Ok(metas) => {
+            for meta in metas {
+                match try read_listing(dir, meta) {
+                    .Ok(listing) => classes.push(listing),
+                    .Err(e) => problems.push("“${meta.title}” could not be read, so it is hidden (${e.message})."),
+                }
+            }
+        },
+        .Err(e) => problems.push(unexpected("could not list the classes (${e.kind} at ${e.path})")),
+    }
+    .Booted(Boot { settings, settings_read, has_key, classes, seed, problems })
 }
 
-priv fn read_all(dir: mint.store.DataDir) -> (mint.model.Settings, Vec<ClassListing>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreFailure } {
+priv fn read_listing(dir: mint.store.DataDir, meta: mint.model.ClassMeta) -> ClassListing needs { std.sys.Fs, std.sys.Clock } fails { StoreFailure } {
     try {
-        let settings = dir.read_settings()?
-        let classes: Vec<ClassListing> = []
-        for meta in dir.list_classes()? {
-            let state = dir.read_state(meta.id)?
-            classes.push(ClassListing { meta: meta.clone(), curriculum: state.curriculum.clone(), progress: state.progress.clone() })
-        }
-        (settings, classes)
+        let state = dir.read_state(meta.id)?
+        ClassListing { meta: meta.clone(), curriculum: state.curriculum.clone(), progress: state.progress.clone() }
     } catch {
-        std.sys.IoError { kind, path } => fail StoreFailure { message: unexpected("could not read the data folder (${kind} at ${path})") },
-        mint.store.Error.InvalidId { id } => fail StoreFailure { message: unexpected("invalid id ${id}") },
-        mint.store.Error.ClassGone { .. } | mint.store.Error.NoHome => fail StoreFailure { message: unexpected("could not read the data folder") },
+        std.sys.IoError { kind, path } => fail StoreFailure { message: "${kind} at ${path}" },
+        mint.store.Error.InvalidId { id } => fail StoreFailure { message: "invalid id ${id}" },
+        mint.store.Error.ClassGone { .. } | mint.store.Error.NoHome => fail StoreFailure { message: "its folder is gone" },
     }
 }
 

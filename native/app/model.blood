@@ -3,38 +3,110 @@ namespace mint.app
 // The model executor: runs one `ModelRequest` on the provider Settings chose, reports streamed text
 // as it arrives, and ends every job with exactly one `JobDone` or `JobFailed`.
 
-/// The cancel board: the ids of jobs the learner stopped. Shared by the main loop, which adds to
-/// it, and the model workers, which stop a job they find on it and take its id off once the job
-/// has ended. A bare `Shared`, because a worker's `fork` can borrow one but not a struct around it.
-pub fn new_cancel_board() -> Shared<Mutex<Set<str>>> {
-    Shared.new_mutex(Set.new())
+/// The cancel board: one `CancelSource` per model request while a worker runs it, so Stop, a
+/// deleted chat or class, and shutdown reach the runtime mid-request. Shared by the main loop,
+/// which cancels, and the model workers, which register and forget their requests. Sources sit in
+/// two lists kept in step, because a `Map` cannot hold a linear value.
+pub struct CancelBoard {
+    priv tickets: Vec<u64>,
+    priv job_ids: Vec<str>,
+    priv sources: Vec<std.tasks.CancelSource>,
+    /// Jobs stopped so far, so a job stopped before a worker picks it up starts cancelled. Kept
+    /// for the session: a stopped job's id never runs again, and the list stays small.
+    priv stopped: Set<str>,
+    /// Set at shutdown: every request cancels at once.
+    priv closing: bool,
+    priv next_ticket: u64,
 }
 
-pub fn close_cancel_board(move board: Shared<Mutex<Set<str>>>) {
-    Shared.release_mutex(move board)
+pub fn new_cancel_board() -> Shared<Mutex<CancelBoard>> {
+    Shared.new_mutex(CancelBoard { tickets: [], job_ids: [], sources: Vec.new_linear(), stopped: Set.new(), closing: false, next_ticket: 0 })
 }
 
-priv fn cancel_job(board: Shared<Mutex<Set<str>>>, job_id: str) {
-    Shared.with_mutex(board) { mut set =>
-        let _ = set.insert(job_id.clone())
+pub fn close_cancel_board(move board: Shared<Mutex<CancelBoard>>) {
+    Shared.release_mutex_with(move board) { move b =>
+        std.Vec.drain_with(move b.sources) { move source => std.tasks.CancelSource.close(move source) }
     }
 }
 
-priv fn is_cancelled(board: Shared<Mutex<Set<str>>>, job_id: str) -> bool {
-    Shared.with_mutex(board) { mut set => set.contains(job_id) }
-}
-
-priv fn forget_job(board: Shared<Mutex<Set<str>>>, job_id: str) {
-    Shared.with_mutex(board) { mut set =>
-        let _ = set.remove(job_id)
+/// Stops the request `job_id` now if a worker runs it, or as soon as one picks it up.
+priv fn cancel_job(board: Shared<Mutex<CancelBoard>>, job_id: str) {
+    Shared.with_mutex(board) { mut b =>
+        let _ = b.stopped.insert(job_id.clone())
+        for i in 0..b.job_ids.len() {
+            if b.job_ids[i] == job_id {
+                b.sources.view_linear()[i].cancel()
+            }
+        }
     }
 }
 
-/// Runs `request`, sending stream text to `emit` as it arrives and the outcome last. `stopped`
-/// says whether the learner stopped a job; it is asked before the job and at every piece of text.
-pub fn run_model(request: ModelRequest, stopped: str -> bool, emit: (move Msg) -> ()) needs { http.Client, ui.desktop.CredentialHost } {
+/// Stops every request running or still to run: the app is closing.
+pub fn cancel_all(board: Shared<Mutex<CancelBoard>>) {
+    Shared.with_mutex(board) { mut b =>
+        b.closing = true
+        for i in 0..b.job_ids.len() {
+            b.sources.view_linear()[i].cancel()
+        }
+    }
+}
+
+/// Puts a handle to `source` on the board for `job_id`; answers the ticket that takes it off.
+priv fn register_job(board: Shared<Mutex<CancelBoard>>, job_id: str, source: std.tasks.CancelSource) -> u64 {
+    let handle = source.share()
+    Shared.with_mutex(board) { mut b =>
+        if b.closing || b.stopped.contains(job_id) {
+            handle.cancel()
+        }
+        let ticket = b.next_ticket
+        b.next_ticket += 1
+        b.tickets.push(ticket)
+        b.job_ids.push(job_id.clone())
+        b.sources.push_linear(move handle)
+        ticket
+    }
+}
+
+priv fn forget_job(board: Shared<Mutex<CancelBoard>>, ticket: u64) {
+    Shared.with_mutex(board) { mut b =>
+        let .Some(i) = b.tickets.find_index({ t => t == ticket }) else {
+            return
+        }
+        // `i` was just found, so the three lists hold it.
+        let removed = try {
+            let _ = b.tickets.swap_remove(i)?
+            let _ = b.job_ids.swap_remove(i)?
+            b.sources.swap_remove(i)?
+        }
+        match move removed {
+            .Ok(source) => std.tasks.CancelSource.close(move source),
+            .Err(_) => {},
+        }
+    }
+}
+
+/// Runs `body` with a fresh `CancelSource` that is on the board under `job_id` while it runs.
+pub fn with_cancel(board: Shared<Mutex<CancelBoard>>, job_id: str, body: (std.tasks.CancelSource) -> ()) {
+    let source = std.tasks.CancelSource.new()
+    let ticket = register_job(board, job_id, source)
+    body(source)
+    forget_job(board, ticket)
+    std.tasks.CancelSource.close(move source)
+}
+
+/// The board key of a request: its job id; a provider check has none of its own.
+priv fn request_key(request: ModelRequest) -> str {
     match request {
-        .Job(job) => emit(run_job(job, stopped, emit)),
+        .Job(job) => job.id.clone(),
+        .Check { .. } => "",
+    }
+}
+
+/// Runs `request`, sending stream text to `emit` as it arrives and the outcome last. A cancelled
+/// `cancel` ends the job as stopped: before it starts, or wherever the runtime next looks.
+pub fn run_model(request: ModelRequest, cancel: std.tasks.CancelSource, emit: (move Msg) -> ()) needs { http.Client, ui.desktop.CredentialHost } {
+    match request {
+        .Job(job) => emit(run_job(job, cancel, emit)),
         .Check { provider, model } => emit(.ProviderChecked(check_provider(provider, model))),
     }
 }
@@ -55,26 +127,25 @@ priv fn check_provider(provider: mint.model.Provider, model: str) -> mint.agent.
     }
 }
 
-priv fn run_job(job: ModelJob, stopped: str -> bool, emit: (move Msg) -> ()) -> Msg needs { http.Client, ui.desktop.CredentialHost } {
+priv fn run_job(job: ModelJob, cancel: std.tasks.CancelSource, emit: (move Msg) -> ()) -> Msg needs { http.Client, ui.desktop.CredentialHost } {
     match job.provider {
-        .Demo => provide { mint.agent.Runtime.Demo } { run_on_runtime(job, stopped, emit) },
+        .Demo => provide { mint.agent.Runtime.Demo } { run_on_runtime(job, cancel, emit) },
         .Claude => {
             let config = live_config(job.model)
-            provide { mint.agent.Runtime.Live(config) } { run_on_runtime(job, stopped, emit) }
+            provide { mint.agent.Runtime.Live(config) } { run_on_runtime(job, cancel, emit) }
         },
     }
 }
 
-priv fn run_on_runtime(job: ModelJob, stopped: str -> bool, emit: (move Msg) -> ()) -> Msg needs { mint.agent.Runtime } {
-    let cancel = std.tasks.CancelSource.new()
-    if stopped(job.id) {
-        cancel.cancel()
+priv fn stopped_job(job_id: str) -> Msg {
+    .JobFailed { job_id: job_id.clone(), error: mint.agent.AgentError { kind: .Aborted, message: "Stopped." } }
+}
+
+priv fn run_on_runtime(job: ModelJob, cancel: std.tasks.CancelSource, emit: (move Msg) -> ()) -> Msg needs { mint.agent.Runtime } {
+    if cancel.is_cancelled() {
+        return stopped_job(job.id)
     }
     let result = try mint.agent.Runtime.run(job.request, cancel, { move event =>
-        // Asked as text arrives, so a stopped stream ends at its next piece.
-        if stopped(job.id) {
-            cancel.cancel()
-        }
         match move event {
             .Delta(text) => emit(.StreamDelta { job_id: job.id.clone(), text }),
             .Reset => emit(.StreamReset { job_id: job.id.clone() }),
@@ -83,7 +154,6 @@ priv fn run_on_runtime(job: ModelJob, stopped: str -> bool, emit: (move Msg) -> 
     }, { call =>
         if job.request.tools.is_empty() { mint.agent.ToolOutput.unknown(call) } else { mint.jobs.answer_tool(call, job.materials.clone()) }
     })
-    std.tasks.CancelSource.close(move cancel)
     match move result {
         .Ok(r) => {
             // A structured answer cut off at the token limit is not valid JSON.

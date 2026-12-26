@@ -88,7 +88,8 @@ priv fn start_lesson(mut s: State, mut d: ClassData, thread_id: Option<str>, arg
         return
     }
     let found = if arg.is_empty() {
-        let next = d.reviews_due.get_cloned(0) ?? (d.next_topic_id.clone() ?? "")
+        // Asked now, not from `reviews_due`, which was worked out at the class's last change.
+        let next = mint.learning.next_lesson(d.state.curriculum, d.progress, s.now) ?? ""
         mint.learning.find_topic(d.state.curriculum, next)
     } else {
         find_topic_by_name(d, arg)
@@ -132,12 +133,19 @@ priv fn brief_answered(mut s: State, mut d: ClassData, thread_id: Option<str>, t
     }
     save_state(mut s, d, .Sessions)
     set_open_lesson(mut s, mut d, .Some(session_id.clone()))
+    let showing = still_showing(s, d, thread_id)
     announce_lesson(mut s, mut d, thread_id, topic, kind, session_id)
-    // The first reading opens in the panel beside the lesson.
-    if brief.readings.get_cloned(0) is .Some(r) {
+    // The first reading opens in the panel beside the lesson, if the learner is still there.
+    if showing && brief.readings.get_cloned(0) is .Some(r) {
         s.view.source = .Some(SourceView { source_id: r.source_id.clone(), section: .Some(r.section.clone()) })
         s.view.panel_tab = .Sources
     }
+}
+
+/// Whether the learner still looks at class `d` and the chat a lesson was asked from (`None`: the
+/// empty chat). A brief written in the background must not move them elsewhere.
+priv fn still_showing(s: State, d: ClassData, thread_id: Option<str>) -> bool {
+    holds(s.open_class_id, d.meta.id) && s.open_thread_id == thread_id
 }
 
 /// The lesson's message in the chat that is showing (or a chat of its own), and the dock opens.
@@ -146,15 +154,18 @@ priv fn announce_lesson(mut s: State, mut d: ClassData, thread_id: Option<str>, 
     let text = "**$word: ${topic.title}.** ${topic.objective}\n\nAsk me anything about it here."
     let widget = mint.model.Widget.Lesson { session_id: session_id.clone() }
     let m = tutor_message(mut s, text, .Some(widget))
-    if thread_id is .Some(t) && thread_index(d, t) is .Some(i) {
+    let showing = still_showing(s, d, thread_id)
+    let chat = if thread_id is .Some(t) && thread_index(d, t) is .Some(i) {
         d.state.threads[i].session_id = .Some(session_id.clone())
         append_messages(mut s, mut d, t, [m])
-        s.open_thread_id = .Some(t.clone())
+        t.clone()
     } else {
-        let id = create_chat(mut s, mut d, "$word: ${topic.title}", [m], .Some(session_id.clone()), .None)
-        s.open_thread_id = .Some(id)
+        create_chat(mut s, mut d, "$word: ${topic.title}", [m], .Some(session_id.clone()), .None)
     }
-    s.view.dock_open = true
+    if showing {
+        s.open_thread_id = .Some(chat)
+        s.view.dock_open = true
+    }
 }
 
 priv fn resume_lesson(mut s: State, session_id: str) {
@@ -273,7 +284,12 @@ priv fn enter(mut s: State, mut d: ClassData, i: u64, phase: mint.model.Phase) {
     }
 }
 
-priv fn prompt_answered(mut s: State, mut d: ClassData, session_id: str, kind: mint.model.CheckKind, phase: mint.model.Phase, question: mint.jobs.CheckQuestion) {
+/// The check's question becomes the lesson's prompt. A blank one fails the job like an answer
+/// that broke its schema: it is asked once more, then reported, and the lesson stays where it was.
+priv fn prompt_answered(mut s: State, mut d: ClassData, session_id: str, kind: mint.model.CheckKind, phase: mint.model.Phase, question: mint.jobs.CheckQuestion) fails { mint.jobs.JobError } {
+    if question.prompt.trim().is_empty() {
+        fail mint.jobs.JobError { kind: .Schema, message: "the check question was blank" }
+    }
     let .Some(i) = session_index(d, session_id) else {
         return
     }

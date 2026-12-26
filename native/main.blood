@@ -3,8 +3,9 @@ namespace mint
 // The app binary. With no flag it opens the window and runs the app: one `mint.ui.Screen` owned by
 // the window loop, an IO worker for file work and model workers for the tutor, results fed back
 // through `Runner.send`. Two headless modes check a built binary without a window:
-//   --smoke [folder]   the course journey on the Demo runtime in a fresh temp data folder
-//   --probe-api        one Messages API call with ANTHROPIC_API_KEY, printed
+//   --smoke [folder]   the course journey on the Demo runtime, in `MINT_NATIVE_DATA_DIR` when set,
+//                      else in a fresh temp data folder
+//   --probe-api        one Messages API call with ANTHROPIC_API_KEY, printed; exits 1 unless it answered
 
 @derive(Copy, Eq, Show)
 pub enum Win {
@@ -16,6 +17,8 @@ priv const IDLE_WAIT_MS: u64 = 50
 priv const BUSY_WAIT_MS: u64 = 16
 /// The longest a smoke step may wait for its workers.
 priv const STEP_TIMEOUT_NS: u64 = 60_000_000_000
+/// Where `--smoke` keeps its data instead of a temp folder, when set.
+priv const SMOKE_DATA_ENV: str = "MINT_NATIVE_DATA_DIR"
 
 pub fn main() -> u8 needs { std.sys.Host } {
     provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
@@ -60,17 +63,10 @@ priv fn shell(s: mint.ui.Screen, mut sh: ui.app.Shell<Win, mint.ui.Msg>) {
     })
 }
 
-/// The channels between the window loop and its workers.
-priv struct Pipes {
-    io: std.sync.Channel<mint.app.IoRequest>,
-    model: std.sync.Channel<mint.app.ModelRequest>,
-    results: std.sync.Channel<mint.app.Msg>,
-    board: Shared<Mutex<Set<str>>>,
-}
-
-/// One turn: draw and handle input, then apply what the workers sent. `false` once the window is
-/// gone. The caller hands the requests `update` queued to the workers.
-priv fn turn(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, p: Pipes) -> bool needs { ui.WindowHost, std.sys.Clock } {
+/// One turn: draw and handle input, then apply what the workers sent, counting streamed pieces in
+/// `deltas`. `false` once the window is gone. The caller hands the requests `update` queued to the
+/// workers.
+priv fn turn(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, p: mint.app.Pipes, mut deltas: u64) -> bool needs { ui.WindowHost, std.sys.Clock } {
     let busy = !s.app.jobs.is_empty() || !s.app.streams.is_empty()
     r.set_idle_wait_ms(if busy { BUSY_WAIT_MS } else { IDLE_WAIT_MS })
     s.app.now = std.sys.Clock.wall()
@@ -78,13 +74,16 @@ priv fn turn(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, p: P
         return false
     }
     while p.results.try_recv() is .Ok(m) {
+        if m is .StreamDelta { .. } {
+            deltas += 1
+        }
         s.app.now = std.sys.Clock.wall()
         let _ = r.send(mut s, Win.Main, mint.ui.Msg.App(m), mint.ui.update)
     }
     true
 }
 
-priv fn flush(mut s: mint.ui.Screen, p: Pipes) {
+priv fn flush(mut s: mint.ui.Screen, p: mint.app.Pipes) {
     mint.app.route(std.mem.replace(mut s.app.outbox, []), p.io, p.model, p.board)
 }
 
@@ -136,8 +135,8 @@ priv fn pick_folder() -> Option<str> needs { ui.desktop.Host, std.sys.Stdio } {
 
 // The Keychain binding is not thread-safe, so the workers never reach it. They read and write an
 // in-memory copy of the key (`CredentialHost.Memory`), filled from the Keychain at start; the
-// window thread writes each saved or removed key through to the Keychain, via `Keychain`, before
-// the IO worker sees the request.
+// window thread writes each saved or removed key through to the Keychain, via `Keychain`, and then
+// to the in-memory copy, before any later message can start a model job.
 
 priv service Keychain {
     fn load() -> Option<str>
@@ -156,10 +155,12 @@ priv layer Keychain.Live: Keychain needs { ui.desktop.CredentialHost } {
 
 priv const KEYCHAIN_FAILED: str = "The key could not be saved in the Keychain."
 priv const KEYCHAIN_MISSING: str = "Secure storage is not available on this system, so keys cannot be saved."
+priv const KEY_COPY_FAILED: str = "The key was saved in the Keychain, but mint could not use it. Restart mint."
 
-/// Writes queued key changes to the Keychain. A change the Keychain refuses is dropped and
-/// reported, so the in-memory copy never holds a key the Keychain lacks.
-priv fn persist_keys(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen) needs { Keychain, ui.WindowHost, std.sys.Clock } {
+/// Writes queued key changes to the Keychain, then to the workers' in-memory copy. A change the
+/// Keychain refuses is dropped and reported, so the in-memory copy never holds a key the Keychain
+/// lacks.
+priv fn persist_keys(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen) needs { Keychain, ui.desktop.CredentialHost, ui.WindowHost, std.sys.Clock } {
     let kept: Vec<mint.app.Request> = []
     let refused: Vec<str> = []
     let queued = std.mem.replace(mut s.app.outbox, [])
@@ -178,12 +179,15 @@ priv fn persist_keys(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Scre
     }
 }
 
-/// Why the Keychain refused to save `key`, or `None` once it is saved.
-priv fn keychain_refusal(key: str) -> Option<str> needs { Keychain } {
-    match try Keychain.save(key) {
-        .Ok(_) => .None,
-        .Err(e) => .Some(if e == .Unsupported { KEYCHAIN_MISSING } else { KEYCHAIN_FAILED }),
+/// Why `key` could not be saved, or `None` once it is in the Keychain and the in-memory copy.
+priv fn keychain_refusal(key: str) -> Option<str> needs { Keychain, ui.desktop.CredentialHost } {
+    if (try Keychain.save(key)) is .Err(e) {
+        return .Some(if e == .Unsupported { KEYCHAIN_MISSING } else { KEYCHAIN_FAILED })
     }
+    if (try mint.store.save_api_key(key)) is .Err(_) {
+        return .Some(KEY_COPY_FAILED)
+    }
+    .None
 }
 
 priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, http.Client, Keychain, ui.desktop.CredentialHost, ui.desktop.Host, ui.WindowHost } {
@@ -198,16 +202,13 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
             std.sys.Stdio.eprintln("mint: the saved API key could not be loaded.")
         }
         let s = mint.ui.Screen.new(mint.app.State.new(std.sys.Clock.wall()), system_dark(), dir.root)
-        let p = Pipes { io: std.sync.Channel.new(0), model: std.sync.Channel.new(0), results: std.sync.Channel.new(0), board: mint.app.new_cancel_board() }
+        let p = mint.app.Pipes.new()
         let r = ui.app.Runner.open<Win, mint.ui.Msg>()
-        scope {
-            let w_io = fork { mint.app.io_worker(dir, p.io, p.results) }
-            let w_m1 = fork { mint.app.model_worker(p.model, p.results, p.board) }
-            let w_m2 = fork { mint.app.model_worker(p.model, p.results, p.board) }
-            let w_m3 = fork { mint.app.model_worker(p.model, p.results, p.board) }
+        let deltas: u64 = 0
+        mint.app.with_workers(dir, p) {
             // The boot request goes out before the first frame.
             flush(mut s, p)
-            while turn(mut r, mut s, p) {
+            while turn(mut r, mut s, p, mut deltas) {
                 if s.local.picking_folder {
                     let picked = pick_folder()
                     let _ = r.send(mut s, Win.Main, mint.ui.Msg.FolderPicked(picked), mint.ui.update)
@@ -215,30 +216,14 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
                 persist_keys(mut r, mut s)
                 flush(mut s, p)
             }
+            // What the last frame queued still goes to the workers, which make every write before they stop.
+            persist_keys(mut r, mut s)
+            flush(mut s, p)
             r.close()
-            stop_workers(p)
-            let _ = w_io.join()
-            let _ = w_m1.join()
-            let _ = w_m2.join()
-            let _ = w_m3.join()
         }
-        release(move p)
+        mint.app.Pipes.release(move p)
     }
     0
-}
-
-/// Ends the workers: no more requests, and no one left to read their results.
-priv fn stop_workers(p: Pipes) {
-    std.sync.Channel.close(p.io)
-    std.sync.Channel.close(p.model)
-    std.sync.Channel.close(p.results)
-}
-
-priv fn release(move p: Pipes) {
-    std.sync.Channel.release(move p.io)
-    std.sync.Channel.release(move p.model)
-    std.sync.Channel.release(move p.results)
-    mint.app.close_cancel_board(move p.board)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -246,11 +231,10 @@ priv fn release(move p: Pipes) {
 // ---------------------------------------------------------------------------------------------
 
 priv fn probe_api() -> u8 needs { std.sys.Env, std.sys.Stdio, http.Client } {
-    {
-        let key = std.sys.Env.var("ANTHROPIC_API_KEY") ?? ""
-        say(mint.agent.probe(key.trim()))
-    }
-    0
+    let key = std.sys.Env.var("ANTHROPIC_API_KEY") ?? ""
+    let check = provide { mint.agent.Runtime.Live(mint.agent.LiveConfig { api_key: key.trim() }) } { mint.agent.Runtime.check() }
+    say(check.message)
+    if check.ok { 0 } else { 1 }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -279,26 +263,31 @@ priv struct Smoke {
     r: ui.app.Runner<Win, mint.ui.Msg>,
     s: mint.ui.Screen,
     frames: u64,
+    /// Streamed pieces of tutor text received so far.
+    deltas: u64,
 }
 
 /// Sends `m` as the window would, through `update`.
-priv fn act(mut k: Smoke, move m: mint.ui.Msg, p: Pipes) needs { ui.WindowHost, std.sys.Clock } {
+priv fn act(mut k: Smoke, move m: mint.ui.Msg, p: mint.app.Pipes) needs { ui.WindowHost, std.sys.Clock } {
     k.s.app.now = std.sys.Clock.wall()
     let _ = k.r.send(mut k.s, Win.Main, move m, mint.ui.update)
     flush(mut k.s, p)
 }
 
-/// Turns the loop until `done` holds, or fails after `STEP_TIMEOUT_NS`.
-priv fn wait(mut k: Smoke, p: Pipes, done: |mint.ui.Screen| -> bool) -> bool needs { ui.WindowHost, std.sys.Clock } {
+/// Turns the loop until `done` holds. Fails at once when a failure is shown, else after `STEP_TIMEOUT_NS`.
+priv fn wait(mut k: Smoke, p: mint.app.Pipes, done: |mint.ui.Screen| -> bool) -> bool needs { ui.WindowHost, std.sys.Clock } {
     let start = std.sys.Clock.now()
     loop {
-        if !turn(mut k.r, mut k.s, p) {
+        if !turn(mut k.r, mut k.s, p, mut k.deltas) {
             return false
         }
         flush(mut k.s, p)
         k.frames += 1
         if done(k.s) {
             return true
+        }
+        if !no_errors(k.s) {
+            return false
         }
         if std.sys.Clock.now() - start > STEP_TIMEOUT_NS {
             return false
@@ -368,7 +357,7 @@ priv fn first_error(s: mint.ui.Screen) -> str {
 }
 
 /// Runs the course journey; the step that failed, or `None`.
-priv fn journey(mut k: Smoke, p: Pipes, folder: str) -> Option<str> needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio } {
+priv fn journey(mut k: Smoke, p: mint.app.Pipes, folder: str) -> Option<str> needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio } {
     if !wait(mut k, p, { s => s.app.booted }) || !k.r.is_open(Win.Main) {
         return .Some("boot (headless window ${if k.r.has_open_error(Win.Main) { "failed to open" } else { "closed" }})")
     }
@@ -411,17 +400,16 @@ priv fn journey(mut k: Smoke, p: Pipes, folder: str) -> Option<str> needs { ui.W
     let topics = mint.learning.all_topics(k.s.app.loaded[ci].state.curriculum).len()
     say("smoke: plan ready with $topics lesson(s)")
 
+    let before = k.deltas
     act(mut k, .App(.Send("Why does an eigenvector keep its direction?")), p)
-    let streamed = false
-    if !wait(mut k, p, { s =>
-        if s.app.stream_text(thread_id) is .Some(t) && !t.is_empty() {
-            streamed = true
-        }
-        !s.app.open_chat_busy() && last(s) is .Some(m) && m.role == .Tutor && m.widget.is_none() && m.error.is_none()
-    }) {
+    if !wait(mut k, p, { s => !s.app.open_chat_busy() && last(s) is .Some(m) && m.role == .Tutor && m.widget.is_none() && m.error.is_none() }) {
         return .Some("chat reply: ${first_error(k.s)}")
     }
-    say("smoke: tutor replied${if streamed { " (streamed)" } else { "" }}")
+    let pieces = k.deltas - before
+    if pieces == 0 {
+        return .Some("chat reply: the reply did not stream")
+    }
+    say("smoke: tutor replied, streamed in $pieces piece${if pieces == 1 { "" } else { "s" }}")
 
     act(mut k, .App(.Send("/quiz")), p)
     if !wait(mut k, p, { s => last_widget(s) is .Some(mint.model.Widget.Quiz { .. }) }) {
@@ -526,28 +514,20 @@ priv fn smoke(folder_arg: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, 
             },
         }
         let (root, folder) = made
-        let dir = mint.store.DataDir { root: std.path.join(root, "data") }
+        let chosen = (std.sys.Env.var(SMOKE_DATA_ENV) ?? "").trim()
+        let dir = mint.store.DataDir { root: if chosen.is_empty() { std.path.join(root, "data") } else { chosen } }
         say("smoke: data folder ${dir.root}, materials ${folder}")
         let s = mint.ui.Screen.new(mint.app.State.new(std.sys.Clock.wall()), false, dir.root)
-        let p = Pipes { io: std.sync.Channel.new(0), model: std.sync.Channel.new(0), results: std.sync.Channel.new(0), board: mint.app.new_cancel_board() }
-        let k = Smoke { r: ui.app.Runner.open_headless<Win, mint.ui.Msg>(.Scale1x), s: move s, frames: 0 }
+        let p = mint.app.Pipes.new()
+        let k = Smoke { r: ui.app.Runner.open_headless<Win, mint.ui.Msg>(.Scale1x), s: move s, frames: 0, deltas: 0 }
         k.r.set_quit_policy(.Explicit)
         let failed: Option<str> = .None
-        scope {
-            let w_io = fork { mint.app.io_worker(dir, p.io, p.results) }
-            let w_m1 = fork { mint.app.model_worker(p.model, p.results, p.board) }
-            let w_m2 = fork { mint.app.model_worker(p.model, p.results, p.board) }
-            let w_m3 = fork { mint.app.model_worker(p.model, p.results, p.board) }
+        mint.app.with_workers(dir, p) {
             flush(mut k.s, p)
             failed = journey(mut k, p, folder)
             k.r.close()
-            stop_workers(p)
-            let _ = w_io.join()
-            let _ = w_m1.join()
-            let _ = w_m2.join()
-            let _ = w_m3.join()
         }
-        release(move p)
+        mint.app.Pipes.release(move p)
         if failed is .Some(step) {
             // The data folder stays behind so the failure can be looked at.
             say("smoke: failed at $step")

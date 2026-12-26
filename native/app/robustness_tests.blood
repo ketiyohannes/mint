@@ -1,0 +1,274 @@
+namespace mint.app
+
+// What goes wrong at the edges: files that cannot be read at boot, actions before boot, chats and
+// classes deleted while their work waits, and answers that arrive after the learner moved on.
+
+/// Makes a class's chats file unreadable: a folder where the file should be.
+priv fn break_class(dir: mint.store.DataDir, class_id: str) needs { std.sys.Fs } fails { std.sys.IoError, mint.store.Error } {
+    std.sys.Fs.make_dir_all(std.path.join(std.path.join(dir.class_path(class_id)?, "state"), "threads.json"))?
+}
+
+priv fn send_now(mut s: State, move msg: Msg) {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, move msg, mut cmds)
+}
+
+priv fn empty_boot() -> Boot {
+    Boot { settings: mint.model.Settings.defaults(), settings_read: true, has_key: false, classes: [], seed: 7, problems: [] }
+}
+
+priv fn queued_model_work(s: State) -> bool {
+    s.outbox.any { r => r is .Model(_) }
+}
+
+test "a class that cannot be read is hidden and named, and the settings and other classes still load" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        first.send(.SetProvider(.Demo))
+        first.send(.SetStudyDepth(.Quick))
+        first.send(.NewCourseFromFolder(FOLDER))
+        first.send(.NewCourseFromFolder(FOLDER))
+        assert first.state.classes.len() == 2
+        let broken = first.state.classes[0].clone()
+        let kept = first.state.classes[1].clone()
+        break_class(data(), broken.id)?
+
+        let d = Driver.open(data(), at(NOW))
+        assert d.state.settings.provider == .Demo
+        assert d.state.settings.study_depth == .Quick
+        assert d.state.classes.len() == 1
+        assert d.state.classes[0].id == kept.id
+        assert d.state.toasts.any { t => t.kind == .Error && t.text.contains("“${broken.title}” could not be read") }
+        // A settings change keeps what was read, and the hidden class is not touched.
+        d.send(.SetTheme(.Dark))
+        let saved = data().read_settings()?
+        assert saved.provider == .Demo
+        assert saved.study_depth == .Quick
+        assert saved.theme == .Dark
+        assert std.sys.Fs.exists(data().class_path(broken.id)?)?
+    }
+}
+
+test "settings that cannot be read are never overwritten with the defaults shown in their place" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all(data().settings_path())?
+        let d = Driver.open(data(), at(NOW))
+        assert d.state.booted
+        assert d.state.toasts.any { t => t.kind == .Error && t.text.starts_with("Your settings could not be read") }
+        let toasts = d.state.toasts.len()
+        d.send(.SetTheme(.Dark))
+        assert d.state.settings.theme == .Dark
+        // No write was tried: it would have failed (or replaced the file) and said so.
+        assert d.state.toasts.len() == toasts
+        assert std.sys.Fs.exists(data().settings_path())?
+    }
+}
+
+test "learner actions before boot change nothing, so ids and settings come from boot" {
+    let s = State.new(at(NOW))
+    let _ = std.mem.replace(mut s.outbox, [])
+    send_now(mut s, .NewCourseFromFolder(FOLDER))
+    send_now(mut s, .SetTheme(.Dark))
+    assert !s.outbox.any({ r => r is .Io(_) })
+    assert s.loaded.is_empty()
+    assert s.toasts.any { t => t.text == STARTING_MESSAGE }
+    let boot = empty_boot()
+    boot.settings.theme = .Light
+    send_now(mut s, .Booted(boot))
+    assert s.settings.theme == .Light
+    send_now(mut s, .NewCourseFromFolder(FOLDER))
+    assert s.outbox.any { r => r is .Io(.CreateClass(_)) }
+}
+
+/// A booted app with a class whose folder is still importing, and its first message waiting.
+priv fn importing_class() -> State {
+    let s = State.new(at(NOW))
+    send_now(mut s, .Booted(empty_boot()))
+    send_now(mut s, .SetProvider(.Demo))
+    send_now(mut s, .NewCourseFromFolder(FOLDER))
+    send_now(mut s, .Send("I want to understand eigenvectors."))
+    let _ = std.mem.replace(mut s.outbox, [])
+    s
+}
+
+test "a chat waiting for its folder to import is busy, so a second message cannot queue a second intake" {
+    let s = importing_class()
+    assert s.open_chat_busy()
+    send_now(mut s, .Send("Hello again"))
+    assert s.toasts.any { t => t.text == BUSY_MESSAGE }
+    let ci = s.open_class_index() ?? 0
+    assert s.loaded[ci].waiting.len() == 1
+    send_now(mut s, .NewChat)
+    send_now(mut s, .Send("And from another chat"))
+    assert s.loaded[ci].waiting.len() == 1
+}
+
+test "a chat deleted while its folder imports never sends its message to the tutor" {
+    let s = importing_class()
+    let class_id = s.open_class_id.clone() ?? ""
+    let thread_id = s.open_thread_id.clone() ?? ""
+    send_now(mut s, .DeleteChat(thread_id))
+    send_now(mut s, .FolderExpanded { class_id, files: [], truncated: false })
+    assert !queued_model_work(s)
+    assert s.jobs.is_empty()
+}
+
+test "stopping a chat that waits for its folder drops the waiting intake" {
+    let s = importing_class()
+    let class_id = s.open_class_id.clone() ?? ""
+    send_now(mut s, .Stop)
+    assert !s.open_chat_busy()
+    send_now(mut s, .FolderExpanded { class_id, files: [], truncated: false })
+    assert !queued_model_work(s)
+}
+
+test "a class that could not be deleted comes back to the list with the reason" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let d = Driver.open(data(), at(NOW))
+        // An id the store refuses, so the deletion fails.
+        let listing = ClassListing { meta: plain_meta("Not an id"), curriculum: .None, progress: Map.new() }
+        let boot = empty_boot()
+        boot.classes = [listing]
+        d.send(.Booted(boot))
+        assert d.state.classes.len() == 1
+        d.send(.DeleteClass("Not an id"))
+        assert d.state.classes.len() == 1
+        assert d.state.classes[0].id == "Not an id"
+        assert d.state.toasts.any { t => t.kind == .Error && t.text.starts_with("${DELETE_FAILED_MESSAGE}: ") }
+    }
+}
+
+test "a deleted class leaves nothing to restore once its folder is gone" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.NewCourseFromFolder(FOLDER))
+        let class_id = d.state.classes[0].id.clone()
+        d.send(.DeleteClass(class_id))
+        assert d.state.classes.is_empty()
+        assert d.state.deleting.is_empty()
+        assert !d.state.toasts.any({ t => t.kind == .Error })
+    }
+}
+
+test "a lesson brief that arrives after the learner left its class does not move them" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let class_id = d.state.open_class_id.clone() ?? ""
+        d.hold_model = true
+        let _ = start_next(mut d)
+        assert d.state.brief_loading()
+        d.send(.CloseClass)
+        d.release()
+        assert d.state.open_class_id.is_none()
+        assert d.state.open_thread_id.is_none()
+        assert !d.state.view.dock_open
+        assert d.state.view.source.is_none()
+        // The lesson is ready in its class for when the learner comes back.
+        d.send(.OpenClass(class_id))
+        assert d.state.open_lesson().is_some()
+        assert d.state.view.dock_open
+    }
+}
+
+test "a lesson brief that arrives after the learner opened another chat leaves them there" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        d.hold_model = true
+        let _ = start_next(mut d)
+        d.send(.NewChat)
+        d.release()
+        assert d.state.open_thread_id.is_none()
+        assert !d.state.view.dock_open
+    }
+}
+
+test "the empty chat's draft belongs to its class, and goes when the class is deleted" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.NewCourseFromFolder(FOLDER))
+        let first = d.state.open_class_id.clone() ?? ""
+        d.send(.SetDraft("for the first class"))
+        d.send(.NewCourseFromFolder(FOLDER))
+        assert d.state.open_thread_id.is_none()
+        assert d.state.draft() == ""
+        d.send(.SetDraft("for the second class"))
+        d.send(.OpenClass(first.clone()))
+        assert d.state.draft() == "for the first class"
+        d.send(.DeleteClass(first.clone()))
+        assert !d.state.view.drafts.keys_view().any({ k => k.starts_with("${first}.") })
+        assert d.state.view.drafts.len() == 1
+    }
+}
+
+/// Runs the open lesson from its brief to the end, passing every check.
+priv fn finish_open_lesson(mut d: Driver) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
+    d.send(.LessonNext)
+    for kind in [mint.model.CheckKind.Explain, .Apply, .Distinguish] {
+        d.send(.LessonNext)
+        d.send(.SubmitCheck { kind, answer: long_answer() })
+    }
+    d.send(.LessonNext)
+    d.send(.FinishLesson { records: [], terms: [] })
+    d.send(.CloseLesson)
+}
+
+test "a bare /lesson opens the review that is due now, not when the class last changed" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let mastered = start_next(mut d)
+        finish_open_lesson(mut d)
+        assert d.state.classes[0].topics_mastered == 1
+        // Two days on, the first review is due; nothing has recomputed the class since.
+        d.state.now = at("2026-12-28T09:00:00.000Z")
+        d.send(.Send("/lesson"))
+        let .Some(session) = d.state.open_lesson() else {
+            assert false
+            return
+        }
+        assert session.topic_id == mastered
+        assert session.kind == .Review
+    }
+}
+
+test "a blank check question is asked for once more, then reported, and the lesson stays where it was" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let _ = start_next(mut d)
+        d.send(.LessonNext)
+        d.send(.LessonNext)
+        d.send(.SubmitCheck { kind: .Explain, answer: long_answer() })
+        let before = step(d)
+        d.hold_model = true
+        d.send(.LessonNext)
+        let blank = "{\"prompt\": \"   \", \"answer\": \"text\", \"language\": \"\"}"
+        let job_id = d.state.jobs[0].id.clone()
+        d.send(.JobDone { job_id: job_id.clone(), text: blank.clone() })
+        assert d.state.jobs.len() == 1
+        assert d.state.jobs[0].retried
+        d.send(.JobDone { job_id, text: blank })
+        assert d.state.jobs.is_empty()
+        assert step(d) == before
+        assert d.state.open_lesson().map({ move x => x.prompts.apply.is_none() }) == .Some(true)
+        assert d.state.toasts.any { t => t.kind == .Error && t.text == mint.jobs.INVALID_OUTPUT_MESSAGE }
+    }
+}

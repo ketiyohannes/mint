@@ -5,7 +5,7 @@ namespace mint.app
 
 /// Routes the outbox and applies results until every request has answered. Each file request and
 /// each model job ends in exactly one message that is not stream text.
-priv fn pump(mut s: State, io: std.sync.Channel<IoRequest>, model: std.sync.Channel<ModelRequest>, results: std.sync.Channel<Msg>, board: Shared<Mutex<Set<str>>>) -> u64 {
+priv fn pump(mut s: State, io: std.sync.Channel<IoRequest>, model: std.sync.Channel<ModelRequest>, results: std.sync.Channel<Msg>, board: Shared<Mutex<CancelBoard>>) -> u64 {
     let pending: u64 = 0
     let streamed: u64 = 0
     loop {
@@ -85,5 +85,140 @@ test "the threaded workers carry file work and a model job through their channel
         assert reply.role == .Tutor
         assert !reply.text.is_empty()
         assert reply.error.is_none()
+    }
+}
+
+priv fn plain_meta(id: str) -> mint.model.ClassMeta {
+    mint.model.ClassMeta {
+        id: id.clone(),
+        title: "Class $id",
+        created_at: NOW,
+        updated_at: NOW,
+        stage: .Intake,
+        mode: .Some(mint.model.ClassMode.Course),
+        mission: mint.model.Mission { topic: "Topic", why: "", success_looks_like: [], constraints: [], out_of_scope: [] },
+        intake: mint.model.Intake { timeline: "", time_per_week: "", session_length: "30 minutes", prior_experience: "", preferences: "", materials_mode: .Own },
+        hue: 0,
+        open_lesson_id: .None,
+        schema_version: mint.model.SCHEMA_VERSION,
+    }
+}
+
+test "closing the app makes every write queued before it, even with no one left to read the results" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let dir = data()
+        let p = Pipes.new()
+        let n: u64 = 40
+        with_workers(dir, p) {
+            for i in 0..n {
+                let ids = IdGen { state: i }
+                let id = ids.next_id("class")
+                if p.io.send(.CreateClass(plain_meta(id))) is .Err(_) {}
+            }
+        }
+        Pipes.release(move p)
+        assert dir.list_classes()?.len() == n
+    }
+}
+
+/// A fake runtime that never answers on its own: it says on `started` that it runs, then waits
+/// until its request is cancelled.
+priv layer mint.agent.Runtime.Blocking(started: std.sync.Channel<bool>): mint.agent.Runtime needs { std.tasks.Tasks } {
+    fn run(
+        request: mint.agent.JobRequest,
+        cancel: std.tasks.CancelSource,
+        on_event: (move mint.agent.StreamEvent) -> (),
+        on_tool: (mint.agent.ToolCall) -> mint.agent.ToolOutput,
+    ) -> mint.agent.JobResult fails { mint.agent.AgentError } {
+        if started.send(true) is .Err(_) {}
+        cancel.token().wait()
+        fail mint.agent.AgentError { kind: .Aborted, message: "Stopped." }
+    }
+
+    fn check() -> mint.agent.ProviderCheck {
+        mint.agent.ProviderCheck { ok: true, message: "Blocking." }
+    }
+}
+
+priv fn blocking_job(id: str) -> ModelJob {
+    let request = mint.jobs.build_intake_questions(mint.jobs.ClassContext {
+        meta: plain_meta("class_000000000001"),
+        materials: [],
+        curriculum: .None,
+        progress: Map.new(),
+        records: [],
+        glossary: [],
+        independence_level: 0,
+    }, "Hello")
+    ModelJob { id: id.clone(), provider: .Demo, model: "", request, materials: [] }
+}
+
+test "stopping a job reaches the runtime while it waits on the model" {
+    provide { std.tasks.PoolTasks } {
+        let board = new_cancel_board()
+        let job = blocking_job("job_1")
+        let started: std.sync.Channel<bool> = std.sync.Channel.new(0)
+        let outcome: Option<Msg> = .None
+        scope {
+            let worker = fork {
+                let out: Option<Msg> = .None
+                with_cancel(board, job.id) { cancel =>
+                    out = .Some(provide { mint.agent.Runtime.Blocking(started) } { run_on_runtime(job, cancel, { move _ => }) })
+                }
+                out
+            }
+            let _ = try started.recv()
+            cancel_job(board, "job_1")
+            outcome = std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.release(move started)
+        close_cancel_board(move board)
+        let .Some(.JobFailed { job_id, error }) = outcome else {
+            assert false
+            return
+        }
+        assert job_id == "job_1"
+        assert error.kind == .Aborted
+    }
+}
+
+test "closing the app stops a job that is waiting on the model" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let board = new_cancel_board()
+        let job = blocking_job("job_2")
+        let started: std.sync.Channel<bool> = std.sync.Channel.new(0)
+        let outcome: Option<Msg> = .None
+        scope {
+            let worker = fork {
+                let out: Option<Msg> = .None
+                with_cancel(board, job.id) { cancel =>
+                    out = .Some(provide { mint.agent.Runtime.Blocking(started) } { run_on_runtime(job, cancel, { move _ => }) })
+                }
+                out
+            }
+            let _ = try started.recv()
+            cancel_all(board)
+            outcome = std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Channel.release(move started)
+        close_cancel_board(move board)
+        assert outcome is .Some(.JobFailed { .. })
+    }
+}
+
+test "a job stopped before a worker picks it up never reaches the runtime" {
+    provide { std.tasks.PoolTasks } {
+        let board = new_cancel_board()
+        cancel_job(board, "job_3")
+        let started: std.sync.Channel<bool> = std.sync.Channel.new(0)
+        let out: Option<Msg> = .None
+        with_cancel(board, "job_3") { cancel =>
+            out = .Some(provide { mint.agent.Runtime.Blocking(started) } { run_on_runtime(blocking_job("job_3"), cancel, { move _ => }) })
+        }
+        // The runtime was never asked.
+        assert started.try_recv().is_err()
+        std.sync.Channel.release(move started)
+        close_cancel_board(move board)
+        assert out is .Some(.JobFailed { .. })
     }
 }
