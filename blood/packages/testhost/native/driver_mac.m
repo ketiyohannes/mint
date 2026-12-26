@@ -1,0 +1,716 @@
+// The test host's driver. It reads JSON lines on descriptor 3 and answers on descriptor 4, never
+// on stdout or stderr. A reader thread takes each line and acts on the main queue, which AppKit
+// runs inside Blood's poll without ending it, so the driver never wakes the app by itself: only
+// the input it posts does, as a person's would. polls, memory and blocked are answered on the
+// reader thread, so a test can watch a busy or sleeping app without touching its main thread.
+#include <stdint.h>
+#include <stdatomic.h>
+#include <pthread.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
+#include <string.h>
+#include <stdio.h>
+#include <libproc.h>
+#include <sys/resource.h>
+#import <AppKit/AppKit.h>
+#import <Metal/Metal.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+#include "testhost_mac.h"
+
+float blood_ui_ui_scale(uint64_t host);
+
+enum { IN_FD = 3, OUT_FD = 4, MAX_LINE = 1 << 20, MAX_NODES = 5000, MAX_DEPTH = 64 };
+static const NSInteger SENTINEL = 0x6d69;
+static const double INPUT_LIMIT_S = 10.0;
+
+// A child the app starts must never hold the driver's descriptors open, or the runner would wait
+// on a pipe that no longer belongs to the test host.
+__attribute__((constructor)) static void driver_close_on_exec(void) {
+    for (int fd = IN_FD; fd <= OUT_FD; fd++) {
+        int flags = fcntl(fd, F_GETFD);
+        if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    }
+}
+
+// ---- answers ----
+
+static pthread_mutex_t g_out_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void send_line(NSDictionary *d) {
+    NSError *err = nil;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:&err];
+    if (!json) json = [NSJSONSerialization dataWithJSONObject:@{ @"id": d[@"id"] ?: [NSNull null], @"ok": @NO, @"error": @"the answer could not be written as JSON" } options:0 error:nil];
+    pthread_mutex_lock(&g_out_mu);
+    const uint8_t *p = json.bytes;
+    size_t left = json.length;
+    bool ok = true;
+    while (ok && left > 0) {
+        ssize_t n = write(OUT_FD, p, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) ok = false; else { p += n; left -= (size_t)n; }
+    }
+    while (ok) {
+        ssize_t n = write(OUT_FD, "\n", 1);
+        if (n < 0 && errno == EINTR) continue;
+        ok = n == 1;
+        break;
+    }
+    pthread_mutex_unlock(&g_out_mu);
+    if (!ok) {
+        fprintf(stderr, "driver: the test runner stopped reading; ending the test host\n");
+        _exit(70);
+    }
+}
+
+static void answer(id rid, NSDictionary *result) { send_line(@{ @"id": rid ?: [NSNull null], @"ok": @YES, @"result": result ?: @{} }); }
+
+static void refuse(id rid, NSString *why) { send_line(@{ @"id": rid ?: [NSNull null], @"ok": @NO, @"error": why }); }
+
+// ---- arguments ----
+
+static bool number(NSDictionary *d, NSString *key, double *out) {
+    id v = d[key];
+    if (![v isKindOfClass:[NSNumber class]] || CFGetTypeID((__bridge CFTypeRef)v) == CFBooleanGetTypeID()) return false;
+    double x = [v doubleValue];
+    if (!isfinite(x)) return false;
+    *out = x;
+    return true;
+}
+
+static NSString *text(NSDictionary *d, NSString *key) {
+    id v = d[key];
+    return [v isKindOfClass:[NSString class]] ? v : nil;
+}
+
+static NSDictionary *rect(NSRect r) { return @{ @"x": @(r.origin.x), @"y": @(r.origin.y), @"w": @(r.size.width), @"h": @(r.size.height) }; }
+
+// ---- windows and Blood's view ----
+
+static NSView *find_view(NSView *root, NSString *cls) {
+    if ([NSStringFromClass([root class]) isEqualToString:cls]) return root;
+    for (NSView *v in root.subviews) {
+        NSView *hit = find_view(v, cls);
+        if (hit) return hit;
+    }
+    return nil;
+}
+
+static NSView *metal_view(NSWindow *w) { return w.contentView ? find_view(w.contentView, @"UiMetalView") : nil; }
+
+static double ui_scale(NSView *mv) {
+    if (!mv) return 1.0;
+    uint64_t handle = [[mv valueForKey:@"shellHandle"] unsignedLongLongValue];
+    float u = handle ? blood_ui_ui_scale(handle) : 1.0f;
+    return (isfinite(u) && u > 0.0f) ? (double)u : 1.0;
+}
+
+static NSArray<NSWindow *> *blood_windows(void) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSWindow *w in NSApp.windows) if (metal_view(w)) [out addObject:w];
+    return out;
+}
+
+// The window a command names by number, or the first Blood window.
+static NSWindow *target_window(NSDictionary *d, NSString **why) {
+    double n;
+    if (d[@"window"] != nil) {
+        if (!number(d, @"window", &n)) { *why = @"window must be a window number"; return nil; }
+        for (NSWindow *w in NSApp.windows) if (w.windowNumber == (NSInteger)n) return w;
+        *why = [NSString stringWithFormat:@"no window numbered %ld", (long)n];
+        return nil;
+    }
+    NSWindow *w = blood_windows().firstObject;
+    if (!w) *why = @"the app has no Blood window yet";
+    return w;
+}
+
+// Logical points from the top left of Blood's view, as the app lays them out, to the window.
+static NSPoint window_point(NSWindow *w, double x, double y) {
+    NSView *mv = metal_view(w);
+    if (!mv) {
+        NSView *cv = w.contentView;
+        return NSMakePoint(x, cv.bounds.size.height - y);
+    }
+    double u = ui_scale(mv);
+    NSPoint p = NSMakePoint(x * u, y * u);
+    if (!mv.isFlipped) p.y = mv.bounds.size.height - p.y;
+    return [mv convertPoint:p toView:nil];
+}
+
+static NSRect logical_rect(NSWindow *w, NSRect screen) {
+    NSRect r = [w convertRectFromScreen:screen];
+    NSView *mv = metal_view(w);
+    NSView *v = mv ?: w.contentView;
+    r = [v convertRect:r fromView:nil];
+    if (!v.isFlipped) r.origin.y = v.bounds.size.height - r.origin.y - r.size.height;
+    double u = ui_scale(mv);
+    return NSMakeRect(r.origin.x / u, r.origin.y / u, r.size.width / u, r.size.height / u);
+}
+
+// ---- polls and delivery ----
+
+static IMP g_next_orig;
+static atomic_ulong g_polls = 0;
+static atomic_ulong g_waits = 0;
+static atomic_int g_waiting = 0;
+
+typedef struct { unsigned long seq; NSInteger window; unsigned taken; unsigned windowless; unsigned stray; bool done; } Batch;
+static NSMutableArray<NSValue *> *g_batches;
+static NSMutableDictionary<NSNumber *, id> *g_batch_ids;
+static unsigned long g_seq = 0;
+
+static bool input_type(NSEventType t) {
+    switch (t) {
+    case NSEventTypeLeftMouseDown: case NSEventTypeLeftMouseUp: case NSEventTypeRightMouseDown: case NSEventTypeRightMouseUp:
+    case NSEventTypeMouseMoved: case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged: case NSEventTypeScrollWheel:
+    case NSEventTypeKeyDown: case NSEventTypeKeyUp: case NSEventTypeFlagsChanged:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void finish_batch(NSUInteger i, NSString *timeout) {
+    Batch b;
+    [g_batches[i] getValue:&b];
+    [g_batches removeObjectAtIndex:i];
+    id rid = g_batch_ids[@(b.seq)];
+    [g_batch_ids removeObjectForKey:@(b.seq)];
+    if (timeout) { refuse(rid, timeout); return; }
+    if (b.windowless || b.stray) {
+        refuse(rid, [NSString stringWithFormat:@"the app took %u event(s), %u with no window and %u for another window", b.taken, b.windowless, b.stray]);
+        return;
+    }
+    answer(rid, @{ @"taken": @(b.taken), @"window": @(b.window) });
+}
+
+// Every event the app takes passes here; an input batch is answered once the app has taken the
+// sentinel posted after it, so a test's next step starts after the app has the input.
+static void taken(NSEvent *e) {
+    if (!g_batches.count) return;
+    if (e.type == NSEventTypeApplicationDefined && e.subtype == SENTINEL) {
+        for (NSUInteger i = 0; i < g_batches.count; i++) {
+            Batch b;
+            [g_batches[i] getValue:&b];
+            if ((long)b.seq == (long)e.data1) { finish_batch(i, nil); return; }
+        }
+        return;
+    }
+    if (!input_type(e.type)) return;
+    Batch b;
+    [g_batches[0] getValue:&b];
+    b.taken++;
+    if (!e.window) b.windowless++;
+    else if (e.window.windowNumber != b.window) b.stray++;
+    g_batches[0] = [NSValue valueWithBytes:&b objCType:@encode(Batch)];
+}
+
+static NSEvent *next_event(id app, SEL cmd, NSEventMask mask, NSDate *until, NSRunLoopMode mode, BOOL deq) {
+    bool main = pthread_main_np() != 0;
+    bool blocking = until && until.timeIntervalSinceNow > 0;
+    if (main) {
+        atomic_fetch_add(&g_polls, 1);
+        if (blocking) { atomic_fetch_add(&g_waits, 1); atomic_fetch_add(&g_waiting, 1); }
+    }
+    NSEvent *e = ((NSEvent * (*)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL))g_next_orig)(app, cmd, mask, until, mode, deq);
+    if (main && blocking) atomic_fetch_sub(&g_waiting, 1);
+    if (main && e && deq) taken(e);
+    return e;
+}
+
+// ---- delivery to windows that were never ordered in ----
+
+// AppKit never hit-tests a mouse-down for a window that was never ordered in, and routes keys to
+// an internal key window that never exists. For such windows the test host does AppKit's part:
+// hit-test from the theme frame, make the nearest accepting view first responder on a left
+// press, send the mouse events to the hit view, and send keys to the event's own window. Blood's
+// routing before it and the views after it are the real ones.
+static IMP g_window_send_orig;
+static IMP g_app_send_orig;
+static IMP g_is_key_orig;
+static IMP g_key_window_orig;
+static __weak NSWindow *g_key;
+static __weak NSView *g_pressed;
+
+static bool hidden_window(NSWindow *w) { return w && !w.isVisible; }
+
+static BOOL is_key_window(id self, SEL cmd) {
+    NSWindow *k = g_key;
+    if (k && self == k) return YES;
+    return ((BOOL (*)(id, SEL))g_is_key_orig)(self, cmd);
+}
+
+static id key_window(id self, SEL cmd) {
+    NSWindow *k = g_key;
+    if (k) return k;
+    return ((id (*)(id, SEL))g_key_window_orig)(self, cmd);
+}
+
+static void window_send(id self, SEL cmd, NSEvent *e) {
+    NSWindow *w = self;
+    NSEventType t = e.type;
+    bool mouse = t == NSEventTypeLeftMouseDown || t == NSEventTypeLeftMouseUp || t == NSEventTypeLeftMouseDragged ||
+        t == NSEventTypeRightMouseDown || t == NSEventTypeRightMouseUp || t == NSEventTypeRightMouseDragged ||
+        t == NSEventTypeMouseMoved || t == NSEventTypeScrollWheel;
+    if (!mouse || !hidden_window(w)) { ((void (*)(id, SEL, NSEvent *))g_window_send_orig)(self, cmd, e); return; }
+    NSView *frame = w.contentView.superview ?: w.contentView;
+    NSPoint p = frame.superview ? [frame.superview convertPoint:e.locationInWindow fromView:nil] : e.locationInWindow;
+    NSView *hit = [frame hitTest:p];
+    if (!hit) return;
+    switch (t) {
+    case NSEventTypeLeftMouseDown: {
+        g_pressed = hit;
+        NSView *r = hit;
+        while (r && !r.acceptsFirstResponder) r = r.superview;
+        if (r && w.firstResponder != r) [w makeFirstResponder:r];
+        [hit mouseDown:e];
+        break;
+    }
+    case NSEventTypeRightMouseDown: g_pressed = hit; [hit rightMouseDown:e]; break;
+    case NSEventTypeLeftMouseUp: [(g_pressed ?: hit) mouseUp:e]; break;
+    case NSEventTypeRightMouseUp: [(g_pressed ?: hit) rightMouseUp:e]; break;
+    case NSEventTypeLeftMouseDragged: [(g_pressed ?: hit) mouseDragged:e]; break;
+    case NSEventTypeRightMouseDragged: [(g_pressed ?: hit) rightMouseDragged:e]; break;
+    case NSEventTypeScrollWheel: [hit scrollWheel:e]; break;
+    default: [hit mouseMoved:e]; break;
+    }
+}
+
+static void app_send(id self, SEL cmd, NSEvent *e) {
+    NSEventType t = e.type;
+    NSWindow *w = e.window;
+    if ((t == NSEventTypeKeyDown || t == NSEventTypeKeyUp) && hidden_window(w) && w == g_key) {
+        if (t == NSEventTypeKeyDown && (e.modifierFlags & NSEventModifierFlagCommand) && [w performKeyEquivalent:e]) return;
+        [w sendEvent:e];
+        return;
+    }
+    ((void (*)(id, SEL, NSEvent *))g_app_send_orig)(self, cmd, e);
+}
+
+static IMP swap(Class c, SEL s, IMP imp) { return method_setImplementation(class_getInstanceMethod(c, s), imp); }
+
+// ---- input ----
+
+static NSInteger g_event_number = 1;
+
+static NSEvent *mouse_event(NSWindow *w, NSEventType t, NSPoint p, NSEventModifierFlags mods, NSInteger clicks) {
+    bool down = t == NSEventTypeLeftMouseDown || t == NSEventTypeRightMouseDown || t == NSEventTypeLeftMouseDragged || t == NSEventTypeRightMouseDragged;
+    return [NSEvent mouseEventWithType:t location:p modifierFlags:mods timestamp:NSProcessInfo.processInfo.systemUptime
+                          windowNumber:w.windowNumber context:nil eventNumber:g_event_number++ clickCount:t == NSEventTypeMouseMoved ? 0 : clicks pressure:down ? 1.0f : 0.0f];
+}
+
+static NSEvent *key_event(NSWindow *w, bool down, NSString *chars, NSString *plain, unsigned short code, NSEventModifierFlags mods) {
+    return [NSEvent keyEventWithType:down ? NSEventTypeKeyDown : NSEventTypeKeyUp location:NSZeroPoint modifierFlags:mods
+                           timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:w.windowNumber context:nil
+                          characters:chars charactersIgnoringModifiers:plain isARepeat:NO keyCode:code];
+}
+
+// Posts the events, then a sentinel; the command is answered when the app has taken it.
+static void post_batch(id rid, NSWindow *w, NSArray<NSEvent *> *events) {
+    if (!g_batches) { g_batches = [NSMutableArray array]; g_batch_ids = [NSMutableDictionary dictionary]; }
+    g_key = w;
+    unsigned long seq = ++g_seq;
+    Batch b = { seq, w.windowNumber, 0, 0, 0, false };
+    [g_batches addObject:[NSValue valueWithBytes:&b objCType:@encode(Batch)]];
+    g_batch_ids[@(seq)] = rid ?: [NSNull null];
+    for (NSEvent *e in events) [NSApp postEvent:e atStart:NO];
+    NSEvent *s = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
+                                windowNumber:w.windowNumber context:nil subtype:SENTINEL data1:(NSInteger)seq data2:0];
+    [NSApp postEvent:s atStart:NO];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(INPUT_LIMIT_S * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        for (NSUInteger i = 0; i < g_batches.count; i++) {
+            Batch x;
+            [g_batches[i] getValue:&x];
+            if (x.seq == seq) { finish_batch(i, [NSString stringWithFormat:@"the app did not take the input within %.0f s", INPUT_LIMIT_S]); return; }
+        }
+    });
+}
+
+static bool mods_of(NSDictionary *d, NSEventModifierFlags *out, NSString **why) {
+    *out = 0;
+    id list = d[@"mods"];
+    if (!list) return true;
+    if (![list isKindOfClass:[NSArray class]]) { *why = @"mods must be a list such as [\"cmd\", \"shift\"]"; return false; }
+    for (id m in (NSArray *)list) {
+        if ([m isEqual:@"cmd"]) *out |= NSEventModifierFlagCommand;
+        else if ([m isEqual:@"shift"]) *out |= NSEventModifierFlagShift;
+        else if ([m isEqual:@"alt"] || [m isEqual:@"option"]) *out |= NSEventModifierFlagOption;
+        else if ([m isEqual:@"ctrl"]) *out |= NSEventModifierFlagControl;
+        else { *why = [NSString stringWithFormat:@"unknown modifier %@; use cmd, shift, alt or ctrl", m]; return false; }
+    }
+    return true;
+}
+
+static bool point_arg(NSDictionary *d, NSString *key, double *x, double *y, NSString **why) {
+    NSDictionary *p = key ? d[key] : d;
+    if (key && ![p isKindOfClass:[NSDictionary class]]) { *why = [NSString stringWithFormat:@"%@ must be {\"x\": X, \"y\": Y}", key]; return false; }
+    if (!number(p, @"x", x) || !number(p, @"y", y)) { *why = key ? [NSString stringWithFormat:@"%@ needs numbers x and y", key] : @"needs numbers x and y"; return false; }
+    return true;
+}
+
+static void cmd_click(id rid, NSDictionary *d, bool right_default) {
+    NSString *why = nil;
+    NSWindow *w = target_window(d, &why);
+    double x, y, count = 1;
+    if (!w || !point_arg(d, nil, &x, &y, &why)) { refuse(rid, why); return; }
+    NSString *button = text(d, @"button") ?: (right_default ? @"right" : @"left");
+    if (![button isEqual:@"left"] && ![button isEqual:@"right"]) { refuse(rid, @"button must be left or right"); return; }
+    if (d[@"count"] && (!number(d, @"count", &count) || count < 1 || count > 3 || count != floor(count))) { refuse(rid, @"count must be 1, 2 or 3"); return; }
+    NSEventModifierFlags mods;
+    if (!mods_of(d, &mods, &why)) { refuse(rid, why); return; }
+    bool right = [button isEqual:@"right"];
+    NSPoint p = window_point(w, x, y);
+    NSMutableArray *ev = [NSMutableArray arrayWithObject:mouse_event(w, NSEventTypeMouseMoved, p, mods, 0)];
+    for (NSInteger i = 1; i <= (NSInteger)count; i++) {
+        [ev addObject:mouse_event(w, right ? NSEventTypeRightMouseDown : NSEventTypeLeftMouseDown, p, mods, i)];
+        [ev addObject:mouse_event(w, right ? NSEventTypeRightMouseUp : NSEventTypeLeftMouseUp, p, mods, i)];
+    }
+    post_batch(rid, w, ev);
+}
+
+static void cmd_drag(id rid, NSDictionary *d) {
+    NSString *why = nil;
+    NSWindow *w = target_window(d, &why);
+    double x0, y0, x1, y1, steps = 8;
+    if (!w || !point_arg(d, @"from", &x0, &y0, &why) || !point_arg(d, @"to", &x1, &y1, &why)) { refuse(rid, why); return; }
+    if (d[@"steps"] && (!number(d, @"steps", &steps) || steps < 1 || steps > 200 || steps != floor(steps))) { refuse(rid, @"steps must be a whole number from 1 to 200"); return; }
+    NSPoint a = window_point(w, x0, y0);
+    NSMutableArray *ev = [NSMutableArray array];
+    [ev addObject:mouse_event(w, NSEventTypeMouseMoved, a, 0, 0)];
+    [ev addObject:mouse_event(w, NSEventTypeLeftMouseDown, a, 0, 1)];
+    for (int i = 1; i <= (int)steps; i++) {
+        double f = (double)i / steps;
+        [ev addObject:mouse_event(w, NSEventTypeLeftMouseDragged, window_point(w, x0 + (x1 - x0) * f, y0 + (y1 - y0) * f), 0, 1)];
+    }
+    [ev addObject:mouse_event(w, NSEventTypeLeftMouseUp, window_point(w, x1, y1), 0, 1)];
+    post_batch(rid, w, ev);
+}
+
+static void cmd_scroll(id rid, NSDictionary *d) {
+    NSString *why = nil;
+    NSWindow *w = target_window(d, &why);
+    double x, y, dx = 0, dy = 0;
+    if (!w || !point_arg(d, nil, &x, &y, &why)) { refuse(rid, why); return; }
+    if ((d[@"dx"] && !number(d, @"dx", &dx)) || (d[@"dy"] && !number(d, @"dy", &dy)) || fabs(dx) > 10000 || fabs(dy) > 10000) { refuse(rid, @"dx and dy must be numbers of points, at most 10000"); return; }
+    NSPoint p = window_point(w, x, y);
+    NSPoint s = [w convertPointToScreen:p];
+    CGFloat top = NSScreen.screens.firstObject.frame.size.height;
+    CGEventRef cg = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, (int32_t)lround(dy), (int32_t)lround(dx));
+    if (!cg) { refuse(rid, @"could not make a scroll event"); return; }
+    CGEventSetLocation(cg, CGPointMake(s.x, top - s.y));
+    // NSEvent takes its window from field 51, the one a mouse event made with windowNumber: carries;
+    // the public window-under-pointer fields do not give a scroll event a window.
+    CGEventSetIntegerValueField(cg, (CGEventField)51, w.windowNumber);
+    NSEvent *e = [NSEvent eventWithCGEvent:cg];
+    CFRelease(cg);
+    if (!e) { refuse(rid, @"could not make a scroll event"); return; }
+    post_batch(rid, w, @[ mouse_event(w, NSEventTypeMouseMoved, p, 0, 0), e ]);
+}
+
+typedef struct { const char *name; unsigned short code; unichar ch; } NamedKey;
+static const NamedKey NAMED[] = {
+    { "Enter", 36, '\r' }, { "Return", 36, '\r' }, { "Tab", 48, '\t' }, { "Escape", 53, 0x1b }, { "Backspace", 51, 0x7f },
+    { "Space", 49, ' ' }, { "Delete", 117, NSDeleteFunctionKey }, { "Up", 126, NSUpArrowFunctionKey },
+    { "Down", 125, NSDownArrowFunctionKey }, { "Left", 123, NSLeftArrowFunctionKey }, { "Right", 124, NSRightArrowFunctionKey },
+    { "Home", 115, NSHomeFunctionKey }, { "End", 119, NSEndFunctionKey }, { "PageUp", 116, NSPageUpFunctionKey },
+    { "PageDown", 121, NSPageDownFunctionKey }, { "F1", 122, NSF1FunctionKey }, { "F2", 120, NSF2FunctionKey },
+    { "F3", 99, NSF3FunctionKey }, { "F4", 118, NSF4FunctionKey }, { "F5", 96, NSF5FunctionKey }, { "F6", 97, NSF6FunctionKey },
+    { "F7", 98, NSF7FunctionKey }, { "F8", 100, NSF8FunctionKey }, { "F9", 101, NSF9FunctionKey }, { "F10", 109, NSF10FunctionKey },
+    { "F11", 103, NSF11FunctionKey }, { "F12", 111, NSF12FunctionKey },
+};
+
+// ANSI key codes for the characters on a US keyboard, so a chord names the key a person presses.
+static unsigned short char_code(unichar c) {
+    static const char keys[51] = "asdfhgzxcv\0bqweryt123465=97-80]ou[ip\0lj'k;\\,/nm.\0\0\x60";
+    if (c >= 'A' && c <= 'Z') c += 32;
+    for (unsigned short i = 0; i < 51; i++) if (keys[i] && (unichar)keys[i] == c) return i;
+    if (c == ' ') return 49;
+    return 0;
+}
+
+static void key_pair(NSMutableArray *ev, NSWindow *w, NSString *chars, NSString *plain, unsigned short code, NSEventModifierFlags mods) {
+    [ev addObject:key_event(w, true, chars, plain, code, mods)];
+    [ev addObject:key_event(w, false, chars, plain, code, mods)];
+}
+
+static void cmd_key(id rid, NSDictionary *d) {
+    NSString *why = nil;
+    NSWindow *w = target_window(d, &why);
+    if (!w) { refuse(rid, why); return; }
+    NSString *key = text(d, @"key");
+    NSEventModifierFlags mods;
+    if (!key || !key.length) { refuse(rid, @"key must name a key, such as \"Enter\", \"Right\" or \"a\""); return; }
+    if (!mods_of(d, &mods, &why)) { refuse(rid, why); return; }
+    NSMutableArray *ev = [NSMutableArray array];
+    for (size_t i = 0; i < sizeof NAMED / sizeof *NAMED; i++) {
+        if ([key isEqualToString:@(NAMED[i].name)]) {
+            NSString *c = [NSString stringWithCharacters:&NAMED[i].ch length:1];
+            key_pair(ev, w, c, c, NAMED[i].code, mods);
+            post_batch(rid, w, ev);
+            return;
+        }
+    }
+    if ([key rangeOfComposedCharacterSequenceAtIndex:0].length != key.length) { refuse(rid, [NSString stringWithFormat:@"unknown key %@; name one such as Enter or give one character", key]); return; }
+    unichar c = [key characterAtIndex:0];
+    if (c >= 'A' && c <= 'Z') mods |= NSEventModifierFlagShift;
+    key_pair(ev, w, key, key.lowercaseString, char_code(c), mods);
+    post_batch(rid, w, ev);
+}
+
+static void cmd_type(id rid, NSDictionary *d) {
+    NSString *why = nil;
+    NSWindow *w = target_window(d, &why);
+    NSString *s = text(d, @"text");
+    if (!w) { refuse(rid, why); return; }
+    if (!s) { refuse(rid, @"text must be a string"); return; }
+    if (s.length > 10000) { refuse(rid, @"text is longer than 10000 characters"); return; }
+    NSMutableArray *ev = [NSMutableArray array];
+    [s enumerateSubstringsInRange:NSMakeRange(0, s.length) options:NSStringEnumerationByComposedCharacterSequences usingBlock:^(NSString *ch, NSRange r1, NSRange r2, BOOL *stop) {
+        (void)r1; (void)r2; (void)stop;
+        unichar c = [ch characterAtIndex:0];
+        if (c == '\n' || c == '\r') { key_pair(ev, w, @"\r", @"\r", 36, 0); return; }
+        if (c == '\t') { key_pair(ev, w, @"\t", @"\t", 48, 0); return; }
+        NSEventModifierFlags mods = (c >= 'A' && c <= 'Z') ? NSEventModifierFlagShift : 0;
+        key_pair(ev, w, ch, ch.lowercaseString, ch.length == 1 ? char_code(c) : 0, mods);
+    }];
+    post_batch(rid, w, ev);
+}
+
+// ---- looking ----
+
+static NSDictionary *window_info(NSWindow *w) {
+    NSView *mv = metal_view(w);
+    double u = ui_scale(mv);
+    NSSize c = w.contentView.bounds.size;
+    return @{ @"number": @(w.windowNumber), @"class": NSStringFromClass([w class]), @"title": w.title ?: @"", @"frame": rect(w.frame),
+              @"content": @{ @"w": @(c.width / u), @"h": @(c.height / u) }, @"visible": @(w.isVisible), @"onscreen": @((bool)(w.isOnActiveSpace && w.isVisible)),
+              @"alpha": @(w.alphaValue), @"key": @(w.isKeyWindow), @"blood": @((bool)(mv != nil)), @"scale": @(u),
+              @"occluded": @((bool)((w.occlusionState & NSWindowOcclusionStateVisible) == 0)) };
+}
+
+static void cmd_windows(id rid) {
+    NSMutableArray *list = [NSMutableArray array];
+    for (NSWindow *w in NSApp.windows) [list addObject:window_info(w)];
+    NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+    answer(rid, @{ @"windows": list, @"onscreen": @(mint_testhost_onscreen()), @"active": @(NSApp.isActive),
+                   @"frontmost": @((bool)(front && front.processIdentifier == getpid())), @"policy": @((long)NSApp.activationPolicy),
+                   @"ls_policy": @((long)NSRunningApplication.currentApplication.activationPolicy) });
+}
+
+static NSDictionary *view_node(NSView *v, int depth) {
+    NSMutableArray *kids = [NSMutableArray array];
+    if (depth < MAX_DEPTH) for (NSView *s in v.subviews) [kids addObject:view_node(s, depth + 1)];
+    return @{ @"class": NSStringFromClass([v class]), @"frame": rect(v.frame), @"hidden": @(v.isHidden), @"children": kids };
+}
+
+static void cmd_views(id rid, NSDictionary *d) {
+    NSString *why = nil;
+    NSWindow *w = target_window(d, &why);
+    if (!w) { refuse(rid, why); return; }
+    NSView *root = w.contentView.superview ?: w.contentView;
+    answer(rid, @{ @"window": @(w.windowNumber), @"root": root ? view_node(root, 0) : @{} });
+}
+
+static id ax_value(id el) {
+    if (![el respondsToSelector:@selector(accessibilityValue)]) return [NSNull null];
+    id v = [el accessibilityValue];
+    if (!v) return [NSNull null];
+    if ([v isKindOfClass:[NSString class]] || [v isKindOfClass:[NSNumber class]]) return v;
+    return [v description] ?: [NSNull null];
+}
+
+static NSString *ax_text(id el, SEL s) {
+    if (![el respondsToSelector:s]) return @"";
+    id v = ((id (*)(id, SEL))objc_msgSend)(el, s);
+    return [v isKindOfClass:[NSString class]] ? v : @"";
+}
+
+static bool ax_flag(id el, SEL s) {
+    return [el respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(el, s);
+}
+
+// The tree a screen reader sees: elements only, with the frames in Blood's logical points.
+static void ax_walk(NSWindow *w, id el, int depth, NSMutableArray *into, int *count) {
+    if (depth > MAX_DEPTH || *count >= MAX_NODES) return;
+    NSArray *kids = [el respondsToSelector:@selector(accessibilityChildren)] ? [el accessibilityChildren] : nil;
+    bool element = [el respondsToSelector:@selector(isAccessibilityElement)] && [el isAccessibilityElement];
+    if (!element) {
+        for (id k in kids) ax_walk(w, k, depth + 1, into, count);
+        return;
+    }
+    (*count)++;
+    NSMutableArray *children = [NSMutableArray array];
+    for (id k in kids) ax_walk(w, k, depth + 1, children, count);
+    NSRect frame = [el respondsToSelector:@selector(accessibilityFrame)] ? [el accessibilityFrame] : NSZeroRect;
+    [into addObject:@{ @"role": ax_text(el, @selector(accessibilityRole)), @"subrole": ax_text(el, @selector(accessibilitySubrole)),
+                       @"title": ax_text(el, @selector(accessibilityTitle)), @"label": ax_text(el, @selector(accessibilityLabel)),
+                       @"value": ax_value(el), @"frame": rect(logical_rect(w, frame)),
+                       @"focused": @(ax_flag(el, @selector(isAccessibilityFocused))),
+                       @"enabled": @(ax_flag(el, @selector(isAccessibilityEnabled))), @"children": children }];
+}
+
+static void cmd_tree(id rid, NSDictionary *d) {
+    NSArray *wins;
+    if (d[@"window"] != nil) {
+        NSString *why = nil;
+        NSWindow *w = target_window(d, &why);
+        if (!w) { refuse(rid, why); return; }
+        wins = @[ w ];
+    } else {
+        wins = blood_windows();
+    }
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSWindow *w in wins) {
+        NSMutableArray *nodes = [NSMutableArray array];
+        int count = 0;
+        if (w.contentView) ax_walk(w, w.contentView, 0, nodes, &count);
+        [out addObject:@{ @"window": @(w.windowNumber), @"nodes": nodes }];
+    }
+    answer(rid, @{ @"windows": out });
+}
+
+static void collect_web_views(NSView *v, Class wk, NSMutableArray *into) {
+    if ([v isKindOfClass:wk]) { [into addObject:v]; return; }
+    for (NSView *s in v.subviews) collect_web_views(s, wk, into);
+}
+
+static void cmd_js(id rid, NSDictionary *d) {
+    NSString *code = text(d, @"code");
+    double index = 0;
+    if (!code) { refuse(rid, @"code must be a string of JavaScript"); return; }
+    if (d[@"view"] && (!number(d, @"view", &index) || index < 0 || index != floor(index))) { refuse(rid, @"view must be the index of a web view, from 0"); return; }
+    Class wk = NSClassFromString(@"WKWebView");
+    NSMutableArray *views = [NSMutableArray array];
+    if (wk) for (NSWindow *w in NSApp.windows) if (w.contentView) collect_web_views(w.contentView.superview ?: w.contentView, wk, views);
+    if ((NSUInteger)index >= views.count) { refuse(rid, [NSString stringWithFormat:@"no web view %ld: the app has %lu", (long)index, (unsigned long)views.count]); return; }
+    __block bool done = false;
+    void (^finish)(id, NSError *) = ^(id value, NSError *err) {
+        if (done) return;
+        done = true;
+        if (err) { refuse(rid, [NSString stringWithFormat:@"JavaScript failed: %@", err.localizedDescription]); return; }
+        id v = value ?: [NSNull null];
+        if (![NSJSONSerialization isValidJSONObject:@[ v ]]) v = [v description] ?: [NSNull null];
+        answer(rid, @{ @"value": v });
+    };
+    ((void (*)(id, SEL, NSString *, id))objc_msgSend)(views[(NSUInteger)index], NSSelectorFromString(@"evaluateJavaScript:completionHandler:"), code, finish);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(INPUT_LIMIT_S * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (!done) { done = true; refuse(rid, @"JavaScript did not answer within 10 s"); }
+    });
+}
+
+// ---- reader-thread answers ----
+
+static NSDictionary *memory(void) {
+    pid_t pids[64];
+    int n = mint_testhost_tree(pids, 64);
+    NSMutableArray *list = [NSMutableArray array];
+    uint64_t foot = 0, rss = 0;
+    for (int i = 0; i < n; i++) {
+        struct rusage_info_v4 ri;
+        if (proc_pid_rusage(pids[i], RUSAGE_INFO_V4, (rusage_info_t *)&ri) != 0) continue;
+        char name[64] = { 0 };
+        proc_name(pids[i], name, sizeof name);
+        foot += ri.ri_phys_footprint;
+        rss += ri.ri_resident_size;
+        [list addObject:@{ @"pid": @(pids[i]), @"name": @(name), @"footprint": @(ri.ri_phys_footprint), @"rss": @(ri.ri_resident_size) }];
+    }
+    return @{ @"processes": list, @"footprint": @(foot), @"rss": @(rss) };
+}
+
+static NSDictionary *polls(void) {
+    return @{ @"polls": @(atomic_load(&g_polls)), @"waits": @(atomic_load(&g_waits)), @"waiting": @((bool)(atomic_load(&g_waiting) > 0)) };
+}
+
+static NSString *const COMMANDS = @"ping, windows, views, tree, click, right_click, key, type, scroll, drag, js, polls, blocked, clipboard, memory, quit";
+
+static void on_main(id rid, NSString *cmd, NSDictionary *d) {
+    @try {
+        if ([cmd isEqual:@"windows"]) cmd_windows(rid);
+        else if ([cmd isEqual:@"views"]) cmd_views(rid, d);
+        else if ([cmd isEqual:@"tree"]) cmd_tree(rid, d);
+        else if ([cmd isEqual:@"click"]) cmd_click(rid, d, false);
+        else if ([cmd isEqual:@"right_click"]) cmd_click(rid, d, true);
+        else if ([cmd isEqual:@"key"]) cmd_key(rid, d);
+        else if ([cmd isEqual:@"type"]) cmd_type(rid, d);
+        else if ([cmd isEqual:@"scroll"]) cmd_scroll(rid, d);
+        else if ([cmd isEqual:@"drag"]) cmd_drag(rid, d);
+        else if ([cmd isEqual:@"js"]) cmd_js(rid, d);
+        else if ([cmd isEqual:@"clipboard"]) answer(rid, @{ @"text": mint_testhost_clipboard() });
+        else if ([cmd isEqual:@"quit"]) { answer(rid, @{ @"quitting": @YES }); [NSApp terminate:nil]; }
+    } @catch (NSException *e) {
+        refuse(rid, [NSString stringWithFormat:@"%@ raised %@: %@", cmd, e.name, e.reason]);
+    }
+}
+
+static void handle(NSData *line) {
+    @autoreleasepool {
+        NSError *err = nil;
+        id d = [NSJSONSerialization JSONObjectWithData:line options:0 error:&err];
+        if (![d isKindOfClass:[NSDictionary class]]) { refuse(nil, @"each line must be one JSON object"); return; }
+        id rid = d[@"id"] ?: [NSNull null];
+        if (![rid isKindOfClass:[NSNumber class]] && ![rid isKindOfClass:[NSString class]] && rid != [NSNull null]) { refuse(nil, @"id must be a number or a string"); return; }
+        NSString *cmd = text(d, @"cmd");
+        if (!cmd) { refuse(rid, @"cmd must be a string"); return; }
+        if ([cmd isEqual:@"ping"]) answer(rid, @{ @"pid": @(getpid()) });
+        else if ([cmd isEqual:@"polls"]) answer(rid, polls());
+        else if ([cmd isEqual:@"memory"]) answer(rid, memory());
+        else if ([cmd isEqual:@"blocked"]) answer(rid, mint_testhost_blocked());
+        else if ([[COMMANDS componentsSeparatedByString:@", "] containsObject:cmd]) dispatch_async(dispatch_get_main_queue(), ^{ on_main(rid, cmd, d); });
+        else refuse(rid, [NSString stringWithFormat:@"unknown command %@; known: %@", cmd, COMMANDS]);
+    }
+}
+
+static void *reader(void *arg) {
+    (void)arg;
+    NSMutableData *line = [NSMutableData data];
+    bool overlong = false;
+    uint8_t buf[65536];
+    for (;;) {
+        ssize_t n = read(IN_FD, buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        for (ssize_t i = 0; i < n; i++) {
+            if (buf[i] != '\n') {
+                if (line.length < MAX_LINE) [line appendBytes:&buf[i] length:1]; else overlong = true;
+                continue;
+            }
+            if (overlong) refuse(nil, @"a command line is longer than 1 MiB");
+            else if (line.length) handle([line copy]);
+            line = [NSMutableData data];
+            overlong = false;
+        }
+    }
+    // The runner is gone, so nobody can end this process any more: end it here.
+    fprintf(stderr, "driver: the test runner closed the command pipe; ending the test host\n");
+    _exit(70);
+    return NULL;
+}
+
+// 1 when this Mac has a Metal device, without which Blood cannot draw a window.
+int32_t mint_testhost_has_metal(void) {
+    @autoreleasepool {
+        id<MTLDevice> d = MTLCreateSystemDefaultDevice();
+        return d ? 1 : 0;
+    }
+}
+
+// 1: the driver runs; 0: there are no driver descriptors; -1: it could not start.
+int32_t mint_testhost_driver_start(void) {
+    if (fcntl(IN_FD, F_GETFD) < 0 || fcntl(OUT_FD, F_GETFD) < 0) return 0;
+    fcntl(OUT_FD, F_SETNOSIGPIPE, 1);
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        g_next_orig = swap([NSApplication class], @selector(nextEventMatchingMask:untilDate:inMode:dequeue:), (IMP)next_event);
+        g_app_send_orig = swap([NSApplication class], @selector(sendEvent:), (IMP)app_send);
+        g_window_send_orig = swap([NSWindow class], @selector(sendEvent:), (IMP)window_send);
+        g_is_key_orig = swap([NSWindow class], @selector(isKeyWindow), (IMP)is_key_window);
+        g_key_window_orig = swap([NSApplication class], @selector(keyWindow), (IMP)key_window);
+    }
+    pthread_t th;
+    if (pthread_create(&th, NULL, reader, NULL) != 0) return -1;
+    pthread_detach(th);
+    send_line(@{ @"event": @"ready", @"pid": @(getpid()) });
+    return 1;
+}

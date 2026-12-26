@@ -30,7 +30,11 @@ Each id belongs to exactly one test. Names, not file places, decide; a test can 
 Runners. A part's kind maps to a runner in the registry's "kinds" table, the one place that says
 which runner a kind uses and which slice brings it. Runners this script knows:
   blood-test  blood --json test --engine native -k "[id]"..., verdict cache off, plus blood --json lint
-Any other runner named in the table fails its parts until it is added here.
+  e2e         blood/scripts/e2e --json FILE -k "[id]"..., which builds its own test host first; a test
+              that ends without asserting is empty, and one with no Metal device is refused
+Any other runner named in the table fails its parts until it is added here. A runner script that
+takes -k and --json and writes the same results file as scripts/e2e (scripts/lib/e2e-run.mjs) is
+one line: RUNNERS.<name> = scriptRunner('<name>').
 
 --breaks   Also prove each listed test catches its feature broken on purpose. A break is a small
            patch under blood/parity/breaks/, made with git diff from the repository root, whose
@@ -123,7 +127,62 @@ function bloodTest(ids, cwd, blood) {
   return out
 }
 
-const RUNNERS = { 'blood-test': bloodTest }
+// A runner script under blood/scripts/ (e2e, and later perf): one run for every listed id, read
+// back from the results file it writes. In a throwaway copy it is the copy's own script, so the
+// copy builds and runs its own test host.
+const SCRIPT_STATUS = { passed: 'passed', failed: 'failed', empty: 'empty', skipped: 'skipped' }
+
+function scriptRunner(name) {
+  return (ids, cwd, blood) => {
+    const out = Object.fromEntries(ids.map((id) => [id, { status: 'missing', detail: 'no ' + name + ' test carries ' + tag(id) + ' in its name' }]))
+    if (!ids.length) return out
+    const script = path.join(cwd, 'scripts', name)
+    const refuseAll = (detail) => {
+      for (const id of ids) out[id] = { status: 'refused', detail }
+      return out
+    }
+    if (!fs.existsSync(script)) return refuseAll('scripts/' + name + ' does not exist')
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mint-verify-' + name + '-'))
+    try {
+      const file = path.join(tmp, 'results.json')
+      const r = spawnSync(script, ['--json', file, ...ids.flatMap((id) => ['-k', tag(id)])], { cwd, encoding: 'utf8', maxBuffer: 1 << 28, env: { ...process.env, BLOOD: blood } })
+      let report
+      try {
+        report = JSON.parse(fs.readFileSync(file, 'utf8'))
+      } catch {
+        return refuseAll('scripts/' + name + ' wrote no results (exit ' + r.status + '): ' + (r.stderr || r.stdout || '').trim().split('\n').slice(-3).join(' | '))
+      }
+      if (report.build && !report.build.ok) return refuseAll(first(report.build.detail))
+      const unloaded = (report.refused ?? []).map((f) => f.file)
+      for (const id of ids) {
+        const hits = (report.tests ?? []).filter((t) => String(t.name).includes(tag(id)))
+        if (!hits.length) {
+          if (unloaded.length) out[id] = { status: 'refused', detail: 'no test carries ' + tag(id) + ', and these scenarios did not load: ' + unloaded.join(', ') }
+          continue
+        }
+        const names = [...new Set(hits.map((t) => t.name))]
+        if (hits.length > 1) {
+          out[id] = { status: 'duplicate', detail: hits.length + ' tests carry ' + tag(id) + ': ' + names.join('; ') }
+          continue
+        }
+        const t = hits[0]
+        const status = SCRIPT_STATUS[t.status] ?? 'refused'
+        const detail =
+          t.status === 'no gpu'
+            ? (first(t.detail).startsWith('no Metal device') ? '' : 'no Metal device: ') + first(t.detail)
+            : status === 'passed'
+              ? t.asserts + ' asserts, ' + t.ms + ' ms'
+              : first(t.detail)
+        out[id] = { status, name: t.name, detail }
+      }
+      return out
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  }
+}
+
+const RUNNERS = { 'blood-test': bloodTest, e2e: scriptRunner('e2e') }
 
 function runAll(listed, kinds, bloodDir, blood) {
   const results = {}

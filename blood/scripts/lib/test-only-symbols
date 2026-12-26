@@ -1,0 +1,43 @@
+#!/bin/sh
+# Proves no test-only symbol is in the shipping app: every symbol the test host's native code
+# defines, compiled here on its own, must be in the test host binary and nowhere in the app. A
+# new file or symbol under packages/testhost/native/ is covered as soon as it exists.
+# usage: scripts/lib/test-only-symbols APP TESTHOST   (run from blood/; exit 0 clean, 1 leaked)
+set -eu
+
+[ $# -eq 2 ] || { echo "usage: scripts/lib/test-only-symbols APP TESTHOST" >&2; exit 2; }
+app=$1
+host=$2
+fail() { echo "test-only-symbols: $*" >&2; exit 1; }
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/mint-symbols.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+found=0
+for src in packages/testhost/native/*.m packages/testhost/native/*.c; do
+    [ -f "$src" ] || continue
+    found=$((found + 1))
+    clang -c -fobjc-arc -o "$work/$(basename "$src").o" "$src" || fail "could not compile $src on its own"
+done
+[ "$found" -gt 0 ] || fail "found no native sources under packages/testhost/native"
+
+# Exported symbols only: the block helpers clang emits are private to each object.
+nm -gUm "$work"/*.o | grep ' external ' | grep -v 'private external' | awk '{ print $NF }' | sort -u > "$work/defined"
+[ -s "$work/defined" ] || fail "the test host's native code defines no symbol, so this check would check nothing"
+nm -U "$app" | awk '{ print $NF }' | sort -u > "$work/app"
+nm -U "$host" | awk '{ print $NF }' | sort -u > "$work/host"
+
+# Blood or the other native file calls every _mint_testhost_* symbol, so each must be in the test
+# host; one missing means the names read here are not the binary's. A link-time override such as RegisterEventHotKey may be
+# dead-stripped along with its only caller.
+missing=$(grep '^_mint_testhost_' "$work/defined" | comm -23 - "$work/host" | tr '\n' ' ')
+[ -z "$missing" ] || fail "$host lacks symbols its native code defines, so the names read here are wrong: $missing"
+leaked=$(comm -12 "$work/defined" "$work/app" | tr '\n' ' ')
+[ -z "$leaked" ] || fail "$app links test-only symbols: $leaked"
+prefixed=$(grep -c '^_mint_testhost_' "$work/app" || true)
+[ "$prefixed" -eq 0 ] || fail "$app links $prefixed symbol(s) named _mint_testhost_*"
+bound=$(grep -c '^_mint_testhost_' "$work/defined" || true)
+echo "ok: none of the $(wc -l < "$work/defined" | tr -d ' ') symbols from $found test-host native file(s) is in $app; the $bound named _mint_testhost_* are all in $host"
