@@ -1,0 +1,357 @@
+/// Every job replayed on every input today's TypeScript was recorded with: the request it sends
+/// the tutor, word for word, and, where the recording ran Electron's Demo runtime, the answer
+/// Demo gives.
+namespace agents.jobs_golden_tests
+
+priv const JOBS: str = "src/main/jobs/index.ts"
+
+/// A value as it would be on disk: `undefined` is left out, as JSON.stringify does.
+priv fn on_disk(v: std.json.Value) -> std.json.Value {
+    if replay.tag(v) == .Some("undefined") { return .Null }
+    match v {
+        .Object { keys, values } => {
+            let ks: Vec<str> = []
+            let vs: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                if replay.tag(values[i]) == .Some("undefined") { continue }
+                ks.push(keys[i].clone())
+                vs.push(on_disk(values[i]))
+            }
+            model.object_of(move ks, move vs)
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(on_disk(items[i])) }
+            std.json.Value.List { items: out }
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn arg(c: replay.Case, i: u64) -> std.json.Value {
+    if i >= c.args.len() { return .Null }
+    on_disk(c.args[i])
+}
+
+/// A recorded argument Blood could not read.
+@derive(Eq, Show)
+priv enum Unread { Arg { message: str } }
+
+priv fn decoded<T: std.Json>(v: std.json.Value, what: str) -> T fails { agents.jobs_golden_tests.Unread } {
+    let r = try { std.json.decode<T>(v.encode())? }
+    match move r {
+        .Ok(t) => t
+        .Err(_) => fail agents.jobs_golden_tests.Unread.Arg { message: "could not read $what from ${v.encode()}" }
+    }
+}
+
+priv fn text(v: std.json.Value) -> str { v.as_str() ?? "" }
+
+/// `v` with `key` set to `value` when it lacks it: some unit tests hand a job a lesson cut short,
+/// which TypeScript reads as `undefined` and a Blood `model.Topic` refuses.
+priv fn with_default(v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value {
+    let .Object { keys, values } = v else { return v.clone() }
+    let ks: Vec<str> = []
+    let vs: Vec<std.json.Value> = []
+    for i in 0..keys.len() {
+        ks.push(keys[i].clone())
+        vs.push(values[i].clone())
+    }
+    if !ks.contains(key) {
+        ks.push(key.clone())
+        vs.push(value.clone())
+    }
+    model.object_of(move ks, move vs)
+}
+
+/// A chat as some unit tests hand it over, made whole: a thread with no rung or pin, blank times
+/// and a lesson cut short, which Blood's model types refuse. No job writes those fields into its
+/// prompt.
+priv fn thread_context(v: std.json.Value) -> agents.ThreadContext fails { agents.jobs_golden_tests.Unread } {
+    let rung = v.get("rung") ?? std.json.Value.from_u64(1)
+    let fixed = match v.get("thread") ?? std.json.Value.Null {
+        .Object { .. } => {
+            let t = with_default(with_default(v.get("thread") ?? std.json.Value.Null, "rung", rung), "pinned", std.json.Value.Bool { value: false })
+            model.object_of(["thread"], [stamped(t)])
+        }
+        _ => std.json.Value.Null
+    }
+    let .Object { keys, values } = v else { return decoded<agents.ThreadContext>(v, "thread context")? }
+    let ks: Vec<str> = []
+    let vs: Vec<std.json.Value> = []
+    for i in 0..keys.len() {
+        ks.push(keys[i].clone())
+        let empty = std.json.Value.Str { value: "" }
+        vs.push(if keys[i] == "thread" && fixed != std.json.Value.Null {
+            fixed.get("thread") ?? std.json.Value.Null
+        } else if keys[i] == "sessionTopic" {
+            with_default(with_default(values[i], "practice", empty), "gate", empty)
+        } else { stamped(values[i]) })
+    }
+    decoded<agents.ThreadContext>(model.object_of(move ks, move vs), "thread context")?
+}
+
+/// Blank `at`, `createdAt`, `updatedAt` and `startedAt` times set to one fixed time.
+priv fn stamped(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let ks: Vec<str> = []
+            let vs: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let blank = values[i] == std.json.Value.Str { value: "" } && (k == "at" || k == "createdAt" || k == "updatedAt" || k == "startedAt")
+                vs.push(if blank { std.json.Value.Str { value: "2026-01-05T09:00:00.000Z" } } else { stamped(values[i]) })
+                ks.push(k)
+            }
+            model.object_of(move ks, move vs)
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(stamped(items[i])) }
+            std.json.Value.List { items: out }
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn topic(v: std.json.Value) -> model.Topic fails { agents.jobs_golden_tests.Unread } {
+    let empty = std.json.Value.Str { value: "" }
+    decoded<model.Topic>(with_default(with_default(v, "practice", empty), "gate", empty), "topic")?
+}
+
+priv fn opt<T: std.Json>(v: std.json.Value, what: str) -> Option<T> fails { agents.jobs_golden_tests.Unread } {
+    if v is .Null { .None } else { .Some(decoded<T>(v, what)?) }
+}
+
+/// The class a recorded `env` (`{ runtime, ctx }`) carries.
+priv fn ctx_of(c: replay.Case) -> agents.ClassContext fails { agents.jobs_golden_tests.Unread } {
+    let env = arg(c, 0)
+    decoded<agents.ClassContext>(env.get("ctx") ?? .Null, "ctx")?
+}
+
+/// Whether the recording ran Electron's own Demo runtime, so its answer is Demo's.
+priv fn on_demo(c: replay.Case) -> bool {
+    let r = c.args[0].get("runtime") ?? std.json.Value.Null
+    replay.tag(r) == .Some("instance") && (r.get("of") ?? std.json.Value.Null) == std.json.Value.Str { value: "DemoRuntime" }
+}
+
+/// A request in the words the recorder kept: what Electron's job handed its runtime.
+priv fn recorded(r: agents.Request) -> std.json.Value {
+    let ks: Vec<str> = ["purpose", "readFiles"]
+    let vs: Vec<std.json.Value> = [.Str { value: r.purpose.clone() }, .Bool { value: r.limits.files == agents.Files.ClassFolder }]
+    if r.limits.web is .Trusted { domains } {
+        let ds = std.buf.new<std.json.Value>()
+        for d in domains { ds.push(std.json.Value.Str { value: d.clone() }) }
+        ks.push("web")
+        vs.push(model.object_of(["allowedDomains"], [std.json.Value.List { items: ds }]))
+    }
+    if r.effort is .Some(e) {
+        ks.push("effort")
+        vs.push(.Str { value: e.word() })
+    }
+    if r.max_turns is .Some(n) {
+        ks.push("maxTurns")
+        vs.push(std.json.Value.from_u64(n))
+    }
+    ks.push("system")
+    vs.push(.Str { value: r.system.clone() })
+    ks.push("prompt")
+    vs.push(.Str { value: r.prompt.clone() })
+    if r.schema is .Some(s) {
+        ks.push("schema")
+        vs.push(std.json.Value.parse(s) ?? .Null)
+    }
+    model.object_of(move ks, move vs)
+}
+
+/// What one job did on one recorded input.
+priv struct Ran {
+    requests: Vec<std.json.Value> = []
+    /// Demo's answer as Electron's job returns it.
+    answer: std.json.Value = .Null
+}
+
+priv fn transcript() -> std.sync.Shared<std.sync.Mutex<agents.Transcript>> { std.sync.Shared.new_mutex(agents.Transcript {}) }
+
+priv fn structured<A: agents.Structured + std.Json>(job: agents.Job<A>) -> agents.jobs_golden_tests.Ran {
+    let t = transcript()
+    let r = provide { agents.Agent.Demo, agents.Turn.Script(t.share(), std.u64.MAX) } { try { job.run()? } }
+    std.sync.Shared.release_mutex(move t)
+    let answer = match move r {
+        .Ok(a) => std.json.Value.parse(agents.js_json(a)) ?? .Null
+        .Err(_) => std.json.Value.Str { value: "(failed)" }
+    }
+    agents.jobs_golden_tests.Ran { requests: [recorded(job.request)], answer }
+}
+
+priv fn prose(job: agents.TextJob) -> agents.jobs_golden_tests.Ran {
+    let t = transcript()
+    let r = provide { agents.Agent.Demo, agents.Turn.Script(t.share(), std.u64.MAX) } { try { job.run()? } }
+    std.sync.Shared.release_mutex(move t)
+    let answer = match move r {
+        .Ok(a) => std.json.Value.Str { value: a }
+        .Err(_) => std.json.Value.Str { value: "(failed)" }
+    }
+    agents.jobs_golden_tests.Ran { requests: [recorded(job.request)], answer }
+}
+
+priv fn question_value(q: agents.CheckQuestion) -> std.json.Value {
+    let language = match q.language {
+        .Some(l) => std.json.Value.Str { value: agents.word_of(l) }
+        .None => std.json.Value.Null
+    }
+    model.object_of(["prompt", "language"], [std.json.Value.Str { value: q.prompt.clone() }, language])
+}
+
+/// Runs the recorded call of job `name` in Blood.
+priv fn run(name: str, c: replay.Case) -> agents.jobs_golden_tests.Ran fails { agents.jobs_golden_tests.Unread } {
+    let ctx = ctx_of(c)?
+    match name {
+        "proposeSources" => structured(agents.propose_sources(ctx, text(arg(c, 1)), decoded<Vec<str>>(arg(c, 2), "urls")?))
+        "diagnosticQuestions" => structured(agents.diagnostic_questions(ctx))
+        "assessDiagnostic" => structured(agents.assess_diagnostic(ctx, decoded<model.Diagnostic>(arg(c, 1), "diagnostic")?))
+        "planCurriculum" => structured(agents.plan_curriculum(ctx, opt<model.Diagnostic>(arg(c, 1), "diagnostic")?, text(arg(c, 2))))
+        "listContents" => structured(agents.list_contents(ctx))
+        "planQuickCourse" => structured(agents.plan_quick_course(ctx, text(arg(c, 1)), opt<f64>(arg(c, 2), "minutes")?))
+        "writeQuickSection" => {
+            let course = decoded<model.QuickCourse>(arg(c, 1), "course")?
+            let index = decoded<u64>(arg(c, 2), "index")?
+            if index >= course.sections.len() { fail agents.jobs_golden_tests.Unread.Arg { message: "section $index is not in the course" } }
+            prose(agents.write_quick_section(ctx, course, index, arg(c, 4) == std.json.Value.Bool { value: true }))
+        }
+        "writeBrief" => structured(agents.write_brief(ctx, topic(arg(c, 1))?, decoded<model.SessionType>(arg(c, 2), "type")?))
+        "checkPrompt" => {
+            let ask = agents.check_prompt(ctx, topic(arg(c, 1))?, opt<model.Brief>(arg(c, 2), "brief")?, decoded<model.CheckKind>(arg(c, 3), "kind")?)
+            match move ask {
+                .Ready(q) => agents.jobs_golden_tests.Ran { answer: question_value(q) }
+                .Ask(job) => {
+                    let ran = structured(job)
+                    let a = decoded<agents.answer.CheckPrompt>(ran.answer, "check prompt")?
+                    agents.jobs_golden_tests.Ran { requests: ran.requests, answer: question_value(agents.check_question(a)) }
+                }
+            }
+        }
+        "judgeCheck" => {
+            let earlier: Vec<model.CheckAttempt> = if arg(c, 6) is .Null { [] } else { decoded<Vec<model.CheckAttempt>>(arg(c, 6), "earlier")? }
+            structured(agents.judge_check(ctx, topic(arg(c, 1))?, decoded<model.CheckKind>(arg(c, 2), "kind")?, text(arg(c, 3)), text(arg(c, 4)), text(arg(c, 5)), earlier))
+        }
+        "wrapSession" => structured(agents.wrap_session(ctx, topic(arg(c, 1))?, decoded<model.Session>(arg(c, 2), "session")?))
+        "tutorReply" => prose(agents.tutor_reply(ctx, thread_context(arg(c, 1))?))
+        "intakeQuestions" => structured(agents.intake_questions(ctx, text(arg(c, 1))))
+        "makeQuiz" => structured(agents.make_quiz(ctx, text(arg(c, 1))))
+        "makeExercise" => structured(agents.make_exercise(ctx, text(arg(c, 1)), opt<model.CodeLanguage>(arg(c, 2), "language")?))
+        "reviewCode" => prose(agents.review_code(ctx, decoded<model.CodeExercise>(arg(c, 1), "exercise")?, text(arg(c, 2)), decoded<model.CodeRunResult>(arg(c, 3), "result")?))
+        "checkGlossaryTerm" => structured(agents.check_glossary_term(ctx, text(arg(c, 1)), text(arg(c, 2)), text(arg(c, 3))))
+        "createDiagram" => structured(agents.create_diagram(ctx, text(arg(c, 1)), text(arg(c, 2))))
+        "repairDiagram" => structured(agents.repair_diagram(ctx, decoded<model.DiagramSpec>(arg(c, 1), "diagram")?, text(arg(c, 2))))
+        "draftReference" => structured(agents.draft_reference(ctx, opt<model.Topic>(arg(c, 1), "topic")?))
+        "reviewNote" => prose(agents.review_note(ctx, decoded<model.NoteDoc>(arg(c, 1), "note")?))
+        _ => fail agents.jobs_golden_tests.Unread.Arg { message: "no Blood job for $name" }
+    }
+}
+
+/// Every job of src/main/jobs/index.ts, each with its recorded calls.
+priv const NAMES: [str; 22] = [
+    "proposeSources", "diagnosticQuestions", "assessDiagnostic", "planCurriculum", "listContents", "planQuickCourse", "writeQuickSection",
+    "writeBrief", "checkPrompt", "judgeCheck", "wrapSession", "tutorReply", "intakeQuestions", "makeQuiz", "makeExercise", "reviewCode",
+    "checkGlossaryTerm", "createDiagram", "repairDiagram", "draftReference", "reviewNote", "describeStudyBox",
+]
+
+priv fn short(v: std.json.Value) -> str {
+    let s = v.encode()
+    if s.len() <= 4000 { s } else { "${agents.head16(s, 4000)}…" }
+}
+
+/// The first field where two requests differ, so a failure names it.
+priv fn differs(got: std.json.Value, want: std.json.Value) -> str {
+    if want is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let k = keys[i].clone()
+            let g = got.get(k) ?? std.json.Value.Null
+            let w = want.get(k) ?? std.json.Value.Null
+            if g != w { return "$k: got ${short(g)}\nElectron sent ${short(w)}" }
+        }
+    }
+    "got ${short(got)}\nElectron sent ${short(want)}"
+}
+
+test "every job sends the tutor Electron's request, field by field, on every recorded input" {
+    provide { std.sys.Host } {
+        let n: u64 = 0
+        let problems: Vec<str> = []
+        for name in NAMES {
+            if name == "describeStudyBox" { continue }
+            let cases = replay.cases(JOBS, name)
+            for i in 0..cases.len() {
+                let c = cases[i]
+                let ran = match move try { run(name, c)? } {
+                    .Ok(r) => r
+                    .Err(e) => {
+                        problems.push("$name case $i: $e")
+                        continue
+                    }
+                }
+                let want: Vec<std.json.Value> = []
+                if c.requests is .Some(.List { items }) { for j in 0..items.len() { want.push(on_disk(items[j])) } }
+                if ran.requests.len() != want.len() {
+                    problems.push("$name case $i: sent ${ran.requests.len()} requests, Electron sent ${want.len()}")
+                    continue
+                }
+                for k in 0..want.len() {
+                    if ran.requests[k] != want[k] { problems.push("$name case $i request $k: ${differs(ran.requests[k], want[k])}") }
+                }
+                n += 1
+            }
+        }
+        let _ = dbg(n)
+        if !problems.is_empty() { std.r#test.fail_msg("${problems.len()} differences:\n\n${agents.join(problems.view_of(), "\n\n")}") }
+    }
+}
+
+test "[F-030.2] Demo answers equal Electron's for the same inputs" {
+    provide { std.sys.Host } {
+        let n: u64 = 0
+        let problems: Vec<str> = []
+        for name in NAMES {
+            if name == "describeStudyBox" { continue }
+            let cases = replay.cases(JOBS, name)
+            for i in 0..cases.len() {
+                let c = cases[i]
+                if !on_demo(c) { continue }
+                let ran = match move try { run(name, c)? } {
+                    .Ok(r) => r
+                    .Err(e) => {
+                        problems.push("$name case $i: $e")
+                        continue
+                    }
+                }
+                let want = on_disk(c.returns ?? .Null)
+                if ran.answer != want { problems.push("$name case $i: ${differs(ran.answer, want)}") }
+                n += 1
+            }
+        }
+        let _ = dbg(n)
+        if !problems.is_empty() { std.r#test.fail_msg("${problems.len()} differences:\n\n${agents.join(problems.view_of(), "\n\n")}") }
+    }
+}
+
+test "the study box is described as Electron describes it" {
+    provide { std.sys.Host } {
+        for c in replay.cases(JOBS, "describeStudyBox") {
+            let read = try {
+                let ctx = decoded<agents.ClassContext>(arg(c, 0), "ctx")?
+                let phases: Vec<model.Phase> = if arg(c, 4) is .Null { agents.all_phases() } else { decoded<Vec<model.Phase>>(arg(c, 4), "phases")? }
+                agents.describe_study_box(ctx, decoded<model.Session>(stamped(arg(c, 1)), "session")?, (if arg(c, 2) is .Null { .None } else { .Some(topic(arg(c, 2))?) }), opt<agents.StudyDraft>(arg(c, 3), "draft")?, phases.view_of())
+            }
+            let got = match move read {
+                .Ok(t) => t
+                .Err(e) => {
+                    std.r#test.fail_msg("describeStudyBox: $e")
+                    continue
+                }
+            }
+            let want = text(on_disk(c.returns ?? .Null))
+            if got != want { std.r#test.fail_msg("describeStudyBox: got\n$got\nElectron gave\n$want") }
+        }
+    }
+}
