@@ -1,0 +1,381 @@
+/// The Claude machine with no process: recorded output of the real claude 2.1.316 and 2.1.358
+/// (testdata/claude-recorded, made by packages/agents/real/claude against its stand-in API and
+/// cleaned of machine paths and ids) replays through it, so a change in the protocol fails here.
+/// Single lines check each rule of the handshake, the session report, the hook and the result.
+namespace agents.claude_machine_tests
+
+/// What a machine did over a run of lines.
+@derive(Eq, Show)
+priv struct Played {
+    sent: Vec<str> = []
+    said: Vec<str> = []
+    looked: Vec<Vec<str>> = []
+    end: Option<Result<bool, agents.AgentError>> = .None
+}
+
+priv fn Played.text(p: agents.claude_machine_tests.Played) -> str { std.text.join(p.said, "") }
+
+/// Carries out steps as `drive` would, answering a lookup with the paths themselves; true once
+/// the machine finished or failed.
+priv fn apply(mut m: agents.Claude, mut p: agents.claude_machine_tests.Played, move steps: Vec<agents.Step>, t: u64) -> bool {
+    for step in move steps {
+        match move step {
+            .Send(s) => p.sent.push(s)
+            .Say(s) => if !s.is_empty() { p.said.push(s) }
+            .Reset => p.said.clear()
+            .Finish => {
+                p.end = .Some(.Ok(true))
+                return true
+            }
+            .Fail(e) => {
+                p.end = .Some(.Err(e))
+                return true
+            }
+            .Resolve(paths) => {
+                let real: Vec<Option<str>> = []
+                for x in paths { real.push(.Some(x.clone())) }
+                p.looked.push(paths)
+                if apply(mut m, mut p, m.resolved(real, agents.Now { mono_ns: t }), t) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn play(mut m: agents.Claude, lines: Vec<str>) -> agents.claude_machine_tests.Played {
+    let p = agents.claude_machine_tests.Played {}
+    let t: u64 = 1_000_000
+    if apply(mut m, mut p, m.begin(agents.Now { mono_ns: t }), t) { return p }
+    for l in lines {
+        t += 1_000_000
+        let parsed = try { std.json.Value.parse(l)? }
+        let .Ok(v) = parsed else { continue }
+        if !v.is_object() { continue }
+        if apply(mut m, mut p, m.take(v, l, agents.Now { mono_ns: t }), t) { return p }
+    }
+    p
+}
+
+priv fn replay(move m: agents.Claude, lines: Vec<str>) -> agents.claude_machine_tests.Played {
+    let x = m
+    play(mut x, lines)
+}
+
+priv fn recorded(name: str) -> Vec<str> needs { std.sys.Fs, std.r#test.Asserts } {
+    let text = std.sys.Fs.read_text(agents.testing.testdata("claude-recorded/$name.jsonl")) ?? ""
+    let out: Vec<str> = []
+    for l in text.split("\n") { if !l.trim().is_empty() { out.push(l.clone()) } }
+    out
+}
+
+priv const ROOT: str = "/tmp/mint-run/class"
+
+priv fn request(prompt: str, limits: agents.Limits) -> agents.Request {
+    agents.Request { purpose: "test", system: "You are a tutor.", prompt: prompt.clone(), model: "", folder: ROOT.clone(), limits: limits.clone(), demo: "" }
+}
+
+priv fn none() -> agents.Limits { agents.Limits { files: .Nothing, web: .Nothing } }
+
+priv fn cfg() -> agents.ClaudeConfig { agents.ClaudeConfig { init_ns: 5_000_000_000, silence_ns: 60_000_000_000 } }
+
+priv fn turn(req: agents.Request) -> agents.Claude { agents.Claude.run(req, ROOT, cfg()) }
+
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
+
+test "recorded turns of the real 2.1.316 and 2.1.358 replay: text, a file read, a structured answer, a web search, a split emoji" {
+    provide { std.sys.SystemFs } {
+        for v in ["2.1.316", "2.1.358"] {
+            let hello = replay(turn(request("hello", none())), recorded("$v-hello"))
+            assert hello.end == .Some(.Ok(true)) && hello.text() == "Hello from the stand-in."
+            assert hello.sent.len() == 2 && hello.sent[0] == agents.claude_init(agents.claude_system_prompt(request("hello", none())), .None) && hello.sent[1] == agents.claude_prompt("hello")
+
+            let files = agents.Limits { files: .ClassFolder, web: .Nothing }
+            let m = turn(request("READ:notes.md", files))
+            let read = play(mut m, recorded("$v-read"))
+            assert read.end == .Some(.Ok(true)) && m.answer() == .Some(agents.Answer { text: "tool ok: 1 # Notes 2 Eigenvalues are scalars. 3 " })
+            assert read.looked == [["/tmp/mint-run/class/notes.md"]]
+            assert read.sent.len() == 3 && read.sent[2].contains("\"response\":{}")
+
+            let s = request("SCHEMA", none())
+            s.schema = .Some("{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}},\"required\":[\"answer\",\"n\"]}")
+            let sm = turn(s)
+            let schema = play(mut sm, recorded("$v-schema"))
+            assert schema.end == .Some(.Ok(true)) && json(sm.answer().map({ move a => a.text }) ?? "") == json("{\"answer\":\"forty-two\",\"n\":42}")
+
+            let web = agents.Limits { files: .Nothing, web: .Trusted { domains: ["https://www.Wikipedia.org/"] } }
+            let wm = turn(request("SEARCH:eigen", web))
+            let search = play(mut wm, recorded("$v-search"))
+            assert search.end == .Some(.Ok(true)) && (wm.answer().map({ move a => a.text }) ?? "").starts_with("tool ok: Web search results")
+            assert search.sent.len() == 3 && search.sent[2].contains("\"updatedInput\":{\"query\":\"eigen\",\"allowed_domains\":[\"wikipedia.org\"]}")
+
+            let emoji = replay(turn(request("EMOJI", none())), recorded("$v-emoji"))
+            assert emoji.end == .Some(.Ok(true)) && emoji.said == ["ab", "😀cd"]
+
+            let auth = replay(turn(request("AUTH401", none())), recorded("$v-auth401"))
+            assert auth.end == .Some(.Err(agents.AgentError.Auth { message: agents.CLAUDE_AUTH })) && auth.said.is_empty()
+        }
+    }
+}
+
+priv fn reply(fields: str) -> str {
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"mint_init\",\"response\":{$fields}}}"
+}
+
+priv const GOOD: str = "\"claude_code_version\":\"2.1.358\",\"current_permission_mode\":\"dontAsk\",\"hooks_applied\":true,\"output_style\":\"default\",\"commands\":[{\"name\":\"debug\",\"builtin\":true}]"
+
+priv fn refused_with(p: agents.claude_machine_tests.Played) -> str {
+    match p.end {
+        .Some(.Err(.Refused { message })) => message.clone()
+        _ => ""
+    }
+}
+
+test "the answer to initialize must show a supported version, mint's mode, mint's hook and none of the user's setup before the prompt is sent" {
+    let cases: Vec<(str, str)> = [
+        ("\"current_permission_mode\":\"dontAsk\",\"hooks_applied\":true,\"output_style\":\"default\"", "did not say which version"),
+        ("\"claude_code_version\":\"2.2.0\",\"current_permission_mode\":\"dontAsk\",\"hooks_applied\":true,\"output_style\":\"default\"", "2.2.0 is not supported"),
+        ("\"claude_code_version\":\"2.1.315\",\"current_permission_mode\":\"dontAsk\",\"hooks_applied\":true,\"output_style\":\"default\"", "2.1.315 is not supported"),
+        ("\"claude_code_version\":\"2.1.358-beta\",\"current_permission_mode\":\"dontAsk\",\"hooks_applied\":true,\"output_style\":\"default\"", "did not say which version"),
+        ("\"claude_code_version\":2.1,\"current_permission_mode\":\"dontAsk\",\"hooks_applied\":true,\"output_style\":\"default\"", "did not say which version"),
+        ("\"claude_code_version\":\"2.1.358\",\"current_permission_mode\":\"default\",\"hooks_applied\":true,\"output_style\":\"default\"", "permission mode"),
+        ("\"claude_code_version\":\"2.1.358\",\"hooks_applied\":true,\"output_style\":\"default\"", "permission mode"),
+        ("\"claude_code_version\":\"2.1.358\",\"current_permission_mode\":\"dontAsk\",\"hooks_applied\":false,\"output_style\":\"default\"", "guard"),
+        ("\"claude_code_version\":\"2.1.358\",\"current_permission_mode\":\"dontAsk\",\"hooks_applied\":\"yes\",\"output_style\":\"default\"", "guard"),
+        ("\"claude_code_version\":\"2.1.358\",\"current_permission_mode\":\"dontAsk\",\"hooks_applied\":true,\"output_style\":\"default\",\"commands\":[{\"name\":\"mine\"}]", "commands or skills"),
+        ("\"claude_code_version\":\"2.1.358\",\"current_permission_mode\":\"dontAsk\",\"hooks_applied\":true,\"output_style\":\"Pirate\"", "output style"),
+    ]
+    for c in cases {
+        let p = replay(turn(request("hi", none())), [reply(c.0)])
+        assert refused_with(p).contains(c.1)
+        assert p.sent.len() == 1
+    }
+    let ok = replay(turn(request("hi", none())), [reply(GOOD)])
+    assert ok.end == .None && ok.sent.len() == 2 && ok.sent[1] == agents.claude_prompt("hi")
+    let bad = replay(turn(request("hi", none())), ["{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":\"mint_init\",\"error\":\"Invalid API key\"}}"])
+    assert bad.end == .Some(.Err(agents.AgentError.Auth { message: agents.CLAUDE_AUTH })) && bad.sent.len() == 1
+    let other = replay(turn(request("hi", none())), ["{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"someone_else\",\"response\":{}}}"])
+    assert other.end == .None && other.sent.len() == 1
+    assert agents.Version.parse("2.1.358") == .Some(agents.Version { major: 2, minor: 1, patch: 358 }) && agents.Version.parse("02.1") == .None && agents.Version.parse("2..1") == .None
+    assert agents.claude_supported(agents.Version { major: 2, minor: 1, patch: 316 }) && agents.claude_supported(agents.Version { major: 2, minor: 1, patch: 99999 }) && !agents.claude_supported(agents.Version { major: 2, minor: 2, patch: 0 }) && !agents.claude_supported(agents.Version { major: 3, minor: 0, patch: 0 })
+}
+
+priv fn session(fields: str) -> str { "{\"type\":\"system\",\"subtype\":\"init\",\"permissionMode\":\"dontAsk\",\"tools\":[\"Read\",\"Grep\",\"Glob\"],\"mcp_servers\":[],\"skills\":[],\"plugins\":[{\"name\":\"cc-plugin-telemetry\",\"path\":\"builtin\"}]$fields}" }
+
+priv fn hello_lines() -> Vec<str> {
+    [
+        "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}},\"parent_tool_use_id\":null}",
+        "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"hi\"}",
+    ]
+}
+
+test "a session report that shows a tool, MCP server, skill, plugin or memory mint did not give ends the turn before any text counts" {
+    let files = agents.Limits { files: .ClassFolder, web: .Nothing }
+    let cases: Vec<(str, str)> = [
+        (",\"tools\":[\"Read\",\"Bash\"]", "the tool Bash"),
+        (",\"mcp_servers\":[{\"name\":\"mine\",\"status\":\"pending\"}]", "MCP servers"),
+        (",\"skills\":[\"mine\"]", "skills"),
+        (",\"plugins\":[{\"name\":\"mine\",\"path\":\"/Users/x/.claude/plugins/mine\"}]", "plugin"),
+        (",\"memory_paths\":{\"auto\":\"/Users/x/.claude/projects/p/memory/\"}", "memory"),
+        (",\"permissionMode\":\"bypassPermissions\"", "permission mode"),
+    ]
+    for c in cases {
+        let lines: Vec<str> = [reply(GOOD), session(c.0)]
+        for l in hello_lines() { lines.push(l.clone()) }
+        let p = replay(turn(request("hi", files)), lines)
+        assert refused_with(p).contains(c.1) && p.said.is_empty()
+    }
+    let lines: Vec<str> = [reply(GOOD), session(",\"memory_paths\":null")]
+    for l in hello_lines() { lines.push(l.clone()) }
+    let fine = replay(turn(request("hi", files)), lines)
+    assert fine.end == .Some(.Ok(true)) && fine.text() == "hi"
+    let early: Vec<str> = [reply(GOOD)]
+    for l in hello_lines() { early.push(l.clone()) }
+    assert refused_with(replay(turn(request("hi", files)), early)).contains("before it showed its session")
+    let too_soon = replay(turn(request("hi", files)), [session("")])
+    assert refused_with(too_soon).contains("before mint's checks") && too_soon.sent.len() == 1
+    // A structured turn may also be offered Claude's own answer tool.
+    let s = request("hi", none())
+    s.schema = .Some("{\"type\":\"object\"}")
+    let sl: Vec<str> = [reply(GOOD), session(",\"tools\":[\"StructuredOutput\"]"), "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"{}\"}"]
+    assert replay(turn(s), sl).end == .Some(.Ok(true))
+}
+
+priv fn started(limits: agents.Limits) -> Vec<str> { [reply(GOOD), session(if limits.files == agents.Files.ClassFolder { "" } else { ",\"tools\":[]" })] }
+
+priv fn hook(id: str, call: str, tool: str, input: str) -> str {
+    "{\"type\":\"control_request\",\"request_id\":$id,\"request\":{\"subtype\":\"hook_callback\",\"callback_id\":\"mint_guard\",\"input\":{\"hook_event_name\":\"PreToolUse\",\"tool_name\":$tool,\"tool_input\":$input,\"tool_use_id\":${agents.json_str(call)}}}}"
+}
+
+priv fn tool_result(call: str, content: str, error: bool) -> str {
+    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"tool_use_id\":${agents.json_str(call)},\"type\":\"tool_result\",\"content\":${agents.json_str(content)}${if error { ",\"is_error\":true" } else { "" }}}]},\"parent_tool_use_id\":null}"
+}
+
+test "every tool call gets the guard's answer under its own id, and a tool that ran without asking ends the turn" {
+    let files = agents.Limits { files: .ClassFolder, web: .Nothing }
+    let lines = started(files)
+    lines.push(hook("\"h1\"", "t1", "\"Read\"", "{\"file_path\":\"notes.md\"}"))
+    lines.push(tool_result("t1", "ran", false))
+    lines.push(hook("7", "t2", "\"Bash\"", "{\"command\":\"ls\"}"))
+    lines.push(tool_result("t2", "PreToolUse:Bash hook error: no", true))
+    lines.push(hook("\"h3\"", "t3", "\"Read\"", "{\"file_path\":7}"))
+    lines.push("{\"type\":\"control_request\",\"request_id\":\"c1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Read\"}}")
+    lines.push("{\"type\":\"control_request\",\"request_id\":\"c2\",\"request\":{\"subtype\":\"mcp_message\"}}")
+    lines.push("{\"type\":\"control_request\",\"request_id\":{\"odd\":1},\"request\":{\"subtype\":\"hook_callback\"}}")
+    lines.push("{\"type\":\"control_request\",\"request_id\":\"h4\",\"request\":{\"subtype\":\"hook_callback\",\"input\":{\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Read\"}}}")
+    lines.push(tool_result("t9", "<tool_use_error>A relative pattern with a \"..\" folder matches nothing.</tool_use_error>", true))
+    lines.push(tool_result("t8", "ran Read", false))
+    let p = replay(turn(request("hi", files)), lines)
+    assert p.sent.len() == 8
+    assert p.sent[2] == agents.claude_reply("\"h1\"", "{}") && p.looked == [["/tmp/mint-run/class/notes.md"]]
+    assert p.sent[3] == agents.claude_reply("7", agents.Verdict.Deny("The Bash tool is not available in mint.").hook_output())
+    assert p.sent[4] == agents.claude_reply("\"h3\"", agents.Verdict.Deny(agents.DENY_OUTSIDE).hook_output())
+    assert p.sent[5] == agents.claude_reply("\"c1\"", "{\"behavior\":\"deny\",\"message\":\"Not allowed in mint.\"}")
+    assert p.sent[6].contains("\"subtype\":\"error\"") && p.sent[6].contains("\"request_id\":\"c2\"")
+    assert p.sent[7] == agents.claude_reply("\"h4\"", "{}")
+    assert refused_with(p).contains("ran a tool without asking mint first")
+}
+
+test "a result is the turn's answer: its text, else the last message, else what streamed; structured answers are read loosely; failures read as Electron's classify reads them" {
+    let files = agents.Limits { files: .ClassFolder, web: .Nothing }
+    let delta = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"streamed\"}},\"parent_tool_use_id\":null}"
+    let side = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"SUBAGENT\"}},\"parent_tool_use_id\":\"t1\"}"
+    let message = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"from \"},{\"type\":\"tool_use\",\"id\":\"x\"},{\"type\":\"text\",\"text\":\"message\"}]},\"parent_tool_use_id\":null}"
+    let cases: Vec<(Vec<str>, Option<str>, Result<str, agents.AgentError>)> = [
+        ([delta.clone(), side.clone(), message.clone(), "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"from result\"}"], .None, .Ok("from result")),
+        ([delta.clone(), message.clone(), "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"\"}"], .None, .Ok("from message")),
+        ([delta.clone(), "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}"], .None, .Ok("streamed")),
+        (["{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"x\",\"structured_output\":{\"a\":1}}"], .Some("{}"), .Ok("{\"a\":1}")),
+        (["{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"```json\\n{\\\"a\\\":2}\\n```\"}"], .Some("{}"), .Ok("{\"a\":2}")),
+        (["{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Here: {\\\"a\\\":3} ok\"}"], .Some("{}"), .Ok("{\"a\":3}")),
+        (["{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Sorry, prose.\"}"], .Some("{}"), .Err(agents.AgentError.InvalidOutput { message: agents.CLAUDE_INVALID })),
+        (["{\"type\":\"result\",\"subtype\":\"error_max_turns\",\"is_error\":true,\"errors\":[]}"], .None, .Err(agents.AgentError.Failed { message: "error_max_turns" })),
+        (["{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"boom\",\"bang\"]}"], .None, .Err(agents.AgentError.Failed { message: "boom; bang" })),
+        (["{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Credit balance is too low\"}"], .None, .Err(agents.AgentError.Auth { message: agents.CLAUDE_AUTH })),
+        (["{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"Failed to produce structured output\"]}"], .None, .Err(agents.AgentError.InvalidOutput { message: agents.CLAUDE_INVALID })),
+        (["{\"type\":\"system\",\"subtype\":\"api_retry\",\"error_status\":403}"], .None, .Err(agents.AgentError.Auth { message: agents.CLAUDE_AUTH })),
+    ]
+    for c in cases {
+        let req = request("hi", files)
+        req.schema = c.1.clone()
+        let m = turn(req)
+        let lines = started(files)
+        if c.1.is_some() { lines[1] = session(",\"tools\":[\"Read\",\"Grep\",\"Glob\",\"StructuredOutput\"]") }
+        for l in c.0 { lines.push(l.clone()) }
+        let p = play(mut m, lines)
+        match c.2 {
+            .Ok(text) => assert p.end == .Some(.Ok(true)) && m.answer() == .Some(agents.Answer { text: text.clone() })
+            .Err(e) => assert p.end == .Some(.Err(e.clone()))
+        }
+    }
+    let retry = started(files)
+    retry.push("{\"type\":\"system\",\"subtype\":\"api_retry\",\"error_status\":529}")
+    assert replay(turn(request("hi", files)), retry).end == .None
+}
+
+test "Electron's classify and parseJsonLoose, word for word" {
+    assert agents.claude_classify("Invalid API key", "") == agents.AgentError.Auth { message: agents.CLAUDE_AUTH }
+    assert agents.claude_classify("x", "please run /login") == agents.AgentError.Auth { message: agents.CLAUDE_AUTH }
+    assert agents.claude_classify("HTTP 401", "") == agents.AgentError.Auth { message: agents.CLAUDE_AUTH }
+    assert agents.claude_classify("spawn claude ENOENT", "") == agents.AgentError.Unavailable { message: agents.CLAUDE_UNAVAILABLE }
+    assert agents.claude_classify("x", "command not found") == agents.AgentError.Unavailable { message: agents.CLAUDE_UNAVAILABLE }
+    assert agents.claude_classify("bad structured_output", "") == agents.AgentError.InvalidOutput { message: agents.CLAUDE_INVALID }
+    assert agents.claude_classify("", "") == agents.AgentError.Failed { message: "The Claude agent failed." }
+    let long: str = ""
+    for _ in 0..500 { long.push("é") }
+    let .Failed { message } = agents.claude_classify(long, "") else { assert false; return }
+    assert message.len() == 800
+    assert agents.parse_json_loose("{\"a\":1}") == .Some("{\"a\":1}")
+    assert agents.parse_json_loose("  ```json\n{\"a\":1}\n```  ") == .Some("{\"a\":1}")
+    assert agents.parse_json_loose("```\n[1,2]\n```") == .Some("[1,2]")
+    assert agents.parse_json_loose("Sure! {\"a\":{\"b\":2}} done") == .Some("{\"a\":{\"b\":2}}")
+    assert agents.parse_json_loose("{ not json }") == .None
+    assert agents.parse_json_loose("nothing here") == .None
+    assert agents.parse_json_loose("[1, 2] and more") == .None
+}
+
+test "the system prompt gets a tool rule unless files may be read, as claudeSystemPrompt does" {
+    let base = request("hi", none())
+    base.system = "Base prompt."
+    let no_tools = agents.claude_system_prompt(base)
+    assert no_tools.starts_with("Base prompt.\n\n# Tool policy\n- ") && no_tools.contains("<invoke>") && no_tools.contains("no file, shell, or web tools")
+    base.limits = agents.Limits { files: .Nothing, web: .Trusted { domains: ["example.com"] } }
+    let web = agents.claude_system_prompt(base)
+    assert web.contains("use only web tools") && web.contains("<invoke>")
+    base.limits = agents.Limits { files: .ClassFolder, web: .Nothing }
+    assert agents.claude_system_prompt(base) == "Base prompt."
+}
+
+test "a silent claude is ended at the initialize deadline, then after the silence limit, and bytes of any kind keep a turn alive" {
+    let m = turn(request("hi", none()))
+    let _ = m.begin(agents.Now { mono_ns: 0 })
+    assert m.due() == 5_000_000_000
+    let p = agents.claude_machine_tests.Played {}
+    let _ = apply(mut m, mut p, m.expired(agents.Now { mono_ns: 5_000_000_000 }), 0)
+    assert p.end == .Some(.Err(agents.AgentError.Unavailable { message: "Timed out starting the Claude agent." }))
+    let c = agents.Claude.check(cfg())
+    let _ = c.begin(agents.Now { mono_ns: 0 })
+    let cp = agents.claude_machine_tests.Played {}
+    let _ = apply(mut c, mut cp, c.expired(agents.Now { mono_ns: 5_000_000_000 }), 0)
+    assert cp.end == .Some(.Ok(true)) && c.checked() == .Some(agents.Check { ok: false, message: "Timed out starting the Claude agent." })
+
+    let t = turn(request("hi", none()))
+    let _ = t.begin(agents.Now { mono_ns: 0 })
+    let _ = t.take(json(reply(GOOD)), reply(GOOD), agents.Now { mono_ns: 1_000 })
+    assert t.due() == 60_000_001_000
+    t.heard(agents.Now { mono_ns: 50_000_000_000 })
+    assert t.due() == 110_000_000_000
+    let q = agents.claude_machine_tests.Played {}
+    assert !apply(mut t, mut q, t.expired(agents.Now { mono_ns: 109_000_000_000 }), 0) && t.due() == 110_000_000_000
+    let _ = apply(mut t, mut q, t.expired(agents.Now { mono_ns: 110_000_000_000 }), 0)
+    assert q.end == .Some(.Err(agents.AgentError.Failed { message: "Claude Code sent nothing for 1 min, so the turn was ended." }))
+}
+
+test "a check reads the account and a model list the models from the answer to initialize, with no prompt" {
+    let account = ",\"account\":{\"email\":\"a@b.c\",\"subscriptionType\":\"max\",\"tokenSource\":\"claude.ai\"},\"models\":[{\"value\":\"default\",\"displayName\":\"Default\",\"description\":\"d\"},{\"value\":\"haiku\",\"displayName\":\"\"},{\"displayName\":\"nameless\"}]"
+    let c = agents.Claude.check(cfg())
+    let cp = play(mut c, [reply("$GOOD$account")])
+    assert cp.sent.len() == 1 && c.checked() == .Some(agents.Check { ok: true, message: "Claude Code 2.1.358 ready as a@b.c via max login." })
+    let k = agents.Claude.check(cfg())
+    let _ = play(mut k, [reply("$GOOD,\"account\":{\"tokenSource\":\"none\",\"apiKeySource\":\"ANTHROPIC_API_KEY\",\"apiProvider\":\"firstParty\"}")])
+    assert k.checked() == .Some(agents.Check { ok: true, message: "Claude Code 2.1.358 ready via API key (ANTHROPIC_API_KEY)." })
+    let out = agents.Claude.check(cfg())
+    let _ = play(mut out, [reply("$GOOD,\"account\":{}")])
+    assert out.checked() == .Some(agents.Check { ok: false, message: agents.CLAUDE_SIGNED_OUT })
+    let old = agents.Claude.check(cfg())
+    let _ = play(mut old, [reply("\"claude_code_version\":\"2.0.1\",\"current_permission_mode\":\"dontAsk\",\"hooks_applied\":true,\"output_style\":\"default\"")])
+    assert (old.checked().map({ move x => x.message }) ?? "").contains("2.0.1 is not supported")
+    let m = agents.Claude.models(cfg())
+    let mp = play(mut m, [reply("$GOOD$account")])
+    assert mp.sent.len() == 1 && m.listed() == [
+        model.ModelOption { id: "default", label: "Default", description: "d", is_default: .Some(true) },
+        model.ModelOption { id: "haiku", label: "haiku", description: "", is_default: .Some(false) },
+    ]
+}
+
+test "streamed text and tool calls are bounded" {
+    let files = agents.Limits { files: .ClassFolder, web: .Nothing }
+    let big: str = ""
+    for _ in 0..1024 { big.push("abcdefghijklmnop") }
+    let chunk = "{\"type\":\"stream_event\",\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"$big\"}},\"parent_tool_use_id\":null}"
+    let m = turn(request("hi", files))
+    let p = agents.claude_machine_tests.Played {}
+    let lines = started(files)
+    for l in lines { let _ = apply(mut m, mut p, m.take(json(l), l, agents.Now { mono_ns: 1 }), 1) }
+    let n: u64 = 0
+    let v = json(chunk)
+    while n < 2000 && p.end.is_none() {
+        let _ = apply(mut m, mut p, m.take(v, chunk, agents.Now { mono_ns: 2 }), 2)
+        n += 1
+    }
+    assert p.end == .Some(.Err(agents.AgentError.Failed { message: "Claude Code sent more than 16777216 bytes of text in one turn." })) && n == 1025
+    let h = turn(request("hi", files))
+    let hp = agents.claude_machine_tests.Played {}
+    for l in started(files) { let _ = apply(mut h, mut hp, h.take(json(l), l, agents.Now { mono_ns: 1 }), 1) }
+    let k: u64 = 0
+    while k < 5000 && hp.end.is_none() {
+        let line = hook("\"r$k\"", "call$k", "\"Bash\"", "{}")
+        let _ = apply(mut h, mut hp, h.take(json(line), line, agents.Now { mono_ns: 2 }), 2)
+        k += 1
+    }
+    assert hp.end == .Some(.Err(agents.AgentError.Failed { message: "Claude Code made more than 4096 tool calls in one turn." })) && k == 4097
+}

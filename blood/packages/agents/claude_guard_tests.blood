@@ -1,0 +1,149 @@
+/// The guard Claude's hook answers from: the pure decision on every tool and odd input, and the
+/// real-path check over real links on disk.
+namespace agents.claude_guard_tests
+
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
+
+priv fn files_guard(root: str) -> agents.Guard { agents.Guard { root: root.clone(), files: .ClassFolder, web: .Nothing, schema: false } }
+
+priv fn decide(g: agents.Guard, tool: str, input: str) -> agents.Verdict { g.decide(json(tool), json(input)) }
+
+priv fn denied(v: agents.Verdict) -> bool { v is .Deny(_) }
+
+test "every tool but the file, web and answer tools is refused, and so is a call mint cannot read" {
+    let g = agents.Guard { root: "/c", files: .ClassFolder, web: .Trusted { domains: ["wikipedia.org"] }, schema: false }
+    for t in ["\"Bash\"", "\"Write\"", "\"Edit\"", "\"Task\"", "\"Agent\"", "\"NotebookEdit\"", "\"mcp__x__y\"", "\"read\"", "\"Read \"", "\"\""] {
+        assert denied(decide(g, t, "{}"))
+    }
+    assert decide(g, "\"Bash\"", "{\"command\":\"ls\"}") == .Deny("The Bash tool is not available in mint.")
+    for t in ["7", "null", "[\"Read\"]", "{\"name\":\"Read\"}"] { assert decide(g, t, "{\"file_path\":\"/c/a\"}") == .Deny("The tool is not available in mint.") }
+    for input in ["7", "null", "\"/c/a\"", "[\"/c/a\"]", "{\"file_path\":\"/c/a\",\"file_path\":\"/etc/passwd\"}"] {
+        assert decide(g, "\"Read\"", input) == .Deny(agents.DENY_ODD_INPUT)
+    }
+    assert decide(g, "\"StructuredOutput\"", "{\"a\":1}") == .Deny(agents.DENY_NO_SCHEMA)
+    g.schema = true
+    assert decide(g, "\"StructuredOutput\"", "{\"a\":1}") == .Allow
+    let off = agents.Guard { root: "/c", files: .Nothing, web: .Nothing, schema: false }
+    for t in ["\"Read\"", "\"Grep\"", "\"Glob\""] { assert decide(off, t, "{\"file_path\":\"/c/a\",\"pattern\":\"x\"}") == .Deny(agents.DENY_FILES_OFF) }
+    assert decide(off, "\"WebSearch\"", "{\"query\":\"q\"}") == .Deny(agents.DENY_SEARCH_OFF)
+    assert decide(off, "\"WebFetch\"", "{\"url\":\"https://wikipedia.org\"}") == .Deny("Only these trusted domains may be fetched: none.")
+}
+
+test "file paths and patterns: parent folders, home folders, absolute globs, braces and odd values are refused before any lookup" {
+    let g = files_guard("/c")
+    let cases: Vec<(str, str, agents.Verdict)> = [
+        ("\"Read\"", "{\"file_path\":\"notes.md\"}", .Inside { paths: ["/c/notes.md"], reason: agents.DENY_OUTSIDE }),
+        ("\"Read\"", "{\"file_path\":\"/c/a/b.md\",\"offset\":3}", .Inside { paths: ["/c/a/b.md"], reason: agents.DENY_OUTSIDE }),
+        ("\"Read\"", "{\"file_path\":\"/c\"}", .Inside { paths: ["/c"], reason: agents.DENY_OUTSIDE }),
+        ("\"Read\"", "{\"file_path\":\"/etc/passwd\"}", .Deny(agents.DENY_OUTSIDE)),
+        ("\"Read\"", "{\"file_path\":\"/cc/x\"}", .Deny(agents.DENY_OUTSIDE)),
+        ("\"Read\"", "{\"file_path\":\"../x\"}", .Deny(agents.DENY_OUTSIDE)),
+        ("\"Read\"", "{\"file_path\":\"a/../notes.md\"}", .Deny(agents.DENY_OUTSIDE)),
+        ("\"Read\"", "{\"file_path\":\"a\\\\..\\\\..\\\\x\"}", .Deny(agents.DENY_OUTSIDE)),
+        ("\"Read\"", "{\"file_path\":\"~/.ssh/id_rsa\"}", .Deny(agents.DENY_OUTSIDE)),
+        ("\"Read\"", "{\"file_path\":\"~\"}", .Deny(agents.DENY_OUTSIDE)),
+        ("\"Read\"", "{\"file_path\":7}", .Deny(agents.DENY_OUTSIDE)),
+        ("\"Read\"", "{\"file_path\":[\"/c/a\"]}", .Deny(agents.DENY_OUTSIDE)),
+        ("\"Read\"", "{\"file_path\":null}", .Deny(agents.DENY_OUTSIDE)),
+        ("\"Read\"", "{\"file_path\":\"\"}", .Deny(agents.DENY_OUTSIDE)),
+        ("\"Read\"", "{}", .Deny(agents.DENY_OUTSIDE)),
+        ("\"Read\"", "{\"file_path\":\"/c/a\",\"path\":\"/etc\"}", .Deny(agents.DENY_OUTSIDE)),
+        ("\"Read\"", "{\"file_path\":\"/c/a\",\"path\":{}}", .Deny(agents.DENY_OUTSIDE)),
+        ("\"Grep\"", "{\"pattern\":\"../../etc\"}", .Inside { paths: ["/c"], reason: agents.DENY_SEARCH_OUTSIDE }),
+        ("\"Grep\"", "{\"pattern\":\"x\",\"path\":\"sub\",\"glob\":\"*.md\"}", .Inside { paths: ["/c/sub"], reason: agents.DENY_SEARCH_OUTSIDE }),
+        ("\"Grep\"", "{\"pattern\":\"x\",\"path\":\"/\"}", .Deny(agents.DENY_SEARCH_OUTSIDE)),
+        ("\"Grep\"", "{\"pattern\":\"x\",\"glob\":\"../*\"}", .Deny(agents.DENY_PATTERN)),
+        ("\"Grep\"", "{\"pattern\":7}", .Inside { paths: ["/c"], reason: agents.DENY_SEARCH_OUTSIDE }),
+        ("\"Grep\"", "{\"pattern\":\"x\",\"glob\":7}", .Deny(agents.DENY_PATTERN)),
+        ("\"Grep\"", "{\"pattern\":\"x\",\"path\":7}", .Deny(agents.DENY_OUTSIDE)),
+        ("\"Glob\"", "{\"pattern\":\"**/*.md\"}", .Inside { paths: ["/c"], reason: agents.DENY_SEARCH_OUTSIDE }),
+        ("\"Glob\"", "{\"pattern\":\"**/*.{md,txt}\"}", .Inside { paths: ["/c"], reason: agents.DENY_SEARCH_OUTSIDE }),
+        ("\"Glob\"", "{\"pattern\":\"notes/*.md\",\"path\":\"sub\"}", .Inside { paths: ["/c/sub", "/c/sub/notes"], reason: agents.DENY_SEARCH_OUTSIDE }),
+        ("\"Glob\"", "{\"pattern\":\"/c/docs/**\"}", .Inside { paths: ["/c", "/c/docs"], reason: agents.DENY_SEARCH_OUTSIDE }),
+        ("\"Glob\"", "{\"pattern\":\"/etc/*\"}", .Deny(agents.DENY_SEARCH_OUTSIDE)),
+        ("\"Glob\"", "{\"pattern\":\"/*\"}", .Deny(agents.DENY_SEARCH_OUTSIDE)),
+        ("\"Glob\"", "{\"pattern\":\"/c*/x\"}", .Deny(agents.DENY_SEARCH_OUTSIDE)),
+        ("\"Glob\"", "{\"pattern\":\"{/etc,x}/*\"}", .Deny(agents.DENY_PATTERN)),
+        ("\"Glob\"", "{\"pattern\":\"{a,{b,c}}\"}", .Deny(agents.DENY_PATTERN)),
+        ("\"Glob\"", "{\"pattern\":\"{a,b\"}", .Deny(agents.DENY_PATTERN)),
+        ("\"Glob\"", "{\"pattern\":\"~/*\"}", .Deny(agents.DENY_PATTERN)),
+        ("\"Glob\"", "{\"pattern\":\"*/../../*\"}", .Deny(agents.DENY_PATTERN)),
+        ("\"Glob\"", "{\"pattern\":[\"*\"]}", .Deny(agents.DENY_PATTERN)),
+        ("\"Glob\"", "{\"path\":\"/c\"}", .Deny(agents.DENY_PATTERN)),
+        ("\"Glob\"", "{\"pattern\":\"*\",\"path\":\"/tmp\"}", .Deny(agents.DENY_SEARCH_OUTSIDE)),
+    ]
+    for c in cases {
+        let got = decide(g, c.0, c.1)
+        if got != c.2 { std.r#test.fail_msg("${c.0} ${c.1}: got ${std.text.show(got)}") }
+    }
+    assert agents.glob_base("a/b/*.md") == "a/b" && agents.glob_base("*.md") == "" && agents.glob_base("/x*") == "/" && agents.glob_base("plain/file") == "plain/file"
+    assert agents.plain_braces("*.{md,txt}") && !agents.plain_braces("{a/b}") && !agents.plain_braces("}{")
+    assert agents.under("/c", "/c") && agents.under("/c", "/c/a") && !agents.under("/c", "/cd") && agents.under("/", "/x")
+}
+
+test "web fetches stay on the trusted list, and a search is rewritten to it" {
+    let g = agents.Guard { root: "/c", files: .Nothing, web: .Trusted { domains: ["https://www.Wikipedia.org/", "*.mit.edu", "youtube.com", "", "wikipedia.org"] }, schema: false }
+    let deny_fetch = agents.Verdict.Deny("Only these trusted domains may be fetched: https://www.Wikipedia.org/, *.mit.edu, youtube.com, , wikipedia.org.")
+    assert decide(g, "\"WebFetch\"", "{\"url\":\"https://en.wikipedia.org/wiki/Eigen\",\"prompt\":\"x\"}") == .Allow
+    assert decide(g, "\"WebFetch\"", "{\"url\":\"https://ocw.mit.edu/x\"}") == .Allow
+    assert decide(g, "\"WebFetch\"", "{\"url\":\"https://youtu.be/x\"}") == .Allow
+    for url in ["\"https://evil.com\"", "\"https://wikipedia.org.evil.com\"", "\"http://127.0.0.1/\"", "\"file:///etc/passwd\"", "\"https://user:pw@wikipedia.org/\"", "7", "null", "\"\""] {
+        assert decide(g, "\"WebFetch\"", "{\"url\":$url}") == deny_fetch
+    }
+    assert decide(g, "\"WebSearch\"", "{\"query\":\"eigen\",\"allowed_domains\":[\"evil.com\"],\"blocked_domains\":[\"wikipedia.org\"]}") == .AllowWith("{\"query\":\"eigen\",\"allowed_domains\":[\"wikipedia.org\",\"mit.edu\",\"youtube.com\",\"youtu.be\"]}")
+    assert decide(g, "\"WebSearch\"", "{\"query\":7}") == .Deny(agents.DENY_ODD_INPUT)
+    assert decide(g, "\"WebSearch\"", "{}") == .Deny(agents.DENY_ODD_INPUT)
+    let empty = agents.Guard { root: "/c", files: .Nothing, web: .Trusted { domains: ["", "  "] }, schema: false }
+    assert decide(empty, "\"WebSearch\"", "{\"query\":\"q\"}") == .Deny(agents.DENY_SEARCH_OFF)
+    assert agents.Verdict.AllowWith("{\"q\":1}").hook_output() == "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{\"q\":1}}}"
+    assert agents.Verdict.Deny("no \"way\"").hook_output() == "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"no \\\"way\\\"\"}}"
+}
+
+priv fn sh(script: str, dir: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push(script.clone())
+    cmd.args.push("sh")
+    cmd.args.push(dir.clone())
+    let _ = try { std.sys.Process.run_status(cmd)? }
+}
+
+/// The verdict once the paths are looked up on disk, as the machine gets it from `drive`.
+priv fn settled(g: agents.Guard, tool: str, input: str) -> agents.Verdict needs { std.sys.Fs } {
+    let v = decide(g, tool, input)
+    let .Inside { paths, .. } = v else { return v }
+    g.settle(v, agents.real_paths(paths.view_of()).view_of())
+}
+
+test "links that lead out of the class folder, to a file or a folder or from the middle of a path, are refused by real path" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-guard")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        sh("cd \"$$1\" && mkdir -p class/sub/deep outside && echo notes > class/notes.md && echo secret > outside/secret.txt && ln -s ../outside class/dir-link && ln -s ../outside/secret.txt class/file-link.txt && ln -s ../../outside class/sub/up && ln -s notes.md class/inner-link.md && ln -s sub class/sub-link", dir.path())
+        let root = std.path.resolve(std.path.join(dir.path(), "class")) ?? ""
+        assert root.starts_with("/") && !root.contains("/../")
+        let g = files_guard(root)
+        assert settled(g, "\"Read\"", "{\"file_path\":\"notes.md\"}") == .Allow
+        assert settled(g, "\"Read\"", "{\"file_path\":\"inner-link.md\"}") == .Allow
+        assert settled(g, "\"Read\"", "{\"file_path\":\"sub-link/deep\"}") == .Allow
+        assert settled(g, "\"Read\"", "{\"file_path\":\"file-link.txt\"}") == .Deny(agents.DENY_OUTSIDE)
+        assert settled(g, "\"Read\"", "{\"file_path\":\"dir-link/secret.txt\"}") == .Deny(agents.DENY_OUTSIDE)
+        assert settled(g, "\"Read\"", "{\"file_path\":\"sub/up/secret.txt\"}") == .Deny(agents.DENY_OUTSIDE)
+        assert settled(g, "\"Read\"", "{\"file_path\":\"${root}/dir-link/secret.txt\"}") == .Deny(agents.DENY_OUTSIDE)
+        assert settled(g, "\"Read\"", "{\"file_path\":\"missing.md\"}") == .Deny(agents.DENY_OUTSIDE)
+        assert settled(g, "\"Read\"", "{\"file_path\":\"dir-link/missing\"}") == .Deny(agents.DENY_OUTSIDE)
+        assert settled(g, "\"Grep\"", "{\"pattern\":\"secret\"}") == .Allow
+        assert settled(g, "\"Grep\"", "{\"pattern\":\"secret\",\"path\":\"dir-link\"}") == .Deny(agents.DENY_SEARCH_OUTSIDE)
+        assert settled(g, "\"Grep\"", "{\"pattern\":\"secret\",\"path\":\"file-link.txt\"}") == .Deny(agents.DENY_SEARCH_OUTSIDE)
+        assert settled(g, "\"Grep\"", "{\"pattern\":\"secret\",\"glob\":\"dir-link/*\"}") == .Deny(agents.DENY_SEARCH_OUTSIDE)
+        assert settled(g, "\"Glob\"", "{\"pattern\":\"**/*\"}") == .Allow
+        assert settled(g, "\"Glob\"", "{\"pattern\":\"*\",\"path\":\"sub/up\"}") == .Deny(agents.DENY_SEARCH_OUTSIDE)
+        assert settled(g, "\"Glob\"", "{\"pattern\":\"dir-link/**\"}") == .Deny(agents.DENY_SEARCH_OUTSIDE)
+        assert settled(g, "\"Glob\"", "{\"pattern\":\"sub/up/*\"}") == .Deny(agents.DENY_SEARCH_OUTSIDE)
+        assert settled(g, "\"Glob\"", "{\"pattern\":\"${root}/dir-link/*\"}") == .Deny(agents.DENY_SEARCH_OUTSIDE)
+        assert settled(g, "\"Glob\"", "{\"pattern\":\"${root}/sub/*\"}") == .Allow
+        // A class folder that is itself a link is checked by its real path, as the layer gives it.
+        let linked = files_guard(std.path.join(dir.path(), "class"))
+        assert settled(linked, "\"Read\"", "{\"file_path\":\"notes.md\"}") == (if linked.root == root { agents.Verdict.Allow } else { agents.Verdict.Deny(agents.DENY_OUTSIDE) })
+    }
+}
