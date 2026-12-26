@@ -160,7 +160,10 @@ async function runOnce(s, limitS) {
   const r = { ok: true, ms: 0, values: {}, detail: '', load: { before: os.loadavg().map((x) => round(x, 2)) }, builds: otherBuilds() }
   let timer
   try {
-    const got = await Promise.race([Promise.resolve().then(() => s.run(ctx)), new Promise((_, reject) => (timer = setTimeout(() => reject(new Error('timed out after ' + limit / 1000 + ' s')), limit)))])
+    const got = await Promise.race([
+      Promise.resolve().then(() => s.run(ctx)),
+      new Promise((_, reject) => (timer = setTimeout(() => reject(new Error('timed out after ' + limit / 1000 + ' s')), limit)))
+    ])
     for (const k of Object.keys(s.units)) {
       const v = figure(got?.[k])
       if (v !== undefined && Number.isFinite(v)) r.values[k] = v
@@ -193,7 +196,8 @@ async function warmUp() {
     const end = Date.now() + 15000
     for (;;) {
       const s = await app.send('startup')
-      if (s.frames.length) return { ok: true, first_frame_ms: round(s.frames[0].t - s.process_start), before_guard_ms: round(s.before_guard - s.process_start), guard_ms: round(s.after_guard - s.before_guard) }
+      if (s.frames.length)
+        return { ok: true, first_frame_ms: round(s.frames[0].t - s.process_start), before_guard_ms: round(s.before_guard - s.process_start), guard_ms: round(s.after_guard - s.before_guard) }
       if (Date.now() > end) return { ok: false, detail: 'no frame within 15 s' }
       await new Promise((r) => setTimeout(r, 50))
     }
@@ -212,7 +216,16 @@ async function measure(s, o) {
   for (let i = 0; i < RUNS; i++) {
     process.stderr.write('perf: ' + result.scenario + ' run ' + (i + 1) + ' of ' + RUNS + '\n')
     const r = await runOnce(s, o.timeout)
-    result.runs.push({ run: i + 1, ok: r.ok, ms: r.ms, values: Object.fromEntries(Object.entries(r.values).map(([k, v]) => [k, round(v)])), load: r.load, ...(r.detail ? { detail: r.detail } : {}), ...(r.processes ? { processes: r.processes } : {}), ...(r.notes ? { notes: r.notes } : {}) })
+    result.runs.push({
+      run: i + 1,
+      ok: r.ok,
+      ms: r.ms,
+      values: Object.fromEntries(Object.entries(r.values).map(([k, v]) => [k, round(v)])),
+      load: r.load,
+      ...(r.detail ? { detail: r.detail } : {}),
+      ...(r.processes ? { processes: r.processes } : {}),
+      ...(r.notes ? { notes: r.notes } : {})
+    })
     for (const b of r.builds) if (!result.other_builds.some((x) => x.pid === b.pid)) result.other_builds.push(b)
     if (r.noGpu) {
       Object.assign(result, { status: 'no gpu', detail: r.detail.split('\n')[0] })
@@ -227,7 +240,8 @@ async function measure(s, o) {
     const short = Object.entries(result.metrics).filter(([, m]) => m.samples.length < RUNS)
     const over = Object.entries(result.metrics).filter(([, m]) => m.within === false)
     if (short.length) Object.assign(result, { status: 'no samples', detail: short.map(([k, m]) => k + ' has ' + m.samples.length + ' of ' + RUNS + ' samples').join('; ') })
-    else if (over.length) Object.assign(result, { status: 'over budget', detail: over.map(([k, m]) => k + ' median ' + m.median + ' ' + m.unit + ' is over its budget of ' + m.budget + ' ' + m.unit).join('; ') })
+    else if (over.length)
+      Object.assign(result, { status: 'over budget', detail: over.map(([k, m]) => k + ' median ' + m.median + ' ' + m.unit + ' is over its budget of ' + m.budget + ' ' + m.unit).join('; ') })
   }
   return result
 }
@@ -262,7 +276,8 @@ export async function main(argv) {
     return report.refused.length ? 1 : 0
   }
   const refusedNames = new Set([...refusedFiles].map(nameOfFile))
-  for (const n of o.names) if (!all.some((s) => nameOfFile(s.file) === n) && !refusedNames.has(n)) throw new Usage('no scenario named ' + n + '; there are: ' + (all.map((s) => nameOfFile(s.file)).join(', ') || 'none'))
+  for (const n of o.names)
+    if (!all.some((s) => nameOfFile(s.file) === n) && !refusedNames.has(n)) throw new Usage('no scenario named ' + n + '; there are: ' + (all.map((s) => nameOfFile(s.file)).join(', ') || 'none'))
   const chosen = all.filter((s) => o.names.includes(nameOfFile(s.file)) || o.filters.some((k) => s.title.includes(k)))
   for (const r of report.refused) process.stderr.write('FAIL    did not load ' + r.file + ': ' + r.detail + '\n')
   if (!chosen.length) {
@@ -284,7 +299,15 @@ export async function main(argv) {
     const figures = Object.entries(r.metrics)
       .map(([k, m]) => k + ' ' + (m.median ?? '-') + ' ' + m.unit + (m.budget !== null ? ' (budget ' + m.budget + ')' : ''))
       .join(', ')
-    process.stderr.write((r.status === 'passed' ? 'ok      ' : 'FAIL    ') + r.scenario + ': ' + figures + (r.provisional ? '; provisional, other builds ran' : '') + (r.status !== 'passed' ? '\n        ' + r.status + ': ' + r.detail : '') + '\n')
+    process.stderr.write(
+      (r.status === 'passed' ? 'ok      ' : 'FAIL    ') +
+        r.scenario +
+        ': ' +
+        figures +
+        (r.provisional ? '; provisional, other builds ran' : '') +
+        (r.status !== 'passed' ? '\n        ' + r.status + ': ' + r.detail : '') +
+        '\n'
+    )
   }
   await closeAll()
   write()

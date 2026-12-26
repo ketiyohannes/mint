@@ -68,10 +68,16 @@ const E2E_SOURCE = '// Small arithmetic for the end-to-end fixture.\nexport cons
 const perfScenario = (id, title, figures, budget = { ms: 20 }) =>
   "import { scenario } from '../../scripts/lib/perf.mjs'\n\n" +
   'scenario({\n' +
-  '  title: ' + JSON.stringify('[' + id + '.1] ' + title) + ',\n' +
+  '  title: ' +
+  JSON.stringify('[' + id + '.1] ' + title) +
+  ',\n' +
   "  units: { ms: 'ms', mib: 'MiB' },\n" +
-  '  budget: ' + JSON.stringify(budget) + ',\n' +
-  '  run: () => (' + figures + ')\n' +
+  '  budget: ' +
+  JSON.stringify(budget) +
+  ',\n' +
+  '  run: () => (' +
+  figures +
+  ')\n' +
   '})\n'
 
 const PERF = {

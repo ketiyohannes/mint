@@ -76,7 +76,8 @@ export async function startup(app, controls, ms = 15000) {
   const end = Date.now() + ms
   for (;;) {
     const s = await app.send('startup')
-    if (!s.guard_between) throw new Error("the guard's constructor did not run between the two marks around it, so its time cannot be told apart; check the order of c_sources in packages/testhost/package.blood")
+    if (!s.guard_between)
+      throw new Error("the guard's constructor did not run between the two marks around it, so its time cannot be told apart; check the order of c_sources in packages/testhost/package.blood")
     const hit = s.frames.findIndex((f) => Array.isArray(f.names) && controls.every((c) => f.names.includes(c)))
     if (hit >= 0) {
       const guard = s.after_guard - s.before_guard
