@@ -1,0 +1,75 @@
+namespace host.spelling_tests
+
+/// The UTF-16 offset of byte `at` of `s`: two units for a character past U+FFFF, one otherwise.
+priv fn utf16_at(s: str, at: u64) -> u64 {
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < at {
+        let d = std.text.decode_char(s, i)
+        units += if d.c > 0xFFFF { 2 } else { 1 }
+        i += d.len
+    }
+    units
+}
+
+priv fn where_is(s: str, word: str) -> host.Misspelling {
+    let at = s.find(word) ?? 0
+    host.Misspelling { start: utf16_at(s, at), end: utf16_at(s, at + word.len()) }
+}
+
+/// Names, sizes and times of the files in the learner's spelling folder, where macOS keeps the
+/// words they taught it.
+priv fn dictionary() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let dir = std.path.join(std.sys.Env.var("HOME") ?? "", "Library/Spelling")
+    let out: Vec<str> = []
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let p = std.path.join(dir, e.name)
+        if (try std.sys.Fs.stat(p)) is .Ok(st) { out.push("${e.name} ${st.len} ${st.modified.ns}") }
+    }
+    out.sort()
+    out
+}
+
+test "misspellings come back as UTF-16 offsets, also after emoji and accents" {
+    provide { host.SpellingSys, host.Spelling.Live } {
+        // An emoji outside the BMP is two units, a family of them joined by U+200D more, and an
+        // accent may be its own combining character.
+        let text = "café 😀 wrold, cafe\u{301} recieve naïve 👩\u{200d}👩\u{200d}👧 definately."
+        let want: Vec<host.Misspelling> = [where_is(text, "wrold"), where_is(text, "recieve"), where_is(text, "definately")]
+        assert want[0] == host.Misspelling { start: 8, end: 13 }
+        std.r#test.assert_eq("misspellings", host.Spelling.misspelled(text), want)
+        assert host.Spelling.misspelled("").is_empty()
+        assert host.Spelling.misspelled("The eigenvalue stretches the vector.").is_empty()
+    }
+}
+
+test "more misspellings than one call carries all come back" {
+    provide { host.SpellingSys, host.Spelling.Live } {
+        let text: str = ""
+        for _i in 0..50 { text.push("wrold recieve ") }
+        let got = host.Spelling.misspelled(text)
+        assert got.len() == 100
+        assert got[99] == host.Misspelling { start: 49 * 14 + 6, end: 49 * 14 + 13 }
+    }
+}
+
+test "guesses for a misspelled word come from the macOS checker" {
+    provide { host.SpellingSys, host.Spelling.Live } {
+        assert host.Spelling.guesses("recieve").contains("receive")
+        assert host.Spelling.guesses("wrold").contains("world")
+        assert host.Spelling.guesses("").is_empty()
+    }
+}
+
+test "checking and guessing teach the checker nothing and leave the learner's dictionary alone" {
+    provide { std.sys.Host, host.SpellingSys, host.Spelling.Live } {
+        let before = dictionary()
+        let word = "zorbleflax"
+        let once = host.Spelling.misspelled(word)
+        assert once == [host.Misspelling { start: 0, end: 10 }]
+        let _ = host.Spelling.guesses(word)
+        assert host.Spelling.misspelled("$word $word") == [host.Misspelling { start: 0, end: 10 }, host.Misspelling { start: 11, end: 21 }]
+        assert dictionary() == before
+    }
+}

@@ -1,0 +1,187 @@
+/// `host.Native.Live`: web views in mint's windows, through native/macos/web.m. Every call runs on
+/// the UI thread. PDF pages and the secure field are not built yet: `can` says so, and the app
+/// tells the learner instead of opening them.
+namespace host
+
+pub extern service WebSys {
+    /// The new view's id, or 0 when it refused to open, as a kind that needs WebRTC switched off
+    /// does on a WebKit that cannot. `slot` counts only when `slotted` is 1.
+    fn open(kind: u32, name: [u8], slot: u32, slotted: u32, storage: u32, reach: u32, bridge: u32, flags: u32) -> u64 = "mint_host_web_open"
+    fn send(view: u64, run: u64, body: [u8]) = "mint_host_web_send"
+    fn navigate(view: u64, url: [u8]) = "mint_host_web_navigate"
+    fn go(view: u64, nav: u32) = "mint_host_web_go"
+    fn read_page(view: u64) = "mint_host_web_read_page"
+    fn seek(view: u64, seconds: f64) = "mint_host_web_seek"
+    fn destroy(view: u64) = "mint_host_web_destroy"
+    /// One batch: `counts[i]` placements for window `windows[i]`, in order. Each placement is
+    /// its slot, 12 numbers (rect, radii top left, top right, bottom right, bottom left, clip)
+    /// and its flags (1 visible, 2 in an overlay). Answers how many views it moved or showed.
+    fn place(windows: [u64], counts: [u32], slots: [u32], numbers: [f32], flags: [u32]) -> u64 = "mint_host_web_place"
+    /// The oldest event: `head` gets its kind (0 for none), view, page, run, time in
+    /// milliseconds, main frame, Browser flags and the length of a title at the end of its text;
+    /// its text goes to `body`. Answers the text's length; longer than `body`, it waits for `again`.
+    fn next(mut head: [u64], mut body: [u8]) -> u64 = "mint_host_web_next"
+    fn again(mut buf: [u8]) -> u64 = "mint_host_again"
+    fn wake_fd() -> i32 = "mint_host_web_wake_fd"
+    fn shortcuts(keys: [u32], mods: [u32]) = "mint_host_web_shortcuts"
+    fn open_count() -> u64 = "mint_host_web_open_count"
+    fn dropped() -> u64 = "mint_host_web_dropped"
+}
+
+priv const EVENT_NONE: u64 = 0
+priv const EVENT_MESSAGE: u64 = 1
+priv const EVENT_LOADED: u64 = 2
+priv const EVENT_ENDED: u64 = 3
+priv const EVENT_NAVIGATED: u64 = 4
+priv const EVENT_PAGE_READ: u64 = 5
+
+/// Most messages fit; a longer one is fetched with `again`.
+priv const BODY_BUFFER: u64 = 16_384
+
+priv fn kind_code(k: host.WebKind) -> u32 {
+    match k {
+        .Browser => 0
+        .Video => 1
+        .Editor => 2
+        .Importer => 3
+        .Exercise => 4
+        .Diagram => 5
+    }
+}
+
+priv fn storage_code(s: host.Storage) -> u32 {
+    match s {
+        .Lasting => 0
+        .Temporary => 1
+        .PerDocument => 2
+        .Nothing => 3
+    }
+}
+
+priv fn reach_code(r: host.Reach) -> u32 {
+    match r {
+        .OpenWeb => 0
+        .NoCookiePlayer => 1
+        .Nothing => 2
+    }
+}
+
+priv fn bridge_code(b: host.Bridge) -> u32 {
+    match b {
+        .IsolatedReads => 0
+        .SeekOnly => 1
+        .BundledCode => 2
+        .BytesInBlocksOut => 3
+        .CheckedMessages => 4
+    }
+}
+
+priv fn nav_code(n: host.Nav) -> u32 {
+    match n {
+        .Back => 0
+        .Forward => 1
+        .Reload => 2
+        .Stop => 3
+    }
+}
+
+priv fn mods_code(m: ui.Mods) -> u32 {
+    let c: u32 = 0
+    if m.cmd { c |= 1 }
+    if m.shift { c |= 2 }
+    if m.opt { c |= 4 }
+    if m.ctrl { c |= 8 }
+    c
+}
+
+priv fn open_live(kind: host.WebKind, slot: Option<host.Slot>) -> u64 needs { host.WebSys } {
+    let r = kind.rules()
+    let flags: u32 = (if r.needs_webrtc_off { 1u32 } else { 0u32 }) | (if r.works_hidden { 2u32 } else { 0u32 })
+    let (raw, slotted): (u32, u32) = match slot {
+        .Some(s) => (s.raw(), 1)
+        .None => (0, 0)
+    }
+    let name = std.bytes.of_str(kind.name())
+    host.WebSys.open(kind_code(kind), name.view_of(), raw, slotted, storage_code(r.storage), reach_code(r.reach), bridge_code(r.bridge), flags)
+}
+
+priv fn place_live(shown: Vec<host.Shown>) -> u64 needs { host.WebSys } {
+    let windows: Vec<u64> = []
+    let counts: Vec<u32> = []
+    let slots: Vec<u32> = []
+    let numbers: Vec<f32> = []
+    let flags: Vec<u32> = []
+    for w in shown {
+        windows.push(w.window)
+        counts.push(w.placements.len().to_u32())
+        for p in w.placements {
+            slots.push(p.slot.raw())
+            for x in [p.rect.x, p.rect.y, p.rect.w, p.rect.h, p.radii.tl, p.radii.tr, p.radii.br, p.radii.bl, p.clip.x, p.clip.y, p.clip.w, p.clip.h] { numbers.push(x) }
+            flags.push((if p.visible { 1u32 } else { 0u32 }) | (if p.overlay { 2u32 } else { 0u32 }))
+        }
+    }
+    host.WebSys.place(windows.view_of(), counts.view_of(), slots.view_of(), numbers.view_of(), flags.view_of())
+}
+
+/// The text of an event, fetched with `again` when it did not fit.
+priv fn event_text(move buf: Vec<u8>, n: u64) -> str needs { host.WebSys } {
+    if n > buf.len() {
+        buf = Vec.zeroed_u8(n)
+        if host.WebSys.again(mut buf) != n { return "" }
+    }
+    buf.truncate(n)
+    std.text.from_utf8(buf) ?? ""
+}
+
+priv fn next_live() -> Option<host.Event> needs { host.WebSys } {
+    let head: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
+    let buf = Vec.zeroed_u8(BODY_BUFFER)
+    let n = host.WebSys.next(mut head, mut buf)
+    let kind = head[0]
+    if kind == EVENT_NONE { return .None }
+    let view = head[1]
+    let text = event_text(move buf, n)
+    if kind == EVENT_MESSAGE {
+        return .Some(.Message(host.Arrival { view, main_frame: head[5] == 1, page: head[2], run: head[3], at_ms: head[4], body: text }))
+    }
+    if kind == EVENT_LOADED { return .Some(.Loaded { view, page: head[2] }) }
+    if kind == EVENT_ENDED { return .Some(.Ended { view }) }
+    if kind == EVENT_NAVIGATED {
+        let split = text.len() - std.num.min(head[7], text.len())
+        let url: str = text[0..split].clone()
+        let title: str = text[split..].clone()
+        let bits = head[6]
+        return .Some(.Navigated { view, url, title, loading: bits & 1 != 0, back: bits & 2 != 0, forward: bits & 4 != 0 })
+    }
+    if kind == EVENT_PAGE_READ { return .Some(.PageRead { view, html: text }) }
+    .None
+}
+
+pub layer host.Native.Live: host.Native needs { host.WebSys } {
+    fn open_web(kind: host.WebKind, slot: Option<host.Slot>) -> u64 { open_live(kind, slot) }
+    fn open_pdf(path: str, slot: host.Slot) -> u64 { let _ = path; let _ = slot; 0 }
+    fn open_secure(slot: host.Slot) -> u64 { let _ = slot; 0 }
+    fn place(shown: Vec<host.Shown>) { let _ = place_live(shown) }
+    fn send(view: u64, run: u64, body: str) { host.WebSys.send(view, run, std.bytes.of_str(body).view_of()) }
+    fn navigate(view: u64, url: str) { host.WebSys.navigate(view, std.bytes.of_str(url).view_of()) }
+    fn go(view: u64, nav: host.Nav) { host.WebSys.go(view, nav_code(nav)) }
+    fn read_page(view: u64) { host.WebSys.read_page(view) }
+    fn seek(view: u64, seconds: f64) { host.WebSys.seek(view, seconds) }
+    fn show_page(view: u64, page: u64) { let _ = view; let _ = page }
+    fn take_typed(field: u64, mut into: Vec<u8>) { let _ = field; into.clear() }
+    fn destroy(view: u64) { host.WebSys.destroy(view) }
+    fn next() -> Option<host.Event> { next_live() }
+    fn wake_fd() -> i32 { host.WebSys.wake_fd() }
+    fn shortcuts(chords: Vec<host.Chord>) {
+        let keys: Vec<u32> = []
+        let mods: Vec<u32> = []
+        for c in chords {
+            keys.push(c.ch)
+            mods.push(mods_code(c.mods))
+        }
+        host.WebSys.shortcuts(keys.view_of(), mods.view_of())
+    }
+    fn open_count() -> u64 { host.WebSys.open_count() }
+    fn dropped() -> u64 { host.WebSys.dropped() }
+    fn can(what: host.Ability) -> bool { what == .WebPages }
+}

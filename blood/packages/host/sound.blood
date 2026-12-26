@@ -1,0 +1,95 @@
+/// The live chime: the two-note bell of chime() in src/renderer/src/lib/focusTimer.ts, made once
+/// as 16-bit samples and played by NSSound through native/macos/sound.m.
+namespace host
+
+pub extern service SoundSys {
+    /// The sound read from WAV bytes, or 0 when AppKit cannot read them.
+    fn new(wav: [u8]) -> u64 = "mint_host_sound_new"
+    fn duration(sound: u64) -> f64 = "mint_host_sound_duration"
+    /// 1 when it started; 0 when it could not, as with no audio output.
+    fn play(sound: u64) -> i32 = "mint_host_sound_play"
+    fn free(sound: u64) = "mint_host_sound_free"
+}
+
+pub const CHIME_RATE: u64 = 44_100
+
+/// Each note's frequency and its start, in seconds, as focusTimer.ts schedules them.
+pub const CHIME_NOTES: [(f64, f64); 2] = [(660.0, 0.0), (880.0, 0.18)]
+
+/// The chime ends when its last note's oscillator stops, 0.75 s after the note starts.
+pub const CHIME_SECONDS: f64 = 0.93
+
+/// A note's gain `t` seconds after it starts, as Web Audio ramps it: from 0.0001 up to 0.16 in
+/// 0.02 s, down to 0.0001 by 0.7 s, both exponentially, held there until the oscillator stops at
+/// 0.75 s.
+pub fn chime_gain(t: f64) -> f64 {
+    if t < 0.0 || t >= 0.75 { return 0.0 }
+    if t <= 0.02 { return 0.0001 * std.f64.pow(0.16 / 0.0001, t / 0.02) }
+    if t <= 0.7 { return 0.16 * std.f64.pow(0.0001 / 0.16, (t - 0.02) / 0.68) }
+    0.0001
+}
+
+/// Samples of the chime, -1 to 1 scaled to 16 bits. focusTimer.ts starts the first note 0.02 s
+/// after it is asked, to schedule it; a sound made ahead needs no such wait, so it starts at 0.
+pub fn chime_samples() -> Vec<i16> {
+    let rate = CHIME_RATE.to_f64()
+    let n = std.f64.round(CHIME_SECONDS * rate).to_u64()
+    let out: Vec<i16> = Vec.with_capacity(n)
+    for i in 0..n {
+        let t = i.to_f64() / rate
+        let v: f64 = 0.0
+        for (f, start) in CHIME_NOTES {
+            let g = chime_gain(t - start)
+            if g > 0.0 { v += g * std.f64.sin(2.0 * std.f64.PI * f * (t - start)) }
+        }
+        out.push(std.f64.round(std.f64.clamp(v, -1.0, 1.0) * 32767.0).to_i64().to_i16())
+    }
+    out
+}
+
+/// The chime as a mono 16-bit WAV file.
+pub fn chime_wav() -> Vec<u8> {
+    let s = chime_samples()
+    let data = 2 * s.len()
+    let w = std.bytes.Bytes.with_capacity(44 + data)
+    w.push_str("RIFF")
+    w.push_u32_le((36 + data).to_u32())
+    w.push_str("WAVEfmt ")
+    w.push_u32_le(16)
+    w.push_u16_le(1)
+    w.push_u16_le(1)
+    w.push_u32_le(CHIME_RATE.to_u32())
+    w.push_u32_le((2 * CHIME_RATE).to_u32())
+    w.push_u16_le(2)
+    w.push_u16_le(16)
+    w.push_str("data")
+    w.push_u32_le(data.to_u32())
+    for x in s { w.push_u16_le((x.to_i64() & 0xFFFF).to_u64().to_u16()) }
+    std.bytes.Bytes.into_vec(move w)
+}
+
+/// No sound made yet.
+priv const UNMADE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The chime's sound, made the first time it is wanted and kept: 0 when AppKit refused it.
+priv fn sound_of(mut made: u64) -> u64 needs { host.SoundSys } {
+    if made == UNMADE { made = host.SoundSys.new(host.chime_wav().view_of()) }
+    made
+}
+
+priv fn free_sound(sound: std.sync.Shared<std.sync.Mutex<u64>>) needs { host.SoundSys } {
+    std.sync.Shared.with_mutex(sound) { mut s => if s != UNMADE { host.SoundSys.free(s) } }
+}
+
+pub layer host.Sound.Live: host.Sound needs { host.SoundSys } {
+    let sound: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(UNMADE)
+    let count: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex(0u64)
+    defer free_sound(sound)
+    fn available() -> bool { std.sync.Shared.with_mutex(sound) { mut s => sound_of(mut s) } != 0 }
+    fn chime() {
+        std.sync.Shared.with_mutex(count) { mut n => n += 1 }
+        let s = std.sync.Shared.with_mutex(sound) { mut s => sound_of(mut s) }
+        let _ = host.SoundSys.play(s)
+    }
+    fn chimes() -> u64 { std.sync.Shared.with_mutex(count) { mut n => n } }
+}

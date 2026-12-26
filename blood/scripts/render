@@ -1,6 +1,7 @@
 #!/bin/sh
 # Renders one frame of the real app offscreen through Metal and checks the PNG. The test host
-# opens only a headless surface and refuses to draw if the host has an NSWindow.
+# opens only a headless surface and refuses to draw if the host has an NSWindow. Like every run of
+# the test host, it gets a fresh home of its own, removed afterwards.
 set -eu
 
 usage() {
@@ -8,13 +9,14 @@ usage() {
 usage: blood/scripts/render [--out PATH] [--step N] [--timeout SEC] [--allow-no-gpu] [--no-build]
 
   --out PATH      where to write the PNG (default: blood/out/welcome.png)
-  --step N        0-2 is a tour step, 3 the ready screen (default: 0)
-  --timeout SEC   kill the render after SEC seconds (default: 60)
+  --step N        a tour step from 0, or the step after the last for the ready screen; the test
+                  host says which steps there are (default: 0)
+  --timeout SEC   end the build and the render after SEC seconds in all (default: 60)
   --allow-no-gpu  exit 0 with a warning when there is no Metal device (CI runners)
   --no-build      reuse blood/out/mint-testhost
 
-Exit: 0 PNG written and checked, 1 render or check failed, 2 usage,
-      10 no Metal device (without --allow-no-gpu), 124 timed out.
+Exit: 0 PNG written and checked, 1 render or check failed (also when the test host's guard
+      refuses to start), 2 usage, 10 no Metal device (without --allow-no-gpu), 124 timed out.
 TXT
 }
 
@@ -36,7 +38,7 @@ while [ $# -gt 0 ]; do
         *) echo "render: unknown argument '$1'" >&2; usage >&2; exit 2 ;;
     esac
 done
-case "$step" in 0 | 1 | 2 | 3) ;; *) echo "render: --step must be 0, 1, 2 or 3" >&2; exit 2 ;; esac
+case "$step" in '' | *[!0-9]* | ?????*) echo "render: --step must be a whole number" >&2; exit 2 ;; esac
 case "$limit" in '' | *[!0-9]* | 0* | ??????????*) echo "render: --timeout must be 1-9 digits with no leading zero" >&2; exit 2 ;; esac
 case "$out" in '' | */ | . | .. | */. | */..) echo "render: --out must name a file, got '$out'" >&2; exit 2 ;; esac
 [ ! -d "$out" ] || { echo "render: --out '$out' is a directory; name a file" >&2; exit 2; }
@@ -44,6 +46,10 @@ case "$out" in '' | */ | . | .. | */. | */..) echo "render: --out must name a fi
 
 case "$out" in /*) ;; *) out="$(pwd)/$out" ;; esac
 cd "$here"
+
+# One deadline for the build and the render together.
+until=$(perl -MTime::HiRes=time -e 'printf "%.3f", time + shift' "$limit")
+timed_out() { echo "render: timed out after ${limit}s" >&2; exit 124; }
 
 if [ "$build" -eq 1 ]; then
     blood=${BLOOD:-}
@@ -54,21 +60,31 @@ if [ "$build" -eq 1 ]; then
         fi
     fi
     mkdir -p out
-    "$blood" build testhost.main -o out/mint-testhost
+    set +e
+    scripts/lib/deadline "$until" "$blood" build testhost.main -o out/mint-testhost
+    code=$?
+    set -e
+    case "$code" in 0) ;; 124) timed_out ;; *) echo "render: building testhost.main failed" >&2; exit 1 ;; esac
 fi
 [ -x out/mint-testhost ] || { echo "render: out/mint-testhost is missing; drop --no-build" >&2; exit 1; }
 
 mkdir -p "$(dirname "$out")"
 tmp="$out.tmp.$$"
-trap 'rm -f "$tmp"' EXIT
+home=$(mktemp -d "${TMPDIR:-/tmp}/mint-render.XXXXXX")
+trap 'rm -f "$tmp"; rm -rf "$home"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir "$home/tmp"
 
-# perl's alarm survives exec, so the render is killed with SIGALRM after $limit seconds.
 set +e
-perl -e 'alarm shift; exec @ARGV or exit 127' "$limit" out/mint-testhost "$tmp" "$step"
+env -i PATH="$PATH" HOME="$home" CFFIXED_USER_HOME="$home" TMPDIR="$home/tmp" \
+    scripts/lib/deadline "$until" out/mint-testhost render "$tmp" "$step"
 code=$?
 set -e
 case "$code" in
     0) ;;
+    20) echo "render: the test host's guard refused to start" >&2; exit 1 ;;
     10)
         if [ "$allow_no_gpu" -eq 1 ]; then
             echo "::warning::render skipped: no Metal device on this machine"
@@ -76,7 +92,8 @@ case "$code" in
         fi
         echo "render: no Metal device" >&2
         exit 10 ;;
-    142) echo "render: timed out after ${limit}s" >&2; exit 124 ;;
+    124) timed_out ;;
+    64) echo "render: the test host has no step $step" >&2; exit 2 ;;
     *) echo "render: test host exited $code" >&2; exit 1 ;;
 esac
 
@@ -90,5 +107,6 @@ size=$(wc -c < "$tmp" | tr -d ' ')
 
 chmod 644 "$tmp"
 mv "$tmp" "$out"
+rm -rf "$home"
 trap - EXIT
 echo "ok: $out ${w}x${h}, $size bytes, step $step"
