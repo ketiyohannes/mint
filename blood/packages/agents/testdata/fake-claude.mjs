@@ -10,7 +10,8 @@
 //                                     second is a call refused before it ran
 //   SCHEMA / SCHEMA_TEXT / SCHEMA_BAD a structured answer, one only in fenced text, and prose
 //   EMOJI_SPLIT / EMOJI_HALF          a surrogate pair cut across deltas; a half that never ends
-//   AUTH401 / AUTH403                 api_retry with that status every 200 ms, as the CLI retries
+//   AUTH401 / AUTH403                 api_retry with that status every 200 ms for 6 s, as the CLI
+//                                     retries (for 3 min), then a failed result
 //   RESULT_ERROR / RESULT_AUTH        a failed result, and one whose words say the key was refused
 //   HANG / TALK                       silence after the session report; a word every 100 ms
 //   CRASH / FLOOD / HUGE / MALFORMED  exit 3 with a reason on stderr; 3000 deltas; one line of
@@ -113,8 +114,8 @@ async function turn(prompt) {
     case 'EMOJI_SPLIT': await text(['ab\\ud83d', '\\ude00cd'], true); return result('ab😀cd')
     case 'EMOJI_HALF': await text(['ab\\ud83d'], true); await text(['cd']); return result('cd')
     case 'AUTH401': case 'AUTH403':
-      for (let i = 0; i < 1000; i++) { out({ type: 'system', subtype: 'api_retry', attempt: i + 1, max_retries: 10, retry_delay_ms: 500, error_status: Number(prompt.slice(4)), error: 'authentication_failed', session_id: session }); await sleep(200) }
-      return
+      for (let i = 0; i < 30; i++) { out({ type: 'system', subtype: 'api_retry', attempt: i + 1, max_retries: 30, retry_delay_ms: 200, error_status: Number(prompt.slice(4)), error: 'authentication_failed', session_id: session }); await sleep(200) }
+      return out({ type: 'result', subtype: 'success', is_error: true, result: `API Error: ${prompt.slice(4)} invalid x-api-key`, session_id: session })
     case 'RESULT_ERROR': return out({ type: 'result', subtype: 'error_during_execution', is_error: true, errors: ['boom', 'bang'], session_id: session })
     case 'RESULT_AUTH': return out({ type: 'result', subtype: 'success', is_error: true, result: 'Invalid API key · Please run /login', session_id: session })
     case 'HANG': return
