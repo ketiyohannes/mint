@@ -222,3 +222,171 @@ test "a job stopped before a worker picks it up never reaches the runtime" {
         assert out is .Some(.JobFailed { .. })
     }
 }
+
+// Stop and shutdown against the real transport: a live job's request goes to a loopback socket that
+// takes it and never answers, through `http.Client.Reactor` as in the app.
+
+/// The longest Stop or closing the app may take to end a live request that is waiting.
+priv const LIVE_STOP_WITHIN_MS: u64 = 2_000
+priv const LIVE_JOB: str = "job_live"
+
+priv fn live_job() -> ModelJob {
+    let job = blocking_job(LIVE_JOB)
+    job.provider = .Claude
+    job
+}
+
+priv fn elapsed_ms(since: u64) -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.now() - since) / 1_000_000
+}
+
+/// Whether `results` holds the live job's end as stopped.
+priv fn live_job_stopped(results: std.sync.Channel<Msg>) -> bool {
+    loop {
+        match results.try_recv() {
+            .Ok(.JobFailed { job_id, error }) => {
+                if job_id == LIVE_JOB {
+                    return error.kind == .Aborted
+                }
+            },
+            .Ok(_) => {},
+            .Err(_) => return false,
+        }
+    }
+}
+
+/// How a live session with one waiting job ended: whether the job ended as stopped, and how long
+/// that took from Stop (`press_stop`) or from the window closing.
+@derive(Copy)
+priv struct LiveEnd {
+    stopped: bool,
+    took_ms: u64,
+}
+
+/// Runs the workers with one live job; once its request has `reached` the model, presses Stop
+/// (`press_stop`) and waits for the job's end, or closes the window at once.
+priv fn live_session(reached: std.sync.Channel<bool>, press_stop: bool) -> LiveEnd needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client } {
+    let p = Pipes.new()
+    let end = LiveEnd { stopped: false, took_ms: 0 }
+    let closed: u64 = 0
+    with_workers(data(), p) {
+        route([.Model(.Job(live_job()))], p.io, p.model, p.board)
+        let _ = try reached.recv()
+        if press_stop {
+            let pressed = std.sys.Clock.now()
+            route([.Cancel(LIVE_JOB)], p.io, p.model, p.board)
+            loop {
+                let .Ok(m) = try p.results.recv() else {
+                    break
+                }
+                if m is .JobFailed { .. } || m is .JobDone { .. } {
+                    end.took_ms = elapsed_ms(pressed)
+                    end.stopped = m is .JobFailed { error, .. } && error.kind == .Aborted
+                    break
+                }
+            }
+        }
+        closed = std.sys.Clock.now()
+    }
+    if !press_stop {
+        end.took_ms = elapsed_ms(closed)
+        end.stopped = live_job_stopped(p.results)
+    }
+    Pipes.release(move p)
+    end
+}
+
+/// A live session against a loopback socket that takes the job's request and never answers.
+priv fn live_session_on_loopback(press_stop: bool) -> LiveEnd needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError, ui.desktop.CredentialError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let reached: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move reached)
+    let done: std.sync.Channel<bool> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move done)
+    let policy = mint.agent.loopback_policy()
+    let end = provide { std.sys.MemFs, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin } {
+        mint.store.save_api_key("sk-test")?
+        scope {
+            let server = fork { try mint.agent.answer_then_stall(listener, "", reached, done) }
+            let end = provide { http.Client.Reactor(policy) } {
+                provide { mint.agent.LoopbackClient(port) } { live_session(reached, press_stop) }
+            }
+            if done.send(true) is .Err(_) {}
+            let _ = std.tasks.Task.join_ok(move server)
+            end
+        }
+    }
+    end
+}
+
+test "stopping a live job ends its request while the model has not answered" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let end = live_session_on_loopback(true)?
+        assert end.stopped
+        assert end.took_ms < LIVE_STOP_WITHIN_MS
+    }
+}
+
+test "closing the app ends a live job's request while the model has not answered" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let end = live_session_on_loopback(false)?
+        assert end.stopped
+        assert end.took_ms < LIVE_STOP_WITHIN_MS
+    }
+}
+
+test "closing the app skips the imports still queued but makes the writes" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin } {
+        put_folder(files)?
+        let dir = data()
+        let io: std.sync.Channel<IoRequest> = std.sync.Channel.new(0)
+        let results: std.sync.Channel<Msg> = std.sync.Channel.new(0)
+        let n: u64 = 6
+        let first_ids = IdGen { state: 0 }
+        let first = first_ids.next_id("class")
+        for i in 0..n {
+            let ids = IdGen { state: i }
+            let id = ids.next_id("class")
+            if io.send(.CreateClass(plain_meta(id))) is .Err(_) {}
+            if io.send(.ExpandFolder { class_id: first.clone(), paths: [FOLDER] }) is .Err(_) {}
+            let source = mint.sources.NewSource { id: "src_00000000000$i", class_id: first.clone(), added_at: NOW }
+            if io.send(.ImportFile { class_id: first.clone(), path: "$FOLDER/eigen.md", source }) is .Err(_) {}
+        }
+        // The window has closed: the queue is all there is, and nothing reads the results.
+        std.sync.Channel.close(io)
+        io_worker(dir, io, results)
+        let saved: u64 = 0
+        let imports: u64 = 0
+        while results.try_recv() is .Ok(m) {
+            if m is .Saved {
+                saved += 1
+            }
+            if m is .FolderExpanded { .. } || m is .FileImported { .. } || m is .ImportFailed { .. } {
+                imports += 1
+            }
+        }
+        std.sync.Channel.release(move io)
+        std.sync.Channel.release(move results)
+        assert saved == n
+        assert imports == 0
+        assert dir.scan_classes()?.classes.len() == n
+        assert (try std.sys.Fs.lstat(std.path.join(dir.class_path(first)?, "sources"))).is_err()
+    }
+}
+
+test "a provider check stopped before it starts sends nothing" {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    cancel.cancel()
+    let results: Vec<Msg> = []
+    provide { http.Client.Stub(.empty()), ui.desktop.CredentialHost.Memory } {
+        mint.store.save_api_key("sk-test")?
+        run_model(.Check { provider: .Claude, model: "" }, cancel) { move m => results.push(m) }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+    assert results.len() == 1
+    assert results[0] is .ProviderChecked(check) && !check.ok && check.message == "Stopped."
+}
