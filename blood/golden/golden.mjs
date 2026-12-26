@@ -1,5 +1,7 @@
 // Records the answers today's TypeScript gives on the inputs of tests/unit, for the Blood port to
-// match. blood/scripts/golden is the entry point; see usage() below.
+// match. blood/scripts/golden is the entry point; see usage() below. --check does not record: some
+// unit tests race the code they test, so a fresh recording can differ by a few inputs from one run
+// to the next. It calls today's code on the arguments already saved instead.
 import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -10,7 +12,7 @@ import { REPO } from './serialize.mjs'
 
 const usage = () => `usage: blood/scripts/golden [--check]
 
-Runs mint's unit tests (tests/unit, without the live ones) once with every function in
+Without --check, runs mint's unit tests (tests/unit, without the live ones) once with every function in
 blood/golden/allowlist.mjs wrapped, writing down each input the tests give it; then calls each
 function again on every distinct input, with the clock, random numbers and ids fixed, and saves
 the answers under blood/golden/answers/, one JSON file per module, plus answers/index.json with
@@ -25,8 +27,15 @@ code. For a schema, XSchema.safeParse takes values and XSchema.fromText one raw 
 or a Uint8Array for bytes that are not UTF-8); its answer "throws" when JSON.parse refuses the text.
 An unknown module or function, or an input that repeats another or a recorded case, stops the run.
 
---check  Regenerate into a temporary folder and fail on any difference from blood/golden/answers.
-         A changed answer means today's app changed; regenerate and get the change reviewed.
+--check  Call today's code again on the arguments saved in blood/golden/answers, and on the inputs
+         in blood/golden/inputs, into a temporary folder, and fail on any difference: a changed
+         answer, constant or schema, a function added to or gone from the allowlist, or an extra
+         input added or removed. It does not run the unit tests, so it does not notice inputs
+         they started or stopped giving; run blood/scripts/golden for that. A changed answer
+         means today's app changed; regenerate and get the change reviewed.
+
+A few unit tests race the code they test, so a fresh recording can differ from the last in a
+case that has nothing to do with your change. If one moves, run blood/scripts/golden again.
 
 Needs Node 22 or newer and the repository's npm packages (npm ci --ignore-scripts).
 Never edits src/ or tests/. Exit: 0 done or no difference, 1 a difference or a failed run, 2 usage.
@@ -93,7 +102,8 @@ function explain(savedFile, newFile) {
   for (const k of new Set([...Object.keys(a.functions ?? {}), ...Object.keys(b.functions ?? {})])) {
     const x = a.functions?.[k]?.cases ?? [],
       y = b.functions?.[k]?.cases ?? []
-    if (x.length !== y.length) lines.push('  ' + k + ': ' + x.length + ' cases, now ' + y.length)
+    if (!a.functions?.[k] || !b.functions?.[k]) lines.push('  ' + k + ': ' + (a.functions?.[k] ? 'gone' : 'new'))
+    else if (x.length !== y.length) lines.push('  ' + k + ': ' + x.length + ' cases, now ' + y.length)
     for (let i = 0; i < Math.min(x.length, y.length); i++) if (show(x[i]) !== show(y[i])) lines.push('  ' + k + ' case ' + (i + 1) + ': ' + where(show(x[i]), show(y[i])))
   }
   return (lines.length > 20 ? [...lines.slice(0, 20), '  and ' + (lines.length - 20) + ' more'] : lines).join('\n')
@@ -106,11 +116,11 @@ export async function golden(argv) {
   try {
     const rec = path.join(work, 'calls')
     fs.mkdirSync(rec)
-    vitest(path.join(REPO, 'blood/golden/record.config.mjs'), { GOLDEN_RECORD_DIR: rec })
+    if (!check) vitest(path.join(REPO, 'blood/golden/record.config.mjs'), { GOLDEN_RECORD_DIR: rec })
     const out = check ? path.join(work, 'answers') : SAVED
     fs.rmSync(out, { recursive: true, force: true })
     fs.mkdirSync(out, { recursive: true })
-    vitest(path.join(REPO, 'blood/golden/replay.config.mjs'), { GOLDEN_RECORD_DIR: rec, GOLDEN_OUT: out })
+    vitest(path.join(REPO, 'blood/golden/replay.config.mjs'), { GOLDEN_RECORD_DIR: rec, GOLDEN_OUT: out, ...(check ? { GOLDEN_SAVED: SAVED } : {}) })
     const s = index(out)
     console.log('golden: ' + s.functions + ' functions, ' + s.cases + ' cases, ' + MODULES.length + ' modules')
     console.log('golden: called zero times (' + s.uncalled.length + '): ' + (s.uncalled.join(', ') || 'none'))
