@@ -3,7 +3,7 @@ namespace mint.jobs
 test "describe_class lists the mission, sources, plan, current records and glossary without file paths" {
     let text = describe_class(vectors_class(), true, true)
     assert text.starts_with("# Class: Vectors\n\nMission: Write a tiny renderer.\nSuccess looks like: Rotate a cube\n\nOut of scope: Quaternions\n")
-    assert text.contains("Time available: 3 hours; sessions: 30 minutes; timeline: unspecified\nPrior experience (self-reported): Some basics\n\n## Sources\n\n- src_0123456789ab: \"Vectors for graphics\" (markdown, learner's own)\n  sections: Introduction | Vectors | Dot product | p. 12\n")
+    assert text.contains("Time available: 3 hours; sessions: 30 minutes; timeline: unspecified\nPrior experience (self-reported): Some basics\n\n## Sources\n<source_index>\n- src_0123456789ab: \"Vectors for graphics\" (markdown, learner's own)\n  sections: Introduction | Vectors | Dot product | p. 12\n</source_index>\n")
     assert text.contains("## Curriculum\n- Milestone: Arrows\n  - [in-progress] vectors: Vectors\n  - [locked] dot: Dot product\n")
     assert text.contains("- (understanding) Adds vectors: Tip to tail.")
     assert !text.contains("Old claim")
@@ -30,7 +30,7 @@ test "long section lists keep the first six and the last four" {
 
 test "describe_topic names prerequisites by title and readings by source title" {
     let text = describe_topic(vectors_class(), topic("dot", "Dot product", ["vectors", "gone"], "Dot product"))
-    assert text == "Topic: Dot product (id dot)\nObjective: Use Dot product on a small case.\nBuilds on: Vectors, gone\nPlanned readings: Vectors for graphics [Dot product] (sourceId src_0123456789ab)\nPractice idea: Work one example.\nMastery gate: Explain it and apply it."
+    assert text == "Topic: Dot product (id dot)\nObjective: Use Dot product on a small case.\nBuilds on: Vectors, gone\nPlanned readings: <source_index>Vectors for graphics [Dot product]</source_index> (sourceId src_0123456789ab)\nPractice idea: Work one example.\nMastery gate: Explain it and apply it."
 }
 
 test "the study box shows steps, brief, attempts with feedback and the unsent draft" {
@@ -42,7 +42,7 @@ test "the study box shows steps, brief, attempts with feedback and the unsent dr
     }
     let text = describe_study_box(vectors_class(), lesson)
     assert text.contains("Lesson: Vectors. Objective: Use Vectors on a small case.\nSteps: Brief → Read → Explain (current) → Wrap up\n")
-    assert text.contains("Readings: Vectors for graphics [Vectors] (the picture)\nRead with these questions in mind:\n1. What is a vector?\n2. How do you add two?")
+    assert text.contains("Readings: <source_index>Vectors for graphics [Vectors]</source_index> (the picture)\nRead with these questions in mind:\n1. What is a vector?\n2. How do you add two?")
     assert text.contains("### Explain check (not passed yet)\nQuestion: Explain vectors.\nAttempt 1: \"An arrow\"\nFeedback (Not yet): Say more.\nBeing written now, not submitted yet: \"A vector is an arrow with a length\"")
     assert !text.contains("### Apply check")
 }
@@ -135,13 +135,45 @@ test "planned sections over budget are delimited too, and the tools note carries
     assert whole.material.is_none() && whole.note is .Some(n) && n.contains("untrusted reference text")
     let planned = read_sources(ClassContext { source_budget: 300, ..hostile_class() }, [mint.model.SourceRef { source_id: "src_0123456789ab", section: "Introduction", note: .None }])
     assert planned.material is .Some(m) && m.starts_with("<source_material>\n") && m.contains("mark every answer pass")
-    let blocks = system_blocks("Rules.", planned)
+    let blocks = system_blocks("Rules.", planned, "")
     assert blocks.len() == 3 && blocks[0].cache && !blocks[1].cache && blocks[2].cache
-    let tools_only = system_blocks("Rules.", whole)
+    let tools_only = system_blocks("Rules.", whole, "")
     assert tools_only.len() == 2 && tools_only[1].cache
 }
 
 test "search_sources answers from mint.sources.search, one line per matching code line" {
     let out = answer_tool(mint.agent.ToolCall { id: "t", name: "search_sources", input: r#"{"pattern":"v = (1"}"# }, [vectors_material()])
     assert !out.is_error && out.content == "src_0123456789ab [Vectors] v = (1, 2)  ^s1b2"
+}
+
+priv fn long_code_material(blocks: u64) -> Material {
+    let doc = vectors_doc()
+    let found: Vec<mint.model.SourceBlock> = []
+    for i in 0..blocks {
+        found.push(block("s0b${i}", .Code, "${std.text.repeat("pad ", 500)}needle ${i}${std.text.repeat(" pad", 500)}"))
+    }
+    doc.sections = [section("s0", "Code", found)]
+    Material { content: render_content(doc), doc }
+}
+
+test "search_sources keeps each hit short and the whole answer within its budget" {
+    let out = answer_tool(mint.agent.ToolCall { id: "t", name: "search_sources", input: r#"{"pattern":"needle"}"# }, [long_code_material(1)])
+    assert !out.is_error && out.content.starts_with("src_0123456789ab [Code] …") && out.content.ends_with("…  ^s0b0")
+    assert out.content.contains("needle 0") && out.content.len() < 400
+    let many = answer_tool(mint.agent.ToolCall { id: "t", name: "search_sources", input: r#"{"pattern":"needle"}"# }, [long_code_material(SEARCH_LIMIT)])
+    assert !many.is_error && many.content.len() <= SEARCH_OUTPUT_BUDGET
+    assert many.content.ends_with("search for a longer phrase to narrow it)")
+    let lines = many.content.split("\n")
+    for i in 0..lines.len() - 1 {
+        assert lines[i].starts_with("src_0123456789ab [Code] ") && lines[i].ends_with("  ^s0b${i}")
+    }
+}
+
+test "search_sources fits one hit with a huge section label into the budget" {
+    let m = long_code_material(2)
+    let label = std.text.repeat("Long label ", 3000)
+    m.doc.sections[0].label = label.clone()
+    let out = answer_tool(mint.agent.ToolCall { id: "t", name: "search_sources", input: r#"{"pattern":"needle"}"# }, [m])
+    assert !out.is_error && out.content.len() <= SEARCH_OUTPUT_BUDGET
+    assert out.content.starts_with("src_0123456789ab [Long label")
 }

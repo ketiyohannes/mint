@@ -67,6 +67,9 @@ pub fn content_md(doc: mint.model.SourceDoc) -> str {
     "${std.text.join(parts, "\n\n")}\n"
 }
 
+/// The most characters of one search hit's line, around the match, before its `^blockId`.
+priv const EXCERPT_CHARS: u64 = 300
+
 /// One line of a source that matches a search.
 @derive(std.Eq, Show)
 pub struct SearchHit {
@@ -81,9 +84,51 @@ priv fn matches(text: str, pattern: str) -> bool {
     (try std.text.find_fold_from(text, pattern, 0)).is_ok()
 }
 
+/// Byte offset `n` scalars before `at`, or 0.
+priv fn back_chars(s: str, at: u64, n: u64) -> u64 {
+    let pos = at
+    for _ in 0..n {
+        if pos == 0 { break }
+        pos = char_before(s, pos)
+    }
+    pos
+}
+
+/// Byte offset `n` scalars after `at`, or the end of `s`.
+priv fn forward_chars(s: str, at: u64, n: u64) -> u64 {
+    let pos = at
+    for _ in 0..n {
+        if pos >= s.len() { break }
+        let (_, len) = char_at(s, pos)
+        pos += len
+    }
+    pos
+}
+
+/// At most `EXCERPT_CHARS` characters of `text` with the first match of `needle` near the middle,
+/// marked with "…" where text was cut, so one long line cannot flood a search answer.
+priv fn excerpt(text: str, needle: str) -> str {
+    if char_count(text) <= EXCERPT_CHARS { return text.clone() }
+    let at = (try std.text.find_fold_from(text, needle, 0)).ok() ?? 0
+    let before = (EXCERPT_CHARS - std.num.min(EXCERPT_CHARS, char_count(needle))) / 2
+    let start = back_chars(text, at, before)
+    let end = forward_chars(text, start, EXCERPT_CHARS)
+    // Near the end of the line the window slides back, so the excerpt stays full length.
+    if end == text.len() { start = back_chars(text, end, EXCERPT_CHARS) }
+    let head = if start > 0 { "…" } else { "" }
+    let tail = if end < text.len() { "…" } else { "" }
+    "${head}${text[start..end]}${tail}"
+}
+
+/// A matching line as a search hit: the excerpt around the match, then the block's id.
+priv fn hit_line(body: str, needle: str, id: str) -> str {
+    "${excerpt(body, needle)}  ^${id}"
+}
+
 /// Lines of the sources' content.md that contain `pattern`, ignoring case, in source order and
 /// at most `max_hits` of them; answers the `search_sources` tool. A code block matches line by
-/// line, and each matching code line carries the block's id.
+/// line, and each matching code line carries the block's id. A long line comes back as an
+/// excerpt of at most `EXCERPT_CHARS` characters around the match.
 pub fn search(docs: [mint.model.SourceDoc], pattern: str, max_hits: u64) -> Vec<SearchHit> {
     let hits: Vec<SearchHit> = []
     let needle = pattern.trim()
@@ -94,10 +139,13 @@ pub fn search(docs: [mint.model.SourceDoc], pattern: str, max_hits: u64) -> Vec<
                 let lines: Vec<str> = []
                 if b.kind == mint.model.BlockType.Code {
                     for line in b.text.split("\n") {
-                        if matches(line, needle) { lines.push("$line  ^${b.id}") }
+                        if matches(line, needle) { lines.push(hit_line(line, needle, b.id)) }
                     }
                 } else if matches(b.text, needle) {
-                    lines.push(block_md(b))
+                    // Every other block renders as one line ending in "  ^<id>".
+                    let full = block_md(b)
+                    let body = full[0..full.len() - "  ^${b.id}".len()].clone()
+                    lines.push(hit_line(body, needle, b.id))
                 }
                 for line in move lines {
                     if hits.len() >= max_hits { return hits }
