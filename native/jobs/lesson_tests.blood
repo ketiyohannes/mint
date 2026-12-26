@@ -1,0 +1,154 @@
+namespace mint.jobs
+
+priv fn vectors_topic() -> mint.model.Topic {
+    topic("vectors", "Vectors", [], "Vectors")
+}
+
+test "the brief request reads the planned sections and pitches a study session" {
+    let req = build_lesson_brief(vectors_class(), vectors_topic(), .Learn)
+    assert req.purpose == "session-brief" && req.effort == .Medium
+    let system = req.system[0].text.clone()
+    assert system.contains("## Lessons\n\n") && system.contains("## Sources and resources")
+    assert system.contains("Your job now: write the brief that starts a study session.\n- \"win\":")
+    assert system.ends_with("Stay inside the learner's zone of proximal development: use the learning records to pitch it.")
+    assert req.prompt.contains("Topic: Vectors (id vectors)\nObjective:")
+    assert req.prompt.ends_with("Read the planned sections in the source text, then write the brief.")
+    let review = build_lesson_brief(vectors_class(), vectors_topic(), .Review)
+    assert review.system[0].text.contains("starts a REVIEW (retrieval practice, spaced repetition) session.")
+    assert review.system[0].text.contains("For a review, list where to check answers AFTER recalling.")
+}
+
+test "a brief keeps readings of real sources and at most four trimmed questions" {
+    let text = r#"{"win":" Add vectors ","whyItMatters":" It moves things. ","readings":[{"sourceId":"src_gone","section":"x","note":""},{"sourceId":"src_0123456789ab","section":"Vectors","note":""}],"questions":[" a ","","b","c","d","e"]}"#
+    let brief = decode_lesson_brief(text, vectors_class(), vectors_topic())?
+    assert brief.win == "Add vectors" && brief.why_it_matters == "It moves things."
+    assert brief.readings == [mint.model.SourceRef { source_id: "src_0123456789ab", section: "Vectors", note: .None }]
+    assert brief.questions == ["a", "b", "c", "d"]
+    let none = decode_lesson_brief(r#"{"win":"w","whyItMatters":"y","readings":[{"sourceId":"src_gone","section":"x","note":"n"}],"questions":[]}"#, vectors_class(), vectors_topic())?
+    assert none.readings == vectors_topic().sources
+}
+
+test "the demo brief decodes and keeps its math" {
+    let req = build_lesson_brief(vectors_class(), vectors_topic(), .Learn)
+    let brief = decode_lesson_brief(req.demo, vectors_class(), vectors_topic())?
+    assert brief.win == "You can explain \"Vectors\" in your own words and use it once."
+    assert brief.why_it_matters == "It moves you toward your mission: Write a tiny renderer."
+    assert brief.readings[0].section == "Vectors" && brief.readings[0].note == .Some("Read for the main claim and the reason behind it.")
+    assert brief.questions.len() == 3 && brief.questions[2].contains(r"$A\mathbf{x} = \lambda \mathbf{x}$")
+}
+
+test "explain-back uses the brief's own questions without a model call" {
+    let brief = lesson_session().brief
+    let q = check_question_from_brief(.Explain, brief)
+    assert q == .Some(CheckQuestion { prompt: "Without looking back at the text, explain in your own words:\n\n- What is a vector?\n- How do you add two?", language: .None })
+    assert check_question_from_brief(.Apply, brief) == .None
+    assert check_question_from_brief(.Explain, .None) == .None
+}
+
+test "the check prompt request fits the task to the subject" {
+    let req = build_check_prompt(vectors_class(), vectors_topic(), .Apply)
+    assert req.purpose == "check-prompt-apply" && req.effort == .Low
+    let system = req.system[0].text.clone()
+    assert system.contains("## Practice and feedback") && system.contains("## Diagnostics and mastery")
+    assert system.contains("Your job now: write an application task: a NEW concrete case")
+    assert system.contains(r#"- "language": for a code answer, one of "python", "javascript", "typescript", "c", "cpp", "rust", "zig", "go", "java", "csharp", "kotlin", "swift", "ruby", "sql", "shell", "haskell", "lua", "r", "plain" ("plain" for pseudocode or any other language). For a text answer, ""."#)
+    assert req.prompt.ends_with("\n\nWrite the prompt now.")
+}
+
+test "a check prompt is trimmed and its language resolved by code" {
+    assert decode_check_prompt(r#"{"prompt":"  Do it. ","answer":"text","language":"python"}"#)? == CheckQuestion { prompt: "Do it.", language: .None }
+    assert decode_check_prompt(r#"{"prompt":"p","answer":"code","language":" Py "}"#)?.language == .Some("python")
+    assert decode_check_prompt(r#"{"prompt":"p","answer":"code","language":"C++"}"#)?.language == .Some("cpp")
+    assert decode_check_prompt(r#"{"prompt":"p","answer":"code","language":"cobol"}"#)?.language == .Some("plain")
+    let bad = try decode_check_prompt(r#"{"prompt":"p","answer":"essay","language":""}"#)
+    assert bad is .Err(e) && e.kind == .Schema
+}
+
+test "demo check prompts decode, and a coding topic asks for code" {
+    for kind in mint.model.CheckKind.all() {
+        let q = decode_check_prompt(build_check_prompt(vectors_class(), vectors_topic(), kind).demo)?
+        assert q.language == .None && q.prompt.contains("\"Vectors\"")
+    }
+    let sorting = topic("sort", "Sorting in Rust", [], "Vectors")
+    let q = decode_check_prompt(build_check_prompt(vectors_class(), sorting, .Apply).demo)?
+    assert q.language == .Some("rust") && q.prompt.starts_with("Write a small function")
+    let algo = topic("algo", "Search algorithm", [], "Vectors")
+    assert decode_check_prompt(build_check_prompt(vectors_class(), algo, .Apply).demo)?.language == .Some("python")
+}
+
+test "the judge request keeps the grader verbatim and shows earlier tries" {
+    let req = build_judge_answer(vectors_class(), vectors_topic(), lesson_session(), .Explain, "  A vector is an arrow with a length and a direction.  ")
+    assert req.purpose == "judge-explain" && req.effort == .Medium
+    let system = req.system[0].text.clone()
+    assert system.contains("## Diagnostics and mastery") && system.contains("## Practice and feedback")
+    assert system.contains(r#"Your job now: judge one explain-back answer against the learner's materials.
+- "pass": accurate and in their own words, covering the core idea; small slips are fine.
+- "partial": on the right track but missing a key step or with an imprecision that matters.
+- "fail": wrong, missing the core idea, or just restating the question. "I don't know" is fail (that is fine and useful).
+- feedback (markdown, at most 120 words): name what was right, then the single most important gap or misconception, and send them to the exact passage to fix it with a [[cite:...]] directive. Do not give a full model answer; the learner should do the repair.
+- misconceptions: short phrases for any wrong beliefs you can see (empty if none).
+- Code in the answer comes in fenced blocks. You cannot run it: read it, and trace it by hand on one small input and on any edge case the task names. Judge whether it does what the task asks. A slip a compiler would catch at once (a missing semicolon, a misspelled name) is a small slip unless the task is about syntax; style is not a reason to fail. To point at a line, quote that line in a fenced block; never write the corrected solution.
+- When the task asked for code and the answer is only prose (or the other way round), judge what it shows and say which form the task needs.
+When there are earlier tries, this answer is the learner's repair after your feedback. Judge what they understand now, reading it together with their earlier tries: credit what they already got right (they need not repeat it), and judge whether they fixed the gap you named. Make your feedback continue from your earlier feedback: acknowledge the repair, and do not repeat a pointer they have already acted on. Misconceptions are the ones still present.
+Be honest; never pass an answer just to be encouraging."#)
+    assert !req.prompt.contains("## Learning records")
+    assert req.prompt.contains("\nWhat the learner read: Vectors for graphics [Vectors]\n\nPrompt given to the learner:\nExplain vectors.\n")
+    assert req.prompt.contains("\nEarlier tries at this check, oldest first:\n\nTry 1:\nAn arrow\nYour verdict: fail\nYour feedback: Say more.\n\nLearner's new try:\nA vector is an arrow with a length and a direction.\n\n")
+    assert req.prompt.ends_with("Check the relevant passages in the source text, then judge.")
+    let first = build_judge_answer(vectors_class(), vectors_topic(), lesson_session(), .Apply, "   ")
+    assert first.prompt.contains("judge one application answer") == false
+    assert first.system[0].text.contains("judge one application answer")
+    assert first.prompt.contains("Prompt given to the learner:\n\n\nLearner's answer:\n(empty)\n")
+}
+
+test "a verdict must be pass, partial or fail" {
+    let v = decode_judge_answer(r#"{"result":"partial","feedback":"Close.","misconceptions":["Order matters"]}"#)?
+    assert v.result == .Partial && v.misconceptions == ["Order matters"]
+    assert (try decode_judge_answer(r#"{"result":"great","feedback":"","misconceptions":[]}"#)).is_err()
+}
+
+test "the demo judge fails unsure or short answers and passes substantial ones" {
+    let unsure = decode_judge_answer(build_judge_answer(vectors_class(), vectors_topic(), lesson_session(), .Apply, "I don't know, sorry, I really have no clue at all here").demo)?
+    assert unsure.result == .Fail && unsure.feedback.starts_with("That is not enough to judge yet")
+    let partial = decode_judge_answer(build_judge_answer(vectors_class(), vectors_topic(), lesson_session(), .Apply, "A vector is an arrow with a length and a direction.").demo)?
+    assert partial.result == .Partial && partial.feedback == "Good start for the apply check. Add the reason behind it, and one concrete detail from the reading."
+    let long = "A vector is an arrow with a length and a direction, and you add two of them by placing the second one at the tip of the first, because displacements chain."
+    let pass = decode_judge_answer(build_judge_answer(vectors_class(), vectors_topic(), lesson_session(), .Apply, long).demo)?
+    assert pass.result == .Pass
+    // A retry counts the earlier try's words too, and says so.
+    let retry = decode_judge_answer(build_judge_answer(vectors_class(), vectors_topic(), lesson_session(), .Explain, "It has a length and a direction too").demo)?
+    assert retry.result == .Partial && retry.feedback.starts_with("Building on your earlier try: Good start for the explain check.")
+}
+
+test "the wrap request needs no sources and lists the attempts" {
+    let req = build_lesson_wrap(vectors_class(), vectors_topic(), lesson_session())
+    assert req.purpose == "session-wrap" && req.effort == .Low && req.system.len() == 1 && req.tools.is_empty()
+    assert req.system[0].text.contains("## Learning records") && req.system[0].text.contains("## Glossary")
+    assert req.system[0].text.contains("Coverage is not learning; if nothing qualifies, return an empty list.")
+    assert req.prompt.contains("- (understanding) Adds vectors: Tip to tail.")
+    assert req.prompt.ends_with("Session (learn):\n[explain] Prompt: Explain vectors.\nAnswer: An arrow\nVerdict: fail\n\nWrite the wrap-up now.")
+    let empty = lesson_session()
+    empty.attempts = []
+    assert build_lesson_wrap(vectors_class(), vectors_topic(), empty).prompt.contains("Session (learn):\n(no checks were attempted)\n")
+}
+
+test "a wrap tags records with the topic and skips known or blank terms" {
+    let text = r#"{"summary":"  You did well. ","records":[{"title":"a","body":"b","evidence":"e","kind":"misconception"},{"title":"2","body":"b","evidence":"e","kind":"understanding"},{"title":"3","body":"b","evidence":"e","kind":"understanding"},{"title":"4","body":"b","evidence":"e","kind":"understanding"},{"title":"5","body":"b","evidence":"e","kind":"understanding"}],"terms":[{"term":" Vector ","definition":"d","avoid":[],"evidence":"e"},{"term":" ","definition":"d","avoid":[],"evidence":"e"},{"term":"tip","definition":"d","avoid":["end"],"evidence":"e"}]}"#
+    let wrap = decode_lesson_wrap(text, "vectors", vectors_class().glossary)?
+    assert wrap.summary == "You did well."
+    assert wrap.records.len() == 4 && wrap.records[0].kind == .Misconception && wrap.records[0].topic_id == .Some("vectors")
+    assert wrap.terms.len() == 1 && wrap.terms[0].term == "tip" && wrap.terms[0].avoid == ["end"]
+    assert (try decode_lesson_wrap(r#"{"summary":"s","records":[{"title":"a","body":"b","evidence":"e","kind":"guess"}],"terms":[]}"#, "vectors", [])).is_err()
+}
+
+test "the demo wrap records a passed check and decodes" {
+    let session = lesson_session()
+    session.attempts.push(attempt(.Explain, "A vector has a length and a direction. It is drawn as an arrow.", .Some(verdict_of(.Pass, "Good."))))
+    let wrap = decode_lesson_wrap(build_lesson_wrap(vectors_class(), vectors_topic(), session).demo, "vectors", [])?
+    assert wrap.summary == "You passed 1 of 2 checks on \"Vectors\". Your explanations were in your own words."
+    assert wrap.records.len() == 1 && wrap.records[0].title == "Can explain Vectors" && wrap.records[0].kind == .Understanding
+    assert wrap.records[0].body == "Demonstrated understanding of Vectors by passing the explain check."
+    assert wrap.terms.len() == 1 && wrap.terms[0].definition == "A vector has a length and a direction."
+    let nothing = decode_lesson_wrap(build_lesson_wrap(vectors_class(), vectors_topic(), lesson_session()).demo, "vectors", [])?
+    assert nothing.records.is_empty() && nothing.terms.is_empty() && nothing.summary.starts_with("You worked on \"Vectors\".")
+}

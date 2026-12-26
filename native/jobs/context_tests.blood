@@ -1,0 +1,105 @@
+namespace mint.jobs
+
+test "describe_class lists the mission, sources, plan, current records and glossary without file paths" {
+    let text = describe_class(vectors_class(), true, true)
+    assert text.starts_with("# Class: Vectors\n\nMission: Write a tiny renderer.\nSuccess looks like: Rotate a cube\n\nOut of scope: Quaternions\n")
+    assert text.contains("Time available: 3 hours; sessions: 30 minutes; timeline: unspecified\nPrior experience (self-reported): Some basics\n\n## Sources\n\n- src_0123456789ab: \"Vectors for graphics\" (markdown, learner's own)\n  sections: Introduction | Vectors | Dot product | p. 12\n")
+    assert text.contains("## Curriculum\n- Milestone: Arrows\n  - [in-progress] vectors: Vectors\n  - [locked] dot: Dot product\n")
+    assert text.contains("- (understanding) Adds vectors: Tip to tail.")
+    assert !text.contains("Old claim")
+    assert text.contains("## Learner's glossary (use these terms): vector\n")
+    assert text.ends_with("Independence level: 1 of 3 (higher = needs less help).")
+    assert !text.contains("file:") && !text.contains("content.md")
+    let plain = describe_class(vectors_class(), false, false)
+    assert !plain.contains("## Curriculum") && !plain.contains("## Learning records")
+}
+
+test "describe_class says there are no sources and never stacks blank lines" {
+    let text = describe_class(empty_class(), false, true)
+    assert text.contains("## Sources\n(none)\n")
+    assert !text.contains("\n\n\n")
+}
+
+test "long section lists keep the first six and the last four" {
+    let labels: Vec<str> = []
+    for i in 0..20 {
+        labels.push("L${i}")
+    }
+    assert summarize_labels(labels) == "L0 | L1 | L2 | L3 | L4 | L5 | … | L16 | L17 | L18 | L19 (20 sections)"
+}
+
+test "describe_topic names prerequisites by title and readings by source title" {
+    let text = describe_topic(vectors_class(), topic("dot", "Dot product", ["vectors", "gone"], "Dot product"))
+    assert text == "Topic: Dot product (id dot)\nObjective: Use Dot product on a small case.\nBuilds on: Vectors, gone\nPlanned readings: Vectors for graphics [Dot product] (sourceId src_0123456789ab)\nPractice idea: Work one example.\nMastery gate: Explain it and apply it."
+}
+
+test "the study box shows steps, brief, attempts with feedback and the unsent draft" {
+    let lesson = OpenLesson {
+        session: lesson_session(),
+        topic: .Some(topic("vectors", "Vectors", [], "Vectors")),
+        steps: [.Brief, .Read, .Explain, .Wrap],
+        draft: .Some(StudyDraft { kind: .Explain, text: "  A vector is an arrow with a length  " }),
+    }
+    let text = describe_study_box(vectors_class(), lesson)
+    assert text.contains("Lesson: Vectors. Objective: Use Vectors on a small case.\nSteps: Brief → Read → Explain (current) → Wrap up\n")
+    assert text.contains("Readings: Vectors for graphics [Vectors] (the picture)\nRead with these questions in mind:\n1. What is a vector?\n2. How do you add two?")
+    assert text.contains("### Explain check (not passed yet)\nQuestion: Explain vectors.\nAttempt 1: \"An arrow\"\nFeedback (Not yet): Say more.\nBeing written now, not submitted yet: \"A vector is an arrow with a length\"")
+    assert !text.contains("### Apply check")
+}
+
+test "small materials go inline in one cached block and need no tools" {
+    let access = read_sources(vectors_class(), [])
+    assert access.tools.is_empty()
+    assert access.block is .Some(b) && b.starts_with("## Source text\n") && b.contains("A vector has a length and a direction.  ^s1b1")
+}
+
+test "large materials get the tools and only the planned sections inline" {
+    let ctx = ClassContext { source_budget: 300, ..vectors_class() }
+    let whole = read_sources(ctx, [])
+    assert uses_tools(whole) && whole.tools.len() == 2
+    assert whole.block is .Some(b) && b.contains("read_section") && !b.contains("^s1b1")
+    let planned = read_sources(ClassContext { source_budget: 300, ..vectors_class() }, [mint.model.SourceRef { source_id: "src_0123456789ab", section: "dot product", note: .None }])
+    assert planned.block is .Some(p) && p.contains("The planned sections:\n\n# Vectors for graphics\nsource-id: src_0123456789ab · kind: markdown\n\n## [Dot product]\nThe dot product")
+    assert planned.block is .Some(q) && !q.contains("^s1b1")
+}
+
+test "the tool schemas are strict JSON" {
+    for tool in source_tools() {
+        assert (try std.json.Value.parse(tool.input_schema)).is_ok()
+        assert tool.input_schema.contains(r#""additionalProperties":false"#)
+    }
+}
+
+test "read_section returns one section in source-text form, skipping headings inside code" {
+    let call = mint.agent.ToolCall { id: "t1", name: "read_section", input: r#"{"source_id":"src_0123456789ab","section":"Vectors"}"# }
+    let out = answer_tool(call, [vectors_material()])
+    assert !out.is_error
+    assert out.content.starts_with("# Vectors for graphics\nsource-id: src_0123456789ab")
+    assert out.content.contains("## [Vectors]\n### Vectors  ^s1b0\n")
+    assert out.content.contains("## [Not a heading]\nv = (1, 2)\n```\n^s1b2\n- Add vectors tip to tail.  ^s1b3")
+    assert !out.content.contains("Dot product")
+}
+
+test "read_section explains a wrong source or label" {
+    let bad_label = answer_tool(mint.agent.ToolCall { id: "t", name: "read_section", input: r#"{"source_id":"src_0123456789ab","section":"Matrices"}"# }, [vectors_material()])
+    assert bad_label.is_error && bad_label.content.contains("Its sections: Introduction | Vectors | Dot product | p. 12")
+    let bad_source = answer_tool(mint.agent.ToolCall { id: "t", name: "read_section", input: r#"{"source_id":"src_x","section":"Vectors"}"# }, [vectors_material()])
+    assert bad_source.is_error && bad_source.content == "There is no source with id src_x."
+    let bad_input = answer_tool(mint.agent.ToolCall { id: "t", name: "read_section", input: r#"{"source":"src_x"}"# }, [vectors_material()])
+    assert bad_input.is_error && bad_input.content.starts_with("The input did not match")
+}
+
+test "search_sources returns matching blocks with their section and block id" {
+    let out = answer_tool(mint.agent.ToolCall { id: "t", name: "search_sources", input: r#"{"pattern":"DOT product"}"# }, [vectors_material()])
+    assert !out.is_error
+    assert out.content == "src_0123456789ab [Dot product] The dot product of two vectors is a number. It measures how aligned they are.  ^s2b0\nsrc_0123456789ab [p. 12] Orthogonal vectors have a dot product of zero.  ^s3b0"
+    let none = answer_tool(mint.agent.ToolCall { id: "t", name: "search_sources", input: r#"{"pattern":"tensor"}"# }, [vectors_material()])
+    assert !none.is_error && none.content == "No block contains \"tensor\"."
+    let blank = answer_tool(mint.agent.ToolCall { id: "t", name: "search_sources", input: r#"{"pattern":"  "}"# }, [vectors_material()])
+    assert blank.is_error
+}
+
+test "an unknown tool is refused" {
+    let out = answer_tool(mint.agent.ToolCall { id: "t", name: "web_search", input: "{}" }, [vectors_material()])
+    assert out.is_error && out.content == "There is no tool named web_search."
+}

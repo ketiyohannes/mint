@@ -1,0 +1,479 @@
+namespace mint.jobs
+
+// J3-J6: the jobs of a study session: its brief, each check's question, the judge, and the wrap-up.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct BriefOut {
+    win: str,
+    why_it_matters: str,
+    readings: Vec<ReadingOut>,
+    questions: Vec<str>,
+}
+
+priv fn brief_schema() -> str {
+    object_of([("win", string_type()), ("whyItMatters", string_type()), ("readings", array_of(reading_schema())), ("questions", array_of(string_type()))])
+}
+
+/// The brief that starts a lesson (`.Learn`) or a review of `topic`.
+pub fn build_lesson_brief(ctx: ClassContext, topic: mint.model.Topic, kind: mint.model.SessionType) -> mint.agent.JobRequest {
+    let access = read_sources(ctx, topic.sources)
+    let review = kind == .Review
+    let session_kind = if review { "REVIEW (retrieval practice, spaced repetition)" } else { "study" }
+    let review_note = if review { "For a review, list where to check answers AFTER recalling." } else { "" }
+    let instructions = """
+        ${tutor([.Lessons, .Sources])}
+
+        Your job now: write the brief that starts a ${session_kind} session.
+        - "win": the single tangible thing the learner will be able to do after this session (one sentence).
+        - "whyItMatters": one or two sentences tying it to their mission.
+        - "readings": 1 to 3 precise places to read (sourceId + exact section label + a note on what to look for). ${review_note}
+        - "questions": 2 or 3 questions the learner should be able to answer FROM THE READING. They read with these in mind, so make them specific and answerable from the passages, not trivia.
+        Stay inside the learner's zone of proximal development: use the learning records to pitch it.
+        """
+    let step = by_access(access, "Read the planned sections in the source text, then write the brief.", "Read the planned sections with your tools, then write the brief.")
+    mint.agent.JobRequest {
+        purpose: "session-brief",
+        system: system_blocks(instructions.trim_end(), access),
+        prompt: "${describe_class(ctx, false, true)}\n\n${describe_topic(ctx, topic)}\n\n${step}",
+        schema: .Some(brief_schema()),
+        effort: .Medium,
+        tools: access.tools.clone(),
+        demo: demo_brief(ctx, topic),
+    }
+}
+
+/// The brief with the code check: readings must point at real sources (none left: the topic's own),
+/// texts are trimmed, and at most four non-empty questions stay.
+pub fn decode_lesson_brief(text: str, ctx: ClassContext, topic: mint.model.Topic) -> mint.model.Brief fails { JobError } {
+    let out = parse<BriefOut>(text)?
+    let readings: Vec<mint.model.SourceRef> = []
+    for r in out.readings {
+        if find_material(ctx.materials, r.source_id).is_some() {
+            readings.push(draft_reading(r))
+        }
+    }
+    let questions: Vec<str> = []
+    for q in out.questions {
+        let t = q.trim()
+        if !t.is_empty() && questions.len() < 4 {
+            questions.push(t)
+        }
+    }
+    mint.model.Brief {
+        win: out.win.trim(),
+        why_it_matters: out.why_it_matters.trim(),
+        readings: if readings.is_empty() { topic.sources.clone() } else { readings },
+        questions,
+    }
+}
+
+priv fn demo_brief(ctx: ClassContext, topic: mint.model.Topic) -> str {
+    let readings: Vec<ReadingOut> = []
+    if topic.sources.get_view(0) is .Some(r) {
+        readings.push(ReadingOut { source_id: r.source_id.clone(), section: r.section.clone(), note: "Read for the main claim and the reason behind it." })
+    }
+    let out = BriefOut {
+        win: "You can explain \"${topic.title}\" in your own words and use it once.",
+        why_it_matters: "It moves you toward your mission: ${trim_end_stops(or_else(ctx.meta.mission.why, ctx.meta.title))}.",
+        readings,
+        questions: [
+            "What is the main idea of \"${topic.title}\"?",
+            "What reason or evidence does the text give for it?",
+            // Exercises math rendering.
+            r"Where does a statement like $A\mathbf{x} = \lambda \mathbf{x}$ appear, and what does each symbol stand for?",
+        ],
+    }
+    std.json.encode(out)
+}
+
+/// A check's question, and the language to answer in when it asks for code (`None`: a written answer).
+@derive(std.Eq, Show)
+pub struct CheckQuestion {
+    pub prompt: str,
+    /// A language id from `CODE_LANGUAGES`; the session records it in `codeChecks` as a hint.
+    pub language: Option<str>,
+}
+
+/// Explain-back uses the brief's own questions, which the learner read with in mind: no model call.
+/// `None` means the check needs `build_check_prompt`.
+pub fn check_question_from_brief(kind: mint.model.CheckKind, brief: Option<mint.model.Brief>) -> Option<CheckQuestion> {
+    let .Some(b) = brief else {
+        return .None
+    }
+    if kind != .Explain || b.questions.is_empty() {
+        return .None
+    }
+    let items: Vec<str> = []
+    for q in b.questions {
+        items.push("- ${q}")
+    }
+    .Some(CheckQuestion { prompt: "Without looking back at the text, explain in your own words:\n\n${std.text.join(items, "\n")}", language: .None })
+}
+
+priv struct Language {
+    id: str,
+    label: str,
+    aliases: Vec<str>,
+}
+
+/// The languages a check may ask for code in. `plain` is pseudocode or any language not listed.
+priv fn code_languages() -> Vec<Language> {
+    [
+        Language { id: "python", label: "Python", aliases: ["py", "python3"] },
+        Language { id: "javascript", label: "JavaScript", aliases: ["js", "jsx", "node", "mjs"] },
+        Language { id: "typescript", label: "TypeScript", aliases: ["ts", "tsx"] },
+        Language { id: "c", label: "C", aliases: ["h"] },
+        Language { id: "cpp", label: "C++", aliases: ["c++", "cc", "cxx", "hpp"] },
+        Language { id: "rust", label: "Rust", aliases: ["rs"] },
+        Language { id: "zig", label: "Zig", aliases: [] },
+        Language { id: "go", label: "Go", aliases: ["golang"] },
+        Language { id: "java", label: "Java", aliases: [] },
+        Language { id: "csharp", label: "C#", aliases: ["c#", "cs", "dotnet"] },
+        Language { id: "kotlin", label: "Kotlin", aliases: ["kt"] },
+        Language { id: "swift", label: "Swift", aliases: [] },
+        Language { id: "ruby", label: "Ruby", aliases: ["rb"] },
+        Language { id: "sql", label: "SQL", aliases: ["postgres", "postgresql", "mysql", "sqlite"] },
+        Language { id: "shell", label: "Shell", aliases: ["sh", "bash", "zsh"] },
+        Language { id: "haskell", label: "Haskell", aliases: ["hs"] },
+        Language { id: "lua", label: "Lua", aliases: [] },
+        Language { id: "r", label: "R", aliases: [] },
+        Language { id: "plain", label: "Plain text", aliases: ["text", "txt", "pseudocode", "pseudo", "none"] },
+    ]
+}
+
+/// The language id a name means ("py", "C++", "TSX"), or `None` when it is not one of ours.
+priv fn language_from_name(name: str) -> Option<str> {
+    let wanted = std.text.lower(name.trim())
+    for l in code_languages() {
+        if l.id == wanted || std.text.lower(l.label) == wanted || l.aliases.contains(wanted) {
+            return .Some(l.id.clone())
+        }
+    }
+    .None
+}
+
+/// What a check asks for depends on the subject: prose is one form of answer, not the only one.
+priv fn check_form() -> str {
+    let ids: Vec<str> = []
+    for l in code_languages() {
+        ids.push("\"${l.id}\"")
+    }
+    """
+    Fit the task to the subject. A written paragraph is one form of answer, not the default:
+    - Programming, algorithms, data structures, systems, or anything the learner will do in code: ask for code. A small function to write, a bug to find and fix, a snippet to complete, or output to predict and then explain. Use the language of their materials or their mission. It must be solvable in about 25 lines with only the standard library, and readable without running it. Put any code you give in a fenced block with its language.
+    - Mathematics and other quantitative subjects: ask for a worked calculation, a derivation step or a short proof, with concrete numbers.
+    - Anything else: a short written answer.
+    Fields:
+    - "prompt": the task, in 1 to 4 sentences (plus a short code block or formula when the task needs one). Do not include the answer or hints.
+    - "answer": "code" when the learner should answer mainly in code, otherwise "text".
+    - "language": for a code answer, one of ${std.text.join(ids, ", ")} ("plain" for pseudocode or any other language). For a text answer, "".
+    """.trim_end()
+}
+
+@derive(std.Json)
+priv struct CheckPromptOut {
+    prompt: str,
+    answer: str,
+    language: str,
+}
+
+priv fn check_prompt_schema() -> str {
+    object_of([("prompt", string_type()), ("answer", enum_of(["text", "code"])), ("language", string_type())])
+}
+
+pub fn build_check_prompt(ctx: ClassContext, topic: mint.model.Topic, kind: mint.model.CheckKind) -> mint.agent.JobRequest {
+    let access = read_sources(ctx, topic.sources)
+    let what = match kind {
+        .Explain => "an explain-back prompt: ask the learner to explain the core idea in their own words, as if teaching a friend",
+        .Apply => "an application task: a NEW concrete case (numbers, a scenario, a small problem, a piece of code to write or fix, or the next step of their project) that requires using the idea, not restating it. Not a case from the reading.",
+        .Distinguish => "a distinguish prompt: ask how this idea differs from one or two nearby ideas it is easily confused with (name them), and when each applies. For a subject done in code, the difference may be shown with two short snippets.",
+    }
+    mint.agent.JobRequest {
+        purpose: "check-prompt-${check_name(kind)}",
+        system: system_blocks("${tutor([.Practice, .Diagnostics])}\n\nYour job now: write ${what}.\n\n${check_form()}", access),
+        prompt: "${describe_class(ctx, false, true)}\n\n${describe_topic(ctx, topic)}\n\nWrite the prompt now.",
+        schema: .Some(check_prompt_schema()),
+        effort: .Low,
+        tools: access.tools.clone(),
+        demo: demo_check_prompt(topic, kind),
+    }
+}
+
+/// The check's question, trimmed. The model names a language; code decides which of ours it is, and
+/// one we do not know is `plain`.
+pub fn decode_check_prompt(text: str) -> CheckQuestion fails { JobError } {
+    let out = parse<CheckPromptOut>(text)?
+    if out.answer != "text" && out.answer != "code" {
+        fail JobError { kind: .Schema, message: "answer: expected \"text\" or \"code\", found \"${out.answer}\"" }
+    }
+    let language: Option<str> = if out.answer == "code" { .Some(language_from_name(out.language) ?? "plain") } else { .None }
+    CheckQuestion { prompt: out.prompt.trim(), language }
+}
+
+/// The lowercase words of `s`, split at anything that is not a letter, digit or underscore.
+priv fn word_list(s: str) -> Vec<str> {
+    let lower = std.text.ascii_lower_str(s)
+    let out: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=lower.len() {
+        if i < lower.len() && is_word_byte(lower.byte(i)) {
+            continue
+        }
+        if i > start {
+            out.push(lower[start..i].clone())
+        }
+        start = i + 1
+    }
+    out
+}
+
+/// A topic that is done in code: its application check asks for code, in the language it names
+/// (Python otherwise).
+priv fn topic_code_language(topic: mint.model.Topic) -> Option<str> {
+    let found = false
+    let named: Option<str> = .None
+    for w in word_list("${topic.title} ${topic.objective} ${topic.practice}") {
+        if w == "code" || w == "coding" || w.starts_with("program") || w == "function" || w == "algorithm" || w == "python" {
+            found = true
+        }
+        if w == "javascript" || w == "typescript" || w == "rust" || w == "zig" {
+            found = true
+            if named.is_none() {
+                named = .Some(w.clone())
+            }
+        }
+    }
+    if !found {
+        return .None
+    }
+    .Some(named ?? "python")
+}
+
+priv fn demo_check_prompt(topic: mint.model.Topic, kind: mint.model.CheckKind) -> str {
+    let out = match kind {
+        .Explain => CheckPromptOut { prompt: "Explain \"${topic.title}\" in your own words, as if to a friend who has not read it.", answer: "text", language: "" },
+        .Apply => if topic_code_language(topic) is .Some(language) {
+            CheckPromptOut { prompt: "Write a small function that puts \"${topic.title}\" to work on one concrete input, and say in a comment what it returns.", answer: "code", language }
+        } else {
+            CheckPromptOut {
+                prompt: "Here is a new situation: think of a concrete example from your own life or work where \"${topic.title}\" applies. Walk through how it applies, step by step.",
+                answer: "text",
+                language: "",
+            }
+        },
+        .Distinguish => CheckPromptOut { prompt: "\"${topic.title}\" is easy to confuse with nearby ideas. Name one, and explain how they differ and when each applies.", answer: "text", language: "" },
+    }
+    std.json.encode(out)
+}
+
+priv fn verdict_schema() -> str {
+    object_of([("result", enum_of(["pass", "partial", "fail"])), ("feedback", string_type()), ("misconceptions", array_of(string_type()))])
+}
+
+priv fn earlier_attempts(session: mint.model.Session, kind: mint.model.CheckKind) -> Vec<mint.model.CheckAttempt> {
+    let earlier: Vec<mint.model.CheckAttempt> = []
+    for a in session.attempts {
+        if a.kind == kind {
+            earlier.push(a.clone())
+        }
+    }
+    earlier
+}
+
+/// Judges `answer` to the `kind` check of `session`. The session's earlier tries at the same check are
+/// shown with their verdicts: a retry is a repair of those, judged with them in view.
+pub fn build_judge_answer(ctx: ClassContext, topic: mint.model.Topic, session: mint.model.Session, kind: mint.model.CheckKind, answer: str) -> mint.agent.JobRequest {
+    let access = read_sources(ctx, topic.sources)
+    let earlier = earlier_attempts(session, kind)
+    let tries: Vec<str> = []
+    for i in 0..earlier.len() {
+        let a = earlier[i].clone()
+        let text = "Try ${i + 1}:\n${a.answer}\nYour verdict: "
+        if a.verdict is .Some(v) {
+            text.push("${verdict_name(v.result)}\nYour feedback: ${v.feedback}")
+            if !v.misconceptions.is_empty() {
+                text.push("\nMisconceptions you named: ${std.text.join(v.misconceptions, "; ")}")
+            }
+        } else {
+            text.push("n/a")
+        }
+        tries.push(text)
+    }
+    let what = match kind {
+        .Explain => "explain-back",
+        .Apply => "application",
+        .Distinguish => "distinguish",
+    }
+    let instructions = """
+        ${tutor([.Diagnostics, .Practice])}
+
+        Your job now: judge one ${what} answer against the learner's materials.
+        - "pass": accurate and in their own words, covering the core idea; small slips are fine.
+        - "partial": on the right track but missing a key step or with an imprecision that matters.
+        - "fail": wrong, missing the core idea, or just restating the question. "I don't know" is fail (that is fine and useful).
+        - feedback (markdown, at most 120 words): name what was right, then the single most important gap or misconception, and send them to the exact passage to fix it with a [[cite:...]] directive. Do not give a full model answer; the learner should do the repair.
+        - misconceptions: short phrases for any wrong beliefs you can see (empty if none).
+        - Code in the answer comes in fenced blocks. You cannot run it: read it, and trace it by hand on one small input and on any edge case the task names. Judge whether it does what the task asks. A slip a compiler would catch at once (a missing semicolon, a misspelled name) is a small slip unless the task is about syntax; style is not a reason to fail. To point at a line, quote that line in a fenced block; never write the corrected solution.
+        - When the task asked for code and the answer is only prose (or the other way round), judge what it shows and say which form the task needs.
+        When there are earlier tries, this answer is the learner's repair after your feedback. Judge what they understand now, reading it together with their earlier tries: credit what they already got right (they need not repeat it), and judge whether they fixed the gap you named. Make your feedback continue from your earlier feedback: acknowledge the repair, and do not repeat a pointer they have already acted on. Misconceptions are the ones still present.
+        Be honest; never pass an answer just to be encouraging.
+        """
+    let readings = if session.brief is .Some(b) { describe_readings(ctx, b.readings) } else { "" }
+    let read_line = if readings.is_empty() { "" } else { "\nWhat the learner read: ${readings}" }
+    let tries_text = std.text.join(tries, "\n\n")
+    let tries_line = if tries.is_empty() { "" } else { "\nEarlier tries at this check, oldest first:\n\n${tries_text}\n" }
+    let answer_label = if tries.is_empty() { "Learner's answer" } else { "Learner's new try" }
+    let given = or_else(answer.trim(), "(empty)")
+    let step = by_access(access, "Check the relevant passages in the source text, then judge.", "Check the relevant passages with your tools, then judge.")
+    mint.agent.JobRequest {
+        purpose: "judge-${check_name(kind)}",
+        system: system_blocks(instructions.trim_end(), access),
+        prompt: "${describe_class(ctx, false, false)}\n\n${describe_topic(ctx, topic)}\n${read_line}\n\nPrompt given to the learner:\n${check_text(session.prompts, kind) ?? ""}\n${tries_line}\n${answer_label}:\n${given}\n\n${step}",
+        schema: .Some(verdict_schema()),
+        effort: .Medium,
+        tools: access.tools.clone(),
+        demo: demo_verdict(answer, kind, earlier),
+    }
+}
+
+pub fn decode_judge_answer(text: str) -> mint.model.Verdict fails { JobError } {
+    parse<mint.model.Verdict>(text)?
+}
+
+/// Scripted judging by length. A retry counts what the earlier tries already said, as the real judge does.
+priv fn demo_verdict(answer: str, kind: mint.model.CheckKind, earlier: Vec<mint.model.CheckAttempt>) -> str {
+    let unsure = is_unsure(answer)
+    let n = words(answer)
+    if !unsure {
+        for a in earlier {
+            n += words(a.answer)
+        }
+    }
+    let retry = if earlier.is_empty() { "" } else { "Building on your earlier try: " }
+    let verdict = if unsure || n < 8 {
+        mint.model.Verdict { result: .Fail, feedback: "${retry}That is not enough to judge yet, which is useful to know. Re-read the planned section and try again in your own words.", misconceptions: [] }
+    } else if n < 25 {
+        mint.model.Verdict { result: .Partial, feedback: "${retry}Good start for the ${check_name(kind)} check. Add the reason behind it, and one concrete detail from the reading.", misconceptions: [] }
+    } else {
+        mint.model.Verdict { result: .Pass, feedback: "${retry}Clear and in your own words. You covered the core idea with a reason. Nice work.", misconceptions: [] }
+    }
+    std.json.encode(verdict)
+}
+
+@derive(std.Json)
+priv struct WrapRecordOut {
+    title: str,
+    body: str,
+    evidence: str,
+    kind: mint.model.RecordKind,
+}
+
+@derive(std.Json)
+priv struct WrapOut {
+    summary: str,
+    records: Vec<WrapRecordOut>,
+    terms: Vec<mint.model.GlossaryProposal>,
+}
+
+priv fn wrap_schema() -> str {
+    let record = object_of([
+        ("title", string_type()),
+        ("body", string_type()),
+        ("evidence", string_type()),
+        ("kind", enum_of(["understanding", "prior-knowledge", "misconception", "mission-shift"])),
+    ])
+    let term = object_of([("term", string_type()), ("definition", string_type()), ("avoid", array_of(string_type())), ("evidence", string_type())])
+    object_of([("summary", string_type()), ("records", array_of(record)), ("terms", array_of(term))])
+}
+
+/// Closes a session: a summary to the learner, and the records and glossary terms it earned, for the
+/// learner to accept at finish. It works from the transcript, so it reads no sources.
+pub fn build_lesson_wrap(ctx: ClassContext, topic: mint.model.Topic, session: mint.model.Session) -> mint.agent.JobRequest {
+    let parts: Vec<str> = []
+    for a in session.attempts {
+        let verdict = if a.verdict is .Some(v) { verdict_name(v.result) } else { "n/a" }
+        let wrong = if a.verdict is .Some(v) && !v.misconceptions.is_empty() { " (misconceptions: ${std.text.join(v.misconceptions, "; ")})" } else { "" }
+        parts.push("[${check_name(a.kind)}] Prompt: ${a.prompt}\nAnswer: ${a.answer}\nVerdict: ${verdict}${wrong}")
+    }
+    let transcript = or_else(std.text.join(parts, "\n\n"), "(no checks were attempted)")
+    let session_kind = if session.kind == .Review { "review" } else { "learn" }
+    let instructions = """
+        ${tutor([.Records, .Glossary])}
+
+        Your job now: close the session the way the /teach method does.
+        - summary: 2 sentences on what the learner showed, written to them ("you").
+        - records: learning records ONLY for decision-grade evidence from this session: genuine understanding demonstrated (passed checks), a misconception corrected, or a stated piece of prior knowledge. Coverage is not learning; if nothing qualifies, return an empty list. Each needs evidence quoting the learner.
+        - terms: glossary candidates ONLY for terms the learner used correctly in their own answers. Definition: one or two tight sentences in the learner's own wording where possible. "avoid": looser synonyms to avoid. Skip terms already in their glossary.
+        """
+    mint.agent.JobRequest {
+        purpose: "session-wrap",
+        system: system_blocks(instructions.trim_end(), no_sources()),
+        prompt: "${describe_class(ctx, false, true)}\n\n${describe_topic(ctx, topic)}\n\nSession (${session_kind}):\n${transcript}\n\nWrite the wrap-up now.",
+        schema: .Some(wrap_schema()),
+        effort: .Low,
+        demo: demo_wrap(topic, session),
+    }
+}
+
+/// The wrap with the code check: the summary trimmed, at most four records tagged with `topic_id`, and
+/// at most five terms that are not blank and not already in `glossary` (ignoring case).
+pub fn decode_lesson_wrap(text: str, topic_id: str, glossary: Vec<mint.model.GlossaryTerm>) -> mint.model.SessionWrap fails { JobError } {
+    let out = parse<WrapOut>(text)?
+    let known: Vec<str> = []
+    for g in glossary {
+        known.push(std.text.lower(g.term.trim()))
+    }
+    let records: Vec<mint.model.RecordProposal> = []
+    for r in out.records {
+        if records.len() < 4 {
+            records.push(mint.model.RecordProposal { title: r.title.clone(), body: r.body.clone(), evidence: r.evidence.clone(), kind: r.kind, topic_id: .Some(topic_id.clone()) })
+        }
+    }
+    let terms: Vec<mint.model.GlossaryProposal> = []
+    for t in out.terms {
+        let name = t.term.trim()
+        if !name.is_empty() && !known.contains(std.text.lower(name)) && terms.len() < 5 {
+            terms.push(t.clone())
+        }
+    }
+    mint.model.SessionWrap { summary: out.summary.trim(), records, terms }
+}
+
+priv fn demo_wrap(topic: mint.model.Topic, session: mint.model.Session) -> str {
+    let passed: Vec<mint.model.CheckAttempt> = []
+    for a in session.attempts {
+        if a.verdict is .Some(v) && v.result == .Pass {
+            passed.push(a.clone())
+        }
+    }
+    let out = if passed.get_view(0) is .Some(first) {
+        let kinds: Vec<str> = []
+        for p in passed {
+            kinds.push(check_name(p.kind))
+        }
+        let plural = if passed.len() > 1 { "s" } else { "" }
+        WrapOut {
+            summary: "You passed ${passed.len()} of ${session.attempts.len()} checks on \"${topic.title}\". Your explanations were in your own words.",
+            records: [
+                WrapRecordOut {
+                    title: "Can explain ${topic.title}",
+                    body: "Demonstrated understanding of ${topic.title} by passing the ${std.text.join(kinds, " and ")} check${plural}.",
+                    evidence: "\"${take_chars(first.answer, 160)}\"",
+                    kind: .Understanding,
+                },
+            ],
+            terms: [
+                mint.model.GlossaryProposal {
+                    term: topic.title.clone(),
+                    definition: take_chars(first_sentence(first.answer), 220),
+                    avoid: [],
+                    evidence: "Used correctly in a passed check.",
+                },
+            ],
+        }
+    } else {
+        WrapOut { summary: "You worked on \"${topic.title}\". Nothing passed yet, so the next session revisits it.", records: [], terms: [] }
+    }
+    std.json.encode(out)
+}

@@ -1,0 +1,565 @@
+namespace mint.jobs
+
+/// Characters of source text a job may carry inline. Above this, jobs get the `read_section` and
+/// `search_sources` tools instead.
+pub const SOURCE_BUDGET: u64 = 150_000
+
+/// At most this many blocks come back from one `search_sources` call.
+pub const SEARCH_LIMIT: u64 = 40
+
+/// One imported source as jobs see it.
+@derive(std.Eq, Show)
+pub struct Material {
+    pub doc: mint.model.SourceDoc,
+    /// The doc in `content.md` form, as `mint.sources` renders it (`## [<label>]` section headings, every
+    /// block ending with `^<blockId>`).
+    pub content: str,
+}
+
+/// Everything a job may need to know about a class, assembled by the caller. No I/O happens in `jobs/`.
+pub struct ClassContext {
+    pub meta: mint.model.ClassMeta,
+    pub materials: Vec<Material>,
+    pub curriculum: Option<mint.model.Curriculum>,
+    /// Topic id to progress, as `state/progress.json` holds it.
+    pub progress: Map<str, mint.model.TopicProgress>,
+    pub records: Vec<mint.model.LearningRecord>,
+    pub glossary: Vec<mint.model.GlossaryTerm>,
+    /// `IndependenceState.level`, 0-3.
+    pub independence_level: u8,
+    pub source_budget: u64 = SOURCE_BUDGET,
+}
+
+/// An answer the learner is writing in the study box but has not submitted.
+@derive(std.Eq, Show)
+pub struct StudyDraft {
+    pub kind: mint.model.CheckKind,
+    pub text: str,
+}
+
+/// The class's open lesson, as its study box shows it beside every chat.
+@derive(std.Eq, Show)
+pub struct OpenLesson {
+    pub session: mint.model.Session,
+    /// The lesson's topic; `None` when the plan no longer has it.
+    pub topic: Option<mint.model.Topic>,
+    /// The lesson's steps at the study depth in Settings. Empty means all six.
+    pub steps: Vec<mint.model.Phase>,
+    pub draft: Option<StudyDraft>,
+}
+
+/// How a job reaches the source text: a system block (inline text, or a note on the tools), and the tools.
+priv struct SourceAccess {
+    block: Option<str>,
+    tools: Vec<mint.agent.ToolSpec>,
+}
+
+priv fn no_sources() -> SourceAccess {
+    SourceAccess { block: .None, tools: [] }
+}
+
+priv fn uses_tools(access: SourceAccess) -> bool {
+    !access.tools.is_empty()
+}
+
+/// One of two phrasings, depending on whether the source text is inline or behind the tools.
+priv fn by_access(access: SourceAccess, inline: str, tools: str) -> str {
+    if uses_tools(access) { tools.clone() } else { inline.clone() }
+}
+
+priv const SOURCE_TEXT_NOTE: str = r###"## Source text
+The learner's materials, in full. Each source starts with "# <title>" and its source id, sections start with "## [<label>]", and every block ends with "^<blockId>"."###
+
+priv const SOURCE_TOOLS_NOTE: str = r###"## Source text
+The learner's materials are too long to include here, so read them with your tools: read_section returns one section by its source id and its label exactly as listed under Sources, and search_sources returns the blocks that contain a phrase. Sections start with "## [<label>]", and every block ends with "^<blockId>"."###
+
+/// The source text for a job. Everything goes inline when it fits `ctx.source_budget`; otherwise the job
+/// gets the tools, plus the `planned` sections inline when they fit. An empty `planned` means the job
+/// is about the whole material.
+priv fn read_sources(ctx: ClassContext, planned: Vec<mint.model.SourceRef>) -> SourceAccess {
+    if ctx.materials.is_empty() {
+        return no_sources()
+    }
+    let total: u64 = 0
+    for m in ctx.materials {
+        total += m.content.len()
+    }
+    if total <= ctx.source_budget {
+        let texts: Vec<str> = []
+        for m in ctx.materials {
+            texts.push(m.content.trim())
+        }
+        return SourceAccess { block: .Some("${SOURCE_TEXT_NOTE}\n\n${std.text.join(texts, "\n\n")}"), tools: [] }
+    }
+    let sections: Vec<str> = []
+    for r in planned {
+        if find_material(ctx.materials, r.source_id) is .Some(m) {
+            if find_label(m.doc, r.section) is .Some(label) {
+                if slice_section(m.content, label) is .Some(text) {
+                    sections.push("${content_header(m.content)}\n\n${text}")
+                }
+            }
+        }
+    }
+    let joined = std.text.join(sections, "\n\n")
+    let block = if !sections.is_empty() && joined.len() <= ctx.source_budget {
+        "${SOURCE_TOOLS_NOTE}\n\nThe planned sections:\n\n${joined}"
+    } else {
+        SOURCE_TOOLS_NOTE
+    }
+    SourceAccess { block: .Some(block), tools: source_tools() }
+}
+
+/// The two tools a job gets when the source text is too long to send inline.
+priv fn source_tools() -> Vec<mint.agent.ToolSpec> {
+    [
+        mint.agent.ToolSpec {
+            name: "read_section",
+            description: r###"Read one section of a source, by its source id and its section label exactly as listed under Sources (the text inside "## [...]"). Returns the section as source text: every block ends with "^<blockId>"."###,
+            input_schema: object_of([
+                ("source_id", r#"{"type":"string","description":"The source id, such as src_0123456789ab."}"#),
+                ("section", r###"{"type":"string","description":"The section label, exactly as written inside \"## [...]\"."}"###),
+            ]),
+        },
+        mint.agent.ToolSpec {
+            name: "search_sources",
+            description: "Find the blocks of the learner's materials that contain a phrase (case does not matter). Returns up to ${SEARCH_LIMIT} blocks, each with its source id, section label and ^blockId.",
+            input_schema: object_of([("pattern", r#"{"type":"string","description":"A word or short phrase to look for."}"#)]),
+        },
+    ]
+}
+
+@derive(std.Json)
+priv struct ReadSectionInput {
+    source_id: str,
+    section: str,
+}
+
+@derive(std.Json)
+priv struct SearchSourcesInput {
+    pattern: str,
+}
+
+/// Answers a `read_section` or `search_sources` call from the class's materials.
+pub fn answer_tool(call: mint.agent.ToolCall, materials: Vec<Material>) -> mint.agent.ToolOutput {
+    if call.name == "read_section" {
+        let input = try { std.json.decode<ReadSectionInput>(call.input)? } catch {
+            e => return tool_error("The input did not match the tool's schema: ${e.format()}"),
+        }
+        let .Some(m) = find_material(materials, input.source_id) else {
+            return tool_error("There is no source with id ${input.source_id}.")
+        }
+        let .Some(label) = find_label(m.doc, input.section) else {
+            return tool_error("Source ${input.source_id} has no section \"${input.section}\". Its sections: ${std.text.join(labels_of(m.doc), " | ")}")
+        }
+        let .Some(text) = slice_section(m.content, label) else {
+            return tool_error("Section \"${label}\" of source ${input.source_id} is empty.")
+        }
+        return mint.agent.ToolOutput { content: "${content_header(m.content)}\n\n${text}" }
+    }
+    if call.name == "search_sources" {
+        let input = try { std.json.decode<SearchSourcesInput>(call.input)? } catch {
+            e => return tool_error("The input did not match the tool's schema: ${e.format()}"),
+        }
+        let needle = std.text.lower(input.pattern.trim())
+        if needle.is_empty() {
+            return tool_error("Give a word or phrase to search for.")
+        }
+        return mint.agent.ToolOutput { content: search_blocks(materials, needle, input.pattern.trim()) }
+    }
+    mint.agent.ToolOutput.unknown(call)
+}
+
+priv fn tool_error(message: str) -> mint.agent.ToolOutput {
+    mint.agent.ToolOutput { content: message.clone(), is_error: true }
+}
+
+priv fn search_blocks(materials: Vec<Material>, needle: str, pattern: str) -> str {
+    let hits: Vec<str> = []
+    for m in materials {
+        for section in m.doc.sections {
+            for block in section.blocks {
+                if std.text.lower(block.text).contains(needle) {
+                    if hits.len() == SEARCH_LIMIT {
+                        return "${std.text.join(hits, "\n")}\n(only the first ${SEARCH_LIMIT} matches are shown; search for a longer phrase to narrow it)"
+                    }
+                    hits.push("${m.doc.meta.id} [${section.label}] ${clip(block.text, 300)}  ^${block.id}")
+                }
+            }
+        }
+    }
+    if hits.is_empty() {
+        return "No block contains \"${pattern}\"."
+    }
+    std.text.join(hits, "\n")
+}
+
+priv fn find_material(materials: Vec<Material>, source_id: str) -> Option<Material> {
+    for m in materials {
+        if m.doc.meta.id == source_id {
+            return .Some(m.clone())
+        }
+    }
+    .None
+}
+
+priv fn labels_of(doc: mint.model.SourceDoc) -> Vec<str> {
+    let labels: Vec<str> = []
+    for s in doc.sections {
+        labels.push(s.label.clone())
+    }
+    labels
+}
+
+/// The doc's own label for `wanted`: exact, else the same text ignoring case and outer spaces.
+priv fn find_label(doc: mint.model.SourceDoc, wanted: str) -> Option<str> {
+    for s in doc.sections {
+        if s.label == wanted {
+            return .Some(s.label.clone())
+        }
+    }
+    let lower = std.text.lower(wanted.trim())
+    for s in doc.sections {
+        if std.text.lower(s.label.trim()) == lower {
+            return .Some(s.label.clone())
+        }
+    }
+    .None
+}
+
+/// The lines of `content` before its first section: the `# <title>` and `source-id:` lines.
+priv fn content_header(content: str) -> str {
+    let at = content.find("\n## [") ?? content.len()
+    content[0..at].trim()
+}
+
+/// The section of `content` headed `## [<label>]` (or `## [<label>] <title>`), up to the next section
+/// heading outside a code fence.
+priv fn slice_section(content: str, label: str) -> Option<str> {
+    let lines = content.split("\n")
+    let heading = "## [${label}]"
+    let start: Option<u64> = .None
+    let fence = ""
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        if !fence.is_empty() {
+            if line.trim_end() == fence {
+                fence = ""
+            }
+        } else if line.starts_with("```") {
+            fence = backtick_run(line)
+        } else if line.starts_with("## [") {
+            if start is .Some(s) {
+                return .Some(std.text.join(lines.slice(s, i), "\n").trim_end())
+            }
+            if line == heading || line.starts_with("${heading} ") {
+                start = .Some(i)
+            }
+        }
+    }
+    if start is .Some(s) {
+        return .Some(std.text.join(lines.slice(s, lines.len()), "\n").trim_end())
+    }
+    .None
+}
+
+priv fn backtick_run(line: str) -> str {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == '`' {
+        n += 1
+    }
+    line[0..n].clone()
+}
+
+priv fn or_else(s: str, fallback: str) -> str {
+    if s.is_empty() { fallback.clone() } else { s.clone() }
+}
+
+priv fn kind_text(kind: mint.model.SourceKind) -> str {
+    match kind {
+        .Pdf => "pdf",
+        .Markdown => "markdown",
+        .Text => "text",
+    }
+}
+
+priv fn status_text(status: mint.model.TopicStatus) -> str {
+    match status {
+        .Locked => "locked",
+        .Available => "available",
+        .InProgress => "in-progress",
+        .Mastered => "mastered",
+    }
+}
+
+priv fn record_kind_text(kind: mint.model.RecordKind) -> str {
+    match kind {
+        .Understanding => "understanding",
+        .PriorKnowledge => "prior-knowledge",
+        .Misconception => "misconception",
+        .MissionShift => "mission-shift",
+    }
+}
+
+/// Section labels on one line; long lists keep the first 6 and the last 4.
+priv fn summarize_labels(labels: Vec<str>) -> str {
+    if labels.len() <= 14 {
+        return std.text.join(labels, " | ")
+    }
+    let head = std.text.join(labels.slice(0, 6), " | ")
+    let tail = std.text.join(labels.slice(labels.len() - 4, labels.len()), " | ")
+    "${head} | … | ${tail} (${labels.len()} sections)"
+}
+
+/// The class preamble every prompt starts with. No file paths: the source text reaches the model in a
+/// system block or through tools.
+priv fn describe_class(ctx: ClassContext, with_curriculum: bool, with_records: bool) -> str {
+    let mission = ctx.meta.mission.clone()
+    let intake = ctx.meta.intake.clone()
+    let lines: Vec<str> = [
+        "# Class: ${ctx.meta.title}",
+        // The Electron app writes a mode note here; a course has none, so the line stays empty.
+        "",
+        "Mission: ${or_else(mission.why, "(not stated)")}",
+        if mission.success_looks_like.is_empty() { "" } else { "Success looks like: ${std.text.join(mission.success_looks_like, "; ")}" },
+        if mission.constraints.is_empty() { "" } else { "Constraints: ${std.text.join(mission.constraints, "; ")}" },
+        if mission.out_of_scope.is_empty() { "" } else { "Out of scope: ${std.text.join(mission.out_of_scope, "; ")}" },
+        "Time available: ${or_else(intake.time_per_week, "unspecified")}; sessions: ${or_else(intake.session_length, "unspecified")}; timeline: ${or_else(intake.timeline, "unspecified")}",
+        if intake.prior_experience.is_empty() { "" } else { "Prior experience (self-reported): ${intake.prior_experience}" },
+        if intake.preferences.is_empty() { "" } else { "Preferences: ${intake.preferences}" },
+        "",
+        "## Sources",
+        if ctx.materials.is_empty() { "(none)" } else { "" },
+    ]
+    for m in ctx.materials {
+        let origin = if m.doc.meta.origin == .User { "learner's own" } else { "trusted public source" }
+        lines.push("- ${m.doc.meta.id}: \"${m.doc.meta.title}\" (${kind_text(m.doc.meta.kind)}, ${origin})\n  sections: ${summarize_labels(labels_of(m.doc))}")
+    }
+    lines.push("")
+    if with_curriculum && ctx.curriculum is .Some(plan) {
+        lines.push("## Curriculum")
+        for ms in plan.milestones {
+            lines.push("- Milestone: ${ms.title}")
+            for t in ms.topics {
+                let status = if ctx.progress.get_view(t.id) is .Some(p) { status_text(p.status) } else { "locked" }
+                lines.push("  - [${status}] ${t.id}: ${t.title}")
+            }
+        }
+        lines.push("")
+    }
+    if with_records && !ctx.records.is_empty() {
+        lines.push("## Learning records (evidence of what the learner knows; newest last)")
+        let current: Vec<mint.model.LearningRecord> = []
+        for r in ctx.records {
+            if r.superseded_by.is_none() {
+                current.push(r.clone())
+            }
+        }
+        let from = if current.len() > 15 { current.len() - 15 } else { 0 }
+        for r in current.slice(from, current.len()) {
+            lines.push("- (${record_kind_text(r.kind)}) ${r.title}: ${r.body}")
+        }
+        lines.push("")
+    }
+    if !ctx.glossary.is_empty() {
+        let terms: Vec<str> = []
+        for g in ctx.glossary {
+            terms.push(g.term.clone())
+        }
+        lines.push("## Learner's glossary (use these terms): ${std.text.join(terms, ", ")}")
+        lines.push("")
+    }
+    lines.push("Independence level: ${ctx.independence_level} of 3 (higher = needs less help).")
+    let kept: Vec<str> = []
+    for i in 0..lines.len() {
+        if lines[i].is_empty() && i > 0 && lines[i - 1].is_empty() {
+            continue
+        }
+        kept.push(lines[i].clone())
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn all_topics(plan: Option<mint.model.Curriculum>) -> Vec<mint.model.Topic> {
+    let topics: Vec<mint.model.Topic> = []
+    if plan is .Some(p) {
+        for ms in p.milestones {
+            for t in ms.topics {
+                topics.push(t.clone())
+            }
+        }
+    }
+    topics
+}
+
+priv fn source_title(ctx: ClassContext, source_id: str) -> str {
+    if find_material(ctx.materials, source_id) is .Some(m) { m.doc.meta.title.clone() } else { source_id.clone() }
+}
+
+/// `<title> [<section>]` for each reading, joined with "; ".
+priv fn describe_readings(ctx: ClassContext, readings: Vec<mint.model.SourceRef>) -> str {
+    let parts: Vec<str> = []
+    for r in readings {
+        parts.push("${source_title(ctx, r.source_id)} [${r.section}]")
+    }
+    std.text.join(parts, "; ")
+}
+
+priv fn describe_topic(ctx: ClassContext, topic: mint.model.Topic) -> str {
+    let topics = all_topics(ctx.curriculum)
+    let prereqs: Vec<str> = []
+    for p in topic.prerequisites {
+        let title = p.clone()
+        for t in topics {
+            if t.id == p {
+                title = t.title.clone()
+                break
+            }
+        }
+        prereqs.push(title)
+    }
+    let readings: Vec<str> = []
+    for s in topic.sources {
+        readings.push("${source_title(ctx, s.source_id)} [${s.section}] (sourceId ${s.source_id})")
+    }
+    join_present(
+        [
+            "Topic: ${topic.title} (id ${topic.id})",
+            "Objective: ${topic.objective}",
+            if prereqs.is_empty() { "" } else { "Builds on: ${std.text.join(prereqs, ", ")}" },
+            if readings.is_empty() { "" } else { "Planned readings: ${std.text.join(readings, "; ")}" },
+            if topic.practice.is_empty() { "" } else { "Practice idea: ${topic.practice}" },
+            if topic.gate.is_empty() { "" } else { "Mastery gate: ${topic.gate}" },
+        ],
+        "\n",
+    )
+}
+
+priv fn phase_label(phase: mint.model.Phase) -> str {
+    match phase {
+        .Brief => "Brief",
+        .Read => "Read",
+        .Explain => "Explain",
+        .Apply => "Apply",
+        .Distinguish => "Distinguish",
+        .Wrap => "Wrap up",
+    }
+}
+
+priv fn check_phase(kind: mint.model.CheckKind) -> mint.model.Phase {
+    match kind {
+        .Explain => .Explain,
+        .Apply => .Apply,
+        .Distinguish => .Distinguish,
+    }
+}
+
+priv fn check_name(kind: mint.model.CheckKind) -> str {
+    match kind {
+        .Explain => "explain",
+        .Apply => "apply",
+        .Distinguish => "distinguish",
+    }
+}
+
+priv fn check_text(texts: mint.model.CheckTexts, kind: mint.model.CheckKind) -> Option<str> {
+    match kind {
+        .Explain => texts.explain.clone(),
+        .Apply => texts.apply.clone(),
+        .Distinguish => texts.distinguish.clone(),
+    }
+}
+
+priv fn verdict_label(result: mint.model.VerdictResult) -> str {
+    match result {
+        .Pass => "Pass",
+        .Partial => "Almost",
+        .Fail => "Not yet",
+    }
+}
+
+priv fn verdict_name(result: mint.model.VerdictResult) -> str {
+    match result {
+        .Pass => "pass",
+        .Partial => "partial",
+        .Fail => "fail",
+    }
+}
+
+/// The lesson's study box as the learner sees it (brief, steps, checks, their answers and the
+/// feedback), so they can talk about any of it in the chat.
+priv fn describe_study_box(ctx: ClassContext, lesson: OpenLesson) -> str {
+    let session = lesson.session.clone()
+    let steps: Vec<mint.model.Phase> = if lesson.steps.is_empty() { [.Brief, .Read, .Explain, .Apply, .Distinguish, .Wrap] } else { lesson.steps.clone() }
+    let step_names: Vec<str> = []
+    for p in steps {
+        step_names.push(if p == session.phase { "${phase_label(p)} (current)" } else { phase_label(p) })
+    }
+    let heading = if session.kind == .Review { "Review" } else { "Lesson" }
+    let about = if lesson.topic is .Some(t) { "${t.title}. Objective: ${t.objective}" } else { session.topic_id.clone() }
+    let lines: Vec<str> = [
+        "## The study box (the class's open lesson, shown with this chat; the learner sees exactly this)",
+        "${heading}: ${about}",
+        if session.ended_at.is_some() { "The lesson is finished." } else { "Steps: ${std.text.join(step_names, " → ")}" },
+    ]
+    if session.brief is .Some(b) {
+        lines.push("")
+        lines.push("### Brief")
+        lines.push("The win: ${b.win}")
+        lines.push("Why it matters: ${b.why_it_matters}")
+        if !b.readings.is_empty() {
+            let parts: Vec<str> = []
+            for r in b.readings {
+                let note = if r.note is .Some(n) && !n.is_empty() { " (${n})" } else { "" }
+                parts.push("${source_title(ctx, r.source_id)} [${r.section}]${note}")
+            }
+            lines.push("Readings: ${std.text.join(parts, "; ")}")
+        }
+        if !b.questions.is_empty() {
+            lines.push("Read with these questions in mind:")
+            for i in 0..b.questions.len() {
+                lines.push("${i + 1}. ${b.questions[i]}")
+            }
+        }
+    }
+    for kind in mint.model.CheckKind.all() {
+        let prompt = check_text(session.prompts, kind) ?? ""
+        let unsent = if lesson.draft is .Some(d) && d.kind == kind && !d.text.trim().is_empty() { d.text.clone() } else { "" }
+        let attempts: Vec<mint.model.CheckAttempt> = []
+        let passed = false
+        for a in session.attempts {
+            if a.kind == kind {
+                attempts.push(a.clone())
+                if a.verdict is .Some(v) && v.result == .Pass {
+                    passed = true
+                }
+            }
+        }
+        if prompt.is_empty() && attempts.is_empty() && unsent.is_empty() {
+            continue
+        }
+        lines.push("")
+        lines.push("### ${phase_label(check_phase(kind))} check (${if passed { "passed" } else { "not passed yet" }})")
+        if !prompt.is_empty() {
+            lines.push("Question: ${prompt}")
+        }
+        for i in 0..attempts.len() {
+            lines.push("Attempt ${i + 1}: ${quoted(attempts[i].answer, 1500)}")
+            if attempts[i].verdict is .Some(v) {
+                lines.push("Feedback (${verdict_label(v.result)}): ${take_chars(v.feedback.trim(), 1200)}")
+                if !v.misconceptions.is_empty() {
+                    lines.push("Watch out: ${std.text.join(v.misconceptions, "; ")}")
+                }
+            }
+        }
+        if !unsent.is_empty() {
+            lines.push("Being written now, not submitted yet: ${quoted(unsent, 2000)}")
+        }
+    }
+    if session.wrap is .Some(w) && !w.summary.is_empty() {
+        lines.push("")
+        lines.push("### Wrap-up")
+        lines.push(w.summary.clone())
+    }
+    std.text.join(lines, "\n")
+}
