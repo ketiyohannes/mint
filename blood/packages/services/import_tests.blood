@@ -1,0 +1,102 @@
+namespace services.import_tests
+
+// Importing Electron mint's export: the state thread starts it as a job of no class, passes on
+// how far it got, places what it prepared, and answers it once, as every request. S18's importer
+// does the work through `services.Importer`; these tests stand in for it.
+
+priv fn rid(n: u64) -> model.RequestId { model.RequestId { raw: n } }
+
+priv fn t0() -> model.Stamp { model.Stamp.from_unix_ms(0) }
+
+priv fn import_op(folder: str) -> model.Op { .Migrate(.Import { folder: folder.clone() }) }
+
+/// Places nothing on disk and reports where it was asked to place from and to, bringing the
+/// interface changes it holds.
+pub layer Placing(move brought: Vec<model.UiChange>): services.Importer {
+    fn prepare(folder: str, staging: str, ctx: services.JobCtx) fails { services.JobFailed } {
+        let _ = folder
+        let _ = staging
+        let _ = ctx.cancelled()
+    }
+    fn place(staging: str, root: str, ui: model.Ui) -> services.Placed fails { services.JobFailed } {
+        let kept: Vec<str> = if ui.layout.sidebar { ["interface/layout.json"] } else { [] }
+        services.Placed { report: model.ImportReport { came: [staging.clone(), root.clone()], kept, left_out: [model.LeftOut { path: "classes/x/class.json", why: "damaged" }] }, ui: brought.clone() }
+    }
+}
+
+test "an import starts a job of no class in a folder of its own, says how far it got, and ends with where every file went and the refreshed settings, classes and interface" {
+    provide { std.sys.Host, std.os.Libc, store.Disk.Live, store.SecretStore.Memory, Placing([.ChatDraft { class: model.Id.of<model.id.Class>("geometry"), thread: .None, text: "from Electron" }]) } {
+        let dir = std.r#test.TempDir.with_prefix("mint-import")?
+        let root = dir.path().clone()
+        let st = services.Store.open(root)
+        let first = st.apply(.Ask { request: rid(1), op: import_op("/old/export") }, t0())
+        let staging = std.path.join(std.path.join(root, "import"), "1")
+        std.r#test.assert_msg(first.start == .Some(services.Job.Import { key: .App { request: rid(1) }, folder: "/old/export", staging: staging.clone() }), "${first.start}")
+        std.r#test.assert_msg(first.events == [model.Event.Importing { request: rid(1), progress: model.ImportProgress { step: .Checking, done: 0, of: 0 } }], "${first.events}")
+        assert st.live_keys() == [services.JobKey.App { request: rid(1) }]
+        let copying = model.ImportProgress { step: .Copying, done: 2, of: 5 }
+        let said = st.accept(services.JobReport { key: .App { request: rid(1) }, output: .Importing { progress: copying } }, t0())
+        assert said == [model.Event.Importing { request: rid(1), progress: copying }]
+        let ended = st.accept(services.JobReport { key: .App { request: rid(1) }, output: .Done }, t0())
+        let flushed = st.flush()
+        let drafts = std.sys.Fs.read_text(std.path.join(std.path.join(root, "interface"), "drafts.json")) ?? ""
+        dir.close()?
+        std.r#test.assert_msg(ended.len() == 2, "${ended}")
+        assert ended[0] is .Imported { settings, classes, ui } && settings.data_dir == root && classes.is_empty() && ui.len() == 1
+        let report = model.ImportReport { came: [staging, root], kept: ["interface/layout.json"], left_out: [model.LeftOut { path: "classes/x/class.json", why: "damaged" }] }
+        std.r#test.assert_msg(ended[1] == model.Event.Answer { request: rid(1), outcome: .Done { reply: .Imported(report) } }, "${ended[1]}")
+        assert st.ui().drafts.chat_text(model.Id.of<model.id.Class>("geometry"), .None) == "from Electron"
+        assert flushed.is_empty() && drafts.contains("from Electron")
+        assert st.live_keys().is_empty()
+    }
+}
+
+test "Stop ends an import: it is answered Stopped, its job is cancelled, and what it sends later is dropped" {
+    provide { std.sys.Host, std.os.Libc, store.Disk.Live, store.SecretStore.Memory, services.Importer.NotBuilt } {
+        let dir = std.r#test.TempDir.with_prefix("mint-import-stop")?
+        let st = services.Store.open(dir.path())
+        let _ = st.apply(.Ask { request: rid(7), op: import_op("/old/export") }, t0())
+        let stopped = st.apply(.Stop { request: rid(7) }, t0())
+        assert stopped.cancel == [services.JobKey.App { request: rid(7) }]
+        assert stopped.events == [model.Event.Answer { request: rid(7), outcome: .Stopped }]
+        let late = st.accept(services.JobReport { key: .App { request: rid(7) }, output: .Importing { progress: model.ImportProgress { step: .Placing, done: 1, of: 1 } } }, t0())
+        let done = st.accept(services.JobReport { key: .App { request: rid(7) }, output: .Done }, t0())
+        let again = st.apply(.Stop { request: rid(7) }, t0())
+        dir.close()?
+        assert late.is_empty() && done.is_empty() && again.events.is_empty()
+        assert st.live_keys().is_empty()
+    }
+}
+
+test "a second import while one runs is refused, a request id in use is refused, and the first import goes on" {
+    provide { std.sys.Host, std.os.Libc, store.Disk.Live, store.SecretStore.Memory, Placing([]) } {
+        let dir = std.r#test.TempDir.with_prefix("mint-import-twice")?
+        let st = services.Store.open(dir.path())
+        let _ = st.apply(.Ask { request: rid(1), op: import_op("/old/export") }, t0())
+        let second = st.apply(.Ask { request: rid(2), op: import_op("/old/other") }, t0())
+        let reused = st.apply(.Ask { request: rid(1), op: .Settings(.Get) }, t0())
+        let ended = st.accept(services.JobReport { key: .App { request: rid(1) }, output: .Done }, t0())
+        let third = st.apply(.Ask { request: rid(3), op: import_op("/old/export") }, t0())
+        dir.close()?
+        assert second.start is .None && second.events == [model.Event.Answer { request: rid(2), outcome: .Refused { refusal: .ImportRunning } }]
+        assert reused.events == [model.Event.Answer { request: rid(1), outcome: .Failed { failure: .Internal { cause: "request 1 is already running" } } }]
+        assert ended.any({ e => e is .Answer { request, outcome: .Done { .. } } && request == rid(1) })
+        assert third.start is .Some(.Import { .. })
+    }
+}
+
+test "in a build without the importer an import is answered as not in this build, and nothing is refreshed" {
+    provide { std.sys.Host, std.os.Libc, store.Disk.Live, store.SecretStore.Memory, services.Importer.NotBuilt } {
+        let dir = std.r#test.TempDir.with_prefix("mint-import-none")?
+        let st = services.Store.open(dir.path())
+        let _ = st.apply(.Ask { request: rid(1), op: import_op("/old/export") }, t0())
+        let placed = st.accept(services.JobReport { key: .App { request: rid(1) }, output: .Done }, t0())
+        let _ = st.apply(.Ask { request: rid(2), op: import_op("/old/export") }, t0())
+        let refused = st.accept(services.JobReport { key: .App { request: rid(2) }, output: .Failed { failure: .Learner { message: "This folder is not an export from mint." } } }, t0())
+        dir.close()?
+        let not_built: model.Outcome = .Failed { failure: .Internal { cause: "migrate.import is not in this build yet" } }
+        std.r#test.assert_msg(placed == [model.Event.Answer { request: rid(1), outcome: not_built }], "${placed}")
+        assert refused == [model.Event.Answer { request: rid(2), outcome: .Failed { failure: .Learner { message: "This folder is not an export from mint." } } }]
+        assert services.IMPORT_NOT_BUILT == "migrate.import is not in this build yet"
+    }
+}

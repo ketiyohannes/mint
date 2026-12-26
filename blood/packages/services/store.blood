@@ -12,6 +12,14 @@ namespace services
 @derive(Eq, Show)
 pub enum Job {
     Answer { key: services.JobKey, prompt: str }
+    /// Prepares the import of the export in `folder` in `staging` (`Importer.prepare`).
+    Import { key: services.JobKey, folder: str, staging: str }
+}
+
+pub fn Job.key(j: services.Job) -> services.JobKey {
+    match j {
+        .Answer { key, .. } | .Import { key, .. } => key.clone()
+    }
 }
 
 /// What applying one command produced: events for the interface, a job to start, and jobs to
@@ -41,12 +49,20 @@ priv struct Live {
 
 priv fn Live.key(l: services.Live) -> services.JobKey { .Request { class: l.class.clone(), request: l.request } }
 
+/// The import still wanted, and the folder it prepares its copy in.
+@derive(Eq, Show)
+priv struct Import {
+    request: model.RequestId
+    staging: str
+}
+
 @derive(Eq, Show)
 pub struct Store {
     priv root: str
     priv classes: store.ClassStore
     priv loaded: Vec<model.Id<model.id.Class>> = []
     priv live: Vec<services.Live> = []
+    priv import: Option<services.Import> = .None
     priv ui: model.Ui = model.Ui {}
     /// The interface documents changed since the last flush.
     priv dirty: Vec<model.UiDoc> = []
@@ -84,6 +100,7 @@ pub fn Store.is_loaded(st: services.Store, class: model.Id<model.id.Class>) -> b
 pub fn Store.live_keys(st: services.Store) -> Vec<services.JobKey> {
     let out: Vec<services.JobKey> = []
     for l in st.live { out.push(l.key()) }
+    if st.import is .Some(i) { out.push(.App { request: i.request }) }
     out
 }
 
@@ -107,6 +124,8 @@ priv fn take_live(mut st: services.Store, request: model.RequestId) -> Option<se
     .Some(gone)
 }
 
+priv fn importing(st: services.Store, request: model.RequestId) -> bool { st.import is .Some(i) && i.request == request }
+
 priv fn answer(mut step: services.Step, request: model.RequestId, move outcome: model.Outcome) {
     step.events.push(.Answer { request, outcome })
 }
@@ -128,13 +147,20 @@ pub fn Store.apply(mut st: services.Store, move cmd: model.Command, now: model.S
         .Ask { request, op } => {
             // Ids are the interface's to keep unique (`Outbox.ask` does). A second request with
             // the id of one still running gets its own answer and leaves that one alone.
-            if find_live(st, request) < st.live.len() {
+            if find_live(st, request) < st.live.len() || importing(st, request) {
                 answer(mut step, request, .Failed { failure: .Internal { cause: "request ${request.raw} is already running" } })
             } else {
                 ask(mut st, mut step, request, move op, now)
             }
         }
         .Stop { request } => {
+            if importing(st, request) {
+                // Nothing is placed: its copy is still in its own folder, and stays there.
+                st.import = .None
+                step.cancel.push(.App { request })
+                answer(mut step, request, .Stopped)
+                return step
+            }
             // A request that is not live was answered already, or never asked: it gets nothing more.
             let .Some(l) = take_live(mut st, request) else { return step }
             step.cancel.push(l.key())
@@ -231,6 +257,7 @@ priv fn ask(mut st: services.Store, mut step: services.Step, request: model.Requ
     match move op {
         .Settings(o) => settings_op(mut st, mut step, request, move o)
         .Updates(o) => updates_op(mut step, request, o)
+        .Migrate(o) => migrate_op(mut st, mut step, request, move o)
         .Classes(o) => classes_op(mut st, mut step, request, move o, now)
         .Sources(o) => sources_op(mut st, mut step, request, move o)
         .Intake(o) => intake_op(mut st, mut step, request, move o)
@@ -298,6 +325,21 @@ priv fn updates_op(mut step: services.Step, request: model.RequestId, o: model.U
         .Check => not_built(mut step, request, "updates.check")
         .Download => not_built(mut step, request, "updates.download")
         .Install => not_built(mut step, request, "updates.install")
+    }
+}
+
+priv fn migrate_op(mut st: services.Store, mut step: services.Step, request: model.RequestId, move o: model.MigrateOp) {
+    match move o {
+        .Import { folder } => {
+            if st.import is .Some(_) {
+                answer(mut step, request, .Refused { refusal: .ImportRunning })
+                return
+            }
+            let staging = std.path.join(std.path.join(st.root, "import"), "${request.raw}")
+            st.import = .Some(services.Import { request, staging: staging.clone() })
+            step.events.push(.Importing { request, progress: model.ImportProgress { step: .Checking, done: 0, of: 0 } })
+            step.start = .Some(.Import { key: .App { request }, folder, staging })
+        }
     }
 }
 
@@ -472,6 +514,13 @@ priv fn shown_settings(st: services.Store) -> model.SettingsView needs { store.D
     }
 }
 
+/// The sidebar's list: empty until classes.list is built, which fills it here for `Started` and
+/// an import alike.
+priv fn class_list(st: services.Store) -> Vec<model.ClassSummary> {
+    let _ = st
+    []
+}
+
 /// Answers a request that was live and is stopped, keeping the text it produced: `Stopped` once
 /// the text is saved, `Failed` when it cannot be.
 priv fn stop_keeping(st: services.Store, mut step: services.Step, l: services.Live, now: model.Stamp) needs { store.Disk } {
@@ -495,9 +544,13 @@ priv fn save_reply(st: services.Store, class: model.Id<model.id.Class>, request:
 /// The one place a job result is checked: it reaches the interface only while its request is
 /// still wanted, so a result for a deleted class or a stopped request is dropped here, before
 /// it can touch disk.
-pub fn Store.accept(mut st: services.Store, move r: services.JobReport, now: model.Stamp) -> Vec<model.Event> needs { store.Disk } {
+pub fn Store.accept(mut st: services.Store, move r: services.JobReport, now: model.Stamp) -> Vec<model.Event> needs { store.Disk, store.SecretStore, services.Importer } {
     let services.JobReport { key, output } = move r
     let out: Vec<model.Event> = []
+    if key is .App { request } {
+        if importing(st, request) { accept_import(mut st, request, move output, mut out) }
+        return out
+    }
     let .Request { request, .. } = key else { return out }
     let i = find_live(st, request)
     if i == st.live.len() { return out }
@@ -523,8 +576,42 @@ pub fn Store.accept(mut st: services.Store, move r: services.JobReport, now: mod
             let _ = take_live(mut st, request)
             out.push(.Answer { request, outcome: .Failed { failure } })
         }
+        .Importing { .. } => {}
     }
     out
+}
+
+/// A report of the running import. Once its copy is prepared it is put in place here, on the
+/// state thread, and what it brought reaches every window before its answer.
+priv fn accept_import(mut st: services.Store, request: model.RequestId, move output: services.JobOutput, mut out: Vec<model.Event>) needs {
+    store.Disk, store.SecretStore, services.Importer
+} {
+    match move output {
+        .Importing { progress } => out.push(.Importing { request, progress })
+        .Text { .. } | .Reset => {}
+        .Failed { failure } => {
+            st.import = .None
+            out.push(.Answer { request, outcome: .Failed { failure } })
+        }
+        .Done => {
+            let .Some(i) = std.mem.replace(mut st.import, .None) else { return }
+            let r = try { services.Importer.place(i.staging, st.root, st.ui)? }
+            let placed = match move r {
+                .Ok(p) => p
+                .Err(e) => {
+                    out.push(.Answer { request, outcome: .Failed { failure: e.failure } })
+                    return
+                }
+            }
+            let services.Placed { report, ui } = move placed
+            for c in ui {
+                st.ui.apply(c)
+                mark_dirty(mut st, c.doc())
+            }
+            out.push(.Imported { settings: shown_settings(st), classes: class_list(st), ui })
+            out.push(.Answer { request, outcome: .Done { reply: .Imported(report) } })
+        }
+    }
 }
 
 /// Reads what the interface shows from the start and answers the one `Started` event. Each
@@ -558,7 +645,7 @@ pub fn Store.start(mut st: services.Store, now: model.Stamp) -> services.Step ne
     }
     let settings = shown_settings(st)
     let step = services.Step {}
-    step.events.push(.Started { settings, classes: [], ui: st.ui.clone() })
+    step.events.push(.Started { settings, classes: class_list(st), ui: st.ui.clone() })
     step
 }
 

@@ -199,13 +199,22 @@ pub fn Runtime.close(move rt: mint.Runtime) needs { mint.Pipe } {
     let _ = mint.Pipe.close(wake_w)
 }
 
+/// `serve_with_importer` in a build without an importer: every import is answered as not in
+/// this build. Once S18's importer exists, the app calls `serve_with_importer` and provides it.
+@inline
+pub fn Runtime.serve(rt: mint.Runtime, root: str, ui: |mut mint.Link| -> ()) needs {
+    std.tasks.Tasks, store.Disk, store.SecretStore, services.Provider, services.Signal, mint.Pipe, std.sys.Clock
+} {
+    provide { services.Importer.NotBuilt } { rt.serve_with_importer(root) { mut link => ui(mut link) } }
+}
+
 /// Runs the state thread and the job host next to `ui`, which runs on the calling thread and
 /// owns the `Link`. When `ui` returns, the queues close and the threads are joined: a test must
 /// have let its jobs end by then. The app instead calls `Link.quit` and exits the process
 /// without joining. `@inline` keeps `ui` on the calling thread, where it may use the window host.
 @inline
-pub fn Runtime.serve(rt: mint.Runtime, root: str, ui: |mut mint.Link| -> ()) needs {
-    std.tasks.Tasks, store.Disk, store.SecretStore, services.Provider, services.Signal, mint.Pipe, std.sys.Clock
+pub fn Runtime.serve_with_importer(rt: mint.Runtime, root: str, ui: |mut mint.Link| -> ()) needs {
+    std.tasks.Tasks, store.Disk, store.SecretStore, services.Provider, services.Importer, services.Signal, mint.Pipe, std.sys.Clock
 } {
     scope {
         let state = fork { state_main(rt, root) }
@@ -238,7 +247,7 @@ priv struct Running {
 }
 
 priv fn state_main(rt: mint.Runtime, root: str) needs {
-    std.tasks.Tasks, store.Disk, store.SecretStore, services.Signal, mint.Pipe, std.sys.Clock
+    std.tasks.Tasks, store.Disk, store.SecretStore, services.Importer, services.Signal, mint.Pipe, std.sys.Clock
 } {
     let st = services.Store.open(root)
     let running: Vec<mint.Running> = []
@@ -299,7 +308,7 @@ priv fn state_main(rt: mint.Runtime, root: str) needs {
 /// Carries out one applied command: its events go to the UI, its cancels reach their jobs and
 /// their children, and its job goes to the job host.
 priv fn settle(rt: mint.Runtime, mut st: services.Store, mut running: Vec<mint.Running>, move step: services.Step, next_job: u64) -> u64 needs {
-    store.Disk, services.Signal, mint.Pipe, std.sys.Clock
+    store.Disk, store.SecretStore, services.Importer, services.Signal, mint.Pipe, std.sys.Clock
 } {
     let services.Step { events, start, cancel } = move step
     for key in cancel {
@@ -312,7 +321,7 @@ priv fn settle(rt: mint.Runtime, mut st: services.Store, mut running: Vec<mint.R
     }
     for e in move events { emit(rt, move e) }
     let .Some(job) = move start else { return next_job }
-    let key = match job { .Answer { key, .. } => key.clone() }
+    let key = job.key()
     let source = std.tasks.CancelSource.new()
     let share = source.share()
     running.push(mint.Running { key: key.clone(), cancel: move source })
@@ -382,7 +391,7 @@ priv fn wake_ui(rt: mint.Runtime) needs { mint.Pipe } {
 /// Quit, on the state thread: stop every answer (keeping what arrived), ask children to leave,
 /// save every document, then kill the children still there. Reports whether everything saved.
 priv fn quit_state(rt: mint.Runtime, mut st: services.Store, move running: Vec<mint.Running>) needs {
-    std.tasks.Tasks, store.Disk, store.SecretStore, services.Signal, mint.Pipe, std.sys.Clock
+    std.tasks.Tasks, store.Disk, store.SecretStore, services.Importer, services.Signal, mint.Pipe, std.sys.Clock
 } {
     let started = std.sys.Clock.now()
     let saved = true
@@ -449,7 +458,7 @@ priv fn killer(rt: mint.Runtime) needs { services.Signal, std.sys.Clock } {
 
 /// Forks every job and joins each one after it reports its end. The state thread never joins a
 /// job, so a job that ignores cancellation can stall only itself.
-priv fn job_host(rt: mint.Runtime) needs { std.tasks.Tasks, services.Provider, services.Signal } {
+priv fn job_host(rt: mint.Runtime) needs { std.tasks.Tasks, services.Provider, services.Importer, services.Signal } {
     let waiting = std.sync.Shared.new_mutex<Vec<mint.Launched>>([])
     scope {
         let slots: Vec<u64> = []
@@ -502,15 +511,17 @@ priv fn reap(rt: mint.Runtime, mut slots: Vec<u64>, move tasks: Vec<std.tasks.Ta
 }
 
 priv fn run_job(rt: mint.Runtime, move waiting: std.sync.Shared<std.sync.Mutex<Vec<mint.Launched>>>, slot: u64) needs {
-    services.Provider, services.Signal
+    services.Provider, services.Importer, services.Signal
 } {
     let mine = std.sync.Shared.with_mutex(waiting) { mut w => take_launched(mut w, slot) }
     std.sync.Shared.release_mutex_with(move waiting) { move left => close_waiting(move left) }
     if move mine is .Some(l) {
         let mint.Launched { slot: _, job, cancel } = move l
-        let services.Job.Answer { key, prompt } = move job
-        let ctx = services.JobCtx.open(slot, move key, move cancel, rt.report_sink.share(), rt.bell_sink.share(), rt.children.share())
-        let r = try { services.Provider.answer(prompt, ctx)? }
+        let ctx = services.JobCtx.open(slot, job.key(), move cancel, rt.report_sink.share(), rt.bell_sink.share(), rt.children.share())
+        let r = match move job {
+            .Answer { prompt, .. } => try { services.Provider.answer(prompt, ctx)? }
+            .Import { folder, staging, .. } => try { services.Importer.prepare(folder, staging, ctx)? }
+        }
         let failure: Option<model.Failure> = match move r {
             .Ok(_) => .None
             .Err(e) => .Some(e.failure)
