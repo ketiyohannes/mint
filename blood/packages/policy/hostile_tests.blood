@@ -1,0 +1,72 @@
+namespace policy.hostile_tests
+
+// Addresses built from pieces that confuse URL parsers and curl, 400 per seed over
+// `blood test`'s seeds. Whatever mint accepts must keep its promises.
+
+priv fn pieces() -> Vec<str> {
+    [
+        "http://", "https://", "HTTP://", "ftp://", "//", "/", "\\", "@", ":", "[", "]", "::", "ffff", "127.0.0.1", "0x7f",
+        ".", "..", "%2e", "%00", "%41", "%5c", "%", "?", "#", "\"", "'", " ", "\t", "\n", "\r", "\u{1}", "\u{7f}", "\u{85}",
+        "\u{a0}", "\u{feff}", "localhost", "example.com", "xn--", "\u{fc}", "\u{ff11}", "\u{3002}", "^", "|", "`", "{", "}",
+        "<", ">", "80", "0", "65536", "25", "a", "Z", "~", "$$", "&", "=", "+", ",", ";", "fe80::1", "::ffff:10.0.0.1",
+        "169.254.169.254", "0177.1", "4294967295", "%31", "-", "_", "url = ", "--proxy", "-K", "\\\"", "$${", "*", "-x."
+    ]
+}
+
+@overflow(wrap)
+priv fn next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33
+}
+
+priv fn hostile(mut state: u64) -> str {
+    let p = pieces()
+    let out = ""
+    let lead = next(mut state) % 4
+    if lead == 0 { out.push("http://") } else if lead == 1 { out.push("https://") } else if lead == 2 { out.push("http:") }
+    let count = 1 + next(mut state) % 12
+    for _i in 0..count { out.push(p[next(mut state) % p.len()]) }
+    out
+}
+
+priv fn keeps_promises(a: policy.WebAddress, original: str) -> str {
+    let t = a.text()
+    for i in 0..t.len() {
+        if !policy.is_safe_byte(t.byte(i)) { return "unsafe byte ${t.byte(i)} in $t from $original" }
+    }
+    if !(t.starts_with("http://") || t.starts_with("https://")) { return "not http(s): $t" }
+    let .Ok(again) = try policy.WebAddress.parse(t) else { return "text $t of $original does not parse back" }
+    if again != a || again.text() != t { return "$t parses back as ${again.text()}" }
+    if a.host() is .Ip { ip } {
+        if ip.is_private() { return "private host in $t" }
+    }
+    // curl's `resolve` reads these first characters as instructions, not as part of the name.
+    if a.host() is .Name { name } && (name.starts_with("-") || name.starts_with("+") || name.starts_with("*")) { return "host $name in $t" }
+    let authority = t[t.find("//") ?? 0..]
+    let end = authority[2..].find("/") ?? authority.len()
+    if authority[..end + 2].contains("@") { return "user info in $t" }
+    let .Ok(same) = try a.resolve_redirect(t) else { return "$t does not redirect to itself" }
+    if same != a { return "redirect to $t gave ${same.text()}" }
+    ""
+}
+
+test "every accepted hostile address is safe text that parses back to itself" (seed: u64) {
+    let state = seed + 1
+    let accepted: u64 = 0
+    for _i in 0..400u64 {
+        let text = hostile(mut state)
+        if (try policy.WebAddress.parse(text)) is .Ok(a) {
+            accepted += 1
+            let broken = keeps_promises(a, text)
+            std.r#test.assert_msg(broken.is_empty(), broken)
+        }
+        let .Ok(base) = try policy.WebAddress.parse("https://example.com/a/b?q") else { assert false; return }
+        if (try base.resolve_redirect(text)) is .Ok(r) {
+            let broken = keeps_promises(r, text)
+            std.r#test.assert_msg(broken.is_empty(), broken)
+        }
+        let _ = policy.trusted_entry(text)
+        let _ = policy.IpAddress.parse(text)
+    }
+    assert accepted > 0
+}

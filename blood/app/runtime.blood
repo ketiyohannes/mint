@@ -1,0 +1,869 @@
+/// The runtime: the UI thread, one state thread that owns the disk and applies commands in order,
+/// and jobs on threads of their own. Every queue is bounded. The UI thread never blocks on the
+/// state thread, and the state thread never blocks on a job.
+///
+/// UI thread  --cmd-->  state thread  --launch-->  job host --fork--> jobs
+///     ^                  |   ^  |                                     |
+///     +---ev + wake pipe-+   |  +--doomed--> killer                   |
+///                            +----------------reports-----------------+
+namespace mint
+
+/// How many commands the UI thread may have in flight to the state thread.
+pub const CMD_CAP: u64 = 256
+/// How many unsent commands that cannot coalesce the UI thread holds before it refuses more.
+pub const BACKLOG_CAP: u64 = 1024
+/// How many job reports may wait for the state thread; a job blocks when it is full.
+pub const REPORT_CAP: u64 = 256
+/// How many events may wait for the UI thread.
+pub const EVENT_CAP: u64 = 1024
+/// How many items the state thread takes from one queue before looking at the other.
+priv const BATCH: u64 = 64
+/// How long quit waits for children to leave after SIGTERM before it kills them.
+pub const QUIT_GRACE_NS: u64 = 500_000_000
+/// How long Stop and deleting a class give a job's children to leave after SIGTERM before those
+/// still there are killed, as Electron's Codex client does.
+pub const TERM_GRACE_NS: u64 = 2_000_000_000
+/// The whole quit, from the request to the process exit, must fit in this.
+pub const QUIT_DEADLINE_NS: u64 = 2_500_000_000
+
+/// libc's pipe, read, write, close and poll, for the wake pipe from the state thread to the UI
+/// thread: the UI thread watches the read end (`Shell.fd` in a window, `Link.wait` in a test).
+pub shareable extern service Pipe {
+    fn pipe(mut fds: mint.Fds) -> i32 = "pipe"
+    fn read(fd: i32, mut b: [u8]) -> i64 = "read"
+    fn write(fd: i32, b: [u8]) -> i64 = "write"
+    fn close(fd: i32) -> i32 = "close"
+    fn poll(mut p: mint.PollFd, n: u32, timeout_ms: i32) -> i32 = "poll"
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Fds {
+    pub r: i32 = -1i32
+    pub w: i32 = -1i32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct PollFd {
+    pub fd: i32
+    pub events: i16 = 1i16
+    pub revents: i16 = 0i16
+}
+
+/// What the UI thread sends the state thread. A secret travels here, beside the commands and
+/// never inside one, from `Link.save_secret` to the secret store.
+priv linear enum Inbox {
+    Cmd { c: model.Command }
+    Secret { request: model.RequestId, name: model.SecretName, secret: model.Secret }
+    Quit
+}
+
+/// Ends an item nobody will apply, wiping a secret in it.
+priv fn drop_inbox(move i: mint.Inbox) {
+    match move i {
+        .Secret { secret, .. } => secret.discard()
+        .Cmd { .. } | .Quit => {}
+    }
+}
+
+/// What the state thread sends the UI thread.
+priv enum Outgoing {
+    Event { e: model.Event }
+    /// The state thread has finished quitting; `saved` is false when a save failed.
+    QuitDone { saved: bool }
+}
+
+/// What the state thread sends the job host.
+priv enum Launch {
+    Start { job: services.Job, cancel: std.tasks.CancelSource }
+    /// Sent by a job as it ends, so the host joins its task.
+    Reap { slot: u64 }
+}
+
+/// Children of a stopped job that were sent SIGTERM, to be killed at `at_ns` if their job still
+/// has them registered then.
+priv struct Doomed {
+    key: services.JobKey
+    groups: Vec<u32>
+    at_ns: u64
+}
+
+/// A job handed to a forked task, waiting for it to start.
+priv struct Launched {
+    slot: u64
+    job: services.Job
+    cancel: std.tasks.CancelSource
+}
+
+/// The queues and the wake pipe. One per process; every thread borrows it.
+pub struct Runtime {
+    priv cmd: std.sync.Channel<mint.Inbox>
+    priv reports: std.sync.Channel<services.JobReport>
+    /// Held for the runtime's life and shared with each job. A channel closes when its last
+    /// `Sink` goes, so without these the first job to end would close `reports` and `bell`.
+    priv report_sink: std.sync.Sink<services.JobReport>
+    priv bell_sink: std.sync.Sink<()>
+    priv ev: std.sync.Channel<mint.Outgoing>
+    priv bell: std.sync.Channel<()>
+    priv launch: std.sync.Channel<mint.Launch>
+    priv wake_r: i32
+    priv wake_w: i32
+    /// True while a wake byte is unread, so the pipe never holds more than one.
+    priv armed: std.sync.Atomic<bool>
+    /// Set by the UI thread while it holds commands the queue had no room for. The state thread
+    /// clears it when it makes room and wakes the UI thread, so they are sent even when nothing
+    /// else would wake it.
+    priv unsent: std.sync.Atomic<bool>
+    priv children: std.sync.Shared<std.sync.Mutex<services.Children>>
+    /// What the killer thread will kill, and its bell. The state thread only adds to the list
+    /// and tries the bell, so a Stop never waits for a child to leave.
+    priv doomed: std.sync.Shared<std.sync.Mutex<Vec<mint.Doomed>>>
+    priv doom_bell: std.sync.Channel<()>
+    priv term_grace_ns: u64
+    /// Jobs forked and not yet joined.
+    priv jobs: std.sync.Atomic<u64>
+    /// Set by `Link.quit`. The state thread then saves only once, when it reaches the quit, so a
+    /// slow disk costs one save per document instead of one per batch of queued edits.
+    priv quitting: std.sync.Atomic<bool>
+}
+
+pub fn Runtime.open() -> mint.Runtime needs { mint.Pipe } { mint.Runtime.open_with(TERM_GRACE_NS) }
+
+/// A runtime whose Stop and class deletion kill children `term_grace_ns` after SIGTERM, for a
+/// test that needs children to outlive a Stop.
+pub fn Runtime.open_with(term_grace_ns: u64) -> mint.Runtime needs { mint.Pipe } {
+    let fds = mint.Fds {}
+    let _ = mint.Pipe.pipe(mut fds)
+    let reports = std.sync.Channel.new<services.JobReport>(REPORT_CAP)
+    let bell = std.sync.Channel.new<()>(1)
+    let report_sink = reports.sink()
+    let bell_sink = bell.sink()
+    mint.Runtime {
+        cmd: std.sync.Channel.new<mint.Inbox>(CMD_CAP)
+        reports
+        report_sink
+        bell_sink
+        ev: std.sync.Channel.new<mint.Outgoing>(EVENT_CAP)
+        bell
+        launch: std.sync.Channel.new<mint.Launch>(CMD_CAP)
+        wake_r: fds.r
+        wake_w: fds.w
+        armed: std.sync.Atomic.new(false)
+        unsent: std.sync.Atomic.new(false)
+        children: std.sync.Shared.new_mutex(services.Children.new())
+        doomed: std.sync.Shared.new_mutex<Vec<mint.Doomed>>([])
+        doom_bell: std.sync.Channel.new<()>(1)
+        term_grace_ns
+        jobs: std.sync.Atomic.new(0u64)
+        quitting: std.sync.Atomic.new(false)
+    }
+}
+
+pub fn Runtime.is_open(rt: mint.Runtime) -> bool { rt.wake_r >= 0i32 && rt.wake_w >= 0i32 }
+
+/// The descriptor the UI thread watches; readable when events are waiting.
+pub fn Runtime.wake_fd(rt: mint.Runtime) -> i32 { rt.wake_r }
+
+/// How many commands are in flight to the state thread right now.
+pub fn Runtime.in_flight(rt: mint.Runtime) -> u64 { rt.cmd.len() }
+
+/// How many child processes jobs have started and not reaped.
+pub fn Runtime.child_count(rt: mint.Runtime) -> u64 {
+    std.sync.Shared.with_mutex(rt.children) { mut reg => reg.len() }
+}
+
+/// How many jobs are running or waiting for a thread.
+pub fn Runtime.jobs_running(rt: mint.Runtime) -> u64 { rt.jobs.load(std.sync.Ordering.Acquire) }
+
+/// How many job reports wait for the state thread.
+pub fn Runtime.reports_waiting(rt: mint.Runtime) -> u64 { rt.reports.len() }
+
+pub fn Runtime.child_groups(rt: mint.Runtime) -> Vec<u32> {
+    std.sync.Shared.with_mutex(rt.children) { mut reg => reg.groups(.None) }
+}
+
+pub fn Runtime.close(move rt: mint.Runtime) needs { mint.Pipe } {
+    let mint.Runtime { cmd, reports, report_sink, bell_sink, ev, bell, launch, wake_r, wake_w, armed: _, unsent: _, children, doomed, doom_bell, term_grace_ns: _, jobs: _, quitting: _ } = move rt
+    std.sync.Sink.release(move report_sink)
+    std.sync.Sink.release(move bell_sink)
+    std.sync.Channel.close_drain(move cmd) { move i => drop_inbox(move i) }
+    std.sync.Channel.close_drain(move reports) { move _r => {} }
+    std.sync.Channel.close_drain(move ev) { move _e => {} }
+    std.sync.Channel.release(move bell)
+    std.sync.Channel.close_drain(move launch) { move l => { if move l is .Start { cancel, .. } { cancel.close() } } }
+    std.sync.Shared.release_mutex(move children)
+    std.sync.Shared.release_mutex(move doomed)
+    std.sync.Channel.release(move doom_bell)
+    let _ = mint.Pipe.close(wake_r)
+    let _ = mint.Pipe.close(wake_w)
+}
+
+/// `serve_with_importer` in a build without an importer: every import is answered as not in
+/// this build. Once S18's importer exists, the app calls `serve_with_importer` and provides it.
+@inline
+pub fn Runtime.serve(rt: mint.Runtime, root: str, ui: |mut mint.Link| -> ()) needs {
+    std.tasks.Tasks, store.Disk, store.SecretStore, services.Provider, services.Signal, mint.Pipe, std.sys.Clock
+} {
+    provide { services.Importer.NotBuilt } { rt.serve_with_importer(root) { mut link => ui(mut link) } }
+}
+
+/// Runs the state thread and the job host next to `ui`, which runs on the calling thread and
+/// owns the `Link`. When `ui` returns, the queues close and the threads are joined: a test must
+/// have let its jobs end by then. The app instead calls `Link.quit` and exits the process
+/// without joining. `@inline` keeps `ui` on the calling thread, where it may use the window host.
+@inline
+pub fn Runtime.serve_with_importer(rt: mint.Runtime, root: str, ui: |mut mint.Link| -> ()) needs {
+    std.tasks.Tasks, store.Disk, store.SecretStore, services.Provider, services.Importer, services.Signal, mint.Pipe, std.sys.Clock
+} {
+    scope {
+        let state = fork { state_main(rt, root) }
+        let host = fork { job_host(rt) }
+        let late = fork { killer(rt) }
+        let link = mint.Link {}
+        ui(mut link)
+        std.sync.Channel.close(rt.cmd)
+        std.sync.Channel.close(rt.bell)
+        state.join_ok()
+        std.sync.Channel.close(rt.doom_bell)
+        late.join_ok()
+        std.sync.Channel.close(rt.reports)
+        std.sync.Channel.close(rt.launch)
+        host.join_ok()
+    }
+}
+
+// ---- the state thread ----
+
+/// The wall-clock time, as the records the state thread writes carry it.
+priv fn stamp() -> model.Stamp needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    model.Stamp.from_unix_ms(ns / 1_000_000)
+}
+
+priv struct Running {
+    key: services.JobKey
+    cancel: std.tasks.CancelSource
+}
+
+priv fn state_main(rt: mint.Runtime, root: str) needs {
+    std.tasks.Tasks, store.Disk, store.SecretStore, services.Importer, services.Signal, mint.Pipe, std.sys.Clock
+} {
+    let st = services.Store.open(root)
+    let running: Vec<mint.Running> = []
+    let next_job: u64 = 1
+    // Before any command, so `Started` is the first event the interface gets.
+    let first = st.start(stamp())
+    next_job = settle(rt, mut st, mut running, move first, next_job)
+    loop {
+        let quit = false
+        let n: u64 = 0
+        while n < BATCH {
+            let item = match rt.cmd.try_recv() {
+                .Ok(i) => i
+                .Err(_) => break
+            }
+            n += 1
+            match move item {
+                .Cmd { c } => {
+                    let step = st.apply(move c, stamp())
+                    next_job = settle(rt, mut st, mut running, move step, next_job)
+                }
+                .Secret { request, name, secret } => {
+                    let step = st.save_secret(request, name, move secret)
+                    next_job = settle(rt, mut st, mut running, move step, next_job)
+                }
+                .Quit => { quit = true; break }
+            }
+        }
+        // A read-modify-write, so it cannot miss the UI thread's announcement (`Link.pump`).
+        if n > 0 && rt.unsent.swap(false, std.sync.Ordering.AcqRel) { wake_ui(rt) }
+        let m: u64 = 0
+        while m < BATCH && !quit {
+            let r = match rt.reports.try_recv() {
+                .Ok(r) => r
+                .Err(_) => break
+            }
+            m += 1
+            let ended = r.output is .Done | .Failed { .. }
+            let key = r.key.clone()
+            for e in move st.accept(move r, stamp()) { emit(rt, move e) }
+            if ended { release_running(mut running, key, false) }
+        }
+        if !rt.quitting.load(std.sync.Ordering.Acquire) {
+            for e in move st.flush() { emit(rt, move e) }
+        }
+        if quit {
+            quit_state(rt, mut st, move running)
+            return
+        }
+        if rt.cmd.len() == 0 && rt.reports.len() == 0 {
+            if rt.cmd.is_closed() { break }
+            let _ = rt.bell.recv() catch { std.sync.ChannelClosed {} => continue }
+        }
+    }
+    for r in move running { r.cancel.close() }
+}
+
+/// Carries out one applied command: its events go to the UI, its cancels reach their jobs and
+/// their children, and its job goes to the job host.
+priv fn settle(rt: mint.Runtime, mut st: services.Store, mut running: Vec<mint.Running>, move step: services.Step, next_job: u64) -> u64 needs {
+    store.Disk, store.SecretStore, services.Importer, services.Signal, mint.Pipe, std.sys.Clock
+} {
+    let services.Step { events, start, cancel } = move step
+    for key in cancel {
+        // Cancel before reading the registry: a spawn in progress then either is registered
+        // already, and signalled here, or finds the job cancelled and kills its own child.
+        release_running(mut running, key, true)
+        let groups = std.sync.Shared.with_mutex(rt.children) { mut reg => reg.groups_of(key) }
+        services.signal_groups(groups.clone(), services.SIGTERM)
+        if !groups.is_empty() { doom(rt, key, groups) }
+    }
+    for e in move events { emit(rt, move e) }
+    let .Some(job) = move start else { return next_job }
+    let key = job.key()
+    let source = std.tasks.CancelSource.new()
+    let share = source.share()
+    running.push(mint.Running { key: key.clone(), cancel: move source })
+    // Never block on the job host: with its queue full the answer fails at once instead.
+    match rt.launch.try_send(.Start { job, cancel: move share }) {
+        .Ok(_) => {}
+        .Err(e) => {
+            close_launch(move e)
+            release_running(mut running, key, true)
+            let busy: model.Failure = .Internal { cause: "too many jobs are waiting to start" }
+            for ev in move st.accept(services.JobReport { key: key.clone(), output: .Failed { failure: busy } }, stamp()) { emit(rt, move ev) }
+        }
+    }
+    next_job + 1
+}
+
+priv fn close_inbox(move e: std.sync.SendError<mint.Inbox>) {
+    match move e {
+        .Full { item } | .Closed { item } => drop_inbox(move item)
+    }
+}
+
+priv fn close_launch(move e: std.sync.SendError<mint.Launch>) {
+    let l = match move e {
+        .Full { item } => item
+        .Closed { item } => item
+    }
+    if move l is .Start { cancel, .. } { cancel.close() }
+}
+
+priv fn release_running(mut running: Vec<mint.Running>, key: services.JobKey, cancel: bool) {
+    let i: u64 = 0
+    while i < running.len() {
+        if running[i].key == key {
+            let r = running.remove(i) catch { NotFound {} => return }
+            if cancel { r.cancel.cancel() }
+            r.cancel.close()
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Has the killer thread kill `groups` after the grace period, if `key`'s job still has them.
+priv fn doom(rt: mint.Runtime, key: services.JobKey, groups: Vec<u32>) needs { std.sys.Clock } {
+    let at_ns = std.sys.Clock.now() + rt.term_grace_ns
+    std.sync.Shared.with_mutex(rt.doomed) { mut d => d.push(mint.Doomed { key: key.clone(), groups: groups.clone(), at_ns }) }
+    let _ = rt.doom_bell.try_send(())
+}
+
+/// Sends one event to the UI thread and makes sure a wake byte is waiting for it.
+priv fn emit(rt: mint.Runtime, move o: model.Event) needs { mint.Pipe } { send_out(rt, .Event { e: o }) }
+
+priv fn send_out(rt: mint.Runtime, move o: mint.Outgoing) needs { mint.Pipe } {
+    let _ = rt.ev.send(move o)
+    wake_ui(rt)
+}
+
+/// Leaves one wake byte in the pipe unless one is already unread.
+priv fn wake_ui(rt: mint.Runtime) needs { mint.Pipe } {
+    if !rt.armed.swap(true, std.sync.Ordering.AcqRel) {
+        let one: [u8; 1] = [1u8]
+        let _ = mint.Pipe.write(rt.wake_w, one)
+    }
+}
+
+/// Quit, on the state thread: stop every answer (keeping what arrived), ask children to leave,
+/// save every document, then kill the children still there. Reports whether everything saved.
+priv fn quit_state(rt: mint.Runtime, mut st: services.Store, move running: Vec<mint.Running>) needs {
+    std.tasks.Tasks, store.Disk, store.SecretStore, services.Importer, services.Signal, mint.Pipe, std.sys.Clock
+} {
+    let started = std.sys.Clock.now()
+    let saved = true
+    for key in st.live_keys() {
+        let .Some(request) = key.request() else { continue }
+        let step = st.apply(.Stop { request }, stamp())
+        if step.events.any({ e => e is .Answer { outcome: .Failed { .. }, .. } }) { saved = false }
+        let _ = settle(rt, mut st, mut running, move step, 0)
+    }
+    let groups = std.sync.Shared.with_mutex(rt.children) { mut reg => reg.groups(.None) }
+    services.signal_groups(groups.clone(), services.SIGTERM)
+    for e in move st.flush() {
+        if e is .SaveFailed { .. } { saved = false }
+        emit(rt, move e)
+    }
+    if st.has_unsaved() { saved = false }
+    while groups.any({ g => services.group_alive(g) }) && std.sys.Clock.now() - started < QUIT_GRACE_NS {
+        let _ = std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled {} => break }
+    }
+    let _ = services.kill_groups(groups, services.END_GROUP_NS)
+    for r in move running { r.cancel.close() }
+    send_out(rt, .QuitDone { saved })
+}
+
+// ---- the killer ----
+
+/// Kills the children Stop and class deletion sent SIGTERM, once their grace period is over,
+/// unless their job has unregistered them: an unregistered group may have been reaped, and its
+/// id given to another process. Sleeps until the earliest one is due or the state thread adds
+/// one; ends when `serve` closes its bell.
+priv fn killer(rt: mint.Runtime) needs { services.Signal, std.sys.Clock } {
+    loop {
+        let now = std.sys.Clock.now()
+        let due = std.sync.Shared.with_mutex(rt.doomed) { mut d =>
+            let ready: Vec<mint.Doomed> = []
+            let later: Vec<mint.Doomed> = []
+            for x in move std.mem.take(mut d) { if x.at_ns <= now { ready.push(x) } else { later.push(x) } }
+            d = move later
+            ready
+        }
+        for x in due {
+            let _ = services.end_groups(x.groups, services.END_GROUP_NS) { left => kill_held(rt, x.key, left) }
+        }
+        let next = std.sync.Shared.with_mutex(rt.doomed) { mut d =>
+            let first: Option<u64> = .None
+            for x in d { if first is .Some(f) && f <= x.at_ns { continue }; first = .Some(x.at_ns) }
+            first
+        }
+        let after = std.sys.Clock.now()
+        let wait_ns = match next {
+            .Some(at) => if at > after { at - after } else { 0 }
+            .None => 3_600_000_000_000
+        }
+        if wait_ns == 0 { continue }
+        match rt.doom_bell.recv_timeout(wait_ns) {
+            .Ok(_) => {}
+            .Err(.Timeout) => {}
+            .Err(.Closed) => break
+        }
+    }
+}
+
+/// SIGKILL to each of `groups` that `key`'s job still has registered, under the registry's lock.
+priv fn kill_held(rt: mint.Runtime, key: services.JobKey, groups: Vec<u32>) -> u64 needs { services.Signal } {
+    std.sync.Shared.with_mutex(rt.children) { mut reg => reg.signal_held(key, groups, services.SIGKILL) }
+}
+
+// ---- the job host ----
+
+/// Forks every job and joins each one after it reports its end. The state thread never joins a
+/// job, so a job that ignores cancellation can stall only itself.
+priv fn job_host(rt: mint.Runtime) needs { std.tasks.Tasks, services.Provider, services.Importer, services.Signal, std.sys.Clock } {
+    let waiting = std.sync.Shared.new_mutex<Vec<mint.Launched>>([])
+    scope {
+        let slots: Vec<u64> = []
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let next_slot: u64 = 1
+        loop {
+            let next = rt.launch.recv() catch { std.sync.ChannelClosed {} => break }
+            let start = match move next {
+                .Start { job, cancel } => {
+                    let slot = next_slot
+                    next_slot += 1
+                    // A fork cannot take an owned value, so the job waits here for its task.
+                    std.sync.Shared.with_mutex(waiting) { mut w => w.push(mint.Launched { slot, job, cancel }) }
+                    slot
+                }
+                .Reap { slot } => {
+                    tasks = reap(rt, mut slots, move tasks, slot)
+                    0
+                }
+            }
+            if start > 0 {
+                let _ = rt.jobs.fetch_add(1u64, std.sync.Ordering.AcqRel)
+                let t = fork { let mine = waiting.share(); run_job(rt, move mine, start) }
+                slots.push(start)
+                tasks.push_linear(move t)
+            }
+        }
+        tasks.drain_with { move t => t.join_ok() }
+    }
+    std.sync.Shared.release_mutex_with(move waiting) { move left => close_waiting(move left) }
+}
+
+/// Joins the task in `slot`, which has reported its end, and keeps the others.
+priv fn reap(rt: mint.Runtime, mut slots: Vec<u64>, move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>, slot: u64) -> Vec<std.tasks.Task<(), std.tasks.NoError>> needs { std.tasks.Tasks } {
+    let done: u64 = 0
+    let kept = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+    let kept_slots: Vec<u64> = []
+    loop {
+        let t = tasks.pop_linear() catch { NotFound {} => break }
+        let s = slots.pop() ?? 0
+        if s == slot { t.join_ok(); done += 1 } else { kept_slots.push(s); kept.push_linear(move t) }
+    }
+    match move Vec.into_empty(move tasks) {
+        .Ok(_) => {}
+        .Err(rest) => rest.drain_with { move t => t.join_ok() }
+    }
+    let _ = rt.jobs.fetch_sub(done, std.sync.Ordering.AcqRel)
+    slots = move kept_slots
+    kept
+}
+
+priv fn run_job(rt: mint.Runtime, move waiting: std.sync.Shared<std.sync.Mutex<Vec<mint.Launched>>>, slot: u64) needs {
+    services.Provider, services.Importer, services.Signal, std.sys.Clock
+} {
+    let mine = std.sync.Shared.with_mutex(waiting) { mut w => take_launched(mut w, slot) }
+    std.sync.Shared.release_mutex_with(move waiting) { move left => close_waiting(move left) }
+    if move mine is .Some(l) {
+        let mint.Launched { slot: _, job, cancel } = move l
+        let ctx = services.JobCtx.open(slot, job.key(), move cancel, rt.report_sink.share(), rt.bell_sink.share(), rt.children.share())
+        let r = match move job {
+            .Answer { prompt, .. } => try { services.Provider.answer(prompt, ctx)? }
+            .Import { folder, staging, .. } => try { services.Importer.prepare(folder, staging, ctx)? }
+        }
+        let failure: Option<model.Failure> = match move r {
+            .Ok(_) => .None
+            .Err(e) => .Some(e.failure)
+        }
+        ctx.close(move failure)
+    }
+    match rt.launch.send(.Reap { slot }) {
+        .Ok(_) => {}
+        .Err(e) => close_launch(move e)
+    }
+}
+
+priv fn close_waiting(move left: Vec<mint.Launched>) {
+    for l in move left { l.cancel.close() }
+}
+
+priv fn take_launched(mut w: Vec<mint.Launched>, slot: u64) -> Option<mint.Launched> {
+    for i in 0..w.len() {
+        if w[i].slot == slot {
+            let l = w.remove(i) catch { NotFound {} => return .None }
+            return .Some(move l)
+        }
+    }
+    .None
+}
+
+// ---- the UI side ----
+
+/// The answer a request gets when the backlog refuses it, which the learner reads in its notice.
+pub const BUSY_TEXT: str = "Mint is busy: this action did not go through. Try again."
+
+/// Whether `Link.send` took a command.
+@derive(Copy, Eq, Show)
+pub enum Taken {
+    Queued
+    /// The backlog of commands that cannot coalesce is full, so this command was not taken.
+    /// Nothing taken before it is dropped; the caller tells the learner.
+    Refused
+}
+
+/// What quitting achieved, as the UI thread saw it.
+@derive(Copy, Eq, Show)
+pub struct QuitReport {
+    /// Every pending command reached the state thread.
+    pub handed_over: bool = false
+    /// The state thread confirmed it finished quitting before the deadline.
+    pub confirmed: bool = false
+    /// Every save succeeded. False whenever `confirmed` is false.
+    pub saved: bool = false
+    /// No child was still being started at the end, and every child registered was killed.
+    pub children_ended: bool = false
+    pub elapsed_ns: u64 = 0
+}
+
+pub fn QuitReport.complete(r: mint.QuitReport) -> bool { r.handed_over && r.confirmed && r.saved && r.children_ended }
+
+/// The UI thread's end of the runtime. Commands wait here, in order, until the command queue
+/// has room; the newest text of a document replaces its older unsent text in place, so a burst
+/// of typing never blocks the UI thread and never loses the final text.
+pub struct Link {
+    priv pending: Vec<model.Command> = []
+    /// How many of `pending` cannot coalesce.
+    priv backlog: u64 = 0
+    priv peak_pending: u64 = 0
+    priv refused: u64 = 0
+}
+
+pub fn Link.pending(l: mint.Link) -> u64 { l.pending.len() }
+
+/// The bytes of text held in unsent commands.
+pub fn Link.pending_bytes(l: mint.Link) -> u64 {
+    let n: u64 = 0
+    for c in l.pending { if c is .Ui { change: .ChatDraft { text, .. } } { n += text.len() } }
+    n
+}
+
+pub fn Link.peak_pending(l: mint.Link) -> u64 { l.peak_pending }
+
+pub fn Link.refused(l: mint.Link) -> u64 { l.refused }
+
+/// Queues a command for the state thread and sends what fits.
+pub fn Link.send(mut l: mint.Link, rt: mint.Runtime, move c: model.Command) -> mint.Taken {
+    match c.coalesce_key() {
+        .Some(doc) => {
+            for p in mut l.pending {
+                if p.coalesce_key() == .Some(doc.clone()) {
+                    p = move c
+                    l.pump(rt)
+                    return .Queued
+                }
+            }
+        }
+        .None => {
+            if l.backlog >= BACKLOG_CAP {
+                l.pump(rt)
+                if l.backlog >= BACKLOG_CAP {
+                    l.refused += 1
+                    return .Refused
+                }
+            }
+            l.backlog += 1
+        }
+    }
+    l.pending.push(move c)
+    if l.pending.len() > l.peak_pending { l.peak_pending = l.pending.len() }
+    l.pump(rt)
+    .Queued
+}
+
+/// Hands a secret from the secure field to the state thread, which saves it in the secret store
+/// and answers `request` like any other request. It never waits behind unsent commands, and never
+/// overtakes them: with no room in the queue, or older commands still unsent, it is wiped here
+/// and `Refused`, and the caller tells the learner.
+pub fn Link.save_secret(mut l: mint.Link, rt: mint.Runtime, request: model.RequestId, name: model.SecretName, move secret: model.Secret) -> mint.Taken {
+    l.pump(rt)
+    // Anything still unsent is older than this secret, and may be a forget of the same name: if
+    // the secret went first and room came after the pump, the forget would delete the new key.
+    if !l.pending.is_empty() {
+        secret.discard()
+        l.refused += 1
+        return .Refused
+    }
+    match rt.cmd.try_send(.Secret { request, name, secret }) {
+        .Ok(_) => {
+            let _ = rt.bell.try_send(())
+            .Queued
+        }
+        .Err(e) => {
+            let back = match move e {
+                .Full { item } => item
+                .Closed { item } => item
+            }
+            drop_inbox(move back)
+            l.refused += 1
+            .Refused
+        }
+    }
+}
+
+/// Sends every root command waiting in `out`. Answers how many were refused, and the requests
+/// among them, which the state thread will never answer.
+priv fn Link.send_all(mut l: mint.Link, rt: mint.Runtime, mut out: model.Outbox) -> (u64, Vec<model.RequestId>) {
+    let refused: u64 = 0
+    let asked: Vec<model.RequestId> = []
+    for c in move out.take_commands() {
+        let request: Option<model.RequestId> = if c is .Ask { request, .. } { .Some(request) } else { .None }
+        if l.send(rt, move c) == .Refused {
+            if request is .Some(r) { asked.push(r) } else { refused += 1 }
+        }
+    }
+    (refused, asked)
+}
+
+/// One turn of the UI thread, run after every return of the window loop: hands each event that
+/// arrived to `deliver`, sends what the root put in its outbox, retries the commands still waiting
+/// for room, and tells `deliver` how many were refused. A refused request is answered here, since
+/// the state thread never sees it: whoever asked hears it failed, can ask again, and its notice is
+/// the only one the learner sees for it. The app, the probe and the tests all run this one turn.
+/// While commands wait, the state thread wakes the UI thread when it makes room.
+pub fn Link.turn(mut l: mint.Link, rt: mint.Runtime, mut s: mint.State, deliver: (mut mint.State, move mint.Msg) -> ()) needs { mint.Pipe } {
+    let events: Vec<model.Event> = []
+    l.drain(rt, mut events)
+    for e in move events { deliver(mut s, .Event { e }) }
+    loop {
+        let (refused, asked) = l.send_all(rt, mut s.out)
+        l.pump(rt)
+        if refused == 0 && asked.is_empty() { break }
+        for request in asked {
+            deliver(mut s, .Event { e: .Answer { request, outcome: .Failed { failure: .Learner { message: BUSY_TEXT } } } })
+        }
+        if refused > 0 { deliver(mut s, .Refused { count: refused }) }
+    }
+}
+
+/// Moves pending commands into the command queue, oldest first, until it is full. When some must
+/// wait, it says so in `unsent` and tries once more: a read-modify-write before the retry, so if
+/// the state thread made room after the first try, the retry sees that room, and if it makes room
+/// after the retry, its own swap of `unsent` sees this one and wakes the UI thread.
+priv fn Link.pump(mut l: mint.Link, rt: mint.Runtime) {
+    if l.send_pending(rt) { return }
+    let _ = rt.unsent.swap(true, std.sync.Ordering.AcqRel)
+    let _ = l.send_pending(rt)
+}
+
+/// One pass of `pump`. Answers whether nothing is left waiting.
+priv fn Link.send_pending(mut l: mint.Link, rt: mint.Runtime) -> bool {
+    if l.pending.is_empty() { return true }
+    let sent: u64 = 0
+    let rest: Vec<model.Command> = []
+    let full = false
+    for c in move std.mem.take(mut l.pending) {
+        if full { rest.push(move c); continue }
+        let coalesces = c.coalesce_key().is_some()
+        match rt.cmd.try_send(.Cmd { c }) {
+            .Ok(_) => {
+                sent += 1
+                if !coalesces { l.backlog -= 1 }
+            }
+            .Err(e) => {
+                full = true
+                let back = match move e {
+                    .Full { item } => item
+                    .Closed { item } => item
+                }
+                match move back {
+                    .Cmd { c } => rest.push(move c)
+                    .Secret { secret, .. } => secret.discard()
+                    .Quit => {}
+                }
+            }
+        }
+    }
+    l.pending = move rest
+    if sent > 0 { let _ = rt.bell.try_send(()) }
+    l.pending.is_empty()
+}
+
+/// Sleeps on the UI thread without touching the wake pipe.
+priv fn nap_ms(ms: i32) needs { mint.Pipe } {
+    let none = mint.PollFd { fd: -1i32 }
+    let _ = mint.Pipe.poll(mut none, 0u32, ms)
+}
+
+/// Waits up to `timeout_ms` for the wake pipe. In a window, `Shell.fd` does this instead.
+pub fn Link.wait(l: mint.Link, rt: mint.Runtime, timeout_ms: i32) -> bool needs { mint.Pipe } {
+    let _ = l
+    let p = mint.PollFd { fd: rt.wake_r }
+    mint.Pipe.poll(mut p, 1u32, timeout_ms) > 0i32
+}
+
+/// Takes every event that has arrived, in order, after a wake.
+priv fn Link.drain(mut l: mint.Link, rt: mint.Runtime, mut into: Vec<model.Event>) needs { mint.Pipe } {
+    let _ = drain_out(mut l, rt, mut into)
+}
+
+/// Like `drain`, also answering whether the state thread confirmed quit, and how it went.
+priv fn drain_out(mut l: mint.Link, rt: mint.Runtime, mut into: Vec<model.Event>) -> Option<bool> needs { mint.Pipe } {
+    let _ = l
+    let buf: [u8; 16] = [0u8; 16]
+    if l.wait(rt, 0i32) { let _ = mint.Pipe.read(rt.wake_r, mut buf) }
+    // A read-modify-write, not a store: `send_out` sends and then swaps `armed`, so these two swaps
+    // are ordered. If the state thread swapped first, this one reads its `true` and sees what it
+    // sent; if this one came first, the state thread reads `false` and writes a byte. A plain store
+    // here could be reordered after the reads below, and both threads would miss the event.
+    let _ = rt.armed.swap(false, std.sync.Ordering.AcqRel)
+    let done: Option<bool> = .None
+    loop {
+        match rt.ev.try_recv() {
+            .Ok(o) => match move o {
+                .Event { e } => into.push(move e)
+                .QuitDone { saved } => done = .Some(saved)
+            }
+            .Err(_) => break
+        }
+    }
+    done
+}
+
+/// Quits: hands every command in `out` and every pending command to the state thread, asks it to
+/// quit, and waits for its answer, all before `deadline_ns` on `std.sys.Clock`. Then kills every
+/// child process jobs started, whatever happened. Events that arrive meanwhile go into `into`.
+/// `out` is the root's outbox: the window loop's last turn may have queued commands no turn sent.
+///
+/// Nothing here can wait past the deadline: queues are only tried, the wake pipe is polled with
+/// a timeout and read only when readable, signals do not block, and the registry's lock is only
+/// tried, so a thread that holds it cannot hold quit up. Nothing holds that lock across a spawn
+/// or a wait (`services.JobCtx.spawn`, `services.JobCtx.end_child`).
+pub fn Link.quit(mut l: mint.Link, rt: mint.Runtime, mut out: model.Outbox, deadline_ns: u64, mut into: Vec<model.Event>) -> mint.QuitReport needs {
+    mint.Pipe, services.Signal, std.sys.Clock
+} {
+    let started = std.sys.Clock.now()
+    let report = mint.QuitReport {}
+    rt.quitting.store(true, std.sync.Ordering.Release)
+    // No child may start from here on, even while the state thread is stuck in a save. If the
+    // lock is busy now, the close happens at the end, before anything is killed.
+    let _ = std.sync.Shared.try_with_mutex(rt.children) { mut reg => reg.close() }
+    let (refused, asked) = l.send_all(rt, mut out)
+    let lost = refused > 0 || !asked.is_empty()
+    loop {
+        l.pump(rt)
+        if l.pending.is_empty() { break }
+        if std.sys.Clock.now() >= deadline_ns { break }
+        let _ = l.wait(rt, 2i32)
+        l.drain(rt, mut into)
+    }
+    if l.pending.is_empty() {
+        loop {
+            match rt.cmd.try_send(.Quit) {
+                .Ok(_) => { report.handed_over = true; break }
+                .Err(e) => close_inbox(move e)
+            }
+            if std.sys.Clock.now() >= deadline_ns { break }
+            let _ = l.wait(rt, 2i32)
+            l.drain(rt, mut into)
+        }
+        let _ = rt.bell.try_send(())
+    }
+    while report.handed_over {
+        let t = std.sys.Clock.now()
+        if t >= deadline_ns { break }
+        let left_ms = (deadline_ns - t) / 1_000_000 + 1
+        let _ = l.wait(rt, if left_ms > 50 { 50i32 } else { left_ms.to_i32() })
+        if drain_out(mut l, rt, mut into) is .Some(saved) {
+            report.confirmed = true
+            report.saved = saved
+            break
+        }
+    }
+    report.children_ended = end_children(rt, deadline_ns)
+    // The state thread did not get through its queue in time. The process exits next, so take
+    // what it will never apply, and wipe any secret waiting there.
+    if !report.confirmed {
+        while (rt.cmd.try_recv()).ok() is .Some(i) { drop_inbox(move i) }
+    }
+    if lost { report.handed_over = false }
+    report.elapsed_ns = std.sys.Clock.now() - started
+    report
+}
+
+/// Closes the registry and kills every registered child, by the deadline. A spawn admitted
+/// before the close kills its own child before it stops counting, so this waits for those
+/// first: once none is starting, every child left is registered. Answers whether that point was
+/// reached and the children killed.
+priv fn end_children(rt: mint.Runtime, deadline_ns: u64) -> bool needs { mint.Pipe, services.Signal, std.sys.Clock } {
+    loop {
+        let last = std.sys.Clock.now() >= deadline_ns
+        let seen = std.sync.Shared.try_with_mutex(rt.children) { mut reg =>
+            reg.close()
+            let left: Option<(Vec<u32>, u64)> = if reg.starting() == 0 || last { .Some((reg.groups(.None), reg.starting())) } else { .None }
+            left
+        }
+        if move seen is .Some(.Some((groups, starting))) {
+            let now = std.sys.Clock.now()
+            let ended = services.kill_groups(groups, if deadline_ns > now { deadline_ns - now } else { 0 })
+            return ended && starting == 0
+        }
+        if last { return false }
+        nap_ms(1i32)
+    }
+}

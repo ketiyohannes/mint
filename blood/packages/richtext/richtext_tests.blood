@@ -1,0 +1,85 @@
+namespace richtext.richtext_tests
+
+priv const DIRECTIVES: str = "src/shared/directives.ts"
+
+priv fn text_of(v: std.json.Value) -> str { v.as_str() ?? "" }
+
+test "parseDirective, splitDirectives and extractDirectives: every recorded answer" {
+    provide { std.sys.Host } {
+        let parsed = replay.cases(DIRECTIVES, "parseDirective")
+        assert parsed.len() == 10
+        for c in parsed {
+            let want = std.json.decode<Option<richtext.Directive>>(std.json.encode(c.returns ?? .Null))?
+            let mint = richtext.parse_directive(text_of(c.args[0]), text_of(c.args[1]))
+            std.r#test.assert_msg(mint == want, "parseDirective(${text_of(c.args[0])}, ${text_of(c.args[1])}): mint gives ${std.json.encode(mint)}")
+        }
+        let split = replay.cases(DIRECTIVES, "splitDirectives")
+        assert split.len() == 12
+        for c in split {
+            let want = std.json.decode<Vec<richtext.Segment>>(std.json.encode(c.returns ?? .Null))?
+            let mint = richtext.split_directives(text_of(c.args[0]))
+            std.r#test.assert_msg(mint == want, "splitDirectives: mint gives ${std.json.encode(mint)}")
+        }
+        let extracted = replay.cases(DIRECTIVES, "extractDirectives")
+        assert extracted.len() == 2
+        for c in extracted {
+            let want = std.json.decode<Vec<richtext.Directive>>(std.json.encode(c.returns ?? .Null))?
+            assert richtext.extract_directives(text_of(c.args[0])) == want
+        }
+    }
+}
+
+test "a directive longer than Electron's pattern allows, or nested in brackets, is read as Electron reads it" {
+    let long: str = "[[highlight:"
+    for _ in 0..601u64 { long.push("a") }
+    long.push("]]")
+    assert richtext.split_directives(long) == [.Text { text: long.clone() }]
+    let nested = richtext.split_directives("[[[highlight:x]]]")
+    assert nested == [.Text { text: "[" }, .Directive { directive: .Highlight { element_id: "x" }, raw: "[[highlight:x]]" }, .Text { text: "]" }]
+    assert richtext.parse_directive("set", " a.b-c = -2.50 ") == .Some(.Set { param_id: "a.b-c", value: -2.5 })
+    assert richtext.parse_directive("set", "a=2.") == .None
+    assert richtext.parse_directive("cite", " s | p. 1 | q ") == .Some(.Cite { source_id: "s", section: "p. 1", quote: "q" })
+    assert richtext.parse_directive("offer", " QUIZ | eigen ") == .Some(.Offer { tool: .Quiz, arg: "eigen" }) && richtext.parse_directive("offer", "shell|rm") == .None
+    assert richtext.parse_directive("cite", "s|p. 1|\u{201C}quoted\u{201D}") == .Some(.Cite { source_id: "s", section: "p. 1", quote: "quoted" })
+}
+
+priv fn reply() -> str {
+    "Look at [[cite:src1|p. 3|the map]] first.\n\nSet the slider [[set:angle=45]] and watch \u{1F600} turn.\n  \n\n\nTry it. [[offer:quiz|eigen]]\nSame paragraph."
+}
+
+test "a document is paragraphs of plain runs and directive chips" {
+    let d = richtext.Document.parse(reply())
+    let blocks = d.blocks()
+    assert blocks.len() == 3
+    assert blocks[0].segments == [.Text { text: "Look at " }, .Directive { directive: .Cite { source_id: "src1", section: "p. 3", quote: "the map" }, raw: "[[cite:src1|p. 3|the map]]" }, .Text { text: " first." }]
+    assert blocks[2].plain() == "Try it. \nSame paragraph."
+}
+
+test "streaming piece by piece gives the document parsing the whole reply gives" {
+    let whole = reply()
+    let full = richtext.Document.parse(whole)
+    let i: u64 = 0
+    while i <= whole.len() {
+        let d = richtext.Document.parse(whole[..i].clone())
+        d.push(whole[i..].clone())
+        std.r#test.assert_msg(d == full, "split at byte $i")
+        i += std.text.decode_char(whole, i).len
+        if i == whole.len() { break }
+    }
+    let streamed = richtext.Document.parse("")
+    let k: u64 = 0
+    while k < whole.len() {
+        let n = std.text.decode_char(whole, k).len
+        streamed.push(whole[k..k + n].clone())
+        k += n
+    }
+    assert streamed == full
+}
+
+test "a selection is UTF-16 offsets into what the reader sees, and copies without a directive's double space" {
+    let d = richtext.Document.parse(reply())
+    assert d.blocks()[1].plain() == "Set the slider and watch \u{1F600} turn."
+    assert d.copied(richtext.Point { block: 1, offset: 0 }, richtext.Point { block: 1, offset: 24 }) == "Set the slider and watch"
+    assert d.copied(richtext.Point { block: 1, offset: 27 }, richtext.Point { block: 1, offset: 25 }) == "\u{1F600}"
+    assert d.copied(richtext.Point { block: 0, offset: 8 }, richtext.Point { block: 1, offset: 3 }) == "first.\n\nSet"
+}

@@ -1,0 +1,190 @@
+namespace mint.runtime_tests
+
+// Proof 4: Stop works while jobs are stalled and never check for cancellation, with more stalled
+// jobs than the pool has threads (3 x Tasks.width + 2).
+
+priv fn stall_count() -> u64 needs { std.tasks.Tasks } { std.tasks.Tasks.width() * 3 + 2 }
+
+/// Stops every request and checks that a Ping is still answered after each. The callers free the
+/// stalled jobs only after this returns, so every acknowledgement and every Pong came while they
+/// were blocked, however slowly the machine runs. Answers the slowest acknowledgement in
+/// nanoseconds, for the report.
+priv fn stop_all(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, keys: Vec<Key>) -> u64 needs {
+    mint.Pipe, std.sys.Clock
+} {
+    let slowest: u64 = 0
+    for k in keys {
+        let start = now()
+        let _ = link.send(rt, stop(k))
+        let want_any = await_stopped(mut link, rt, mut seen, k, 2_000_000_000)
+        assert want_any
+        let t = now() - start
+        if t > slowest { slowest = t }
+        let p = ping(mut link, rt, mut seen, 10_000 + k.request.raw, 2_000_000_000)
+        assert p.is_some()
+    }
+    slowest
+}
+
+/// Checks what each stopped request kept: exactly the text that arrived before its Stop, `before`
+/// or nothing, also on disk, and nothing after it.
+priv fn check_kept(seen: Vec<model.Event>, keys: Vec<Key>, root: str, before: str) needs { std.sys.Fs } {
+    for k in keys {
+        let kept = stopped_kept(seen, k) ?? "<none>"
+        assert kept == "" || kept == before
+        assert !anything_after_stop(seen, k)
+        assert replies(seen, k) == kept
+        assert reply_file(root, k) == kept
+    }
+}
+
+priv fn c_stalls(mut link: mint.Link, rt: mint.Runtime, root: str) needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    let fds = mint.Fds {}
+    assert mint.Pipe.pipe(mut fds) == 0i32
+    let n = stall_count()
+    let keys: Vec<Key> = []
+    for i in 1..=n {
+        keys.push(key("algebra", i))
+        let _ = link.send(rt, ask(key("algebra", i), "say:partial;fd:${fds.r};say:late"))
+    }
+    // The first jobs to get a thread report and then block in read(2), holding their threads.
+    let until = now() + 5_000_000_000
+    while partials(seen, keys) == 0 && now() < until {
+        let _ = link.wait(rt, 20i32)
+        step(mut link, rt, mut seen)
+    }
+    let ran = partials(seen, keys)
+    assert ran > 0
+    let slowest = stop_all(mut link, rt, mut seen, keys)
+    // The jobs that reported are still blocked in read(2): nothing has written to the pipe yet.
+    assert rt.jobs_running() >= ran
+    // A job asked for now cannot start until a stalled thread frees: see the report.
+    let _ = link.send(rt, ask(key("algebra", 9999), "say:fresh"))
+    write_bytes(fds.w, n)
+    assert await_event(mut link, rt, mut seen, done(key("algebra", 9999)), 10_000_000_000)
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    check_kept(seen, keys, root, "partial")
+    say("stop, jobs blocked in read(2): stalled=$n width=${std.tasks.Tasks.width()} reported_before_stop=$ran slowest_stop_ack_us=${slowest / 1000}")
+    let _ = mint.Pipe.close(fds.r)
+    let _ = mint.Pipe.close(fds.w)
+}
+
+test "Stop answers at once while more jobs than threads are blocked in read(2), and drops what they send after it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-stop-c")?
+        let rt = mint.Runtime.open()
+        rt.serve(dir.path()) { mut link => c_stalls(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}
+
+priv fn child_stalls(mut link: mint.Link, rt: mint.Runtime, root: str) needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, services.Signal
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    let n = stall_count()
+    let keys: Vec<Key> = []
+    for i in 1..=n {
+        keys.push(key("algebra", i))
+        let _ = link.send(rt, ask(key("algebra", i), "say:partial;child;say:late"))
+    }
+    // Every job reports, then blocks reading a child that ignores SIGTERM. Until the child says
+    // so, SIGTERM could still end it.
+    let ready = "partial${fixtures.CHILD_READY}"
+    let until = now() + 20_000_000_000
+    while said(seen, keys, ready) < n && now() < until {
+        let _ = link.wait(rt, 20i32)
+        step(mut link, rt, mut seen)
+    }
+    assert said(seen, keys, ready) == n
+    assert rt.child_count() == n
+    let slowest = stop_all(mut link, rt, mut seen, keys)
+    // Stop sent SIGTERM; the children ignore it, so every job is still blocked.
+    let groups = rt.child_groups()
+    assert groups.len() == n
+    assert groups.all({ g => services.group_alive(g) })
+    assert rt.jobs_running() == n
+    // A new job still gets a thread and finishes while the others stay stalled.
+    let start = now()
+    let _ = link.send(rt, ask(key("algebra", 9999), "say:fresh"))
+    assert await_event(mut link, rt, mut seen, done(key("algebra", 9999)), 5_000_000_000)
+    let fresh = now() - start
+    assert groups.all({ g => services.group_alive(g) })
+    assert rt.jobs_running() >= n
+    assert replies(seen, key("algebra", 9999)) == "fresh"
+    // Release the stalls: the jobs read EOF, report "late" and end; all of it must be dropped.
+    services.signal_groups(groups, services.SIGKILL)
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    assert rt.child_count() == 0
+    check_kept(seen, keys, root, ready)
+    say("stop, jobs blocked reading a child that ignores SIGTERM: stalled=$n width=${std.tasks.Tasks.width()} slowest_stop_ack_us=${slowest / 1000} fresh_job_us=${fresh / 1000}")
+}
+
+test "Stop answers at once while more jobs than threads read from children that ignore SIGTERM, and a new job still runs" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-stop-child")?
+        // The children must still be there after every Stop, however long the Stops take here.
+        let rt = mint.Runtime.open_with(60_000_000_000)
+        rt.serve(dir.path()) { mut link => child_stalls(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}
+
+// Stop while a save is in progress. The state thread owns the disk, so Stop waits for the save
+// it is in. The save is held until released, so the order shows it, not a timer.
+
+priv const STOP_TRIALS: u64 = 5
+
+priv fn stop_during_save(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fixtures.Gate) needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    let times: Vec<u64> = []
+    for t in 1..=STOP_TRIALS {
+        let k = key("algebra", t)
+        let _ = link.send(rt, ask(k, "say:partial;wait"))
+        assert await_event(mut link, rt, mut seen, delta(k, "partial"), 5_000_000_000)
+        disk.hold("interface")
+        let entered = disk.entered()
+        let left = disk.left()
+        let _ = link.send(rt, draft("algebra", "draft", "rev $t"))
+        assert disk.wait_entered(entered + 1, 5_000_000_000)
+        let _ = link.send(rt, stop(k))
+        // The Stop is queued behind the held save; it may be answered only once the save ends.
+        step(mut link, rt, mut seen)
+        assert stopped_kept(seen, k).is_none()
+        let start = now()
+        disk.release()
+        assert await_stopped(mut link, rt, mut seen, k, 5_000_000_000)
+        times.push(now() - start)
+        assert disk.left() > left
+    }
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    let s = sorted(move times)
+    say("stop during a held save, answered after its release: trials=$STOP_TRIALS min_ms=${s[0] / 1_000_000} median_ms=${s[STOP_TRIALS / 2] / 1_000_000} max_ms=${s[STOP_TRIALS - 1] / 1_000_000}")
+}
+
+test "Stop during a slow save is answered once that save ends" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-stop-save")?
+        let gate = fixtures.Gate.new()
+        provide { store.Disk.Live, fixtures.SlowDisk(gate.share()) } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => stop_during_save(mut link, rt, dir.path(), gate) }
+            rt.close()
+        }
+        gate.close()
+        dir.close()?
+    }
+}

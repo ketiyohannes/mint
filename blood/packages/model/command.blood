@@ -1,0 +1,299 @@
+/// What the interface asks of the state thread. Commands are grouped by the service that
+/// handles them, each with typed arguments already held to Electron's limits.
+///
+/// One rule for answers: a command that wants an answer is an `Ask` with a `RequestId` the
+/// interface picked, and the state thread answers it exactly once with `Event.Answer` for that
+/// id: done, refused, failed or stopped. Interface state and autosaves carry no id: a newer one
+/// with the same `coalesce_key` replaces an older one not yet applied, and only a failure to
+/// save is reported.
+namespace model
+
+@derive(Eq, Show)
+pub enum Command {
+    Ask { request: model.RequestId, op: model.Op }
+    /// Stops a request. It is answered `Stopped`, and what it produced before is kept.
+    Stop { request: model.RequestId }
+    Ui { change: model.UiChange }
+    Autosave { save: model.Autosave }
+    /// Answered by `Event.Pong` with the same number once every earlier command is applied.
+    Ping { seq: u64 }
+}
+
+/// What a newer command makes pointless to apply, when they share a key.
+pub fn Command.coalesce_key(c: model.Command) -> Option<str> {
+    match c {
+        .Ui { change } => .Some("ui/${change.coalesce_key()}")
+        .Autosave { save } => .Some("autosave/${save.coalesce_key()}")
+        _ => .None
+    }
+}
+
+/// The class a command belongs to, if any: its requests stop when the class is deleted.
+pub fn Command.class(c: model.Command) -> Option<model.Id<model.id.Class>> {
+    match c {
+        .Ask { op, .. } => op.class()
+        .Autosave { save } => .Some(save.class())
+        _ => .None
+    }
+}
+
+/// Text the learner edits in place, saved as they type.
+@derive(Eq, Show)
+pub enum Autosave {
+    Note { class: model.Id<model.id.Class>, note: model.Id<model.id.Note>, title: model.Text<model.limit.NoteTitle>, body: model.Text<model.limit.NoteBody>, format: Option<model.NoteFormat> }
+    Sticky { class: model.Id<model.id.Class>, annotation: model.Id<model.id.Annotation>, text: model.Text<model.limit.StickyText> }
+}
+
+pub fn Autosave.class(s: model.Autosave) -> model.Id<model.id.Class> {
+    match s {
+        .Note { class, .. } | .Sticky { class, .. } => class.clone()
+    }
+}
+
+pub fn Autosave.coalesce_key(s: model.Autosave) -> str {
+    match s {
+        .Note { class, note, .. } => "note/${class.text()}/${note.text()}"
+        .Sticky { class, annotation, .. } => "sticky/${class.text()}/${annotation.text()}"
+    }
+}
+
+/// A request, by the service that handles it.
+@derive(Eq, Show)
+pub enum Op {
+    Settings(model.SettingsOp)
+    Classes(model.ClassesOp)
+    Sources(model.SourcesOp)
+    Intake(model.IntakeOp)
+    Sessions(model.SessionsOp)
+    Chat(model.ChatOp)
+    Threads(model.ThreadsOp)
+    Notebook(model.NotebookOp)
+    Diagrams(model.DiagramsOp)
+    Updates(model.UpdatesOp)
+    Migrate(model.MigrateOp)
+}
+
+pub fn Op.class(o: model.Op) -> Option<model.Id<model.id.Class>> {
+    match o {
+        .Settings(_) | .Updates(_) | .Migrate(_) => .None
+        .Classes(c) => match c {
+            .Load { class } | .Update { class, .. } | .Remove { class } => .Some(class.clone())
+            _ => .None
+        }
+        .Sources(s) => .Some(s.class())
+        .Intake(i) => .Some(i.class())
+        .Sessions(s) => .Some(s.class())
+        .Chat(c) => .Some(c.class())
+        .Threads(t) => .Some(t.class())
+        .Notebook(n) => .Some(n.class())
+        .Diagrams(d) => .Some(d.class())
+    }
+}
+
+/// Saving a secret is not a command: the root hands the `Secret` from the secure field
+/// straight to the secret store, so no message ever holds one. Forgetting one is.
+@derive(Eq, Show)
+pub enum SettingsOp {
+    Get
+    Update { patch: model.SettingsPatch }
+    ForgetSecret { name: model.SecretName }
+    TestProvider { provider: model.ProviderId }
+    /// The models a harness offers; cached per run unless `refresh`.
+    Models { provider: model.ProviderId, refresh: bool }
+}
+
+/// A change to a class's `class.json`; a field left `.None` keeps its value.
+@derive(Eq, Show)
+pub struct ClassPatch {
+    pub title: Option<model.Text<model.limit.ClassTitle>> = .None
+    pub mission: Option<model.Mission> = .None
+    pub intake: Option<model.Intake> = .None
+    pub trusted_domains: Option<Vec<str>> = .None
+    /// Moves a class between course and simple; a quick course stays one.
+    pub mode: Option<model.ClassMode> = .None
+}
+
+@derive(Eq, Show)
+pub enum ClassesOp {
+    List
+    /// Reads the class and makes it the open one; answered after `Event.ClassLoaded`.
+    Load { class: model.Id<model.id.Class> }
+    /// A class from a name and materials. Answered once it exists; importing and planning go
+    /// on as jobs of their own.
+    Start { title: Option<model.Text<model.limit.Topic>>, goal: Option<model.Text<model.limit.Goal>>, paths: Vec<str>, urls: Vec<str>, mode: Option<model.ClassMode> }
+    Update { class: model.Id<model.id.Class>, patch: model.ClassPatch }
+    /// Deletes the folder and stops every request of the class.
+    Remove { class: model.Id<model.id.Class> }
+}
+
+@derive(Eq, Show)
+pub enum SourcesOp {
+    AddFiles { class: model.Id<model.id.Class>, paths: Vec<str> }
+    AddLinks { class: model.Id<model.id.Class>, urls: Vec<str> }
+    /// One page by its address, as Electron's `sources.addUrl`: the Browser tab's fallback when
+    /// the view has no HTML to give.
+    AddUrl { class: model.Id<model.id.Class>, url: str }
+    /// The page the Browser tab shows, from its HTML as shown there.
+    AddPage { class: model.Id<model.id.Class>, url: str, html: str }
+    /// The source with its text, for the reader.
+    Get { class: model.Id<model.id.Class>, source: model.Id<model.id.Source> }
+    /// The path of a PDF's original file, for the page view.
+    Original { class: model.Id<model.id.Class>, source: model.Id<model.id.Source> }
+    Remove { class: model.Id<model.id.Class>, source: model.Id<model.id.Source> }
+    SetTranscript { class: model.Id<model.id.Class>, source: model.Id<model.id.Source>, text: model.Text<model.limit.Transcript> }
+    ProposeTrusted { class: model.Id<model.id.Class>, focus: Option<model.Text<model.limit.Focus>> }
+    ResolveProposals { class: model.Id<model.id.Class>, approve: Vec<model.Id<model.id.Proposal>>, reject: Vec<model.Id<model.id.Proposal>> }
+    /// Simple mode: list the materials again.
+    RefreshContents { class: model.Id<model.id.Class> }
+    /// Quick mode: stop writing the course; the parts written stay.
+    StopQuick { class: model.Id<model.id.Class> }
+    /// Quick mode: write the parts still missing.
+    ResumeQuick { class: model.Id<model.id.Class> }
+}
+
+pub fn SourcesOp.class(o: model.SourcesOp) -> model.Id<model.id.Class> {
+    match o {
+        .AddFiles { class, .. } | .AddLinks { class, .. } | .AddUrl { class, .. } | .AddPage { class, .. } | .Get { class, .. } | .Original { class, .. } | .Remove { class, .. } | .SetTranscript { class, .. } | .ProposeTrusted { class, .. } | .ResolveProposals { class, .. } | .RefreshContents { class } | .StopQuick { class } | .ResumeQuick { class } => class.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub enum IntakeOp {
+    ResolveCurriculum { class: model.Id<model.id.Class>, proposal: model.Id<model.id.Plan>, accept: bool }
+    /// Plans, or re-plans for a reason, and applies the result.
+    AutoPlan { class: model.Id<model.id.Class>, reason: Option<model.Text<model.limit.PlanReason>> }
+    /// Takes a lesson out of the plan with its progress; a later revision leaves it out.
+    RemoveTopic { class: model.Id<model.id.Class>, topic: model.Id<model.id.Topic> }
+}
+
+pub fn IntakeOp.class(o: model.IntakeOp) -> model.Id<model.id.Class> {
+    match o {
+        .ResolveCurriculum { class, .. } | .AutoPlan { class, .. } | .RemoveTopic { class, .. } => class.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub enum SessionsOp {
+    SetPhase { class: model.Id<model.id.Class>, session: model.Id<model.id.Session>, phase: model.Phase }
+    SubmitCheck { class: model.Id<model.id.Class>, session: model.Id<model.id.Session>, kind: model.CheckKind, answer: model.Text<model.limit.Answer> }
+    /// Ends the lesson, keeping the proposed records and terms at these indexes.
+    Finish { class: model.Id<model.id.Class>, session: model.Id<model.id.Session>, accept_records: Vec<u64>, accept_terms: Vec<u64> }
+    Abandon { class: model.Id<model.id.Class>, session: model.Id<model.id.Session> }
+    /// Shows a lesson over every chat of the class, or closes it with `.None`; closing keeps
+    /// it in progress.
+    Open { class: model.Id<model.id.Class>, session: Option<model.Id<model.id.Session>> }
+}
+
+pub fn SessionsOp.class(o: model.SessionsOp) -> model.Id<model.id.Class> {
+    match o {
+        .SetPhase { class, .. } | .SubmitCheck { class, .. } | .Finish { class, .. } | .Abandon { class, .. } | .Open { class, .. } => class.clone()
+    }
+}
+
+/// An unsent answer in the open lesson's study box, passed along so the tutor sees it too.
+@derive(Eq, Show)
+pub struct StudyDraft {
+    pub kind: model.CheckKind
+    pub text: model.Text<model.limit.StudyDraft>
+}
+
+/// The learner's response to a widget.
+@derive(Eq, Show)
+pub enum WidgetAnswer {
+    Questions { answers: Map<str, Vec<model.Text<model.limit.Choice>>>, note: model.Text<model.limit.ChoiceNote> }
+    SkipQuestions
+    Quiz { choices: Vec<u64> }
+    Code { code: model.Text<model.limit.Code>, result: model.CodeRunResult }
+}
+
+@derive(Eq, Show)
+pub enum ChatOp {
+    /// `thread` `.None` starts a new chat. `minutes` is the reading time asked for when the
+    /// message asks for a quick course.
+    Send { class: model.Id<model.id.Class>, thread: Option<model.Id<model.id.Thread>>, message: model.Text<model.limit.Message>, study: Option<model.StudyDraft>, minutes: Option<u64> }
+    Answer { class: model.Id<model.id.Class>, thread: model.Id<model.id.Thread>, message: model.Id<model.id.Message>, answer: model.WidgetAnswer }
+    /// Runs a chat tool. For `Explain`, `arg` is a contents item's id.
+    Tool { class: model.Id<model.id.Class>, thread: Option<model.Id<model.id.Thread>>, command: model.ChatCommand, arg: model.Text<model.limit.ToolArg> }
+}
+
+pub fn ChatOp.class(o: model.ChatOp) -> model.Id<model.id.Class> {
+    match o {
+        .Send { class, .. } | .Answer { class, .. } | .Tool { class, .. } => class.clone()
+    }
+}
+
+/// What a new side chat is about. A diagram anchor names one of the class's diagrams.
+@derive(Eq, Show)
+pub enum NewAnchor {
+    Source { passage: model.SourceAnchor }
+    Message { thread: model.Id<model.id.Thread>, message: model.Id<model.id.Message>, quote: model.Text<model.limit.Context> }
+    Diagram { explorable: model.Id<model.id.Explorable>, element_id: model.Text<model.limit.ElementId>, label: model.Text<model.limit.ElementLabel> }
+    General { context: Option<model.Text<model.limit.Context>> }
+}
+
+@derive(Eq, Show)
+pub enum ThreadsOp {
+    Create { class: model.Id<model.id.Class>, anchor: model.NewAnchor, message: model.Text<model.limit.Message>, session: Option<model.Id<model.id.Session>>, study: Option<model.StudyDraft> }
+    Send { class: model.Id<model.id.Class>, thread: model.Id<model.id.Thread>, message: model.Text<model.limit.Message>, study: Option<model.StudyDraft> }
+    /// One more rung of help.
+    MoreHelp { class: model.Id<model.id.Class>, thread: model.Id<model.id.Thread>, study: Option<model.StudyDraft> }
+    SetPinned { class: model.Id<model.id.Class>, thread: model.Id<model.id.Thread>, pinned: bool }
+    Remove { class: model.Id<model.id.Class>, thread: model.Id<model.id.Thread> }
+}
+
+pub fn ThreadsOp.class(o: model.ThreadsOp) -> model.Id<model.id.Class> {
+    match o {
+        .Create { class, .. } | .Send { class, .. } | .MoreHelp { class, .. } | .SetPinned { class, .. } | .Remove { class, .. } => class.clone()
+    }
+}
+
+/// Annotations, notes and the glossary.
+@derive(Eq, Show)
+pub enum NotebookOp {
+    Annotate { class: model.Id<model.id.Class>, passage: model.SourceAnchor, kind: model.AnnotationKind, text: Option<model.Text<model.limit.StickyText>> }
+    RemoveAnnotation { class: model.Id<model.id.Class>, annotation: model.Id<model.id.Annotation> }
+    /// A new note; later edits are `Autosave.Note`.
+    CreateNote { class: model.Id<model.id.Class>, kind: model.NoteKind, title: model.Text<model.limit.NoteTitle>, body: model.Text<model.limit.NoteBody>, format: Option<model.NoteFormat> }
+    RemoveNote { class: model.Id<model.id.Class>, note: model.Id<model.id.Note> }
+    /// Keeps a side chat as a learner note.
+    NoteFromThread { class: model.Id<model.id.Class>, thread: model.Id<model.id.Thread> }
+    /// The learner defines a term in their own words; the tutor checks it against the sources.
+    ProposeTerm { class: model.Id<model.id.Class>, term: model.Text<model.limit.Term>, definition: model.Text<model.limit.Definition>, anchor: Option<model.NewAnchor> }
+}
+
+pub fn NotebookOp.class(o: model.NotebookOp) -> model.Id<model.id.Class> {
+    match o {
+        .Annotate { class, .. } | .RemoveAnnotation { class, .. } | .CreateNote { class, .. } | .RemoveNote { class, .. } | .NoteFromThread { class, .. } | .ProposeTerm { class, .. } => class.clone()
+    }
+}
+
+@derive(Eq, Show)
+pub enum DiagramsOp {
+    /// The diagram failed to run with this error; the tutor fixes it, at most twice.
+    Repair { class: model.Id<model.id.Class>, explorable: model.Id<model.id.Explorable>, error: model.Text<model.limit.DiagramText> }
+}
+
+pub fn DiagramsOp.class(o: model.DiagramsOp) -> model.Id<model.id.Class> {
+    match o {
+        .Repair { class, .. } => class.clone()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum UpdatesOp {
+    Status
+    Check
+    Download
+    /// Quits, applies the downloaded update and starts the new version.
+    Install
+}
+
+/// Moving over from Electron mint.
+@derive(Eq, Show)
+pub enum MigrateOp {
+    /// Imports the export in `folder`, which is never changed. It says how far it got with
+    /// `Event.Importing`, and is answered `Done` with `Reply.Imported` after `Event.Imported`
+    /// brings what changed. Stop with its request ends it before anything is put in place. One
+    /// import runs at a time.
+    Import { folder: str }
+}

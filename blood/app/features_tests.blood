@@ -1,0 +1,329 @@
+namespace mint.features_tests
+
+// Every feature through the real root: drawn in the side panel the shell picks (the timer in the
+// bar), its clicks reaching only its own state, and its commands reaching the outbox or the seam
+// the root empties into the host.
+
+priv fn on(mut s: mint.State, move msg: mint.Msg, move cmds: ui.Cmds<mint.Msg>) -> ui.Cmds<mint.Msg> {
+    mint.update(mut s, move msg, mut cmds)
+    cmds
+}
+
+priv fn deliver(mut s: mint.State, move msg: mint.Msg) { let _ = on(mut s, move msg, ui.Cmds.new<mint.Msg>()) }
+
+priv fn class() -> model.Id<model.id.Class> { model.Id.of<model.id.Class>("algebra") }
+
+priv fn note() -> model.NoteDoc {
+    model.NoteDoc { id: model.Id.of<model.id.Note>("n1"), class_id: class(), kind: .Note, title: "Week 1", body: "<p>Eigen</p>", format: .Some(.Html), authored_by: .Learner, created_at: model.Stamp.from_unix_ms(0), updated_at: model.Stamp.from_unix_ms(0) }
+}
+
+priv fn bundle() -> model.ClassBundle {
+    let b = model.ClassBundle.new(model.ClassMeta.new(class(), "Linear algebra", model.Stamp.from_unix_ms(0), [], 0.0))
+    b.contents = .Some(model.Contents { updated_at: model.Stamp.from_unix_ms(0), summary: "Two ideas.", items: [model.ContentsItem { id: model.Id.of<model.id.Item>("i1"), title: "Spectral theorem", summary: "", sources: [] }] })
+    b.notes = [note()]
+    b
+}
+
+priv fn source() -> model.SourceDoc {
+    let meta = model.SourceMeta { id: model.Id.of<model.id.Source>("src1"), class_id: class(), kind: .Text, title: "Notes", origin: .User, added_at: model.Stamp.from_unix_ms(0), word_count: 3, section_count: 1 }
+    let block = model.SourceBlock { id: model.Id.of<model.id.Block>("s0b0"), kind: .Paragraph, text: "Eigenvectors keep direction." }
+    model.SourceDoc { meta, sections: [model.SourceSection { id: model.Id.of<model.id.Block>("s0"), label: "Part 1", blocks: [block] }] }
+}
+
+priv fn spec() -> model.DiagramSpec {
+    model.DiagramSpec {
+        engine: .P5
+        title: "A stretch"
+        code: "draw()"
+        elements: [model.DiagramElement { id: "v", label: "vector", description: "" }]
+        params: [model.DiagramParam { id: "angle", label: "Angle", min: 0.0, max: 90.0, step: 1.0, value: 30.0 }]
+        caption: "Drag the slider."
+    }
+}
+
+priv fn study() -> mint.State { mint.State { screen: .Study } }
+
+/// The study screen with the class open, as the state thread's events leave it.
+priv fn loaded() -> mint.State {
+    let s = study()
+    deliver(mut s, .Event { e: .ClassLoaded { bundle: bundle() } })
+    s
+}
+
+priv fn step(mut w: ui.Scene<mint.Msg>, s: mint.State) {
+    w.invalidate()
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, mint.draw)
+}
+
+priv fn open(mut s: mint.State) -> ui.Scene<mint.Msg> {
+    let w = ui.Scene.open<mint.Msg>(64, mint.WIDTH, mint.HEIGHT)
+    w.prefer(.Instant)
+    w.input_with(mut s, .Tick { now_ns: 1u64 }, mint.draw, on)
+    step(mut w, s)
+    w
+}
+
+priv fn at(path: [str]) -> ui.Id {
+    let k = ui.key("root").child("shell")
+    for p in path { k = k.child(p) }
+    k
+}
+
+priv fn side(pane: str, path: [str]) -> ui.Id {
+    let k = at(["regions", "side", pane.clone()])
+    for p in path { k = k.child(p) }
+    k
+}
+
+priv fn click(mut w: ui.Scene<mint.Msg>, mut s: mint.State, target: ui.Id) -> bool {
+    let .Some(r) = w.rect_of(target) else { return false }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input_with(mut s, .Move { x, y }, mint.draw, on)
+    w.input_with(mut s, .Down { x, y }, mint.draw, on)
+    w.input_with(mut s, .Up { x, y }, mint.draw, on)
+    step(mut w, s)
+    true
+}
+
+/// Shows `pane` in the side panel with the shell's own button.
+priv fn show(mut w: ui.Scene<mint.Msg>, mut s: mint.State, pane: shell.Pane) {
+    assert click(mut w, mut s, at(["shell", "bar", "pane-${pane.key()}"]))
+    assert s.shell.pane == pane
+}
+
+/// Whether every feature but `which` is as it was.
+priv fn others_same(a: mint.State, b: mint.State, which: str) -> bool {
+    (which == "chat" || a.chat == b.chat) && (which == "lessons" || a.lessons == b.lessons)
+        && (which == "browser" || a.browser == b.browser) && (which == "editor" || a.editor == b.editor)
+        && (which == "modes" || a.modes == b.modes) && (which == "notes" || a.notes == b.notes)
+        && (which == "reader" || a.reader == b.reader) && (which == "sandbox" || a.sandbox == b.sandbox)
+        && (which == "settings" || a.settings == b.settings) && (which == "timer" || a.timer == b.timer)
+}
+
+priv fn asks(mut s: mint.State) -> Vec<model.Op> {
+    let out: Vec<model.Op> = []
+    for c in s.out.take_commands() { if c is .Ask { op, .. } { out.push(op.clone()) } }
+    out
+}
+
+test "notes: opening a note shows it in its editor, and New note asks the state thread" {
+    let s = loaded()
+    let w = open(mut s)
+    show(mut w, mut s, .Notes)
+    let before = s.clone()
+    assert click(mut w, mut s, side("notes", ["notes", "note-n1"]))
+    assert s.notes.open == .Some(model.Id.of<model.id.Note>("n1")) && others_same(before, s, "notes")
+    let sent = s.notes.editor.take_outgoing()
+    assert sent.len() == 1 && sent[0].0 == host.EditorPlace.Note { class: class() }
+    assert click(mut w, mut s, side("notes", ["notes", "note-new"]))
+    assert asks(mut s) == [model.Op.Notebook(.CreateNote { class: class(), kind: .Note, title: model.Text.make("Untitled"), body: model.Text.make(""), format: .Some(.Html) })]
+}
+
+test "reader: Highlight saves the selection as an annotation and changes only the reader" {
+    let s = loaded()
+    s.reader.source = .Some(model.Id.of<model.id.Source>("src1"))
+    s.reader.doc = .Some(source())
+    deliver(mut s, .Reader { m: .Select { from: reader.Point { block: model.Id.of<model.id.Block>("s0b0"), offset: 0 }, to: reader.Point { block: model.Id.of<model.id.Block>("s0b0"), offset: 12 } } })
+    let w = open(mut s)
+    show(mut w, mut s, .Reader)
+    let before = s.clone()
+    assert click(mut w, mut s, side("reader", ["reader", "reader-highlight"]))
+    assert s.reader.selection == .None && others_same(before, s, "reader")
+    let sent = asks(mut s)
+    assert sent.len() == 1 && sent[0] is .Notebook(.Annotate { kind: .Highlight, .. })
+}
+
+test "modes: Explain runs the explain tool for the item, through the root's outbox" {
+    let s = loaded()
+    let w = open(mut s)
+    show(mut w, mut s, .Modes)
+    let before = s.clone()
+    assert click(mut w, mut s, side("modes", ["modes", "item-i1", "item-explain-i1"]))
+    assert others_same(before, s, "modes")
+    assert asks(mut s) == [model.Op.Chat(.Tool { class: class(), thread: .None, command: .Explain, arg: model.Text.make("i1") })]
+}
+
+test "settings: Test connection marks the test running and asks about the chosen tutor" {
+    let s = loaded()
+    let w = open(mut s)
+    show(mut w, mut s, .Settings)
+    let before = s.clone()
+    assert click(mut w, mut s, side("settings", ["settings", "settings-test"]))
+    assert s.settings.testing.is_some() && others_same(before, s, "settings")
+    assert asks(mut s) == [model.Op.Settings(.TestProvider { provider: s.desk.settings.settings.provider })]
+}
+
+test "timer: the pill opens the menu, and Start is timed by the root's clock" {
+    let s = loaded()
+    let w = open(mut s)
+    let before = s.clone()
+    assert click(mut w, mut s, at(["timer", "focus-timer", "focus-pill"]))
+    assert s.timer.open && others_same(before, s, "timer")
+    s.stamp(600_000.0, "2026-12-25")
+    assert click(mut w, mut s, at(["timer", "focus-timer", "focus-controls", "focus-start"]))
+    let changes: Vec<model.UiChange> = []
+    for c in s.out.take_commands() { if c is .Ui { change } { changes.push(change.clone()) } }
+    assert changes.len() == 1 && changes[0] is .Focus { state } && state.ends_at == .Some(2_100_000.0)
+    // The desk shows the block at once, and the root asks for one tick, not one per turn.
+    assert s.desk.ui.focus.state.ends_at == .Some(2_100_000.0) && s.ticking
+}
+
+test "browser: Go is a seam action for the root to carry out, and changes only the browser" {
+    let s = loaded()
+    deliver(mut s, .Browser { m: .Typed { text: "en.wikipedia.org/wiki/Eigen" } })
+    let w = open(mut s)
+    show(mut w, mut s, .Browser)
+    let before = s.clone()
+    assert click(mut w, mut s, side("browser", ["browser", "browser-bar", "browser-go"]))
+    assert s.browser != before.browser && others_same(before, s, "browser") && s.out.is_empty()
+    assert s.browser.take_actions() == [browser.Action.Navigate { url: "https://en.wikipedia.org/wiki/Eigen" }]
+}
+
+test "editor: Done in the larger editor takes the document back to where it came from" {
+    let s = loaded()
+    let place = host.EditorPlace.Note { class: class() }
+    deliver(mut s, .Editor { m: .Show { place: place.clone(), doc: notes.document(note()) } })
+    deliver(mut s, .Editor { m: .Enlarge { place: place.clone() } })
+    let w = open(mut s)
+    show(mut w, mut s, .Editor)
+    let before = s.clone()
+    assert click(mut w, mut s, side("editor", ["larger", "shrink"]))
+    assert s.editor.larger_from == .None && others_same(before, s, "editor")
+}
+
+test "sandbox: a diagram the chat shows is drawn in its pane and its load waits for the root" {
+    let s = loaded()
+    let m = model.Id.of<model.id.Message>("m1")
+    let before = s.clone()
+    deliver(mut s, .Sandbox { m: .Show { message: m.clone(), spec: spec() } })
+    assert others_same(before, s, "sandbox")
+    let w = open(mut s)
+    show(mut w, mut s, .Sandbox)
+    assert w.rect_of(side("sandbox", ["diagrams", "diagram-m1", "title-m1"])) is .Some(_)
+    let sent = s.sandbox.take_outgoing()
+    assert sent.len() == 1 && sent[0].0 == m
+}
+
+test "every feature draws with an empty desk and with a class loaded" {
+    for loaded_class in [false, true] {
+        let s = if loaded_class { loaded() } else { study() }
+        // The larger editor is drawn only while a document is enlarged.
+        let place = host.EditorPlace.Note { class: class() }
+        deliver(mut s, .Editor { m: .Show { place: place.clone(), doc: notes.document(note()) } })
+        deliver(mut s, .Editor { m: .Enlarge { place: place.clone() } })
+        let w = open(mut s)
+        for pane in shell.PANES {
+            show(mut w, mut s, pane)
+            // The browser and the contents belong to a class: with none open they draw nothing.
+            let drawn = w.rect_of(side(pane.key(), [top(pane)])) is .Some(_)
+            std.r#test.assert_msg(drawn == (loaded_class || !(pane == .Browser || pane == .Modes)), "${pane.key()} loaded=$loaded_class")
+        }
+        assert w.rect_of(at(["timer", "focus-timer", "focus-pill"])) is .Some(_)
+    }
+}
+
+test "switching the side panel keeps each feature's state" {
+    let s = loaded()
+    deliver(mut s, .Browser { m: .Typed { text: "example.com" } })
+    let w = open(mut s)
+    show(mut w, mut s, .Notes)
+    assert click(mut w, mut s, side("notes", ["notes", "note-n1"]))
+    let kept = s.clone()
+    for pane in shell.PANES { show(mut w, mut s, pane) }
+    show(mut w, mut s, .Notes)
+    assert others_same(kept, s, "") && s.browser.address == "example.com" && s.notes.open == kept.notes.open
+}
+
+/// The first node a pane draws: the larger editor and the diagrams are named for what they hold.
+priv fn top(pane: shell.Pane) -> str {
+    match pane {
+        .Editor => "larger"
+        .Sandbox => "diagrams"
+        _ => pane.key()
+    }
+}
+
+priv fn bg_of(w: ui.Scene<mint.Msg>, id: ui.Id) -> Option<ui.Color> {
+    let d = w.slab.v.decl
+    for i in 0..d.id.len() {
+        if d.id[i] == id {
+            let slot = d.style[i].to_u64()
+            if slot >= d.styles.len() { return .None }
+            return d.styles[slot].bg
+        }
+    }
+    .None
+}
+
+test "the root is drawn in its palette's colours, and another palette draws differently" {
+    let s = study()
+    let w = open(mut s)
+    let light = kit.theme(kit.Shipped.Light.palette()).bg
+    assert bg_of(w, ui.key("root")) == .Some(light)
+    let dark = kit.Shipped.Light.palette()
+    dark.bg = model.Colour { css: "#101215" }
+    s.palette = dark
+    step(mut w, s)
+    let now = bg_of(w, ui.key("root"))
+    assert now != .Some(light) && now == .Some(kit.theme(s.palette).bg)
+}
+
+/// One turn of the root's host side, returning what the host reported.
+priv fn host_turn(mut s: mint.State, mut v: mint.Views) -> Vec<mint.Msg> needs { host.Native, host.Sound } {
+    let out: Vec<mint.Msg> = []
+    let _ = mint.serve_host(mut s, mut v, mut out)
+    out
+}
+
+test "the seams are emptied into the host each turn: views open once per kind, and what it reports comes back as the feature's message" {
+    provide { host.Native.Memory, host.Sound.Count() } {
+        let s = loaded()
+        s.desk.settings.settings.focus.sound = true
+        let views = mint.Views.new()
+        deliver(mut s, .Browser { m: .Typed { text: "example.com" } })
+        deliver(mut s, .Browser { m: .Go })
+        deliver(mut s, .Sandbox { m: .Show { message: model.Id.of<model.id.Message>("m1"), spec: spec() } })
+        deliver(mut s, .Notes { m: .Open { note: model.Id.of<model.id.Note>("n1") } })
+        let back = host_turn(mut s, mut views)
+        assert host.Native.open_count() == 3
+        assert back == [mint.Msg.Browser { m: .Navigated { url: "https://example.com", title: "https://example.com", loading: false, back: false, forward: false } }]
+        for m in move back { deliver(mut s, move m) }
+        assert s.browser.url == "https://example.com"
+        assert s.out.take_commands() == [model.Command.Ui { change: .BrowserPage { class: class(), url: .Some("https://example.com") } }]
+        // Emptied: a second turn sends and opens nothing more.
+        assert host_turn(mut s, mut views).is_empty() && host.Native.open_count() == 3
+        s.desk.ui.focus.state = model.FocusState { phase: .Focus, ends_at: .Some(1_000.0), done: 0 }
+        s.stamp(2_000.0, "2026-12-25")
+        deliver(mut s, .Tick)
+        let said = host_turn(mut s, mut views)
+        assert said == [mint.Msg.Say { text: "Focus block done. Take a 5-minute break." }] && host.Sound.chimes() == 1
+        views.close()
+        assert host.Native.open_count() == 0
+    }
+}
+
+test "on the app's host every seam is still emptied, and the learner is told once what this build cannot do" {
+    provide { host.Native.Unavailable, host.Sound.Silent } {
+        let s = loaded()
+        s.desk.settings.settings.focus.sound = true
+        let views = mint.Views.new()
+        for _ in 0..3u64 {
+            deliver(mut s, .Browser { m: .Go })
+            deliver(mut s, .Notes { m: .Open { note: model.Id.of<model.id.Note>("n1") } })
+            for m in move host_turn(mut s, mut views) { deliver(mut s, move m) }
+        }
+        assert s.missing == [mint.Missing.WebPages]
+        assert s.browser.take_actions().is_empty() && s.notes.editor.take_outgoing().is_empty()
+        s.desk.ui.focus.state = model.FocusState { phase: .Focus, ends_at: .Some(1_000.0), done: 0 }
+        s.stamp(2_000.0, "2026-12-25")
+        deliver(mut s, .Tick)
+        for m in move host_turn(mut s, mut views) { deliver(mut s, move m) }
+        assert s.missing == [mint.Missing.WebPages, mint.Missing.Sound]
+        assert s.notices.items().any({ n => n.text == "Focus block done. Take a 5-minute break." })
+        let w = open(mut s)
+        assert w.rect_of(at(["missing-web"])) is .Some(_) && w.rect_of(at(["missing-sound"])) is .Some(_)
+        views.close()
+    }
+}

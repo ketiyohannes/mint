@@ -1,0 +1,49 @@
+namespace modes.modes_tests
+
+priv fn class() -> model.Id<model.id.Class> { model.Id.of<model.id.Class>("paper") }
+
+priv fn desk() -> model.Desk {
+    let b = model.ClassBundle.new(model.ClassMeta.new(class(), "A paper", model.Stamp.from_unix_ms(0), [], 0.0))
+    b.contents = .Some(model.Contents { updated_at: model.Stamp.from_unix_ms(0), summary: "Two ideas.", items: [model.ContentsItem { id: model.Id.of<model.id.Item>("i1"), title: "Spectral theorem", summary: "", sources: [] }] })
+    model.Desk { class: .Some(b) }
+}
+
+priv fn step(move m: modes.Msg) -> Vec<model.Command> {
+    let s = modes.State {}
+    let cmds = ui.Cmds.new<modes.Msg>()
+    let out = model.Outbox.new()
+    modes.update(mut s, move m, desk(), mut cmds, mut out)
+    out.take_commands()
+}
+
+test "explaining a contents item runs the explain tool for that item, and the course controls go to the state thread" {
+    // Electron's ContentsPanel runs command('explain', item.id): the service answers in the
+    // item's own chat, so a second press opens that chat rather than starting another.
+    let tool = model.ChatOp.Tool { class: class(), thread: .None, command: .Explain, arg: model.Text.make<model.limit.ToolArg>("i1") }
+    assert step(.Explain { item: model.Id.of<model.id.Item>("i1") }) == [model.Command.Ask { request: model.RequestId { raw: 1 }, op: .Chat(tool) }]
+    assert step(.Explain { item: model.Id.of<model.id.Item>("nope") }).is_empty()
+    assert step(.Stop) == [model.Command.Ask { request: model.RequestId { raw: 1 }, op: .Sources(.StopQuick { class: class() }) }]
+}
+
+test "a part streams into a document, a reset starts it again, and another class's parts are ignored" {
+    let s = modes.State {}
+    let part = model.Id.of<model.id.Part>("p1")
+    modes.on_event(mut s, .Writing { class: class(), part: part.clone(), piece: .Delta("Eigen") }, desk())
+    modes.on_event(mut s, .Writing { class: class(), part: part.clone(), piece: .Delta("values.\n\nNext") }, desk())
+    assert s.writing.len() == 1 && s.writing[0].1 == richtext.Document.parse("Eigenvalues.\n\nNext")
+    modes.on_event(mut s, .Writing { class: class(), part: part.clone(), piece: .Reset }, desk())
+    assert s.writing[0].1.blocks().is_empty()
+    modes.on_event(mut s, .Writing { class: model.Id.of<model.id.Class>("other"), part, piece: .Delta("x") }, desk())
+    assert s.writing[0].1.blocks().is_empty()
+}
+
+test "Refresh asks for a new list only while none is being written, as Electron disables it" {
+    let s = modes.State {}
+    let d = desk()
+    d.progress.push(model.Progress { class: class(), job: model.JobId { raw: 1 }, kind: .Listing, label: "Listing what is in your materials", state: .Running, notice: false })
+    let cmds = ui.Cmds.new<modes.Msg>()
+    let out = model.Outbox.new()
+    modes.update(mut s, .Refresh, d, mut cmds, mut out)
+    assert out.take_commands().is_empty()
+    assert step(.Refresh) == [model.Command.Ask { request: model.RequestId { raw: 1 }, op: .Sources(.RefreshContents { class: class() }) }]
+}

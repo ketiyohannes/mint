@@ -1,0 +1,96 @@
+/// The two lighter kinds of class. A simple class lists what its materials contain and explains
+/// the item the learner picks; a quick course is a short course mint writes to read, part by part,
+/// each part shown as it streams. S17 adds the contents chats, the course reader's layout and
+/// stopping a course.
+namespace modes
+
+@derive(Eq, Show)
+pub struct State {
+    /// The parts being written, as their text streams in.
+    pub writing: Vec<(model.Id<model.id.Part>, richtext.Document)> = []
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Explain { item: model.Id<model.id.Item> }
+    Refresh
+    Stop
+    Resume
+}
+
+pub fn update(mut s: modes.State, move m: modes.Msg, d: model.Desk, mut _cmds: ui.Cmds<modes.Msg>, mut out: model.Outbox) {
+    let _ = s
+    let .Some(b) = d.class else { return }
+    let class = b.meta.id.clone()
+    match move m {
+        .Explain { item } => {
+            let .Some(contents) = b.contents else { return }
+            for it in contents.items {
+                if it.id == item {
+                    // The service answers in the item's own chat, so a second press opens it again.
+                    let arg = model.Text.make<model.limit.ToolArg>(item.text().to_owned())
+                    let _ = out.ask(.Chat(.Tool { class: class.clone(), thread: .None, command: .Explain, arg }))
+                }
+            }
+        }
+        .Refresh => {
+            if d.running(class, .Listing) { return }
+            let _ = out.ask(.Sources(.RefreshContents { class }))
+        }
+        .Stop => { let _ = out.ask(.Sources(.StopQuick { class })) }
+        .Resume => { let _ = out.ask(.Sources(.ResumeQuick { class })) }
+    }
+}
+
+/// Follows the parts of the open class's quick course as they are written.
+pub fn on_event(mut s: modes.State, e: model.Event, d: model.Desk) {
+    let .Writing { class, part, piece } = e else { return }
+    if d.class_id() != .Some(class.clone()) { return }
+    let at: Option<u64> = .None
+    for i in 0..s.writing.len() { if s.writing[i].0 == part { at = .Some(i) } }
+    let i = at ?? {
+        s.writing.push((part.clone(), richtext.Document.parse("")))
+        s.writing.len() - 1
+    }
+    match piece {
+        .Delta(text) => s.writing[i].1.push(text)
+        .Reset => s.writing[i].1 = richtext.Document.parse("")
+    }
+}
+
+priv fn paragraphs(mut v: ui.View<modes.Msg>, key: str, doc: richtext.Document) {
+    let blocks = doc.blocks()
+    for k in 0..blocks.len() { v.text("$key-$k", blocks[k].plain(), ui.StyleId.none()) }
+}
+
+pub fn draw(s: modes.State, d: model.Desk, mut v: ui.View<modes.Msg>) {
+    let .Some(b) = d.class else { return }
+    v.col("modes", ui.Box { gap: 8.0 }) { mut v =>
+        if b.contents is .Some(contents) {
+            v.text("contents-summary", contents.summary, ui.StyleId.none())
+            for it in contents.items {
+                v.row("item-${it.id.text()}", ui.Box { gap: 6.0 }) { mut v =>
+                    v.text("item-title-${it.id.text()}", it.title, ui.StyleId.none())
+                    v.button("item-explain-${it.id.text()}", "Explain", .Explain { item: it.id.clone() })
+                }
+            }
+            v.button("contents-refresh", "Refresh", .Refresh)
+            if d.running(b.meta.id, .Listing) { v.describe(ui.DISABLED, "") }
+        }
+        if b.quick_course is .Some(q) {
+            v.text("quick-title", q.title, ui.StyleId.none())
+            v.text("quick-time", model.reading_time(q.minutes), ui.StyleId.none())
+            for part in q.sections {
+                let k = part.id.text()
+                v.text("part-title-$k", part.title, ui.StyleId.none())
+                if part.body is .Some(body) {
+                    paragraphs(mut v, "part-$k", richtext.Document.parse(body))
+                } else {
+                    for (id, doc) in s.writing { if id == part.id { paragraphs(mut v, "part-$k", doc) } }
+                }
+            }
+            if q.status == .Writing { v.button("quick-stop", "Stop", .Stop) }
+            if q.status == .Stopped || q.status == .Failed { v.button("quick-resume", "Write the rest", .Resume) }
+        }
+    }
+}

@@ -1,0 +1,86 @@
+/// What one feature asks of another, and the outbox a feature's `update` writes into.
+namespace model
+
+/// A request from one feature to another, delivered by the root once its class is loaded.
+/// These are Electron's window messages: with one shared memory there are no windows to cross,
+/// only features that do not know each other.
+@derive(Eq, Show)
+pub enum Intent {
+    /// Show a source in the reader, at a section and a quote when given.
+    OpenSource { class: model.Id<model.id.Class>, source: model.Id<model.id.Source>, section: Option<str>, quote: Option<str> }
+    ShowTab { class: model.Id<model.id.Class>, tab: model.PanelTab }
+    /// Run a chat tool in the chat that is showing.
+    RunTool { class: model.Id<model.id.Class>, command: model.ChatCommand, arg: Option<str> }
+    /// Attach a passage to the next chat message.
+    Quote { class: model.Id<model.id.Class>, text: str, source: str }
+    /// Bring this lesson, the class's open one, into view.
+    RevealLesson { class: model.Id<model.id.Class>, session: model.Id<model.id.Session> }
+}
+
+pub fn Intent.class(i: model.Intent) -> view model.Id<model.id.Class> {
+    match i {
+        .OpenSource { class, .. } | .ShowTab { class, .. } | .RunTool { class, .. } | .Quote { class, .. } | .RevealLesson { class, .. } => class
+    }
+}
+
+/// Where a feature's `update` puts what it wants beyond its own state: commands for the state
+/// thread and intents for other features. The root keeps one for the life of the app and
+/// empties it after every message, so the request ids it hands out never repeat.
+@derive(Eq, Show)
+pub struct Outbox {
+    priv commands: Vec<model.Command> = []
+    priv intents: Vec<model.Intent> = []
+    priv next_request: u64 = 1
+    /// How many of `commands` `new_changes` has looked at.
+    priv looked: u64 = 0
+}
+
+pub fn Outbox.new() -> model.Outbox { model.Outbox {} }
+
+/// Sends a request and returns the id its answer will carry.
+pub fn Outbox.ask(mut o: model.Outbox, move op: model.Op) -> model.RequestId {
+    let request = model.RequestId { raw: o.next_request }
+    o.next_request += 1
+    o.commands.push(.Ask { request, op })
+    request
+}
+
+/// An id from the same count as `ask`, for a request that does not travel as a command: saving
+/// a secret, which goes to the runtime on its own so no command can hold it.
+pub fn Outbox.reserve(mut o: model.Outbox) -> model.RequestId {
+    let request = model.RequestId { raw: o.next_request }
+    o.next_request += 1
+    request
+}
+
+/// Sends a command as made. A request made here keeps the id it was given, so prefer `ask`,
+/// which picks one the outbox has never handed out.
+pub fn Outbox.send(mut o: model.Outbox, move c: model.Command) { o.commands.push(move c) }
+
+pub fn Outbox.stop(mut o: model.Outbox, request: model.RequestId) { o.commands.push(.Stop { request }) }
+
+pub fn Outbox.change(mut o: model.Outbox, move change: model.UiChange) { o.commands.push(.Ui { change }) }
+
+pub fn Outbox.autosave(mut o: model.Outbox, move save: model.Autosave) { o.commands.push(.Autosave { save }) }
+
+pub fn Outbox.ping(mut o: model.Outbox, seq: u64) { o.commands.push(.Ping { seq }) }
+
+pub fn Outbox.intend(mut o: model.Outbox, move i: model.Intent) { o.intents.push(move i) }
+
+pub fn Outbox.is_empty(o: model.Outbox) -> bool { o.commands.is_empty() && o.intents.is_empty() }
+
+pub fn Outbox.take_commands(mut o: model.Outbox) -> Vec<model.Command> {
+    o.looked = 0
+    std.mem.take(mut o.commands)
+}
+
+/// The changes of interface state put in since the last call, however they were put in, for
+/// the root to lay on its desk at once.
+pub fn Outbox.new_changes(mut o: model.Outbox) -> Vec<model.UiChange> {
+    let out: Vec<model.UiChange> = []
+    for i in o.looked..o.commands.len() { if o.commands[i] is .Ui { change } { out.push(change.clone()) } }
+    o.looked = o.commands.len()
+    out
+}
+
+pub fn Outbox.take_intents(mut o: model.Outbox) -> Vec<model.Intent> { std.mem.take(mut o.intents) }

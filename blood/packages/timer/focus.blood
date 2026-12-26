@@ -1,0 +1,73 @@
+/// The focus timer: focus blocks with short breaks between them and a long break after every few,
+/// as Electron's \`src/shared/focus.ts\` runs them. Pure moves over epoch milliseconds, so a running
+/// block is a deadline the state thread keeps (\`model.Focus\` in the interface state) and it
+/// survives a restart.
+namespace timer
+
+/// A block that ended this long ago ended while mint was closed or asleep: it ends quietly.
+pub const LATE_MS: f64 = 60_000.0
+
+pub fn phase_name(p: model.FocusPhase) -> str {
+    match p {
+        .Focus => "Focus"
+        .Short => "Short break"
+        .Long => "Long break"
+    }
+}
+
+pub fn phase_length(spec: model.FocusSpec, phase: model.FocusPhase) -> f64 {
+    let minutes = match phase {
+        .Focus => spec.focus_minutes
+        .Short => spec.short_break_minutes
+        .Long => spec.long_break_minutes
+    }
+    (minutes * 60_000).to_f64()
+}
+
+pub fn remaining(state: model.FocusState, spec: model.FocusSpec, now: f64) -> f64 {
+    if state.ends_at is .Some(end) { return std.num.max(0.0, end - now) }
+    state.left ?? phase_length(spec, state.phase)
+}
+
+pub fn is_running(state: model.FocusState) -> bool { state.ends_at.is_some() }
+
+pub fn start(state: model.FocusState, spec: model.FocusSpec, now: f64) -> model.FocusState {
+    if state.ends_at.is_some() { return state }
+    model.FocusState { phase: state.phase, ends_at: .Some(now + remaining(state, spec, now)), left: .None, done: state.done }
+}
+
+pub fn pause(state: model.FocusState, spec: model.FocusSpec, now: f64) -> model.FocusState {
+    if state.ends_at.is_none() { return state }
+    model.FocusState { phase: state.phase, ends_at: .None, left: .Some(remaining(state, spec, now)), done: state.done }
+}
+
+/// The next phase, as when this one ends or is skipped: focus leads to a short break, or a long
+/// one once the cycle is full, and a long break starts a new cycle. \`run\` starts it at once.
+pub fn advance(state: model.FocusState, spec: model.FocusSpec, now: f64, run: bool) -> model.FocusState {
+    let done = state.done
+    let phase: model.FocusPhase = .Focus
+    if state.phase == .Focus {
+        done += 1
+        phase = if done >= spec.rounds { .Long } else { .Short }
+    } else if state.phase == .Long {
+        done = 0
+    }
+    model.FocusState { phase, done, left: .None, ends_at: if run { .Some(now + phase_length(spec, phase)) } else { .None } }
+}
+
+/// Time left as \`m:ss\`, rounded up so \`0:00\` shows only at the end.
+pub fn clock(ms: f64) -> str {
+    let total = (ms / 1000.0).ceil().to_u64()
+    let s = total % 60
+    "${total / 60}:${if s < 10 { "0" } else { "" }}$s"
+}
+
+/// What the learner is told when a phase ends.
+pub fn end_message(ended: model.FocusPhase, next: model.FocusState, spec: model.FocusSpec) -> str {
+    let length = "${(phase_length(spec, next.phase) / 60_000.0).to_u64()}-minute"
+    if ended == .Focus {
+        if next.phase == .Long { return "${spec.rounds} focus blocks done. Take a $length long break." }
+        return "Focus block done. Take a $length break."
+    }
+    if next.ends_at.is_some() { "Break over. Focusing for ${spec.focus_minutes} minutes." } else { "Break over. Start the next focus block when you are ready." }
+}

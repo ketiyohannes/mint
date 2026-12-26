@@ -1,0 +1,313 @@
+/// Test-only stand-ins for the runtime's slow parts: a provider that follows a script written
+/// in its prompt, and a disk whose saves can be held. Never linked into the app.
+namespace fixtures
+
+/// libc's `read`. A job blocked here holds its thread and never sees cancellation: the worst
+/// case for a stalled job.
+pub shareable extern service Raw {
+    fn read(fd: i32, mut b: [u8]) -> i64 = "read"
+}
+
+/// libc's time zone, for tests of the local day: `TZ` set in this process only, never the
+/// system's settings. Strings go as NUL-terminated bytes.
+pub shareable extern service Zone {
+    fn setenv(@ptr name: [u8], @ptr value: [u8], overwrite: i32) -> i32 = "setenv"
+    fn unsetenv(@ptr name: [u8]) -> i32 = "unsetenv"
+    fn tzset() = "tzset"
+}
+
+priv fn c_text(s: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for i in 0..s.len() { b.push(s.byte(i)) }
+    b.push(0u8)
+    b
+}
+
+/// Sets `TZ` to `zone` and has libc read it again. Answers `setenv`'s result: 0 when set.
+pub fn set_zone(zone: str) -> i32 needs { fixtures.Zone } {
+    let r = fixtures.Zone.setenv(c_text("TZ"), c_text(zone), 1i32)
+    fixtures.Zone.tzset()
+    r
+}
+
+/// Unsets `TZ`, so libc reads the system's zone again.
+pub fn clear_zone() needs { fixtures.Zone } {
+    let _ = fixtures.Zone.unsetenv(c_text("TZ"))
+    fixtures.Zone.tzset()
+}
+
+/// A program that ignores SIGTERM, says `ready` once it does, and then writes nothing until it is
+/// killed. Before `ready` it may not have set its handler yet, and SIGTERM would end it. It gives
+/// up after five minutes, so a test that fails before killing it does not leave it behind for long.
+pub fn stubborn_child() -> Vec<str> {
+    ["/usr/bin/perl", "-e", "$$SIG{TERM} = 'IGNORE'; $$| = 1; print qq(ready\n); sleep 300"]
+}
+
+/// A program that says `ready` and then waits until a signal ends it; SIGTERM does, as it ends
+/// most programs.
+pub fn ordinary_child() -> Vec<str> { ["/usr/bin/perl", "-e", "$$| = 1; print qq(ready\n); sleep 300"] }
+
+/// A program that says `ready` and then starts one process after another in its own group, each
+/// sleeping 20 s, killing the oldest beyond 100, for a minute. It and they ignore SIGTERM. A group
+/// signalled once while it starts one can keep that one alive.
+pub fn breeder_child() -> Vec<str> {
+    ["/usr/bin/perl", "-e", "$$SIG{TERM} = 'IGNORE'; $$SIG{CHLD} = 'IGNORE'; $$| = 1; print qq(ready\n); my @k; my $$end = time + 60; while (time < $$end) { my $$p = fork; if (defined $$p && $$p == 0) { exec '/bin/sleep', '20' } push @k, $$p if $$p; kill 9, shift @k if @k > 100 }"]
+}
+
+/// What [[fixtures.stubborn_child]] and [[fixtures.ordinary_child]] write once they are set up,
+/// and what the `child` and `ordinary` steps report then.
+pub const CHILD_READY: str = "ready"
+
+/// How long the `breed` step lets its child start processes before it ends it.
+pub const BREED_NS: u64 = 100_000_000
+
+/// Starts `argv` as the job's child, reports [[fixtures.CHILD_READY]] when the child says it,
+/// and blocks reading its output until it dies.
+priv fn run_child(ctx: services.JobCtx, argv: Vec<str>) needs { std.sys.Process, services.Spawner, services.Signal, std.sys.Clock } fails { services.JobFailed } {
+    let child = ctx.spawn(argv, services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
+    let out = std.bytes.Bytes.new()
+    let ready = false
+    loop {
+        let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        if !ready && (out.to_str() ?? "").contains("$CHILD_READY\n") {
+            ready = true
+            ctx.say(CHILD_READY)
+        }
+    }
+    ctx.end_child(move child)
+}
+
+/// How many MiB [[fixtures.noisy_child]] writes to stderr.
+pub const NOISE_MIB: u64 = 512
+
+/// The last thing [[fixtures.noisy_child]] writes to stderr.
+pub const NOISE_END: str = "<end of the noise>"
+
+/// A program that writes [[fixtures.NOISE_MIB]] MiB to stderr, then [[fixtures.NOISE_END]], then
+/// `done` to stdout, and exits.
+pub fn noisy_child() -> Vec<str> {
+    ["/usr/bin/perl", "-e", "my $$m = 'x' x 1048576; print STDERR $$m for 1 .. $NOISE_MIB; print STDERR '$NOISE_END'; close STDERR; print qq(done\n)"]
+}
+
+/// A program that prints the folder it runs in, then every variable of its environment, sorted.
+pub fn env_child() -> Vec<str> { ["/usr/bin/perl", "-e", "use Cwd; print getcwd(), qq(\n); print qq($$_=$$ENV{$$_}\n) for sort keys %ENV"] }
+
+/// A program that writes one line and exits at once.
+pub fn quick_child() -> Vec<str> { ["/usr/bin/perl", "-e", "print qq(done\n)"] }
+
+/// Answers by running the steps in the prompt, separated by `;`:
+/// - `say:TEXT` reports TEXT;
+/// - `fd:N` blocks in libc `read` on descriptor N until a byte arrives, ignoring cancellation;
+/// - `child` starts `stubborn_child`, reports [[fixtures.CHILD_READY]] once the child ignores
+///   SIGTERM, and blocks reading its output until it dies; `child:MARK` adds MARK to its
+///   arguments, so a `Gate` can pick its spawn out. Until that report, a test cannot tell a
+///   stubborn child from one SIGTERM still ends;
+/// - `ordinary` does the same with `ordinary_child`, which SIGTERM ends;
+/// - `breeder` does the same with `breeder_child`;
+/// - `breed` starts `breeder_child`, waits until it is ready, reports `group:N` with its process
+///   group, lets it start processes for `BREED_NS`, ends it as a job ends a child it no longer
+///   wants, and reports `ended`;
+/// - `quick` starts `quick_child`, reads its output until it exits, and ends it;
+/// - `noisy` starts `noisy_child`, reads its stdout until it exits, reports `tail:LEN:ENDS` with
+///   the length of the stderr it kept and whether that ends with `NOISE_END`, ends it and reports
+///   `read:` with what it read;
+/// - `env:DIR` starts `env_child` in DIR with only `MINT_GIVEN` set, and reports what it printed;
+/// - `flood:N` reports N pieces of text as fast as the queue takes them;
+/// - `wait` waits for cancellation and returns; `stopped` waits for it and goes on;
+/// - `fail:TEXT` fails with TEXT written for the learner; `crash:TEXT` fails with TEXT as an
+///   internal cause, as an unexpected error would;
+/// - `key` borrows the Anthropic key from the secret store, as a job that calls Claude does,
+///   and reports `key:yes` or `key:no`, never the key.
+pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Process, fixtures.Raw, services.Spawner, services.Signal, store.SecretStore, std.sys.Clock } {
+    fn answer(prompt: str, ctx: services.JobCtx) fails { services.JobFailed } {
+        for step in prompt.split(";") {
+            if step.starts_with("say:") {
+                ctx.say(step[4..])
+            } else if step.starts_with("fd:") {
+                let fd = std.num.parse_u64(step[3..]) ?? 0
+                let b: [u8; 1] = [0u8]
+                let _ = fixtures.Raw.read(fd.to_i32(), mut b)
+            } else if step == "child" || step.starts_with("child:") {
+                let argv = stubborn_child()
+                if step != "child" { argv.push(step[6..].clone()) }
+                run_child(ctx, argv)?
+            } else if step == "ordinary" {
+                run_child(ctx, ordinary_child())?
+            } else if step == "breeder" {
+                run_child(ctx, breeder_child())?
+            } else if step == "breed" {
+                let child = ctx.spawn(breeder_child(), services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
+                let out = std.bytes.Bytes.new()
+                loop {
+                    let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
+                    if n == 0 || (out.to_str() ?? "").contains("$CHILD_READY\n") { break }
+                }
+                ctx.say("group:${child.pid()}")
+                let _ = ctx.pause(BREED_NS)
+                ctx.end_child(move child)
+                ctx.say("ended")
+            } else if step == "quick" {
+                let child = ctx.spawn(quick_child(), services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
+                let out = std.bytes.Bytes.new()
+                loop {
+                    let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
+                    if n == 0 { break }
+                }
+                ctx.end_child(move child)
+            } else if step == "noisy" {
+                let child = ctx.spawn(noisy_child(), services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
+                let out = std.bytes.Bytes.new()
+                loop {
+                    let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
+                    if n == 0 { break }
+                }
+                let tail = child.stderr_tail()
+                ctx.say("tail:${tail.len()}:${tail.ends_with(NOISE_END)}")
+                ctx.end_child(move child)
+                ctx.say("read:${out.to_str() ?? ""}")
+            } else if step.starts_with("env:") {
+                let env = services.ChildEnv.empty()
+                env.set("MINT_GIVEN", "only this")
+                let child = ctx.spawn(env_child(), env, step[4..].clone()) catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
+                let out = std.bytes.Bytes.new()
+                loop {
+                    let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
+                    if n == 0 { break }
+                }
+                ctx.end_child(move child)
+                ctx.say(std.bytes.Bytes.into_str_lossy(move out))
+            } else if step.starts_with("flood:") {
+                let n = std.num.parse_u64(step[6..]) ?? 0
+                for _i in 0..n { ctx.say("x") }
+            } else if step == "wait" {
+                while !ctx.pause(1_000_000_000) {}
+                return
+            } else if step == "stopped" {
+                while !ctx.pause(1_000_000_000) {}
+            } else if step.starts_with("fail:") {
+                fail services.JobFailed { failure: .Learner { message: step[5..].clone() } }
+            } else if step.starts_with("crash:") {
+                fail services.JobFailed { failure: .Internal { cause: step[6..].clone() } }
+            } else if step == "key" {
+                let lent = store.SecretStore.lend(.Anthropic)
+                let held = lent.is_some()
+                if move lent is .Some(k) { k.discard() }
+                ctx.say(if held { "key:yes" } else { "key:no" })
+            }
+        }
+    }
+}
+
+priv struct GateState {
+    held: bool = false
+    entered: u64 = 0
+    left: u64 = 0
+    delay_ns: u64 = 0
+    /// Only saves whose path contains this are held or delayed.
+    only: str = ""
+    /// The pids `HeldSpawner` started, in order.
+    pids: Vec<u32> = []
+    /// Folder removals whose path contains this fail, when it is not empty.
+    failing_removes: str = ""
+}
+
+/// Holds or delays the saves of `SlowDisk`. Every handle shares one state.
+pub struct Gate { priv state: std.sync.Shared<std.sync.Mutex<fixtures.GateState>> }
+
+pub fn Gate.new() -> fixtures.Gate { fixtures.Gate { state: std.sync.Shared.new_mutex(fixtures.GateState {}) } }
+
+pub fn Gate.share(g: fixtures.Gate) -> fixtures.Gate { fixtures.Gate { state: g.state.share() } }
+
+pub fn Gate.close(move g: fixtures.Gate) {
+    let fixtures.Gate { state } = move g
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Holds every later save whose path contains `only` until `release`.
+pub fn Gate.hold(g: fixtures.Gate, only: str) {
+    std.sync.Shared.with_mutex(g.state) { mut s => { s.held = true; s.only = only.clone() } }
+}
+
+pub fn Gate.release(g: fixtures.Gate) { std.sync.Shared.with_mutex(g.state) { mut s => s.held = false } }
+
+/// Makes every later save whose path contains `only` take at least `ns`.
+pub fn Gate.delay(g: fixtures.Gate, only: str, ns: u64) {
+    std.sync.Shared.with_mutex(g.state) { mut s => { s.delay_ns = ns; s.only = only.clone() } }
+}
+
+/// Makes every later folder removal whose path contains `only` fail.
+pub fn Gate.fail_removes(g: fixtures.Gate, only: str) {
+    std.sync.Shared.with_mutex(g.state) { mut s => s.failing_removes = only.clone() }
+}
+
+/// Every pid `HeldSpawner` has started.
+pub fn Gate.pids(g: fixtures.Gate) -> Vec<u32> { std.sync.Shared.with_mutex(g.state) { mut s => s.pids.clone() } }
+
+/// How many saves have started.
+pub fn Gate.entered(g: fixtures.Gate) -> u64 { std.sync.Shared.with_mutex(g.state) { mut s => s.entered } }
+
+/// How many saves have finished.
+pub fn Gate.left(g: fixtures.Gate) -> u64 { std.sync.Shared.with_mutex(g.state) { mut s => s.left } }
+
+/// Waits until at least `n` saves have started, polling for up to `timeout_ns`.
+pub fn Gate.wait_entered(g: fixtures.Gate, n: u64, timeout_ns: u64) -> bool needs { std.tasks.Tasks, std.sys.Clock } {
+    let until = std.sys.Clock.now() + timeout_ns
+    while g.entered() < n {
+        if std.sys.Clock.now() > until { return false }
+        let _ = std.tasks.sleep(std.time.nanos(200_000)) catch { std.tasks.Cancelled {} => return false }
+    }
+    true
+}
+
+priv fn pass(g: fixtures.Gate, path: str) needs { std.tasks.Tasks, std.sys.Clock } {
+    let (gated, delay) = std.sync.Shared.with_mutex(g.state) { mut s =>
+        s.entered += 1
+        let hit = s.only.is_empty() || path.contains(s.only)
+        (hit, if hit { s.delay_ns } else { 0 })
+    }
+    if gated {
+        let start = std.sys.Clock.now()
+        while is_held(g) {
+            let _ = std.tasks.sleep(std.time.nanos(200_000)) catch { std.tasks.Cancelled {} => return }
+        }
+        while std.sys.Clock.now() - start < delay {
+            let _ = std.tasks.sleep(std.time.nanos(500_000)) catch { std.tasks.Cancelled {} => return }
+        }
+    }
+}
+
+priv fn is_held(g: fixtures.Gate) -> bool { std.sync.Shared.with_mutex(g.state) { mut s => s.held } }
+
+priv fn passed(g: fixtures.Gate) { std.sync.Shared.with_mutex(g.state) { mut s => s.left += 1 } }
+
+/// The real spawner, holding or slowing each spawn a `Gate` picks (by its arguments, joined
+/// with spaces) after the process has started and before the job gets it back to register.
+pub layer HeldSpawner(move gate: fixtures.Gate): services.Spawner needs { services.Spawner, std.tasks.Tasks, std.sys.Clock } {
+    defer fixtures.Gate.close(move gate)
+    fn spawn(argv: Vec<str>, env: services.ChildEnv, cwd: str) -> std.sys.IoChild fails { std.sys.IoError } {
+        let io = services.Spawner.spawn(argv, env, cwd)?
+        let pid = io.pid()
+        std.sync.Shared.with_mutex(gate.state) { mut s => s.pids.push(pid) }
+        pass(gate, std.text.join(argv, " "))
+        passed(gate)
+        io
+    }
+}
+
+/// The real disk, with saves a `Gate` can hold or slow down and folder removals it can fail.
+pub layer SlowDisk(move gate: fixtures.Gate): store.Disk needs { store.Disk, std.tasks.Tasks, std.sys.Clock } {
+    defer fixtures.Gate.close(move gate)
+    fn save(path: str, bytes: [u8]) fails { store.DiskError } {
+        pass(gate, path)
+        let r = try { store.Disk.save(path, bytes)? }
+        passed(gate)
+        if r.is_err() { fail store.DiskError { path: path.clone() } }
+    }
+    fn remove_tree(path: str) fails { store.DiskError } {
+        let refuse = std.sync.Shared.with_mutex(gate.state) { mut s => !s.failing_removes.is_empty() && path.contains(s.failing_removes) }
+        if refuse { fail store.DiskError { path: path.clone() } }
+        store.Disk.remove_tree(path)?
+    }
+    ..
+}

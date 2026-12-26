@@ -1,0 +1,180 @@
+/// Every recorded answer of today's TypeScript for the shared functions model ports, replayed.
+namespace model.golden_tests
+
+/// Argument `i` of a call as it would be on disk: `undefined` is null, and an object member
+/// holding it is left out, as JSON.stringify does.
+priv fn arg(c: replay.Case, i: u64) -> std.json.Value {
+    if i >= c.args.len() { return .Null }
+    on_disk(c.args[i])
+}
+
+priv fn on_disk(v: std.json.Value) -> std.json.Value {
+    if replay.tag(v) == .Some("undefined") { return .Null }
+    match v {
+        .Object { keys, values } => {
+            let ks: Vec<str> = []
+            let vs: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                if replay.tag(values[i]) == .Some("undefined") { continue }
+                ks.push(keys[i].clone())
+                vs.push(on_disk(values[i]))
+            }
+            model.object_of(move ks, move vs)
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(on_disk(items[i])) }
+            std.json.Value.List { items: out }
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn returned(c: replay.Case) -> std.json.Value {
+    match c.returns {
+        .Some(r) => r.clone()
+        .None => std.json.Value.Null
+    }
+}
+
+priv fn text(v: std.json.Value) -> str { v.as_str() ?? "" }
+
+priv fn value_of<T: std.Json>(x: T) -> std.json.Value { std.json.Value.parse(std.json.encode(x)) ?? std.json.Value.Null }
+
+priv fn decoded<T: std.Json>(v: std.json.Value) -> Option<T> {
+    let r = try { std.json.decode<T>(v.encode())? }
+    match move r {
+        .Ok(t) => .Some(t)
+        .Err(_) => .None
+    }
+}
+
+/// Fails naming the call, so a mismatch says which recorded case it was.
+priv fn same(got: std.json.Value, c: replay.Case, at: str) needs { std.r#test.Asserts } {
+    let want = returned(c)
+    if got != want { std.r#test.fail_msg("$at: got ${got.encode()}, Electron gave ${want.encode()} for ${std.json.encode(c.args)}") }
+}
+
+priv fn is_undefined(c: replay.Case) -> bool { c.returns is .Some(r) && replay.tag(r) == .Some("undefined") }
+
+test "focus sanitize gives Electron's spec for every recorded input" {
+    provide { std.sys.Host } {
+        for c in replay.cases("src/shared/focus.ts", "sanitizeFocus") {
+            assert decoded<model.FocusSpec>(returned(c)) is .Some(want) && model.FocusSpec.sanitize(arg(c, 0)) == want
+        }
+    }
+}
+
+test "study depths and their checks are Electron's" {
+    provide { std.sys.Host } {
+        for c in replay.cases("src/shared/depth.ts", "isStudyDepth") {
+            same(.Bool { value: decoded<model.StudyDepth>(arg(c, 0)) is .Some(_) }, c, "isStudyDepth")
+        }
+        for c in replay.cases("src/shared/depth.ts", "depthChecks") {
+            let .Some(d) = decoded<model.StudyDepth>(arg(c, 0)) else { assert false; continue }
+            same(value_of(d.checks()), c, "depthChecks")
+        }
+    }
+}
+
+test "a lesson's checks and steps match Electron's for every recorded lesson" {
+    provide { std.sys.Host } {
+        for c in replay.cases("src/shared/depth.ts", "sessionChecks") {
+            let .Some(s) = decoded<model.Session>(arg(c, 0)) else { assert false; continue }
+            let .Some(d) = decoded<model.StudyDepth>(arg(c, 1)) else { assert false; continue }
+            same(value_of(model.session_checks(s, d)), c, "sessionChecks")
+        }
+        for c in replay.cases("src/shared/depth.ts", "sessionPhases") {
+            let .Some(s) = decoded<model.Session>(arg(c, 0)) else { assert false; continue }
+            let .Some(d) = decoded<model.StudyDepth>(arg(c, 1)) else { assert false; continue }
+            same(value_of(model.session_phases(s, d)), c, "sessionPhases")
+        }
+    }
+}
+
+test "a class's mode, reading times and explain requests are Electron's" {
+    provide { std.sys.Host } {
+        for c in replay.cases("src/shared/mode.ts", "classMode") {
+            let .Some(m) = decoded<model.ClassMeta>(arg(c, 0)) else { assert false; continue }
+            same(value_of(m.mode_or_course()), c, "classMode")
+        }
+        for c in replay.cases("src/shared/mode.ts", "readingTime") {
+            same(.Str { value: model.reading_time(arg(c, 0).as_f64() ?? 0.0) }, c, "readingTime")
+        }
+        for c in replay.cases("src/shared/mode.ts", "explainRequest") {
+            same(.Str { value: model.explain_request(text(arg(c, 0))) }, c, "explainRequest")
+        }
+    }
+}
+
+test "language names and labels are Electron's" {
+    provide { std.sys.Host } {
+        for c in replay.cases("src/shared/languages.ts", "languageFromName") {
+            let got = match model.LanguageId.from_name(text(arg(c, 0))) {
+                .Some(l) => value_of(l)
+                .None => std.json.Value.Null
+            }
+            same(got, c, "languageFromName")
+        }
+        for c in replay.cases("src/shared/languages.ts", "languageLabel") {
+            let .Some(l) = decoded<model.LanguageId>(arg(c, 0)) else { assert false; continue }
+            same(.Str { value: l.label() }, c, "languageLabel")
+        }
+    }
+}
+
+test "a typed domain is reduced to Electron's bare host" {
+    provide { std.sys.Host } {
+        for c in replay.cases("src/shared/links.ts", "normalizeDomain") {
+            same(.Str { value: model.normalize_domain(text(arg(c, 0))) }, c, "normalizeDomain")
+        }
+    }
+}
+
+test "a plan's lessons are listed and found as Electron does" {
+    provide { std.sys.Host } {
+        for c in replay.cases("src/shared/curriculum.ts", "allTopics") {
+            let plan = decoded<model.Curriculum>(arg(c, 0))
+            assert arg(c, 0) == .Null || plan is .Some(_)
+            assert decoded<Vec<model.Topic>>(returned(c)) is .Some(want) && model.all_topics(plan) == want
+        }
+        for c in replay.cases("src/shared/curriculum.ts", "findTopic") {
+            let .Some(plan) = decoded<model.Curriculum>(arg(c, 0)) else { assert false; continue }
+            // An id that cannot name a lesson (`nothing like this`) finds none.
+            let found: Option<model.Topic> = .None
+            if model.Id.parse<model.id.Topic>(text(arg(c, 1))) is .Some(id) { found = model.find_topic(.Some(plan), id) }
+            if is_undefined(c) { assert found is .None } else { assert decoded<model.Topic>(returned(c)) == found && found is .Some(_) }
+        }
+    }
+}
+
+test "palettes, theme preferences, fonts and sizes accept what Electron accepts" {
+    provide { std.sys.Host } {
+        for c in replay.cases("src/shared/appearance.ts", "isPaletteId") {
+            same(.Bool { value: arg(c, 0).is_str() && model.PaletteId.parse(text(arg(c, 0))) is .Some(_) }, c, "isPaletteId")
+        }
+        for c in replay.cases("src/shared/appearance.ts", "isThemePref") {
+            same(.Bool { value: arg(c, 0).is_str() && model.ThemePref.parse(text(arg(c, 0))) is .Some(_) }, c, "isThemePref")
+        }
+        for c in replay.cases("src/shared/appearance.ts", "isFontId") {
+            same(.Bool { value: decoded<model.FontId>(arg(c, 0)) is .Some(_) }, c, "isFontId")
+        }
+        for c in replay.cases("src/shared/appearance.ts", "isMonoFontId") {
+            same(.Bool { value: decoded<model.MonoFontId>(arg(c, 0)) is .Some(_) }, c, "isMonoFontId")
+        }
+        for c in replay.cases("src/shared/appearance.ts", "isFontSize") {
+            same(.Bool { value: decoded<model.FontSize>(arg(c, 0)) is .Some(_) }, c, "isFontSize")
+        }
+    }
+}
+
+test "a theme preference resolves to the palette Electron shows" {
+    provide { std.sys.Host } {
+        // The colours are kit's; the palette chosen is model's.
+        for c in replay.cases("src/shared/appearance.ts", "resolvePalette") {
+            let .Some(pref) = model.ThemePref.parse(text(arg(c, 0))) else { assert false; continue }
+            let want = returned(c).get_view("id") ?? std.json.Value.Null
+            assert value_of(pref.resolve(arg(c, 1).as_bool() ?? false)) == want
+        }
+    }
+}

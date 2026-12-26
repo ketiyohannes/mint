@@ -1,0 +1,192 @@
+namespace mint.runtime_tests
+
+// Proof 5: deleting a class drops its late results. Nothing reaches the UI and nothing
+// reappears on disk, even for a result already queued when the delete is applied, while a
+// request of another class still gets its result. Every request the delete stops is answered
+// `Stopped` exactly once, before the delete's own answer, whether or not the folder went.
+
+priv fn dir_of(root: str, name: str) -> str { std.path.join(std.path.join(root, "classes"), name) }
+
+priv fn late_after_delete(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, std.sys.Clock, std.sys.Fs } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "doomed")
+    assert load(mut link, rt, mut seen, "doomed")
+    let gate = new_pipe()
+    let k = key("doomed", 1)
+    let _ = link.send(rt, ask(k, "say:early;fd:${gate.r};say:late"))
+    assert await_event(mut link, rt, mut seen, delta(k, "early"), 5_000_000_000)
+    let del = delete(mut link, rt, "doomed")
+    assert await_event(mut link, rt, mut seen, deleted("doomed"), 5_000_000_000)
+    assert !exists(dir_of(root, "doomed"))
+    write_bytes(gate.w, 1)
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    assert !anything_after_delete(seen, class("doomed"), [k.request])
+    assert stopped_before(seen, k, del)
+    assert replies(seen, k) == "early"
+    assert !exists(dir_of(root, "doomed"))
+    close_pipe(gate)
+}
+
+test "a job that finishes after its class is deleted is answered Stopped once and reaches neither the UI nor the disk" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-delete")?
+        let rt = mint.Runtime.open()
+        rt.serve(dir.path()) { mut link => late_after_delete(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}
+
+priv fn queued_before_delete(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fixtures.Gate) needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "doomed")
+    make_class(root, "other")
+    assert load(mut link, rt, mut seen, "doomed")
+    assert load(mut link, rt, mut seen, "other")
+    let gate = new_pipe()
+    let k = key("doomed", 1)
+    let _ = link.send(rt, ask(k, "fd:${gate.r};say:late-1;say:late-2"))
+    // Hold the state thread inside a save of another class.
+    disk.hold("interface")
+    let entered = disk.entered()
+    let _ = link.send(rt, draft("other", "draft", "hello"))
+    assert disk.wait_entered(entered + 1, 5_000_000_000)
+    // The job finishes while the state thread is held: its three reports wait in the queue.
+    write_bytes(gate.w, 1)
+    let until = now() + 5_000_000_000
+    while rt.reports_waiting() < 3 && now() < until {
+        let _ = std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled {} => break }
+    }
+    assert rt.reports_waiting() == 3
+    // The delete is queued behind the save; commands are applied before queued reports.
+    let del = delete(mut link, rt, "doomed")
+    disk.release()
+    assert await_event(mut link, rt, mut seen, deleted("doomed"), 5_000_000_000)
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    assert count_replies(seen, k) == 0
+    assert !anything_after_delete(seen, class("doomed"), [k.request])
+    assert stopped_before(seen, k, del)
+    assert !exists(dir_of(root, "doomed"))
+    assert saved_draft(root, "other", "draft") == "hello"
+    close_pipe(gate)
+}
+
+test "a result already queued when the delete is applied is dropped too, and its request is answered Stopped once" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-delete-queued")?
+        let gate = fixtures.Gate.new()
+        provide { store.Disk.Live, fixtures.SlowDisk(gate.share()) } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => queued_before_delete(mut link, rt, dir.path(), gate) }
+            rt.close()
+        }
+        gate.close()
+        dir.close()?
+    }
+}
+
+priv fn other_class_survives(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, std.sys.Clock, std.sys.Fs } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "doomed")
+    make_class(root, "kept")
+    assert load(mut link, rt, mut seen, "doomed")
+    assert load(mut link, rt, mut seen, "kept")
+    let g1 = new_pipe()
+    let g2 = new_pipe()
+    let gone = key("doomed", 1)
+    let live = key("kept", 2)
+    let _ = link.send(rt, ask(gone, "say:a;fd:${g1.r};say:b"))
+    let _ = link.send(rt, ask(live, "say:a;fd:${g2.r};say:b"))
+    assert await_event(mut link, rt, mut seen, delta(gone, "a"), 5_000_000_000)
+    assert await_event(mut link, rt, mut seen, delta(live, "a"), 5_000_000_000)
+    let del = delete(mut link, rt, "doomed")
+    assert await_event(mut link, rt, mut seen, deleted("doomed"), 5_000_000_000)
+    write_bytes(g1.w, 1)
+    write_bytes(g2.w, 1)
+    assert await_event(mut link, rt, mut seen, done(live), 5_000_000_000)
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    assert replies(seen, live) == "ab"
+    assert reply_file(root, live) == "ab"
+    assert replies(seen, gone) == "a"
+    assert !anything_after_delete(seen, class("doomed"), [gone.request])
+    assert stopped_before(seen, gone, del)
+    assert !exists(dir_of(root, "doomed"))
+    close_pipe(g1)
+    close_pipe(g2)
+}
+
+test "deleting one class leaves another class's running request alone" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-delete-other")?
+        let rt = mint.Runtime.open()
+        rt.serve(dir.path()) { mut link => other_class_survives(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}
+
+priv fn delete_fails(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fixtures.Gate) needs { mint.Pipe, std.sys.Clock, std.sys.Fs } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "doomed")
+    assert load(mut link, rt, mut seen, "doomed")
+    let gate = new_pipe()
+    let k = key("doomed", 1)
+    let _ = link.send(rt, ask(k, "say:early;fd:${gate.r};say:late"))
+    assert await_event(mut link, rt, mut seen, delta(k, "early"), 5_000_000_000)
+    disk.fail_removes("doomed")
+    let _ = delete(mut link, rt, "doomed")
+    let refused = await_event(mut link, rt, mut seen, .Answer { request: delete_request("doomed"), outcome: .Failed { failure: .Internal { cause: "could not remove ${dir_of(root, "doomed")}" } } }, 5_000_000_000)
+    // A Pong after the delete means every event the delete produced has arrived.
+    let after = ping(mut link, rt, mut seen, 1, 5_000_000_000).is_some()
+    write_bytes(gate.w, 1)
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    close_pipe(gate)
+    assert refused
+    assert after
+    assert !seen.contains(deleted("doomed"))
+    assert exists(dir_of(root, "doomed"))
+    // Its request was still stopped, keeping what it had produced, and what the job sent after
+    // the delete was dropped.
+    assert replies(seen, k) == "early"
+    assert stopped_before(seen, k, delete_request("doomed"))
+    assert stopped_kept(seen, k) == .Some("early")
+}
+
+test "a delete whose folder removal fails is answered as failed, does not claim the class is gone, and still stops its requests with one answer each" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-delete-fails")?
+        let gate = fixtures.Gate.new()
+        provide { store.Disk.Live, fixtures.SlowDisk(gate.share()) } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => delete_fails(mut link, rt, dir.path(), gate) }
+            rt.close()
+        }
+        gate.close()
+        dir.close()?
+    }
+}
+
+/// `k` was answered exactly once, `Stopped`, before its class's `ClassDeleted` (when there is
+/// one) and before the answer to `del`, and nothing named it after that answer.
+priv fn stopped_before(seen: Vec<model.Event>, k: Key, del: model.RequestId) -> bool {
+    let end = seen.len()
+    let answers: u64 = 0
+    let stopped_at = end
+    let deleted_at = end
+    let del_at = end
+    for i in 0..end {
+        let e = seen[i]
+        if e is .Answer { request, outcome } && request == k.request {
+            answers += 1
+            if outcome is .Stopped { stopped_at = i }
+        }
+        if e is .ClassDeleted { class } && class == k.class && deleted_at == end { deleted_at = i }
+        if e is .Answer { request, .. } && request == del && del_at == end { del_at = i }
+    }
+    if answers != 1 || stopped_at == end || del_at == end { return false }
+    if stopped_at > del_at || (deleted_at < end && stopped_at > deleted_at) { return false }
+    for i in stopped_at + 1..end { if names_request(seen[i], k.request) { return false } }
+    true
+}

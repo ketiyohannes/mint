@@ -1,0 +1,103 @@
+namespace model.command_tests
+
+test "text is cut to Electron's limits in UTF-16 units, never inside a character" {
+    let long: str = ""
+    for _i in 0..3999u64 { long.push("a") }
+    long.push("🙂")
+    let m = model.Text.make<model.limit.Message>("  $long  ")
+    assert model.utf16_len(m.text()) == 3999
+    let a = model.Text.make<model.limit.ToolArg>("  two\t\n words  ")
+    assert a.text() == "two words"
+    assert model.Text.make<model.limit.Message>(" \n ").is_blank()
+    assert model.Text.make<model.limit.Code>("  x").text() == "  x"
+}
+
+test "a study answer over its limit is refused whole instead of cut" {
+    let ok = "x = 1"
+    assert model.Text.whole<model.limit.Answer>("  $ok ") is .Some(_)
+    let long: str = ""
+    for _i in 0..12_001u64 { long.push("y") }
+    assert model.Text.whole<model.limit.Answer>(long) is .None
+}
+
+test "the outbox hands out request ids that never repeat" {
+    let out = model.Outbox.new()
+    let a = out.ask(.Settings(.Get))
+    let b = out.ask(.Updates(.Check))
+    assert a != b
+    let _ = out.take_commands()
+    assert out.ask(.Settings(.Get)) != b
+}
+
+test "only interface state and autosaves coalesce, and commands name their class" {
+    let c = model.Id.of<model.id.Class>("algebra")
+    let ask: model.Command = .Ask { request: model.RequestId { raw: 1 }, op: .Classes(.Remove { class: c.clone() }) }
+    assert ask.coalesce_key() is .None && ask.class() == .Some(c.clone())
+    let save: model.Command = .Autosave { save: .Sticky { class: c.clone(), annotation: model.Id.of<model.id.Annotation>("a1"), text: model.Text.make("note") } }
+    assert save.coalesce_key() == .Some("autosave/sticky/algebra/a1") && save.class() == .Some(c.clone())
+    let setting: model.Command = .Ask { request: model.RequestId { raw: 2 }, op: .Settings(.Get) }
+    assert setting.class() is .None
+    let stop: model.Command = .Stop { request: model.RequestId { raw: 1 } }
+    assert stop.coalesce_key() is .None
+}
+
+test "a failure shows the learner's words, or what Electron shows for anything else" {
+    assert model.Failure.Learner { message: " No readable text was found in that source. " }.text() == "No readable text was found in that source."
+    let cause: str = "ENOENT: "
+    for _i in 0..400u64 { cause.push("x") }
+    let shown = model.Failure.Internal { cause }.text()
+    assert shown.starts_with("Something went wrong: ENOENT: ")
+    assert model.utf16_len(shown) == "Something went wrong: ".len() + 300
+    assert model.Failure.Internal { cause: "" }.text() == "Something went wrong:"
+    assert model.Failure.Internal { cause: "disk full" }.detail() == "disk full"
+}
+
+test "refusals carry Electron's own words" {
+    assert model.Refusal.ClassGone.text() == "That class no longer exists."
+    assert model.Refusal.NoLesson { asked: .Some("vectors") }.text() == "No lesson matches \"vectors\"."
+    assert model.Refusal.NoLesson { asked: .None }.text() == "Every lesson is done. Review one from the Lessons tab, or extend the plan."
+    assert model.Refusal.TermExists { term: "Basis" }.text() == "\"Basis\" is already in your glossary."
+    assert model.Refusal.NotOnTrustedList { domain: "x.org" }.text() == "x.org is not on this class's trusted list."
+}
+
+// The overwrite at the end is `std.crypto.Secret.wipe`, the only way to end the secret inside
+// it (scripts/refuses shows the others fail to compile). Its freed buffer cannot be read from
+// outside std, so this checks the overwrite where the key was before: the vector it came from.
+test "a secret lends its bytes once and is overwritten" {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(32)
+    for b in [115u8, 107u8, 45u8, 49u8] { bytes.push(b) }
+    let s = model.Secret.take(mut bytes)
+    // The caller keeps neither the bytes nor the buffer they were in: nothing to overwrite later.
+    assert bytes.is_empty() && bytes.cap() == 0
+    let lent = s.consume({ b => b.len() == 4 && b[0] == 115u8 && b[3] == 49u8 })
+    assert lent
+    let other: Vec<u8> = [1u8]
+    model.Secret.take(mut other).discard()
+    assert other.cap() == 0
+}
+
+priv fn spaced(n: u64) -> str {
+    let t: str = "  "
+    for i in 0..n { t.push(if i % 10 == 9 { " " } else { "x" }) }
+    t.push("  ")
+    t
+}
+
+test "free text in a command is cut where Electron cuts it when it keeps it, and nowhere sooner" {
+    let c = model.Id.of<model.id.Class>("algebra")
+    let long = spaced(2500)
+    // intake.autoPlan: reason.slice(0, 2000), not trimmed.
+    let plan = model.IntakeOp.AutoPlan { class: c.clone(), reason: .Some(model.Text.make(long)) }
+    assert plan is .AutoPlan { reason: .Some(r), .. } && r.text() == model.clip(long, 2000)
+    // setup.start: the goal is trimmed and kept as the mission's why, cut at 2000; the title is
+    // trimmed and kept as the mission's topic, cut at 200.
+    let start = model.ClassesOp.Start { title: .Some(model.Text.make(long)), goal: .Some(model.Text.make(long)), paths: [], urls: [], mode: .None }
+    assert start is .Start { goal: .Some(g), .. } && g.text() == model.clip_trimmed(long, 2000)
+    assert start is .Start { title: .Some(t), .. } && t.text() == model.clip_trimmed(long, 200)
+    // classes.update: the title is trimmed and cut at 120.
+    let patch = model.ClassPatch { title: .Some(model.Text.make(long)) }
+    assert patch.title is .Some(t) && t.text() == model.clip_trimmed(long, 120)
+    // cleanAnchor: a diagram's element id is cut at 200 and its label at 500, neither trimmed.
+    let anchor = model.NewAnchor.Diagram { explorable: model.Id.of<model.id.Explorable>("e1"), element_id: model.Text.make(long), label: model.Text.make(long) }
+    assert anchor is .Diagram { element_id: e, label: l, .. } && e.text() == model.clip(long, 200) && l.text() == model.clip(long, 500)
+}

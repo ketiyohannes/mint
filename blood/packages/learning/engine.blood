@@ -1,0 +1,74 @@
+/// mint's learning rules, decided by code: a model judges each answer, and these functions decide
+/// what the evidence means for progress, so a learner can always be told why something changed.
+/// Ported from Electron's \`src/main/learning/engine.ts\`; services (S08) calls them when a check
+/// is judged, a lesson starts or a review ends. S04 adds the curriculum rules, reviews due and
+/// independence.
+namespace learning
+
+/// The spaced-review ladder, in days.
+pub const REVIEW_DAYS: [u64; 6] = [1, 3, 7, 14, 30, 60]
+
+priv const DAY_MS: i64 = 86_400_000
+
+priv fn unchecked() -> model.CheckState { model.CheckState { passed: false } }
+
+/// A topic nobody has studied.
+pub fn empty_progress(topic: model.Id<model.id.Topic>) -> model.TopicProgress {
+    model.TopicProgress { topic_id: topic.clone(), status: .Locked, checks: model.Checks { explain: unchecked(), apply: unchecked(), distinguish: unchecked() }, review_stage: 0 }
+}
+
+/// Every check the topic's lessons asked for is passed: all three, unless a lighter study depth
+/// asked for fewer.
+pub fn is_mastered(p: model.TopicProgress) -> bool {
+    let required: Vec<model.CheckKind> = p.required ?? model.CHECK_KINDS.to_vec()
+    for k in required { if !p.checks.get(k).passed { return false } }
+    true
+}
+
+/// Mastery starts the review ladder, once.
+priv fn schedule_first_review(mut p: model.TopicProgress, now_ms: i64) {
+    if !is_mastered(p) || p.next_review_at.is_some() { return }
+    p.review_stage = 0
+    p.next_review_at = .Some(model.Stamp.from_unix_ms(now_ms + REVIEW_DAYS[0].to_i64() * DAY_MS))
+}
+
+/// The checks a lesson asks its topic to pass. Fewer can master a topic on the spot; a mastered
+/// topic stays mastered when a later setting asks for more.
+pub fn require_checks(p: model.TopicProgress, checks: [model.CheckKind], now_ms: i64) -> model.TopicProgress {
+    if is_mastered(p) || checks.is_empty() { return p.clone() }
+    let next = p.clone()
+    next.required = .Some(checks.to_vec())
+    schedule_first_review(mut next, now_ms)
+    next
+}
+
+/// One judged check. In a lesson a pass marks the check, and the last one needed masters the topic
+/// and schedules its first review. In a review only the time studied changes here; the outcome of
+/// the whole review is [[learning.apply_review_outcome]].
+pub fn apply_check(p: model.TopicProgress, kind: model.CheckKind, passed: bool, session: model.Id<model.id.Session>, session_kind: model.SessionType, now_ms: i64) -> model.TopicProgress {
+    let next = p.clone()
+    let now = model.Stamp.from_unix_ms(now_ms)
+    next.last_studied_at = .Some(now.clone())
+    if session_kind != .Learn { return next }
+    if passed {
+        let state = model.CheckState { passed: true, at: .Some(now), session_id: .Some(session.clone()) }
+        match kind {
+            .Explain => next.checks.explain = state
+            .Apply => next.checks.apply = state
+            .Distinguish => next.checks.distinguish = state
+        }
+    }
+    schedule_first_review(mut next, now_ms)
+    next
+}
+
+/// A finished review: passing every check climbs the ladder, any fail starts it again (mastery
+/// stays, since the learner once showed it) with a sooner review.
+pub fn apply_review_outcome(p: model.TopicProgress, all_passed: bool, now_ms: i64) -> model.TopicProgress {
+    let stage = if all_passed { std.num.min(p.review_stage + 1, REVIEW_DAYS.len() - 1) } else { 0 }
+    let next = p.clone()
+    next.review_stage = stage
+    next.last_studied_at = .Some(model.Stamp.from_unix_ms(now_ms))
+    next.next_review_at = .Some(model.Stamp.from_unix_ms(now_ms + REVIEW_DAYS[stage].to_i64() * DAY_MS))
+    next
+}

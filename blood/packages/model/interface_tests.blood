@@ -1,0 +1,171 @@
+namespace model.interface_tests
+
+priv fn algebra() -> model.Id<model.id.Class> { model.Id.of<model.id.Class>("algebra") }
+
+priv fn parse(t: str) -> std.json.Value { std.json.Value.parse(t) ?? std.json.Value.Null }
+
+test "a blank draft is no draft, and a class without drafts leaves the document" {
+    let u = model.Ui {}
+    let t = model.Id.of<model.id.Thread>("thread_1")
+    u.apply(.ChatDraft { class: algebra(), thread: .Some(t.clone()), text: "Why does" })
+    u.apply(.ChatDraft { class: algebra(), thread: .None, text: "New question" })
+    assert u.drafts.chat_text(algebra(), .Some(t.clone())) == "Why does"
+    assert u.drafts.chat_text(algebra(), .None) == "New question"
+    u.apply(.ChatDraft { class: algebra(), thread: .Some(t.clone()), text: "  \n " })
+    u.apply(.ChatDraft { class: algebra(), thread: .None, text: "" })
+    assert u.drafts.chat.len() == 0
+    u.apply(.CodeDraft { message: model.Id.of<model.id.Message>("m1"), text: "print(1)" })
+    u.apply(.CodeDraft { message: model.Id.of<model.id.Message>("m1"), text: " " })
+    assert u.drafts.code.len() == 0
+}
+
+test "study drafts keep the thirty lessons written in most recently, and go when passed or ended" {
+    let u = model.Ui {}
+    for i in 0..32u64 {
+        u.apply(.CheckDraft { session: model.Id.of<model.id.Session>("s$i"), kind: .Explain, text: "draft $i" })
+    }
+    assert u.drafts.checks.len() == model.MAX_DRAFT_LESSONS
+    assert u.drafts.checks.get_view(model.Id.of<model.id.Session>("s0")) is .None
+    assert u.drafts.checks.get_view(model.Id.of<model.id.Session>("s31")) is .Some(_)
+    let s = model.Id.of<model.id.Session>("s31")
+    u.apply(.CheckDraft { session: s.clone(), kind: .Apply, text: "x = 2" })
+    u.apply(.CheckShowing { session: s.clone(), kind: .Apply })
+    u.apply(.CheckPassed { session: s.clone(), kind: .Explain })
+    let .Some(left) = u.drafts.checks.get_view(s) else { assert false; return }
+    assert left.explain is .None && left.apply == .Some("x = 2")
+    u.apply(.LessonEnded { session: s.clone() })
+    assert u.drafts.checks.get_view(s) is .None && u.drafts.showing.get_view(s) is .None
+}
+
+test "reading places keep the two hundred sources read most recently" {
+    let u = model.Ui {}
+    let src = model.Id.of<model.id.Source>("src_1")
+    for i in 0..205u64 {
+        u.apply(.ReadingPosition { class: model.Id.of<model.id.Class>("c$i"), source: src.clone(), view: .Text, at: .Page { page: i, frac: 0.5 } })
+    }
+    assert u.positions.reading.len() == model.MAX_READING_POSITIONS
+    assert u.positions.find(model.Id.of<model.id.Class>("c4"), src, .Text) is .None
+    // Reading an old one again makes it the newest.
+    u.apply(.ReadingPosition { class: model.Id.of<model.id.Class>("c5"), source: src.clone(), view: .Text, at: .Text { block: model.Id.of<model.id.Block>("s1b2"), offset: 12.0 } })
+    assert u.positions.reading[u.positions.reading.len() - 1].class == model.Id.of<model.id.Class>("c5")
+    assert u.positions.find(model.Id.of<model.id.Class>("c5"), src, .Text) == .Some(.Text { block: model.Id.of<model.id.Block>("s1b2"), offset: 12.0 })
+    assert u.positions.reading.len() == model.MAX_READING_POSITIONS
+}
+
+test "a layout is read the way Electron read each key: what is out of range is its default" {
+    let l = model.Layout.read(parse("{\"version\":1,\"sidebar\":false,\"panelTab\":\"notes\",\"panelWidth\":0,\"split\":{\"tab\":\"study\",\"dir\":\"col\",\"ratio\":0.9},\"dock\":{\"folded\":true,\"height\":20,\"place\":{\"x\":1,\"y\":2,\"w\":480},\"dockedWidth\":399},\"pdfPages\":\"dark\",\"window\":{\"width\":1200,\"height\":800}}"))
+    assert !l.sidebar && l.panel_open && l.panel_tab == .Notes && l.panel_width == 560
+    assert l.split == model.Split { tab: .Some(.Study), dir: .Col, ratio: 0.5 }
+    assert l.dock == model.Dock { folded: true, height: 380, place: .Some(model.DockPlace { x: 1.0, y: 2.0, w: 480.0 }), docked_width: .None }
+    assert l.pdf_pages == .Some(.Dark) && l.window == .Some(model.WindowSize { width: 1200, height: 800 })
+    // An unreadable field falls back alone; the rest of the document stays.
+    let bad = model.Layout.read(parse("{\"sidebar\":\"yes\",\"panelTab\":\"nope\",\"swapped\":true}"))
+    assert bad.sidebar && bad.panel_tab == .Sources && bad.swapped
+    // A document from a newer mint is not guessed at.
+    assert model.Layout.read(parse("{\"version\":2,\"swapped\":true}")) == model.Layout {}
+    assert model.Layout.read(parse("[1,2]")) == model.Layout {}
+}
+
+test "every document reads back what it wrote" {
+    let u = model.Ui {}
+    u.apply(.ChatDraft { class: algebra(), thread: .None, text: "é ✓ 🙂" })
+    u.apply(.QuickPosition { class: algebra(), top: 420 })
+    u.apply(.Split { split: model.Split { tab: .Some(.Browser), dir: .Row, ratio: 0.95 } })
+    u.apply(.PanelWidth { width: 100 })
+    u.apply(.Focus { state: model.FocusState { phase: .Short, ends_at: .Some(1.7e12), done: 2 } })
+    u.apply(.FocusToday { day: model.FocusDay { day: "2026-12-25", blocks: 3, minutes: 75 } })
+    u.apply(.LastClass { class: algebra() })
+    u.apply(.BrowserPage { class: algebra(), url: .Some("https://mit.edu/") })
+    u.apply(.AnswerLanguage { language: .Rust })
+    assert u.layout.split.ratio == 0.8 && u.layout.panel_width == model.PANEL_MIN_WIDTH
+    let back = model.Ui {}
+    for d in model.UI_DOCS { back.load(d, parse(u.encode(d))) }
+    assert back == u
+}
+
+test "deleting a class forgets its drafts, places, Browser page and last-class mark" {
+    let u = model.Ui {}
+    u.apply(.ChatDraft { class: algebra(), thread: .None, text: "draft" })
+    u.apply(.QuickPosition { class: algebra(), top: 5 })
+    u.apply(.ReadingPosition { class: algebra(), source: model.Id.of<model.id.Source>("s"), view: .Pdf, at: .Page { page: 3, frac: 0.0 } })
+    u.apply(.BrowserPage { class: algebra(), url: .Some("https://x.org/") })
+    u.apply(.LastClass { class: algebra() })
+    u.forget_class(algebra())
+    assert u == model.Ui {}
+}
+
+test "changes to one entry coalesce; changes to different entries do not" {
+    let a: model.UiChange = .ChatDraft { class: algebra(), thread: .None, text: "a" }
+    let b: model.UiChange = .ChatDraft { class: algebra(), thread: .None, text: "ab" }
+    let c: model.UiChange = .ChatDraft { class: algebra(), thread: .Some(model.Id.of<model.id.Thread>("t")), text: "a" }
+    assert a.coalesce_key() == b.coalesce_key()
+    assert a.coalesce_key() != c.coalesce_key()
+    assert a.doc() == model.UiDoc.Drafts && a.class() == .Some(algebra())
+    let w: model.UiChange = .Window { size: model.WindowSize { width: 1, height: 1 } }
+    assert w.class() is .None && w.doc() == model.UiDoc.Layout
+}
+
+test "one entry that cannot be read loses only itself, in every map and list of a document" {
+    let d = model.Drafts.read(parse("{\"version\":1,\"chat\":{\"geometry\":{\"new\":\"my long unsent question\",\"threads\":{}},\"history\":{\"new\":5,\"threads\":{}},\"algebra\":{\"threads\":{\"t1\":\"why\",\"t2\":7}}},\"code\":{\"m1\":\"print(1)\",\"bad id!\":\"x\",\"m2\":3},\"checks\":{\"s1\":{\"explain\":\"because\"},\"s2\":4},\"showing\":{\"s1\":\"apply\",\"s2\":\"wrap\"}}"))
+    assert d.chat_text(model.Id.of<model.id.Class>("geometry"), .None) == "my long unsent question"
+    assert d.chat_text(algebra(), .Some(model.Id.of<model.id.Thread>("t1"))) == "why"
+    assert d.chat.len() == 2 && d.code.len() == 1 && d.checks.len() == 1 && d.showing.len() == 1
+    let p = model.Positions.read(parse("{\"version\":1,\"reading\":[{\"class\":\"algebra\",\"source\":\"s1\",\"view\":\"pdf\",\"at\":{\"kind\":\"page\",\"page\":3,\"frac\":0.5}},{\"class\":\"algebra\",\"source\":\"s2\",\"view\":\"sideways\"}],\"quick\":{\"algebra\":4,\"geometry\":\"top\"}}"))
+    assert p.reading.len() == 1 && p.reading[0].at == model.ReadingPosition.Page { page: 3, frac: 0.5 }
+    assert p.quick.len() == 1
+    let c = model.Choices.read(parse("{\"version\":1,\"browserPages\":{\"algebra\":\"https://example.com/\",\"geometry\":5}}"))
+    assert c.browser_pages.len() == 1
+}
+
+test "a document a newer mint wrote is known as one, and read as defaults" {
+    assert model.ui_from_newer(parse("{\"version\":2,\"chat\":{}}"))
+    assert !model.ui_from_newer(parse("{\"version\":1}")) && !model.ui_from_newer(parse("{\"chat\":{}}"))
+    assert model.Drafts.read(parse("{\"version\":2,\"code\":{\"m1\":\"x\"}}")) == model.Drafts {}
+}
+
+test "a check draft of only spaces is no draft, as Electron's setCheckDraft trims it" {
+    let u = model.Ui {}
+    let s = model.Id.of<model.id.Session>("s1")
+    u.apply(.CheckDraft { session: s.clone(), kind: .Explain, text: "because" })
+    u.apply(.CheckDraft { session: s.clone(), kind: .Apply, text: "  \n\t " })
+    let .Some(mine) = u.drafts.checks.get_view(s) else { assert false; return }
+    assert mine.explain == .Some("because") && mine.apply is .None
+    u.apply(.CheckDraft { session: s.clone(), kind: .Explain, text: " " })
+    assert u.drafts.checks.get_view(s) is .None
+}
+
+test "a check box that leaves the screen stops being the one shown, unless another took its place" {
+    let u = model.Ui {}
+    let s = model.Id.of<model.id.Session>("s1")
+    u.apply(.CheckShowing { session: s.clone(), kind: .Explain })
+    assert u.hide_check(s, .Apply) is .None
+    let .Some(hide) = u.hide_check(s, .Explain) else { assert false; return }
+    assert hide == model.UiChange.CheckHidden { session: s.clone() }
+    assert hide.coalesce_key() == model.UiChange.CheckShowing { session: s.clone(), kind: .Apply }.coalesce_key()
+    u.apply(hide)
+    assert u.drafts.showing.get_view(s) is .None
+    assert u.hide_check(s, .Explain) is .None
+}
+
+test "the width a floating lesson was given is kept while it is docked, as is the docked width" {
+    let u = model.Ui {}
+    u.apply(.FloatWidth { width: 612 })
+    u.apply(.Dock { dock: model.Dock { place: .Some(model.DockPlace { x: 10.0, y: 60.0, w: 612.0 }) } })
+    u.apply(.Dock { dock: model.Dock { place: .None, docked_width: .Some(700) } })
+    assert u.layout.dock.float_width == .Some(612) && u.layout.dock.docked_width == .Some(700)
+    let back = model.Layout.read(parse(u.encode(.Layout)))
+    assert back.dock.float_width == .Some(612) && back.dock.docked_width == .Some(700)
+    // Electron read the width as a number, and none or 0 as its default.
+    assert model.Layout.read(parse("{\"dock\":{\"floatWidth\":0}}")).dock.float_width is .None
+    assert model.FLOAT_WIDTH == 480
+}
+
+test "the Browser tab remembers only web pages, as Electron's rememberPage and lastPage do" {
+    let u = model.Ui {}
+    u.apply(.BrowserPage { class: algebra(), url: .Some("https://mit.edu/") })
+    u.apply(.BrowserPage { class: algebra(), url: .Some("file:///etc/passwd") })
+    assert u.choices.browser_pages.get_view(algebra()) == .Some("https://mit.edu/")
+    let c = model.Choices.read(parse("{\"browserPages\":{\"algebra\":\"HTTP://x.org/a\",\"geometry\":\"javascript:alert(1)\"}}"))
+    assert c.browser_pages.get_view(algebra()) == .Some("HTTP://x.org/a")
+    assert c.browser_pages.get_view(model.Id.of<model.id.Class>("geometry")) is .None
+}

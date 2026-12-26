@@ -1,0 +1,145 @@
+namespace mint.intents_tests
+
+// Proof 2: an intent reaches another package only after its class has loaded, exactly once.
+
+priv fn on(mut s: mint.State, move msg: mint.Msg, move cmds: ui.Cmds<mint.Msg>) -> ui.Cmds<mint.Msg> {
+    mint.update(mut s, move msg, mut cmds)
+    cmds
+}
+
+priv fn id(name: str) -> model.Id<model.id.Class> { model.Id.of<model.id.Class>(name) }
+
+priv fn geometry() -> model.Id<model.id.Class> { id("geometry") }
+
+priv fn lesson(n: u64) -> model.Id<model.id.Session> { model.Id.of<model.id.Session>("lesson-$n") }
+
+/// The load the router asks for: its outbox hands out request ids from 1.
+priv fn load_of(request: u64, move class: model.Id<model.id.Class>) -> model.Command {
+    .Ask { request: model.RequestId { raw: request }, op: .Classes(.Load { class }) }
+}
+
+priv fn loaded(class: model.Id<model.id.Class>) -> model.Event {
+    let meta = model.ClassMeta.new(class, "Geometry", model.Stamp.from_unix_ms(0), [], 0.0)
+    .ClassLoaded { bundle: model.ClassBundle.new(meta) }
+}
+
+priv fn refused(request: u64) -> model.Event { .Answer { request: model.RequestId { raw: request }, outcome: .Refused { refusal: .ClassGone } } }
+
+priv fn send(mut s: mint.State, move msg: mint.Msg) {
+    let cmds = ui.Cmds.new<mint.Msg>()
+    mint.update(mut s, move msg, mut cmds)
+}
+
+priv fn event(mut s: mint.State, move e: model.Event) { send(mut s, .Event { e }) }
+
+/// The study screen with the chat showing `geometry`, after clicking the chat's "Open lesson 1"
+/// button through ui.FakeShell.
+priv fn clicked() -> mint.State {
+    let s = mint.State { screen: .Study, chat: chat.State { class: .Some(geometry()) } }
+    let w = ui.Scene.open<mint.Msg>(64, mint.WIDTH, mint.HEIGHT)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    w.input_with(mut s, .Tick { now_ns: 1u64 }, mint.draw, on)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, mint.draw)
+    let target = ui.key("root").child("shell").child("regions").child("main").child("chat").child("chat").child("actions").child("lesson")
+    let .Some(r) = w.rect_of(target) else { return s }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input_with(mut s, .Move { x, y }, mint.draw, on)
+    w.input_with(mut s, .Down { x, y }, mint.draw, on)
+    w.input_with(mut s, .Up { x, y }, mint.draw, on)
+    s
+}
+
+test "an intent for a class that is not loaded is held, asks for the load, and arrives once after it" {
+    let s = clicked()
+    assert s.out.take_commands() == [load_of(1, geometry())]
+    assert s.intents.held_count() == 1
+    assert s.lessons == lessons.State {}
+    event(mut s, loaded(id("algebra")))
+    event(mut s, .Pong { seq: 1 })
+    assert s.lessons == lessons.State {}
+    assert s.intents.held_count() == 1
+    event(mut s, loaded(geometry()))
+    assert s.lessons == lessons.State { class: .Some(geometry()), session: .Some(lesson(1)), reveals: 1 }
+    assert s.intents.held_count() == 0
+    event(mut s, loaded(geometry()))
+    assert s.lessons.reveals == 1
+    assert s.out.take_commands().is_empty()
+}
+
+test "once the class is loaded, a later intent is delivered at once without another load" {
+    let s = clicked()
+    let _ = s.out.take_commands()
+    event(mut s, loaded(geometry()))
+    send(mut s, .Chat { m: .ShowLesson { lesson: 5 } })
+    assert s.lessons.reveals == 2 && s.lessons.session == .Some(lesson(5))
+    assert s.out.take_commands().is_empty()
+}
+
+test "a class that fails to load discards its intent and nothing arrives later" {
+    let s = clicked()
+    let _ = s.out.take_commands()
+    event(mut s, refused(1))
+    assert s.intents.held_count() == 0
+    assert s.lessons == lessons.State {}
+    event(mut s, loaded(geometry()))
+    assert s.lessons == lessons.State {}
+}
+
+test "a class deleted while its intent waits discards it and nothing arrives later" {
+    let s = clicked()
+    let _ = s.out.take_commands()
+    event(mut s, .ClassDeleted { class: geometry() })
+    assert s.intents.held_count() == 0
+    event(mut s, loaded(geometry()))
+    assert s.lessons == lessons.State {}
+}
+
+test "two intents for one class ask for one load and arrive in the order they were sent" {
+    let s = clicked()
+    send(mut s, .Chat { m: .ShowLesson { lesson: 2 } })
+    assert s.out.take_commands() == [load_of(1, geometry())]
+    assert s.intents.held_count() == 2
+    event(mut s, loaded(geometry()))
+    assert s.lessons.reveals == 2
+    assert s.lessons.session == .Some(lesson(2))
+    assert s.intents.held_count() == 0
+}
+
+test "after a failed load a new intent asks for the load again" {
+    let s = clicked()
+    let _ = s.out.take_commands()
+    event(mut s, refused(1))
+    send(mut s, .Chat { m: .ShowLesson { lesson: 3 } })
+    assert s.out.take_commands() == [load_of(2, geometry())]
+    event(mut s, loaded(geometry()))
+    assert s.lessons.reveals == 1 && s.lessons.session == .Some(lesson(3))
+}
+
+test "an intent for a class loaded before but not open now asks for it again and arrives once it opens" {
+    let s = mint.State { screen: .Study, chat: chat.State { class: .Some(geometry()) } }
+    event(mut s, loaded(geometry()))
+    event(mut s, loaded(id("algebra")))
+    send(mut s, .Chat { m: .ShowLesson { lesson: 4 } })
+    assert s.lessons == lessons.State {}
+    assert s.out.take_commands() == [load_of(1, geometry())]
+    assert s.intents.held_count() == 1
+    event(mut s, loaded(geometry()))
+    assert s.lessons == lessons.State { class: .Some(geometry()), session: .Some(lesson(4)), reveals: 1 }
+    assert s.intents.held_count() == 0
+}
+
+test "held intents stay held while another class opens, and arrive when their own class opens" {
+    let s = clicked()
+    assert s.out.take_commands() == [load_of(1, geometry())]
+    event(mut s, loaded(id("algebra")))
+    send(mut s, .Chat { m: .ShowLesson { lesson: 2 } })
+    // The load for geometry is still on its way, so no second one is asked.
+    assert s.out.take_commands().is_empty()
+    assert s.intents.held_count() == 2
+    assert s.lessons == lessons.State {}
+    event(mut s, loaded(geometry()))
+    assert s.lessons.reveals == 2 && s.lessons.session == .Some(lesson(2))
+    assert s.intents.held_count() == 0
+}

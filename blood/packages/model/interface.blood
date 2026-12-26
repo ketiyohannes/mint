@@ -1,0 +1,560 @@
+/// The interface state Electron kept in `localStorage`: drafts, reading places, layout, the
+/// focus timer and a few choices. Here the state thread keeps it, as five small documents, so
+/// every window sees the same state. Each document carries a version and is read tolerantly:
+/// a field that is missing or unreadable falls back to its default, and an entry of a map or a
+/// list that is unreadable is left out, instead of losing the rest. The store lays what was left
+/// out back over what it writes (`keep_unknown`), so nothing is lost on disk either.
+namespace model
+
+/// The version every document is written with. A document of a newer version, written by a
+/// newer mint, is read as defaults rather than guessed at.
+pub const UI_VERSION: u64 = 1
+
+/// The decoded value of one field of `v`, or `.None` when it is absent or unreadable.
+priv fn field<T: std.Json>(v: std.json.Value, key: str) -> Option<T> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    let r = try { std.json.decode<T>(x.encode())? }
+    match move r {
+        .Ok(t) => .Some(t)
+        .Err(_) => .None
+    }
+}
+
+/// Each entry of the object at `key` of `v` whose key is an id and whose value decodes: one that
+/// does not is left out, and the others are kept.
+priv fn entries<K: model.IdKind, V: std.Json>(v: std.json.Value, key: str) -> model.IdMap<K, V> {
+    let out = model.IdMap.new<K, V>()
+    let .Some(x) = v.get_view(key) else { return out }
+    let .Object { keys, values } = x else { return out }
+    for i in 0..keys.len() {
+        let .Some(id) = model.Id.parse<K>(keys[i]) else { continue }
+        let r = try { std.json.decode<V>(values[i].encode())? }
+        if move r is .Ok(value) { out.insert(id, move value) }
+    }
+    out
+}
+
+/// Each element of the list at `key` of `v` that decodes, in order.
+priv fn elements<T: std.Json>(v: std.json.Value, key: str) -> Vec<T> {
+    let out: Vec<T> = []
+    let .Some(x) = v.get_view(key) else { return out }
+    let .List { items } = x else { return out }
+    for i in 0..items.len() {
+        let r = try { std.json.decode<T>(items[i].encode())? }
+        if move r is .Ok(t) { out.push(move t) }
+    }
+    out
+}
+
+/// True when a newer mint wrote `v`. Its meaning cannot be known, so it reads as defaults, and the
+/// store must never write over it.
+pub fn ui_from_newer(v: std.json.Value) -> bool { (field<u64>(v, "version") ?? model.UI_VERSION) > model.UI_VERSION }
+
+/// True when `v` is a document this version of mint can read.
+priv fn readable(v: std.json.Value) -> bool { v is .Object { .. } && !model.ui_from_newer(v) }
+
+/// One class's chat drafts, each chat's entry on its own.
+priv fn chat_drafts(v: std.json.Value) -> model.ChatDrafts {
+    model.ChatDrafts { new: field<str>(v, "new"), threads: entries<model.id.Thread, str>(v, "threads") }
+}
+
+/// The unsent text of a class's chats: the new-chat prompt and each chat's composer.
+@derive(Eq, Show, std.Json)
+pub struct ChatDrafts {
+    @std.Json(omit_empty: true) pub new: Option<str> = .None
+    pub threads: model.IdMap<model.id.Thread, str> = model.IdMap.new()
+}
+
+/// Unsent text: chat messages, exercise code (by the message holding the exercise) and the
+/// answers being written in a lesson's study box, with the check showing in each lesson.
+@derive(Eq, Show, std.Json)
+pub struct Drafts {
+    pub version: u64 = model.UI_VERSION
+    pub chat: model.IdMap<model.id.Class, model.ChatDrafts> = model.IdMap.new()
+    pub code: model.IdMap<model.id.Message, str> = model.IdMap.new()
+    pub checks: model.IdMap<model.id.Session, model.SomeChecks<str>> = model.IdMap.new()
+    pub showing: model.IdMap<model.id.Session, model.CheckKind> = model.IdMap.new()
+}
+
+/// Lessons left unfinished long ago do not keep their study drafts for ever.
+pub const MAX_DRAFT_LESSONS: u64 = 30
+
+pub fn Drafts.read(v: std.json.Value) -> model.Drafts {
+    if !readable(v) { return model.Drafts {} }
+    let chat = model.IdMap.new<model.id.Class, model.ChatDrafts>()
+    if v.get_view("chat") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let .Some(class) = model.Id.parse<model.id.Class>(keys[i]) else { continue }
+            if !(values[i] is .Object { .. }) { continue }
+            if values[i].get_view("new") is .Some(n) && !(n is .Str { .. } || n is .Null) { continue }
+            chat.insert(class, chat_drafts(values[i]))
+        }
+    }
+    model.Drafts {
+        chat
+        code: entries<model.id.Message, str>(v, "code")
+        checks: entries<model.id.Session, model.SomeChecks<str>>(v, "checks")
+        showing: entries<model.id.Session, model.CheckKind>(v, "showing")
+    }
+}
+
+/// The draft of a chat; `thread` is `.None` for the class's new-chat prompt.
+pub fn Drafts.chat_text(d: model.Drafts, class: model.Id<model.id.Class>, thread: Option<model.Id<model.id.Thread>>) -> str {
+    let .Some(c) = d.chat.get_view(class) else { return "" }
+    if thread is .Some(t) {
+        let .Some(x) = c.threads.get_view(t) else { return "" }
+        return x.to_owned()
+    }
+    let .Some(x) = c.new else { return "" }
+    x.clone()
+}
+
+/// Which way a source was being read.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ReadingView { Text, Pdf }
+
+/// Text view: the block at the top of the view and how far its top sits above the view's top.
+/// Page view: a page and how far down it.
+@derive(Eq, Show, std.Json)
+@std.Json(tag: "kind", rename_all: "lowercase")
+pub enum ReadingPosition {
+    Text { block: model.Id<model.id.Block>, offset: f64 }
+    Page { page: u64, frac: f64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct PlaceInSource {
+    pub class: model.Id<model.id.Class>
+    pub source: model.Id<model.id.Source>
+    pub view: model.ReadingView
+    pub at: model.ReadingPosition
+}
+
+/// Where the learner was in each source, least recently read first, and how far down each
+/// class's quick course.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Positions {
+    pub version: u64 = model.UI_VERSION
+    pub reading: Vec<model.PlaceInSource> = []
+    pub quick: model.IdMap<model.id.Class, u64> = model.IdMap.new()
+}
+
+/// Sources read longest ago are dropped beyond this many places.
+pub const MAX_READING_POSITIONS: u64 = 200
+
+pub fn Positions.read(v: std.json.Value) -> model.Positions {
+    if !readable(v) { return model.Positions {} }
+    model.Positions { reading: elements<model.PlaceInSource>(v, "reading"), quick: entries<model.id.Class, u64>(v, "quick") }
+}
+
+pub fn Positions.find(p: model.Positions, class: model.Id<model.id.Class>, source: model.Id<model.id.Source>, view: model.ReadingView) -> Option<model.ReadingPosition> {
+    for e in p.reading {
+        if e.class == class && e.source == source && e.view == view { return .Some(e.at.clone()) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum PanelTab { Sources, Lessons, Study, Browser, Notes }
+
+/// `Row`: side by side; `Col`: stacked.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum SplitDir { Row, Col }
+
+/// A second tab shown beside the panel's own, and the share of the panel the first one gets.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Split {
+    pub tab: Option<model.PanelTab> = .None
+    pub dir: model.SplitDir = .Row
+    pub ratio: f64 = 0.5
+}
+
+pub const SPLIT_RATIO: (f64, f64) = (0.2, 0.8)
+
+/// Where a floating lesson sits, in pixels from the chat pane's top left.
+@derive(Copy, Eq, Show, std.Json)
+pub struct DockPlace {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+}
+
+/// The lesson shown over the chat: folded or not, its height, and where it floats (`place`
+/// is `.None` while it is docked at the top).
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Dock {
+    pub folded: bool = false
+    pub height: u64 = 380
+    pub place: Option<model.DockPlace> = .None
+    /// The docked lesson's width once it has been dragged; it stays centred.
+    pub docked_width: Option<u64> = .None
+    /// The width a floating lesson was last dragged to by its side, which it takes again when it
+    /// is lifted off the top; [[FLOAT_WIDTH]] until then. Only `UiChange.FloatWidth` sets it, so
+    /// docking keeps it, as Electron kept `mint.lessonDock.width`.
+    pub float_width: Option<u64> = .None
+}
+
+/// A floating lesson's width until it has been given one.
+pub const FLOAT_WIDTH: u64 = 480
+
+pub const DOCK_MIN_HEIGHT: u64 = 140
+pub const DOCK_MIN_WIDTH: u64 = 400
+
+/// `Dark` or `Light` PDF pages; `.None` follows the app's theme.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum PdfPages { Dark, Light }
+
+/// The main window's size, in points. Electron did not remember it.
+@derive(Copy, Eq, Show, std.Json)
+pub struct WindowSize {
+    pub width: u64
+    pub height: u64
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Layout {
+    pub version: u64 = model.UI_VERSION
+    pub sidebar: bool = true
+    pub panel_open: bool = true
+    pub panel_tab: model.PanelTab = .Sources
+    pub panel_width: u64 = 560
+    /// The panel on the left of the chat instead of the right.
+    pub swapped: bool = false
+    pub split: model.Split = model.Split {}
+    pub dock: model.Dock = model.Dock {}
+    pub pdf_pages: Option<model.PdfPages> = .None
+    pub window: Option<model.WindowSize> = .None
+}
+
+pub const PANEL_MIN_WIDTH: u64 = 340
+
+/// Reads a layout the way Electron read each key: a value out of range is its default.
+pub fn Layout.read(v: std.json.Value) -> model.Layout {
+    let d = model.Layout {}
+    if !readable(v) { return d }
+    let split_raw = v.get_view("split") ?? std.json.Value.Null
+    let ratio = field<f64>(split_raw, "ratio") ?? d.split.ratio
+    let dock_raw = v.get_view("dock") ?? std.json.Value.Null
+    let height = field<u64>(dock_raw, "height") ?? 0
+    let docked = field<u64>(dock_raw, "dockedWidth") ?? 0
+    let place = field<model.DockPlace>(dock_raw, "place")
+    let float = field<u64>(dock_raw, "floatWidth") ?? 0
+    let width = field<u64>(v, "panelWidth") ?? 0
+    model.Layout {
+        sidebar: field<bool>(v, "sidebar") ?? d.sidebar
+        panel_open: field<bool>(v, "panelOpen") ?? d.panel_open
+        panel_tab: field<model.PanelTab>(v, "panelTab") ?? d.panel_tab
+        panel_width: if width > 0 { width } else { d.panel_width }
+        swapped: field<bool>(v, "swapped") ?? d.swapped
+        split: model.Split {
+            tab: field<model.PanelTab>(split_raw, "tab")
+            dir: field<model.SplitDir>(split_raw, "dir") ?? d.split.dir
+            ratio: if ratio >= model.SPLIT_RATIO.0 && ratio <= model.SPLIT_RATIO.1 { ratio } else { d.split.ratio }
+        }
+        dock: model.Dock {
+            folded: field<bool>(dock_raw, "folded") ?? false
+            height: if height >= model.DOCK_MIN_HEIGHT { height } else { d.dock.height }
+            place: if place is .Some(p) && model.is_finite(p.x) && model.is_finite(p.y) && model.is_finite(p.w) { place } else { .None }
+            docked_width: if docked >= model.DOCK_MIN_WIDTH { .Some(docked) } else { .None }
+            float_width: if float > 0 { .Some(float) } else { .None }
+        }
+        pdf_pages: field<model.PdfPages>(v, "pdfPages")
+        window: field<model.WindowSize>(v, "window")
+    }
+}
+
+/// The focus timer as it runs, and today's tally.
+@derive(Eq, Show, std.Json)
+pub struct Focus {
+    pub version: u64 = model.UI_VERSION
+    pub state: model.FocusState = model.FocusState {}
+    pub today: Option<model.FocusDay> = .None
+}
+
+pub fn Focus.read(v: std.json.Value) -> model.Focus {
+    if !readable(v) { return model.Focus {} }
+    model.Focus { state: field<model.FocusState>(v, "state") ?? model.FocusState {}, today: field<model.FocusDay>(v, "today") }
+}
+
+/// The class open last, the page each class's Browser tab showed, and the language answers
+/// in code are written in.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Choices {
+    pub version: u64 = model.UI_VERSION
+    pub last_class: Option<model.Id<model.id.Class>> = .None
+    pub browser_pages: model.IdMap<model.id.Class, str> = model.IdMap.new()
+    pub answer_language: model.LanguageId = .Python
+}
+
+/// An address the Browser tab may reopen: http or https, in any case, as Electron's `isWeb`.
+pub fn is_web(url: str) -> bool {
+    let low = std.text.ascii_lower_str(url)
+    low.starts_with("http://") || low.starts_with("https://")
+}
+
+pub fn Choices.read(v: std.json.Value) -> model.Choices {
+    if !readable(v) { return model.Choices {} }
+    let pages = entries<model.id.Class, str>(v, "browserPages")
+    let web = model.IdMap.new<model.id.Class, str>()
+    for k in pages.keys() {
+        if pages.get_view(k) is .Some(u) && model.is_web(u) { web.insert(k, u.to_owned()) }
+    }
+    model.Choices {
+        last_class: field<model.Id<model.id.Class>>(v, "lastClass")
+        browser_pages: web
+        answer_language: field<model.LanguageId>(v, "answerLanguage") ?? .Python
+    }
+}
+
+/// The five documents, each saved as its own file.
+@derive(Copy, Eq, Hash, Show)
+pub enum UiDoc { Drafts, Positions, Layout, Focus, Choices }
+
+pub const UI_DOCS: [model.UiDoc; 5] = [.Drafts, .Positions, .Layout, .Focus, .Choices]
+
+/// The document's file name, under the profile's `interface/` folder.
+pub fn UiDoc.file(d: model.UiDoc) -> str {
+    match d {
+        .Drafts => "drafts.json"
+        .Positions => "positions.json"
+        .Layout => "layout.json"
+        .Focus => "focus.json"
+        .Choices => "choices.json"
+    }
+}
+
+/// All of the interface state.
+@derive(Eq, Show)
+pub struct Ui {
+    pub drafts: model.Drafts = model.Drafts {}
+    pub positions: model.Positions = model.Positions {}
+    pub layout: model.Layout = model.Layout {}
+    pub focus: model.Focus = model.Focus {}
+    pub choices: model.Choices = model.Choices {}
+}
+
+/// One document as it is written to disk.
+pub fn Ui.encode(u: model.Ui, d: model.UiDoc) -> str {
+    match d {
+        .Drafts => std.json.encode(u.drafts)
+        .Positions => std.json.encode(u.positions)
+        .Layout => std.json.encode(u.layout)
+        .Focus => std.json.encode(u.focus)
+        .Choices => std.json.encode(u.choices)
+    }
+}
+
+/// Reads one document into `u`, as read from its file.
+pub fn Ui.load(mut u: model.Ui, d: model.UiDoc, v: std.json.Value) {
+    match d {
+        .Drafts => u.drafts = model.Drafts.read(v)
+        .Positions => u.positions = model.Positions.read(v)
+        .Layout => u.layout = model.Layout.read(v)
+        .Focus => u.focus = model.Focus.read(v)
+        .Choices => u.choices = model.Choices.read(v)
+    }
+}
+
+/// One change to the interface state. The interface sends them as they happen; they carry no
+/// request id, and a newer change with the same `coalesce_key` replaces an older one that has
+/// not been applied yet.
+@derive(Eq, Show)
+pub enum UiChange {
+    /// An empty or blank text removes the draft. `thread` is `.None` for the new-chat prompt.
+    ChatDraft { class: model.Id<model.id.Class>, thread: Option<model.Id<model.id.Thread>>, text: str }
+    CodeDraft { message: model.Id<model.id.Message>, text: str }
+    CheckDraft { session: model.Id<model.id.Session>, kind: model.CheckKind, text: str }
+    CheckShowing { session: model.Id<model.id.Session>, kind: model.CheckKind }
+    /// No check box of the lesson is on screen, so the tutors are no longer told about its
+    /// draft. Send it through `Ui.hide_check`, which knows whether another box took its place.
+    CheckHidden { session: model.Id<model.id.Session> }
+    /// The check was passed: its draft goes.
+    CheckPassed { session: model.Id<model.id.Session>, kind: model.CheckKind }
+    /// The lesson ended: all its drafts go.
+    LessonEnded { session: model.Id<model.id.Session> }
+    ReadingPosition { class: model.Id<model.id.Class>, source: model.Id<model.id.Source>, view: model.ReadingView, at: model.ReadingPosition }
+    QuickPosition { class: model.Id<model.id.Class>, top: u64 }
+    Sidebar { shown: bool }
+    Panel { open: bool, tab: model.PanelTab }
+    PanelWidth { width: u64 }
+    Swapped { swapped: bool }
+    Split { split: model.Split }
+    /// The whole lesson dock but its floating width, which `FloatWidth` sets.
+    Dock { dock: model.Dock }
+    /// A floating lesson was dragged by its side to this width.
+    FloatWidth { width: u64 }
+    PdfPages { pages: Option<model.PdfPages> }
+    Window { size: model.WindowSize }
+    Focus { state: model.FocusState }
+    FocusToday { day: model.FocusDay }
+    LastClass { class: model.Id<model.id.Class> }
+    /// `.None` forgets the page.
+    BrowserPage { class: model.Id<model.id.Class>, url: Option<str> }
+    AnswerLanguage { language: model.LanguageId }
+}
+
+pub fn UiChange.doc(c: model.UiChange) -> model.UiDoc {
+    match c {
+        .ChatDraft { .. } | .CodeDraft { .. } | .CheckDraft { .. } | .CheckShowing { .. } | .CheckHidden { .. } | .CheckPassed { .. } | .LessonEnded { .. } => .Drafts
+        .ReadingPosition { .. } | .QuickPosition { .. } => .Positions
+        .Sidebar { .. } | .Panel { .. } | .PanelWidth { .. } | .Swapped { .. } | .Split { .. } | .Dock { .. } | .FloatWidth { .. } | .PdfPages { .. } | .Window { .. } => .Layout
+        .Focus { .. } | .FocusToday { .. } => .Focus
+        .LastClass { .. } | .BrowserPage { .. } | .AnswerLanguage { .. } => .Choices
+    }
+}
+
+/// What a change overwrites: two changes with the same key differ only in the value they set,
+/// so only the newer needs applying.
+pub fn UiChange.coalesce_key(c: model.UiChange) -> str {
+    match c {
+        .ChatDraft { class, thread, .. } => {
+            let .Some(t) = thread else { return "chat/${class.text()}/" }
+            "chat/${class.text()}/${t.text()}"
+        }
+        .CodeDraft { message, .. } => "code/${message.text()}"
+        .CheckDraft { session, kind, .. } | .CheckPassed { session, kind } => "check/${session.text()}/${std.json.encode(kind)}"
+        // One key, so the last of them is the one applied.
+        .CheckShowing { session, .. } | .CheckHidden { session } => "showing/${session.text()}"
+        .LessonEnded { session } => "lesson/${session.text()}"
+        .ReadingPosition { class, source, view, .. } => "reading/${class.text()}/${source.text()}/${std.json.encode(view)}"
+        .QuickPosition { class, .. } => "quick/${class.text()}"
+        .Sidebar { .. } => "sidebar"
+        .Panel { .. } => "panel"
+        .PanelWidth { .. } => "panel-width"
+        .Swapped { .. } => "swapped"
+        .Split { .. } => "split"
+        .Dock { .. } => "dock"
+        .FloatWidth { .. } => "float-width"
+        .PdfPages { .. } => "pdf-pages"
+        .Window { .. } => "window"
+        .Focus { .. } => "focus"
+        .FocusToday { .. } => "focus-today"
+        .LastClass { .. } => "last-class"
+        .BrowserPage { class, .. } => "browser/${class.text()}"
+        .AnswerLanguage { .. } => "answer-language"
+    }
+}
+
+priv fn check_draft_set(mut d: model.Drafts, session: model.Id<model.id.Session>, kind: model.CheckKind, move text: Option<str>) {
+    let mine = d.checks.remove(session) ?? model.SomeChecks<str> {}
+    match kind {
+        .Explain => mine.explain = text
+        .Apply => mine.apply = text
+        .Distinguish => mine.distinguish = text
+    }
+    let empty = mine.explain is .None && mine.apply is .None && mine.distinguish is .None
+    // Re-inserted, so the lessons written in longest ago are the ones dropped.
+    if !empty { d.checks.insert(session, move mine) }
+    while d.checks.len() > model.MAX_DRAFT_LESSONS {
+        let oldest = d.checks.keys()
+        let _ = d.checks.remove(oldest[0])
+    }
+}
+
+/// Applies one change. The same function runs in the state thread, which saves the result,
+/// and anywhere the interface wants to know what the state will be.
+pub fn Ui.apply(mut u: model.Ui, c: model.UiChange) {
+    match c {
+        .ChatDraft { class, thread, text } => {
+            let kept: Option<str> = if text.trim().is_empty() { .None } else { .Some(text.clone()) }
+            let mine = u.drafts.chat.remove(class) ?? model.ChatDrafts {}
+            match thread {
+                .Some(t) => match kept {
+                    .Some(k) => mine.threads.insert(t, move k)
+                    .None => { let _ = mine.threads.remove(t) }
+                }
+                .None => mine.new = kept
+            }
+            if mine.new is .Some(_) || mine.threads.len() > 0 { u.drafts.chat.insert(class, move mine) }
+        }
+        .CodeDraft { message, text } => {
+            if text.trim().is_empty() { let _ = u.drafts.code.remove(message) } else { u.drafts.code.insert(message, text.clone()) }
+        }
+        .CheckDraft { session, kind, text } => {
+            check_draft_set(mut u.drafts, session, kind, if text.trim().is_empty() { .None } else { .Some(text.clone()) })
+        }
+        .CheckPassed { session, kind } => check_draft_set(mut u.drafts, session, kind, .None)
+        .CheckShowing { session, kind } => u.drafts.showing.insert(session, kind)
+        .CheckHidden { session } => { let _ = u.drafts.showing.remove(session) }
+        .LessonEnded { session } => {
+            let _ = u.drafts.checks.remove(session)
+            let _ = u.drafts.showing.remove(session)
+        }
+        .ReadingPosition { class, source, view, at } => {
+            u.positions.reading.retain { e => !(e.class == class && e.source == source && e.view == view) }
+            u.positions.reading.push(model.PlaceInSource { class: class.clone(), source: source.clone(), view, at: at.clone() })
+            let n = u.positions.reading.len()
+            if n > model.MAX_READING_POSITIONS {
+                let kept: Vec<model.PlaceInSource> = []
+                for i in n - model.MAX_READING_POSITIONS..n { kept.push(u.positions.reading[i].clone()) }
+                u.positions.reading = kept
+            }
+        }
+        .QuickPosition { class, top } => {
+            if top > 0 { u.positions.quick.insert(class, top) } else { let _ = u.positions.quick.remove(class) }
+        }
+        .Sidebar { shown } => u.layout.sidebar = shown
+        .Panel { open, tab } => {
+            u.layout.panel_open = open
+            u.layout.panel_tab = tab
+        }
+        .PanelWidth { width } => u.layout.panel_width = if width < model.PANEL_MIN_WIDTH { model.PANEL_MIN_WIDTH } else { width }
+        .Swapped { swapped } => u.layout.swapped = swapped
+        .Split { split } => {
+            let r = split.ratio
+            u.layout.split = model.Split {
+                tab: split.tab
+                dir: split.dir
+                ratio: if r < model.SPLIT_RATIO.0 { model.SPLIT_RATIO.0 } else if r > model.SPLIT_RATIO.1 || r.is_nan() { model.SPLIT_RATIO.1 } else { r }
+            }
+        }
+        .Dock { dock } => {
+            let float = u.layout.dock.float_width
+            u.layout.dock = model.Layout.read(std.json.Value.parse("{\"dock\":${std.json.encode(dock)}}") ?? std.json.Value.Null).dock
+            u.layout.dock.float_width = float
+        }
+        .FloatWidth { width } => u.layout.dock.float_width = if width > 0 { .Some(width) } else { .None }
+        .PdfPages { pages } => u.layout.pdf_pages = pages
+        .Window { size } => u.layout.window = .Some(size)
+        .Focus { state } => u.focus.state = state
+        .FocusToday { day } => u.focus.today = .Some(day.clone())
+        .LastClass { class } => u.choices.last_class = .Some(class.clone())
+        .BrowserPage { class, url } => match url {
+            .Some(page) => if model.is_web(page) { u.choices.browser_pages.insert(class, page.clone()) }
+            .None => { let _ = u.choices.browser_pages.remove(class) }
+        }
+        .AnswerLanguage { language } => u.choices.answer_language = language
+    }
+}
+
+/// The change to send when the box of `kind` leaves the screen: `.None` when another check's box
+/// is the one showing now, as Electron's `hideCheckDraft` leaves it alone.
+pub fn Ui.hide_check(u: model.Ui, session: model.Id<model.id.Session>, kind: model.CheckKind) -> Option<model.UiChange> {
+    if u.drafts.showing.get_view(session) == .Some(kind) { .Some(.CheckHidden { session: session.clone() }) } else { .None }
+}
+
+/// A deleted class takes its drafts, places and Browser page with it.
+pub fn Ui.forget_class(mut u: model.Ui, class: model.Id<model.id.Class>) {
+    let _ = u.drafts.chat.remove(class)
+    u.positions.reading.retain { e => e.class != class }
+    let _ = u.positions.quick.remove(class)
+    let _ = u.choices.browser_pages.remove(class)
+    if u.choices.last_class == .Some(class.clone()) { u.choices.last_class = .None }
+}
+
+/// The class a change belongs to, if any: a change for a class that is not loaded is dropped,
+/// so a deleted class cannot come back through a late draft.
+pub fn UiChange.class(c: model.UiChange) -> Option<model.Id<model.id.Class>> {
+    match c {
+        .ChatDraft { class, .. } | .ReadingPosition { class, .. } | .QuickPosition { class, .. } | .LastClass { class } | .BrowserPage { class, .. } => .Some(class.clone())
+        _ => .None
+    }
+}

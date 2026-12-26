@@ -1,0 +1,112 @@
+/// The one copy of what the interface shows, kept by the root and lent to every feature's
+/// `draw` and `update`. It changes only through `Desk.apply`, from the state thread's events,
+/// and through `Desk.change` for interface state, so every feature sees the same thing.
+///
+/// Until `Event.Started` arrives it holds defaults: no settings read yet, no classes, empty
+/// drafts and the default layout. A change of interface state made before then shows at once
+/// and is laid again over what `Started` brings, as the state thread lays it over the files.
+namespace model
+
+@derive(Eq, Show)
+pub struct Desk {
+    pub settings: model.SettingsView = model.SettingsView {}
+    pub classes: Vec<model.ClassSummary> = []
+    /// The open class, once it has loaded.
+    pub class: Option<model.ClassBundle> = .None
+    pub ui: model.Ui = model.Ui {}
+    pub update: Option<model.UpdateStatus> = .None
+    /// Background jobs still running, and failures not yet shown.
+    pub progress: Vec<model.Progress> = []
+    /// `Event.Started` has arrived.
+    pub started: bool = false
+    /// Changes of interface state made before `Started`, laid again over what it brings.
+    pub early: Vec<model.UiChange> = []
+    /// The import under way, which belongs to no class.
+    pub import: Option<model.ImportUnderWay> = .None
+    /// Changes of interface state made while the import runs, laid again over what it brings:
+    /// the state thread may apply one after the import is in place, so the learner's wins there.
+    pub during_import: Vec<model.UiChange> = []
+}
+
+pub fn Desk.class_id(d: model.Desk) -> Option<model.Id<model.id.Class>> {
+    let .Some(b) = d.class else { return .None }
+    .Some(b.meta.id.clone())
+}
+
+/// Lays an event over the desk. Events that answer a request change nothing here, except that
+/// the import's answer ends it: the feature that asked reads them itself.
+pub fn Desk.apply(mut d: model.Desk, move e: model.Event) {
+    match move e {
+        .Started { settings, classes, ui } => {
+            d.settings = settings
+            d.classes = classes
+            d.ui = ui
+            for c in move std.mem.take(mut d.early) { d.ui.apply(c) }
+            d.started = true
+        }
+        // Progress stays: a class opened while its import runs still shows the import.
+        .ClassLoaded { bundle } => d.class = .Some(bundle)
+        .ClassPart { class, part } => {
+            if !(d.class is .Some(b) && b.meta.id == class) { return }
+            let taken = std.mem.replace(mut d.class, .None)
+            let .Some(b) = move taken else { return }
+            b.apply(move part)
+            d.class = .Some(b)
+        }
+        .ClassDeleted { class } => {
+            if d.class is .Some(b) && b.meta.id == class { d.class = .None }
+            d.classes.retain { c => c.id != class }
+            d.progress.retain { p => p.class != class }
+            d.ui.forget_class(class)
+        }
+        .Classes { list } => d.classes = list
+        .Settings { view } => d.settings = view
+        .Update { status } => d.update = .Some(status)
+        .Progress { progress } => {
+            d.progress.retain { p => !(p.class == progress.class && p.job == progress.job) }
+            let keep = match progress.state {
+                .Running | .PagesReady { .. } => true
+                .Done => false
+                .Error { .. } => progress.notice
+            }
+            if keep { d.progress.push(progress) }
+        }
+        .Importing { request, progress } => d.import = .Some(model.ImportUnderWay { request, progress })
+        .Imported { settings, classes, ui } => {
+            d.settings = settings
+            d.classes = classes
+            for c in ui { d.ui.apply(c) }
+            for c in d.during_import { d.ui.apply(c) }
+        }
+        // The import's answer ends it, however it ended.
+        .Answer { request, .. } => {
+            if d.import is .Some(i) && i.request == request {
+                d.import = .None
+                d.during_import = []
+            }
+        }
+        .Stream { .. } | .Writing { .. } | .SaveFailed { .. } | .Pong { .. } => {}
+    }
+}
+
+/// Whether a job of `kind` runs in `class`. A failure kept as a notice is not running.
+pub fn Desk.running(d: model.Desk, class: model.Id<model.id.Class>, kind: model.JobKind) -> bool {
+    d.progress.any({ p => p.class == class && p.kind == kind && (p.state is .Running | .PagesReady { .. }) })
+}
+
+/// How much of `source`, a PDF still being imported into `class`, can be shown already; `.None`
+/// when no import of it has said so, or once it has ended and the source is whole.
+pub fn Desk.pages_ready(d: model.Desk, class: model.Id<model.id.Class>, source: model.Id<model.id.Source>) -> Option<model.PagesReady> {
+    for p in d.progress {
+        if p.class == class && p.state is .PagesReady { source: s, pages, of } && s == source { return .Some(model.PagesReady { pages, of }) }
+    }
+    .None
+}
+
+/// Applies a change of interface state here at once, so the interface does not wait for the
+/// state thread. The root calls it for every change a feature puts in the outbox.
+pub fn Desk.change(mut d: model.Desk, move c: model.UiChange) {
+    d.ui.apply(c)
+    if d.import is .Some(_) { d.during_import.push(c.clone()) }
+    if !d.started { d.early.push(move c) }
+}

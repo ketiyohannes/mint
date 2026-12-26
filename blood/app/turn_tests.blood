@@ -1,0 +1,128 @@
+namespace mint.runtime_tests
+
+// The UI turn the app runs (`Link.turn`): after a burst fills the command queue, what stayed
+// unsent reaches the state thread with no further input, woken only by the runtime.
+
+/// Turns only when the wake pipe says so, like a window with no input, until `want` arrives.
+priv fn turn_on_wakes(mut link: mint.Link, rt: mint.Runtime, mut s: mint.State, mut seen: Vec<model.Event>, want: model.Event, timeout_ns: u64) -> bool needs {
+    mint.Pipe, std.sys.Clock
+} {
+    let until = now() + timeout_ns
+    while !seen.contains(want) {
+        if now() > until { return false }
+        if link.wait(rt, 50i32) {
+            link.turn(rt, mut s) { st, move m => {
+                if m is .Event { e } { seen.push(e.clone()) }
+                let cmds = ui.Cmds.new<mint.Msg>()
+                mint.update(mut st, move m, mut cmds)
+            } }
+        }
+    }
+    true
+}
+
+priv fn unsent_after_burst(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fixtures.Gate) needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    // Hold the state thread inside a save, so the burst below fills the command queue.
+    disk.hold("interface")
+    let entered = disk.entered()
+    let _ = link.send(rt, draft("algebra", "draft", "first"))
+    assert disk.wait_entered(entered + 1, 5_000_000_000)
+    // One update queues more than two queues' worth of commands. Asking again for a running
+    // request changes nothing, so none of them makes the state thread send an event.
+    let s = mint.State { screen: .Study }
+    let burst = mint.CMD_CAP * 2 + 50
+    for _i in 0..burst {
+        s.out.send(ask(key("algebra", 1), "wait"))
+    }
+    s.out.send(.Ping { seq: 4242 })
+    link.turn(rt, mut s) { _st, move _m => {} }
+    assert rt.in_flight() == mint.CMD_CAP
+    assert link.pending() == burst + 1 - mint.CMD_CAP
+    // The learner does nothing more. The save finishes and every turn is a wake.
+    disk.release()
+    let back = turn_on_wakes(mut link, rt, mut s, mut seen, .Pong { seq: 4242 }, 10_000_000_000)
+    let unsent = link.pending()
+    // Checked after the job is stopped, so a failure leaves nothing running.
+    let _ = link.send(rt, stop(key("algebra", 1)))
+    let stopped = (await_stopped(mut link, rt, mut seen, key("algebra", 1), 10_000_000_000) && stopped_kept(seen, key("algebra", 1)) == .Some(""))
+    assert stopped
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    assert back
+    assert unsent == 0
+}
+
+test "commands left unsent by a burst reach the state thread with no further input" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-unsent")?
+        let gate = fixtures.Gate.new()
+        provide { store.Disk.Live, fixtures.SlowDisk(gate.share()) } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => unsent_after_burst(mut link, rt, dir.path(), gate) }
+            rt.close()
+        }
+        gate.close()
+        dir.close()?
+    }
+}
+
+// An intent end to end through the real runtime: the chat raises it, the root holds it and asks
+// for the class, the state thread loads the class from disk, and the turn delivers the event
+// that releases the intent to the lessons feature, once.
+
+/// Turns as the app does, delivering into `s` through `mint.update`, until `done` holds.
+priv fn turn_until(mut link: mint.Link, rt: mint.Runtime, mut s: mint.State, timeout_ns: u64, done: mint.State -> bool) -> bool needs {
+    mint.Pipe, std.sys.Clock
+} {
+    let until = now() + timeout_ns
+    while !done(s) {
+        if now() > until { return false }
+        let _ = link.wait(rt, 20i32)
+        link.turn(rt, mut s) { st, move m => {
+            let cmds = ui.Cmds.new<mint.Msg>()
+            mint.update(mut st, move m, mut cmds)
+        } }
+    }
+    true
+}
+
+priv fn intent_through_runtime(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, std.sys.Clock, std.sys.Fs } {
+    make_class(root, "geometry")
+    let s = mint.State { screen: .Study, chat: chat.State { class: .Some(class("geometry")) } }
+    let cmds = ui.Cmds.new<mint.Msg>()
+    mint.update(mut s, .Chat { m: .ShowLesson { lesson: 1 } }, mut cmds)
+    assert s.intents.held_count() == 1
+    assert s.lessons == lessons.State {}
+    assert turn_until(mut link, rt, mut s, 5_000_000_000, { st => st.lessons.reveals > 0 })
+    assert s.lessons == lessons.State { class: .Some(class("geometry")), session: .Some(model.Id.of<model.id.Session>("lesson-1")), reveals: 1 }
+    assert s.intents.held_count() == 0
+    // A round trip later nothing more has arrived for it.
+    s.out.send(.Ping { seq: 31 })
+    let seen: Vec<model.Event> = []
+    let until = now() + 5_000_000_000
+    while !seen.contains(.Pong { seq: 31 }) && now() < until {
+        let _ = link.wait(rt, 20i32)
+        link.turn(rt, mut s) { st, move m => {
+            if m is .Event { e } { seen.push(e.clone()) }
+            let c = ui.Cmds.new<mint.Msg>()
+            mint.update(mut st, move m, mut c)
+        } }
+    }
+    assert seen.contains(.Pong { seq: 31 })
+    assert s.lessons.reveals == 1
+    assert !seen.any({ e => e is .Answer { outcome: .Refused { .. }, .. } | .Answer { outcome: .Failed { .. }, .. } })
+}
+
+test "an intent raised in the chat reaches lessons once, after the state thread loads its class from disk" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-intent")?
+        let rt = mint.Runtime.open()
+        rt.serve(dir.path()) { mut link => intent_through_runtime(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}

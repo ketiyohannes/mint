@@ -1,0 +1,339 @@
+/// The ids of everything mint stores, and the timestamps it writes. Each kind of id is its own
+/// type, `Id<K>` with a marker `K`, so a topic id can never be passed where a session id is
+/// wanted, while all of them share one parser and one JSON codec.
+namespace model
+
+/// What an id of one kind may look like. Ids that name a folder (`Class`, `Source`) are held
+/// to a shorter length than the rest; every kind takes only the characters Electron's own check
+/// takes (`/^[\w-]+$/` in classRepo), so no id can climb out of its folder.
+pub trait IdKind {
+    fn max_len() -> u64;
+}
+
+/// The longest id that names a folder or file. Electron's longest is 18 bytes (`class_` and 12).
+pub const MAX_FOLDER_ID: u64 = 64
+/// The longest id of any other kind. Topic ids are slugs of up to 40 bytes plus a `-N` suffix.
+pub const MAX_ID: u64 = 128
+
+/// True when every byte of `s` is an ASCII letter, digit, `_` or `-` and it is 1 to `max` bytes.
+pub fn is_id_text(s: str, max: u64) -> bool {
+    if s.is_empty() || s.len() > max { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+/// An id of kind `K`. Made only by `parse` or by decoding JSON, both of which check it.
+@derive(Eq, Hash, Show, Ord)
+pub struct Id<K> { priv raw: str }
+
+pub fn Id.parse<K: model.IdKind>(s: str) -> Option<model.Id<K>> {
+    if model.is_id_text(s, model.IdKind.max_len<K>()) { .Some(model.Id<K> { raw: s.clone() }) } else { .None }
+}
+
+/// For ids written in the source, such as tests and fixtures: traps on text `parse` refuses.
+pub fn Id.of<K: model.IdKind>(s: str) -> model.Id<K> requires model.is_id_text(s, model.IdKind.max_len<K>()) {
+    model.Id<K> { raw: s.clone() }
+}
+
+pub fn Id.text<K>(i: model.Id<K>) -> view str { i.raw }
+
+impl<K: model.IdKind> std.Json for model.Id<K> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.raw) }
+    fn from_json(bytes: [u8], mut at: u64) -> model.Id<K> fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> model.Id<K> fails { std.json.Bad } {
+        let start = at
+        let s = std.json.get_str(bytes, mut at)?
+        let .Some(id) = model.Id.parse<K>(s) else { fail std.json.Bad { at: start, expected: "id", found: .Str } }
+        id
+    }
+    fn absent() -> model.Id<K> fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "id", found: .Missing } }
+}
+
+/// A map from ids of kind `K` to `V`, written as a JSON object keyed by the id, in the order
+/// the keys were first inserted. Electron's `progress` file is one.
+@derive(Eq, Show)
+pub struct IdMap<K, V> { priv entries: Map<str, V> }
+
+pub fn IdMap.new<K, V>() -> model.IdMap<K, V> { model.IdMap<K, V> { entries: Map.new() } }
+
+pub fn IdMap.len<K, V>(m: model.IdMap<K, V>) -> u64 { m.entries.len() }
+
+pub fn IdMap.get_view<K, V>(m: model.IdMap<K, V>, k: model.Id<K>) -> Option<view V> { m.entries.get_view(k.raw) }
+
+pub fn IdMap.insert<K, V>(mut m: model.IdMap<K, V>, k: model.Id<K>, move v: V) { m.entries.insert(k.raw.clone(), move v) }
+
+pub fn IdMap.remove<K, V>(mut m: model.IdMap<K, V>, k: model.Id<K>) -> Option<V> { m.entries.shift_remove(k.raw) }
+
+pub fn IdMap.keys<K: model.IdKind, V>(m: model.IdMap<K, V>) -> Vec<model.Id<K>> {
+    let out: Vec<model.Id<K>> = []
+    for k in m.entries.keys_view() { out.push(model.Id<K> { raw: k.clone() }) }
+    out
+}
+
+impl<K: model.IdKind, V: std.Json> std.Json for model.IdMap<K, V> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.Json.to_json<Map<str, V>>(x.entries, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> model.IdMap<K, V> fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> model.IdMap<K, V> fails { std.json.Bad } {
+        let start = at
+        let entries = std.Json.from_json_at<Map<str, V>>(bytes, mut at, depth)?
+        for k in entries.keys_view() {
+            if !model.is_id_text(k, model.IdKind.max_len<K>()) { fail std.json.Bad { at: start, expected: "id", found: .Str } }
+        }
+        model.IdMap<K, V> { entries }
+    }
+    fn absent() -> model.IdMap<K, V> fails { std.json.Bad } { model.IdMap<K, V> { entries: Map.new() } }
+}
+
+/// A moment, as the ISO 8601 text Electron writes (`2026-11-02T09:15:00.000Z`). Kept as that
+/// text, so a file read and written again keeps it byte for byte, and ordered by it, which is
+/// the order in time for the UTC form Electron writes.
+@derive(Eq, Hash, Show, Ord)
+pub struct Stamp { priv raw: str }
+
+priv fn digits(s: str, from: u64, n: u64) -> bool {
+    if from + n > s.len() { return false }
+    for i in from..from + n {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// `YYYY-MM-DDTHH:MM`, then optional seconds and fraction, then `Z` or an offset `+HH:MM`.
+pub fn is_stamp_text(s: str) -> bool {
+    if s.len() > 40 { return false }
+    if !(digits(s, 0, 4) && s.byte(4) == '-' && digits(s, 5, 2) && s.byte(7) == '-' && digits(s, 8, 2)) { return false }
+    if !(s.len() > 16 && s.byte(10) == 'T' && digits(s, 11, 2) && s.byte(13) == ':' && digits(s, 14, 2)) { return false }
+    let i: u64 = 16
+    if i < s.len() && s.byte(i) == ':' {
+        if !digits(s, i + 1, 2) { return false }
+        i += 3
+        if i < s.len() && s.byte(i) == '.' {
+            i += 1
+            let start = i
+            while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+            if i == start { return false }
+        }
+    }
+    if i == s.len() { return false }
+    let c = s.byte(i)
+    if c == 'Z' { return i + 1 == s.len() }
+    if c == '+' || c == '-' { return i + 6 == s.len() && digits(s, i + 1, 2) && s.byte(i + 3) == ':' && digits(s, i + 4, 2) }
+    false
+}
+
+pub fn Stamp.parse(s: str) -> Option<model.Stamp> {
+    if model.is_stamp_text(s) { .Some(model.Stamp { raw: s.clone() }) } else { .None }
+}
+
+pub fn Stamp.text(t: model.Stamp) -> view str { t.raw }
+
+/// The first and last moments a stamp can hold: Electron writes four-digit years.
+pub const FIRST_STAMP_MS: i64 = -62_167_219_200_000
+pub const LAST_STAMP_MS: i64 = 253_402_300_799_999
+
+/// The moment `ms` milliseconds from 1970-01-01T00:00:00Z, negative before it, written as
+/// `Date.toISOString` does. Outside years 0000 to 9999, where `toISOString` writes six-digit
+/// years no stamp holds, it is the nearest moment inside them.
+pub fn Stamp.from_unix_ms(ms: i64) -> model.Stamp {
+    let at = if ms < model.FIRST_STAMP_MS { model.FIRST_STAMP_MS } else if ms > model.LAST_STAMP_MS { model.LAST_STAMP_MS } else { ms }
+    let days = floor_div(at, 86_400_000)
+    let rest = (at - days * 86_400_000).to_u64()
+    // Howard Hinnant's days-to-civil.
+    let z = days + 719_468
+    let era = floor_div(z, 146_097)
+    let doe = z - era * 146_097
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1 } else { 0 })
+    let s: str = ""
+    pad(mut s, y.to_u64(), 4)
+    s.push("-")
+    pad(mut s, m.to_u64(), 2)
+    s.push("-")
+    pad(mut s, d.to_u64(), 2)
+    s.push("T")
+    pad(mut s, rest / 3_600_000, 2)
+    s.push(":")
+    pad(mut s, rest / 60_000 % 60, 2)
+    s.push(":")
+    pad(mut s, rest / 1000 % 60, 2)
+    s.push(".")
+    pad(mut s, rest % 1000, 3)
+    s.push("Z")
+    model.Stamp { raw: s }
+}
+
+/// Milliseconds from 1970-01-01T00:00:00Z, negative before it, as `Date.parse` reads the text:
+/// an offset is taken off (`12:30+03:00` is `09:30Z`), missing seconds are zero, and a fraction
+/// counts to the millisecond, any further digits dropped. The inverse of `from_unix_ms`.
+pub fn Stamp.unix_ms(t: model.Stamp) -> i64 {
+    let s = t.raw
+    let sec: i64 = 0
+    let ms: i64 = 0
+    let i: u64 = 16
+    if s.byte(i) == ':' {
+        sec = num(s, 17, 2)
+        i = 19
+        if s.byte(i) == '.' {
+            i += 1
+            let scale: i64 = 100
+            while s.byte(i) >= '0' && s.byte(i) <= '9' {
+                ms += (s.byte(i) - '0').to_i64() * scale
+                scale /= 10
+                i += 1
+            }
+        }
+    }
+    let offset_min: i64 = if s.byte(i) == 'Z' { 0 } else {
+        let m = num(s, i + 1, 2) * 60 + num(s, i + 4, 2)
+        if s.byte(i) == '-' { -m } else { m }
+    }
+    let days = days_from_civil(num(s, 0, 4), num(s, 5, 2), num(s, 8, 2))
+    days * 86_400_000 + num(s, 11, 2) * 3_600_000 + num(s, 14, 2) * 60_000 + sec * 1000 + ms - offset_min * 60_000
+}
+
+priv fn num(s: str, from: u64, n: u64) -> i64 {
+    let v: i64 = 0
+    for i in from..from + n { v = v * 10 + (s.byte(i) - '0').to_i64() }
+    v
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && a < 0 { q - 1 } else { q }
+}
+
+/// Days from 1970-01-01 to a date of the proleptic Gregorian calendar (Hinnant's days-from-civil).
+priv fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = floor_div(y, 400)
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146_097 + doe - 719_468
+}
+
+priv fn pad(mut s: str, n: u64, width: u64) {
+    let t: str = ""
+    std.text.push_u64(mut t, n)
+    for _i in t.len()..width { s.push("0") }
+    s.push(t)
+}
+
+impl std.Json for model.Stamp {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.raw) }
+    fn from_json(bytes: [u8], mut at: u64) -> model.Stamp fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> model.Stamp fails { std.json.Bad } {
+        let start = at
+        let s = std.json.get_str(bytes, mut at)?
+        let .Some(t) = model.Stamp.parse(s) else { fail std.json.Bad { at: start, expected: "timestamp", found: .Str } }
+        t
+    }
+    fn absent() -> model.Stamp fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "timestamp", found: .Missing } }
+}
+
+/// One request the interface waits on. The interface picks it, so it can stop the request
+/// before the state thread has seen it start.
+@derive(Copy, Eq, Hash, Show)
+pub struct RequestId { pub raw: u64 }
+
+namespace model.id
+
+/// A class, and the name of its folder under `classes/`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Class { Kind }
+impl model.IdKind for model.id.Class { fn max_len() -> u64 { model.MAX_FOLDER_ID } }
+
+/// A source, and the name of its folder under the class's `sources/`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Source { Kind }
+impl model.IdKind for model.id.Source { fn max_len() -> u64 { model.MAX_FOLDER_ID } }
+
+/// A section of a source (`s3`) or a block within one (`s3b2`).
+@derive(Copy, Eq, Hash, Show)
+pub enum Block { Kind }
+impl model.IdKind for model.id.Block { fn max_len() -> u64 { model.MAX_ID } }
+
+/// A suggested trusted source.
+@derive(Copy, Eq, Hash, Show)
+pub enum Proposal { Kind }
+impl model.IdKind for model.id.Proposal { fn max_len() -> u64 { model.MAX_ID } }
+
+/// A proposed plan (`CurriculumProposal`).
+@derive(Copy, Eq, Hash, Show)
+pub enum Plan { Kind }
+impl model.IdKind for model.id.Plan { fn max_len() -> u64 { model.MAX_ID } }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Milestone { Kind }
+impl model.IdKind for model.id.Milestone { fn max_len() -> u64 { model.MAX_ID } }
+
+/// A lesson of the plan.
+@derive(Copy, Eq, Hash, Show)
+pub enum Topic { Kind }
+impl model.IdKind for model.id.Topic { fn max_len() -> u64 { model.MAX_ID } }
+
+/// An item of a simple class's contents.
+@derive(Copy, Eq, Hash, Show)
+pub enum Item { Kind }
+impl model.IdKind for model.id.Item { fn max_len() -> u64 { model.MAX_ID } }
+
+/// A part of a quick course (`p1`).
+@derive(Copy, Eq, Hash, Show)
+pub enum Part { Kind }
+impl model.IdKind for model.id.Part { fn max_len() -> u64 { model.MAX_ID } }
+
+/// A study session: one sitting with a lesson.
+@derive(Copy, Eq, Hash, Show)
+pub enum Session { Kind }
+impl model.IdKind for model.id.Session { fn max_len() -> u64 { model.MAX_ID } }
+
+/// One answer to a check.
+@derive(Copy, Eq, Hash, Show)
+pub enum Attempt { Kind }
+impl model.IdKind for model.id.Attempt { fn max_len() -> u64 { model.MAX_ID } }
+
+/// A chat with the tutor.
+@derive(Copy, Eq, Hash, Show)
+pub enum Thread { Kind }
+impl model.IdKind for model.id.Thread { fn max_len() -> u64 { model.MAX_ID } }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Message { Kind }
+impl model.IdKind for model.id.Message { fn max_len() -> u64 { model.MAX_ID } }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Annotation { Kind }
+impl model.IdKind for model.id.Annotation { fn max_len() -> u64 { model.MAX_ID } }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Help { Kind }
+impl model.IdKind for model.id.Help { fn max_len() -> u64 { model.MAX_ID } }
+
+/// A learning record.
+@derive(Copy, Eq, Hash, Show)
+pub enum Record { Kind }
+impl model.IdKind for model.id.Record { fn max_len() -> u64 { model.MAX_ID } }
+
+/// A glossary term.
+@derive(Copy, Eq, Hash, Show)
+pub enum Term { Kind }
+impl model.IdKind for model.id.Term { fn max_len() -> u64 { model.MAX_ID } }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Note { Kind }
+impl model.IdKind for model.id.Note { fn max_len() -> u64 { model.MAX_ID } }
+
+/// An interactive diagram.
+@derive(Copy, Eq, Hash, Show)
+pub enum Explorable { Kind }
+impl model.IdKind for model.id.Explorable { fn max_len() -> u64 { model.MAX_ID } }

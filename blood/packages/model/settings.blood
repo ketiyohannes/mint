@@ -1,0 +1,211 @@
+/// The learner's settings, as Electron keeps them in `settings.json`, and how a stored or patched
+/// settings object is cleaned (Electron's `sanitize`).
+namespace model
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum ProviderId { Claude, Codex, Demo }
+
+/// Where the open lesson shows: docked over the chat, or in the Study tab beside it.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum LessonView { Dock, Tab }
+
+/// How the tutor answers: teaching in depth, or coaching with the least help first.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum TutorStyle { Teach, Coach }
+
+/// The secrets mint keeps. Their values never appear here: see `Secret`.
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum SecretName { Anthropic }
+
+/// The curated starting allowlist for plans built from public sources.
+pub fn default_trusted_domains() -> Vec<str> {
+    [
+        "wikipedia.org", "britannica.com", "khanacademy.org", "ocw.mit.edu", "mit.edu", "stanford.edu", "plato.stanford.edu",
+        "harvard.edu", "berkeley.edu", "ox.ac.uk", "cam.ac.uk", "openstax.org", "libretexts.org", "arxiv.org", "nature.com",
+        "science.org", "ncbi.nlm.nih.gov", "nih.gov", "nasa.gov", "nist.gov", "who.int", "ourworldindata.org",
+        "developer.mozilla.org", "docs.python.org", "mathworld.wolfram.com", "betterexplained.com", "quantamagazine.org",
+        "gutenberg.org", "3blue1brown.com", "youtube.com",
+    ]
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct Settings {
+    pub provider: model.ProviderId = .Claude
+    /// Empty means the harness's own default model.
+    pub claude_model: str = ""
+    pub codex_model: str = ""
+    /// The allowlist a new class starts from.
+    pub trusted_domains: Vec<str> = model.default_trusted_domains()
+    pub theme: model.ThemePref = model.DEFAULT_THEME
+    pub font: model.FontId = model.DEFAULT_FONT
+    pub mono_font: model.MonoFontId = model.DEFAULT_MONO_FONT
+    pub font_size: model.FontSize = model.DEFAULT_FONT_SIZE
+    pub lesson_view: model.LessonView = .Dock
+    pub study_depth: model.StudyDepth = model.DEFAULT_STUDY_DEPTH
+    pub tutor_style: model.TutorStyle = .Teach
+    pub focus: model.FocusSpec = model.FocusSpec {}
+}
+
+/// What the interface shows of the settings: the settings, whether a key is saved, and where
+/// the data lives.
+@derive(Eq, Show)
+pub struct SettingsView {
+    pub settings: model.Settings = model.Settings {}
+    pub has_anthropic_key: bool = false
+    pub data_dir: str = ""
+}
+
+/// Electron's `normalizeDomain`: a bare host (`arxiv.org`) from a URL, a host with `www.` or a
+/// port; empty when it is not a domain.
+pub fn normalize_domain(input: str) -> str {
+    let d = model.ascii_lower_all(input.trim())
+    // ^[a-z]+:\/\/
+    let i: u64 = 0
+    while i < d.len() && d.byte(i) >= 'a' && d.byte(i) <= 'z' { i += 1 }
+    if i > 0 && d.len() >= i + 3 && d[i..i + 3] == "://" { d = d[i + 3..].clone() }
+    // \/.*$
+    if (try d.find("/")) is .Ok(p) { d = d[0..p].clone() }
+    if d.starts_with("www.") { d = d[4..].clone() }
+    // :\d+$
+    if d.contains(":") {
+        let c = d.len()
+        let j = c
+        while j > 0 && d.byte(j - 1) >= '0' && d.byte(j - 1) <= '9' { j -= 1 }
+        if j < c && j > 0 && d.byte(j - 1) == ':' { d = d[0..j - 1].clone() }
+    }
+    if is_domain(d) { d } else { "" }
+}
+
+/// ^[a-z0-9.-]+\.[a-z]{2,}$
+priv fn is_domain(d: str) -> bool {
+    let dot = d.len()
+    while dot > 0 && d.byte(dot - 1) != '.' { dot -= 1 }
+    if dot < 2 { return false }
+    let tld = d[dot..]
+    if tld.len() < 2 { return false }
+    for i in 0..tld.len() { if tld.byte(i) < 'a' || tld.byte(i) > 'z' { return false } }
+    for i in 0..dot - 1 {
+        let c = d.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-') { return false }
+    }
+    true
+}
+
+/// `toLowerCase` with the non-ASCII letters a domain can hold left as they are: such a domain
+/// fails the ASCII check after it either way.
+pub fn ascii_lower_all(s: str) -> str { model.ascii_lower(s) }
+
+priv fn text_field(raw: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = raw.get_view(key) else { return .None }
+    v.as_str()
+}
+
+/// Electron's `sanitize` over `{ ...DEFAULT_SETTINGS, ...stored }`: unknown or unreadable values
+/// fall back to their defaults, domains are normalized and deduplicated, and model names trimmed.
+/// `stored` is the settings file as read, or a patch laid over the current settings with
+/// `Settings.patched`.
+pub fn Settings.sanitize(stored: std.json.Value) -> model.Settings {
+    let d = model.Settings {}
+    let provider = (text_field(stored, "provider") ?? "").clone()
+    let domains: Vec<str> = []
+    let given = stored.get_view("trustedDomains")
+    if given is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let v = items[i]
+            let n = model.normalize_domain(v.as_str() ?? json_string_of(v))
+            if !n.is_empty() && !domains.contains(n) { domains.push(n) }
+        }
+    }
+    model.Settings {
+        provider: if provider == "codex" { .Codex } else if provider == "demo" { .Demo } else { .Claude }
+        claude_model: (text_field(stored, "claudeModel") ?? "").trim()
+        codex_model: (text_field(stored, "codexModel") ?? "").trim()
+        trusted_domains: if domains.is_empty() { d.trusted_domains } else { domains }
+        theme: model.ThemePref.parse(text_field(stored, "theme") ?? "") ?? d.theme
+        font: pick(model.FONT_IDS, text_field(stored, "font")) ?? d.font
+        mono_font: pick(model.MONO_FONT_IDS, text_field(stored, "monoFont")) ?? d.mono_font
+        font_size: pick(model.FONT_SIZES, text_field(stored, "fontSize")) ?? d.font_size
+        lesson_view: if text_field(stored, "lessonView") == .Some("tab") { .Tab } else { .Dock }
+        study_depth: pick([model.StudyDepth.Quick, .Standard, .Thorough], text_field(stored, "studyDepth")) ?? d.study_depth
+        tutor_style: if text_field(stored, "tutorStyle") == .Some("coach") { .Coach } else { .Teach }
+        focus: model.FocusSpec.sanitize(stored.get_view("focus") ?? std.json.Value.Null)
+    }
+}
+
+/// `String(v)` for the values a domain list may hold by mistake.
+priv fn json_string_of(v: std.json.Value) -> str {
+    match v {
+        .Number { value } => value.text.clone()
+        .Bool { value } => if value { "true" } else { "false" }
+        .Null => "null"
+        _ => ""
+    }
+}
+
+priv fn pick<T: std.Json + std.Copy>(all: [T], name: Option<str>) -> Option<T> {
+    let .Some(n) = name else { return .None }
+    for t in all { if std.json.encode(t) == "\"$n\"" { return .Some(t) } }
+    .None
+}
+
+/// The settings with a patch laid over them, cleaned: `sanitize({ ...current, ...patch })`.
+/// `patch` is an object of the keys to change, as Electron's `settings.update` takes it.
+pub fn Settings.patched(s: model.Settings, patch: model.SettingsPatch) -> model.Settings {
+    let base = std.json.Value.parse(std.json.encode(s)) ?? std.json.Value.Null
+    let over = std.json.Value.parse(std.json.encode(patch)) ?? std.json.Value.Null
+    model.Settings.sanitize(model.merge_objects(base, over))
+}
+
+/// `{ ...a, ...b }` for two JSON objects; `a` when either is not an object.
+pub fn merge_objects(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let .Object { keys: bk, values: bv } = b else { return a.clone() }
+    let .Object { keys: ak, values: av } = a else { return a.clone() }
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for i in 0..ak.len() {
+        let k = ak[i].clone()
+        let v = av[i].clone()
+        keys.push(k)
+        values.push(v)
+    }
+    for i in 0..bk.len() {
+        let found = false
+        for j in 0..keys.len() {
+            if keys[j] == bk[i] { values[j] = bv[i].clone(); found = true }
+        }
+        if !found { keys.push(bk[i].clone()); values.push(bv[i].clone()) }
+    }
+    model.object_of(move keys, move values)
+}
+
+/// A JSON object from its keys and values, in order.
+pub fn object_of(move keys: Vec<str>, move values: Vec<std.json.Value>) -> std.json.Value {
+    let kb = std.buf.new<str>()
+    let vb = std.buf.new<std.json.Value>()
+    for k in move keys { kb.push(move k) }
+    for v in move values { vb.push(move v) }
+    std.json.Value.Object { keys: kb, values: vb }
+}
+
+/// The settings a learner can change in one go; a key left `.None` keeps its value.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SettingsPatch {
+    @std.Json(omit_empty: true) pub provider: Option<model.ProviderId> = .None
+    @std.Json(omit_empty: true) pub claude_model: Option<str> = .None
+    @std.Json(omit_empty: true) pub codex_model: Option<str> = .None
+    @std.Json(omit_empty: true) pub trusted_domains: Option<Vec<str>> = .None
+    @std.Json(omit_empty: true) pub theme: Option<model.ThemePref> = .None
+    @std.Json(omit_empty: true) pub font: Option<model.FontId> = .None
+    @std.Json(omit_empty: true) pub mono_font: Option<model.MonoFontId> = .None
+    @std.Json(omit_empty: true) pub font_size: Option<model.FontSize> = .None
+    @std.Json(omit_empty: true) pub lesson_view: Option<model.LessonView> = .None
+    @std.Json(omit_empty: true) pub study_depth: Option<model.StudyDepth> = .None
+    @std.Json(omit_empty: true) pub tutor_style: Option<model.TutorStyle> = .None
+    @std.Json(omit_empty: true) pub focus: Option<model.FocusSpec> = .None
+}

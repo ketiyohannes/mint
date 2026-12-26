@@ -1,0 +1,130 @@
+/// Moving from Electron: the Electron app's export (S18) writes a copy of the learner's data with
+/// a manifest naming every file with its length and SHA-256, and mint imports the copy only if the
+/// manifest is readable and every file in it is there unchanged. The old folder is never touched
+/// (plan choice 4). S18 adds the export itself, the import into the store and the recovery from
+/// a crash or a full disk at each step.
+namespace migrate
+
+/// The manifest format this mint reads. A newer one is refused rather than half read.
+pub const FORMAT: u64 = 1
+
+/// The file the export writes at the root of the copy.
+pub const MANIFEST_FILE: str = "mint-export.json"
+
+@derive(Eq, Show, std.Json)
+pub struct Entry {
+    /// Relative to the copy's root, with \`/\` between folders.
+    pub path: str
+    pub bytes: u64
+    /// 64 lower-case hex digits.
+    pub sha256: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Manifest {
+    pub format: u64
+    pub app: str
+    /// The Electron version that wrote it.
+    pub version: str
+    pub files: Vec<migrate.Entry>
+}
+
+@derive(Eq, Show)
+pub enum Refused {
+    NotAManifest
+    /// Written by a newer mint.
+    FutureFormat { format: u64 }
+    /// A path that could lead outside the copy: absolute, with \`..\`, a backslash or a control
+    /// character.
+    UnsafePath { path: str }
+    Duplicate { path: str }
+    BadHash { path: str }
+    Missing { path: str }
+    Changed { path: str }
+}
+
+pub fn Refused.message(r: migrate.Refused) -> str {
+    match r {
+        .NotAManifest => "This folder is not an export from mint."
+        .FutureFormat { .. } => "This export is from a newer mint. Update mint and try again."
+        .UnsafePath { path } => "The export lists a file outside its folder: $path"
+        .Duplicate { path } => "The export lists a file twice: $path"
+        .BadHash { path } => "The export's record of a file is damaged: $path"
+        .Missing { path } => "A file of the export is missing: $path"
+        .Changed { path } => "A file of the export changed after it was written: $path"
+    }
+}
+
+/// A path that stays inside the folder it is relative to.
+pub fn safe_path(p: str) -> bool {
+    if p.is_empty() || p.starts_with("/") || p.ends_with("/") { return false }
+    for i in 0..p.len() {
+        let c = p.byte(i)
+        if c < 0x20 || c == 0x7f || c == '\\' || c == ':' { return false }
+    }
+    for part in p.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+priv fn is_hex(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// The manifest, checked: its format, and every path and hash in it. The manifest itself is
+/// not listed.
+pub fn Manifest.read(text: str) -> migrate.Manifest fails { migrate.Refused } {
+    let .Ok(m) = try { std.json.decode<migrate.Manifest>(text)? } else { fail migrate.Refused.NotAManifest }
+    if m.app != "mint" { fail migrate.Refused.NotAManifest }
+    if m.format > FORMAT { fail migrate.Refused.FutureFormat { format: m.format } }
+    if m.format == 0 { fail migrate.Refused.NotAManifest }
+    let seen: Vec<str> = []
+    for e in m.files {
+        if !safe_path(e.path) || e.path == MANIFEST_FILE { fail migrate.Refused.UnsafePath { path: e.path.clone() } }
+        if seen.contains(e.path) { fail migrate.Refused.Duplicate { path: e.path.clone() } }
+        if !is_hex(e.sha256) { fail migrate.Refused.BadHash { path: e.path.clone() } }
+        seen.push(e.path.clone())
+    }
+    m
+}
+
+priv fn hex(b: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for x in b {
+        out.push(digits[(x >> 4).to_u64()..(x >> 4).to_u64() + 1])
+        out.push(digits[(x & 15).to_u64()..(x & 15).to_u64() + 1])
+    }
+    out
+}
+
+/// Whether \`bytes\` are the file the entry names: its length, then its SHA-256.
+pub fn Entry.matches(e: migrate.Entry, bytes: [u8]) -> bool { bytes.len() == e.bytes && hex(std.crypto.sha256(bytes)) == e.sha256 }
+
+/// The copy the export wrote, read by path relative to its root. S18's live layer reads the
+/// folder without following links out of it.
+pub shareable service Copy {
+    fn read(path: str) -> Vec<u8> fails { migrate.Refused };
+}
+
+/// Every file in the manifest is in the copy, unchanged. The first one that is not ends the check.
+pub fn check(m: migrate.Manifest) needs { migrate.Copy } fails { migrate.Refused } {
+    for e in m.files {
+        let bytes = migrate.Copy.read(e.path)?
+        if !e.matches(bytes.view_of()) { fail migrate.Refused.Changed { path: e.path.clone() } }
+    }
+}
+
+/// A copy held in memory, for tests.
+pub layer migrate.Copy.Memory(move files: Vec<(str, str)>): migrate.Copy {
+    fn read(path: str) -> Vec<u8> fails { migrate.Refused } {
+        for (p, text) in files { if p == path { return std.bytes.of_str(text) } }
+        fail migrate.Refused.Missing { path: path.clone() }
+    }
+}

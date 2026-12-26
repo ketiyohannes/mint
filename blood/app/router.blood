@@ -1,0 +1,77 @@
+/// Holds intents aimed at a class that is not the open one, asks for its load once, and releases
+/// them in the order they came, exactly once, when the state thread reports that class loaded,
+/// which makes it the open one. The desk holds one open class, so a class loaded earlier and
+/// since replaced by another counts as not open: delivering to it would reveal something in a
+/// class that is not showing. Held intents stay held while other classes open meanwhile; they
+/// go only with their own class's load, its failure or its deletion.
+namespace mint
+
+@derive(Eq, Show)
+priv struct Loading {
+    class: model.Id<model.id.Class>
+    request: model.RequestId
+}
+
+@derive(Eq, Show)
+pub struct Router {
+    priv loading: Vec<mint.Loading> = []
+    priv held: Vec<model.Intent> = []
+}
+
+pub fn Router.new() -> mint.Router { mint.Router {} }
+
+/// The intent to deliver now, because its class is `open`, or `.None` when it is held for its
+/// class to load.
+pub fn Router.take(mut r: mint.Router, move i: model.Intent, open: Option<model.Id<model.id.Class>>, mut out: model.Outbox) -> Option<model.Intent> {
+    let class: model.Id<model.id.Class> = i.class().to_owned()
+    if open == .Some(class.clone()) { return .Some(move i) }
+    if !r.loading.any({ l => l.class == class }) {
+        let request = out.ask(.Classes(.Load { class: class.clone() }))
+        r.loading.push(mint.Loading { class: class.clone(), request })
+    }
+    r.held.push(move i)
+    .None
+}
+
+/// The intents an event releases, in the order they were held. A class whose load was refused
+/// or failed, or that was deleted, discards its held intents, so nothing for it arrives later.
+pub fn Router.on_event(mut r: mint.Router, e: model.Event) -> Vec<model.Intent> {
+    match e {
+        .ClassLoaded { bundle } => {
+            let class = bundle.meta.id.clone()
+            r.loading.retain { l => l.class != class }
+            release(mut r, class, true)
+        }
+        .Answer { request, outcome } => {
+            if outcome is .Done { .. } { return [] }
+            let found: Option<model.Id<model.id.Class>> = .None
+            for l in r.loading { if l.request == request { found = .Some(l.class.clone()) } }
+            let .Some(class) = found else { return [] }
+            r.loading.retain { l => l.request != request }
+            let _ = release(mut r, class, false)
+            []
+        }
+        .ClassDeleted { class } => {
+            r.loading.retain { l => l.class != class }
+            let _ = release(mut r, class, false)
+            []
+        }
+        _ => []
+    }
+}
+
+pub fn Router.held_count(r: mint.Router) -> u64 { r.held.len() }
+
+priv fn release(mut r: mint.Router, class: model.Id<model.id.Class>, keep: bool) -> Vec<model.Intent> {
+    let out: Vec<model.Intent> = []
+    let rest: Vec<model.Intent> = []
+    for i in move std.mem.take(mut r.held) {
+        if i.class() == class {
+            if keep { out.push(move i) }
+        } else {
+            rest.push(move i)
+        }
+    }
+    r.held = move rest
+    out
+}

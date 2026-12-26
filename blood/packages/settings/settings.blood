@@ -1,0 +1,104 @@
+/// Settings: the tutor (Claude, Codex or Demo) and its test, the Anthropic key, the look and the
+/// focus rhythm. Every change is a \`SettingsOp.Update\` patch the state thread checks and saves.
+///
+/// The key is typed into the secure field (\`host.Place.Secret\`), never into settings: Save only
+/// raises [[settings.State.take_save_key]], and the root takes the \`model.Secret\` from the field
+/// and hands it to the secret store, so this package never holds the key and no message carries
+/// it. S10 adds every control, the update card and the import entry.
+namespace settings
+
+@derive(Eq, Show)
+pub struct State {
+    /// The key field is shown.
+    pub entering_key: bool = false
+    /// The test running, and the tutor it is about.
+    pub testing: Option<(model.RequestId, model.ProviderId)> = .None
+    /// The last answer, with its tutor: shown only while that tutor is chosen, as in Electron.
+    pub tested: Option<(model.ProviderId, bool, str)> = .None
+    priv save_key: bool = false
+}
+
+pub fn State.new() -> settings.State { settings.State {} }
+
+/// Whether Save was pressed on the key field since the last call. The root then takes the field's
+/// secret, stores it and answers `KeyTaken`; on an empty field it does nothing and the field
+/// stays, as Electron's Save does nothing without a key.
+pub fn State.take_save_key(mut s: settings.State) -> bool { std.mem.replace(mut s.save_key, false) }
+
+@derive(Eq, Show)
+pub enum Msg {
+    Provider { provider: model.ProviderId }
+    Theme { theme: model.ThemePref }
+    FontSize { size: model.FontSize }
+    /// A rhythm from the steppers, sanitized as Electron's \`sanitizeFocus\` does before saving.
+    Focus { spec: std.json.Value }
+    Test
+    EnterKey
+    SaveKey
+    /// The root has the key from the field: the field closes, which wipes it.
+    KeyTaken
+    ForgetKey
+}
+
+priv fn patch(mut out: model.Outbox, move p: model.SettingsPatch) { let _ = out.ask(.Settings(.Update { patch: p })) }
+
+pub fn update(mut s: settings.State, move m: settings.Msg, d: model.Desk, mut _cmds: ui.Cmds<settings.Msg>, mut out: model.Outbox) {
+    match move m {
+        .Provider { provider } => patch(mut out, model.SettingsPatch { provider: .Some(provider) })
+        .Theme { theme } => patch(mut out, model.SettingsPatch { theme: .Some(theme) })
+        .FontSize { size } => patch(mut out, model.SettingsPatch { font_size: .Some(size) })
+        .Focus { spec } => patch(mut out, model.SettingsPatch { focus: .Some(model.FocusSpec.sanitize(spec)) })
+        .Test => {
+            if s.testing.is_some() { return }
+            let provider = d.settings.settings.provider
+            s.testing = .Some((out.ask(.Settings(.TestProvider { provider })), provider))
+        }
+        .EnterKey => s.entering_key = true
+        .SaveKey => { if s.entering_key { s.save_key = true } }
+        .KeyTaken => s.entering_key = false
+        .ForgetKey => { let _ = out.ask(.Settings(.ForgetSecret { name: .Anthropic })) }
+    }
+}
+
+/// Keeps the answer to this view's connection test.
+pub fn on_event(mut s: settings.State, e: model.Event) {
+    let .Answer { request, outcome } = e else { return }
+    let .Some((asked, provider)) = s.testing else { return }
+    if asked != request { return }
+    s.testing = .None
+    s.tested = match outcome {
+        .Done { reply: .TestedProvider { ok, message } } => .Some((provider, ok, message.clone()))
+        .Failed { failure } => .Some((provider, false, failure.text()))
+        .Refused { refusal } => .Some((provider, false, refusal.text()))
+        .Done { .. } | .Stopped => .None
+    }
+}
+
+priv fn provider_label(p: model.ProviderId) -> str {
+    match p {
+        .Claude => "Claude"
+        .Codex => "Codex"
+        .Demo => "Demo"
+    }
+}
+
+pub fn draw(s: settings.State, d: model.Desk, mut v: ui.View<settings.Msg>) {
+    let current = d.settings.settings.provider
+    v.col("settings", ui.Box { gap: 10.0 }) { mut v =>
+        v.row("settings-provider", ui.Box { gap: 6.0 }) { mut v =>
+            for p in [model.ProviderId.Claude, model.ProviderId.Codex, model.ProviderId.Demo] {
+                v.button("provider-${model.ascii_lower(provider_label(p))}", if p == current { "${provider_label(p)} (on)" } else { provider_label(p) }, .Provider { provider: p })
+            }
+        }
+        v.button("settings-test", if s.testing.is_some() { "Testing" } else { "Test connection" }, .Test)
+        if s.tested is .Some((provider, ok, message)) && provider == d.settings.settings.provider { v.text("settings-test-result", if ok { message.clone() } else { "Failed: $message" }, ui.StyleId.none()) }
+        v.text("settings-key-state", if d.settings.has_anthropic_key { "An Anthropic key is saved." } else { "No Anthropic key saved." }, ui.StyleId.none())
+        if s.entering_key {
+            host.put(mut v, "settings-key-field", .Secret { name: .Anthropic }, .Fill, .Fixed { pt: 28.0 })
+            v.button("settings-key-save", "Save key", .SaveKey)
+        } else {
+            v.button("settings-key-enter", "Enter key", .EnterKey)
+        }
+        if d.settings.has_anthropic_key { v.button("settings-key-forget", "Forget key", .ForgetKey) }
+    }
+}

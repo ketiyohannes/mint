@@ -1,0 +1,87 @@
+namespace mint.runtime_tests
+
+// Proof 3, without a GPU: a command goes out and its event comes back across real threads,
+// through the real queues and the wake pipe. scripts/roundtrip runs the same trips under
+// Runner.open_headless with Shell.fd watching the pipe.
+//
+// Every trip must come back; how fast is reported, not asserted, as a loaded machine decides it.
+// Latency budgets are checked by scripts/perf on an idle Mac (plan, "Performance").
+
+priv const TRIPS: u64 = 2000
+
+priv fn trips(mut link: mint.Link, rt: mint.Runtime) needs { mint.Pipe, std.sys.Clock, std.sys.Stdio } {
+    let seen: Vec<model.Event> = []
+    let times: Vec<u64> = []
+    for seq in 1..=TRIPS {
+        let t = ping(mut link, rt, mut seen, seq, 2_000_000_000)
+        assert t.is_some()
+        times.push(t ?? 0)
+        seen.clear()
+    }
+    let s = sorted(move times)
+    assert s.len() == TRIPS
+    let median = s[TRIPS / 2]
+    let max = s[TRIPS - 1]
+    say("roundtrip (test thread as UI, poll on wake pipe): trips=$TRIPS median_us=${median / 1000} p99_us=${s[TRIPS * 99 / 100] / 1000} max_us=${max / 1000}")
+}
+
+test "a command goes out and its event comes back over real threads and the wake pipe" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-roundtrip")?
+        let rt = mint.Runtime.open()
+        assert rt.is_open()
+        rt.serve(dir.path()) { mut link => trips(mut link, rt) }
+        rt.close()
+        dir.close()?
+    }
+}
+
+priv fn ask_demo(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, std.sys.Clock, std.sys.Fs } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    let s = mint.State { screen: .Study, chat: chat.State { class: .Some(class("algebra")) } }
+    let cmds = ui.Cmds.new<mint.Msg>()
+    mint.update(mut s, .Chat { m: .Ask }, mut cmds)
+    link.turn(rt, mut s) { _st, move m => { if m is .Event { e } { seen.push(e.clone()) } } }
+    let k = key("algebra", 1)
+    assert await_event(mut link, rt, mut seen, done(k), 10_000_000_000)
+    for e in move seen { mint.update(mut s, .Event { e }, mut cmds) }
+    assert s.chat.reply == services.DEMO_REPLY
+    assert reply_file(root, k) == services.DEMO_REPLY
+}
+
+test "an Ask from the chat streams the demo answer back into the chat's state and onto disk" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-ask")?
+        let rt = mint.Runtime.open()
+        rt.serve(dir.path()) { mut link => ask_demo(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}
+
+priv fn two_answers(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, std.sys.Clock, std.sys.Fs } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    let first = key("algebra", 1)
+    let _ = link.send(rt, ask(first, "first"))
+    assert await_event(mut link, rt, mut seen, done(first), 10_000_000_000)
+    // The first job has ended and been joined before the second is asked for.
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    let second = key("algebra", 2)
+    let _ = link.send(rt, ask(second, "second"))
+    assert await_event(mut link, rt, mut seen, done(second), 10_000_000_000)
+    assert replies(seen, second) == services.DEMO_REPLY
+}
+
+test "an answer asked for after the previous one has ended still arrives" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-two-answers")?
+        let rt = mint.Runtime.open()
+        rt.serve(dir.path()) { mut link => two_answers(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}

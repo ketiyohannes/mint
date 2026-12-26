@@ -1,0 +1,347 @@
+/// The code and notes editors: mint's own CodeMirror and TipTap in Editor web views (S14 bundles
+/// them under \`web/editor\`). Documents are keyed by what they are, not where they are shown: one
+/// document is shown in at most one place at a time, and each place that edits has its own view
+/// (\`host.EditorPlace\`), because one view cannot be in two windows.
+///
+/// The view owns the caret and the undo history, so whenever a document moves to another view,
+/// to the larger editor and back, the view it leaves reports a [[editor.FromView.Kept]] snapshot
+/// first and the view it enters opens from it: the caret and undo survive the move.
+///
+/// Features that edit (notes, lessons, chat, sandbox) show a document with [[editor.Msg.Show]]
+/// and draw its place with [[editor.put]]; the root sends [[editor.State.take_outgoing]] to the
+/// views and hands each checked message from them back as [[editor.Msg.Arrived]].
+namespace editor
+
+/// What a document is.
+@derive(Eq, Hash, Show)
+pub enum DocKey {
+    Note { class: model.Id<model.id.Class>, note: model.Id<model.id.Note> }
+    /// A check's answer in a lesson.
+    Answer { session: model.Id<model.id.Session>, kind: model.CheckKind }
+    /// The code exercise a chat message holds.
+    Exercise { message: model.Id<model.id.Message> }
+}
+
+/// The key as it travels to and from the view.
+pub fn DocKey.text(k: editor.DocKey) -> str {
+    match k {
+        .Note { class, note } => "note/${class.text()}/${note.text()}"
+        .Answer { session, kind } => "answer/${session.text()}/${kind_name(kind)}"
+        .Exercise { message } => "exercise/${message.text()}"
+    }
+}
+
+priv fn kind_name(k: model.CheckKind) -> str {
+    match k {
+        .Explain => "explain"
+        .Apply => "apply"
+        .Distinguish => "distinguish"
+    }
+}
+
+pub fn DocKey.parse(text: str) -> Option<editor.DocKey> {
+    let parts = text.split("/")
+    if parts.len() == 3 && parts[0] == "note" {
+        let .Some(class) = model.Id.parse<model.id.Class>(parts[1]) else { return .None }
+        let .Some(note) = model.Id.parse<model.id.Note>(parts[2]) else { return .None }
+        return .Some(.Note { class, note })
+    }
+    if parts.len() == 3 && parts[0] == "answer" {
+        let .Some(session) = model.Id.parse<model.id.Session>(parts[1]) else { return .None }
+        for kind in model.CHECK_KINDS {
+            if kind_name(kind) == parts[2] { return .Some(.Answer { session, kind }) }
+        }
+        return .None
+    }
+    if parts.len() == 2 && parts[0] == "exercise" {
+        let .Some(message) = model.Id.parse<model.id.Message>(parts[1]) else { return .None }
+        return .Some(.Exercise { message })
+    }
+    .None
+}
+
+/// Which editor a document opens in, and what saving it needs.
+@derive(Eq, Show)
+pub enum Format {
+    /// TipTap. A note saves with its title, which is edited outside the editor.
+    Note { title: str, format: model.NoteFormat }
+    /// CodeMirror.
+    Code { language: model.LanguageId }
+}
+
+/// The longest text a document of this format may hold, in UTF-16 units: a note's body, or code.
+pub fn Format.max(f: editor.Format) -> u64 {
+    match f {
+        .Note { .. } => model.TextLimit.max<model.limit.NoteBody>()
+        .Code { .. } => model.TextLimit.max<model.limit.Code>()
+    }
+}
+
+/// A document as a view left it: the text, the selection in UTF-16 offsets, and the view's undo
+/// history, which mint keeps without reading.
+@derive(Eq, Show)
+pub struct Snapshot {
+    pub text: str
+    pub anchor: u64 = 0
+    pub head: u64 = 0
+    pub history: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Doc {
+    pub key: editor.DocKey
+    pub format: editor.Format
+    pub snapshot: editor.Snapshot
+    /// The view's count of changes; a change with an older count arrived late and is ignored.
+    pub version: u64 = 0
+}
+
+/// What a view may say, once \`host.Inbox\` has checked where it came from.
+@derive(Eq, Show)
+pub enum FromView {
+    Ready
+    Changed { doc: editor.DocKey, version: u64, text: str }
+    /// The caret and undo history, sent before the view closes a document.
+    Kept { doc: editor.DocKey, anchor: u64, head: u64, history: str }
+}
+
+@derive(std.Json)
+priv struct Wire {
+    @std.Json(rename: "type") kind: str
+    @std.Json(omit_empty: true) doc: Option<str> = .None
+    @std.Json(omit_empty: true) version: Option<u64> = .None
+    @std.Json(omit_empty: true) text: Option<str> = .None
+    @std.Json(omit_empty: true) anchor: Option<u64> = .None
+    @std.Json(omit_empty: true) head: Option<u64> = .None
+    @std.Json(omit_empty: true) history: Option<str> = .None
+}
+
+/// A view's message, or \`.None\` when it is not one: unknown type, missing field, unknown
+/// document. What it may say about a document is checked against the state in [[editor.update]].
+pub fn FromView.read(body: str) -> Option<editor.FromView> {
+    let .Ok(w) = try { std.json.decode<editor.Wire>(body)? } else { return .None }
+    if w.kind == "ready" { return .Some(.Ready) }
+    let .Some(doc_text) = w.doc else { return .None }
+    let .Some(doc) = editor.DocKey.parse(doc_text) else { return .None }
+    if w.kind == "changed" {
+        let .Some(version) = w.version else { return .None }
+        let .Some(text) = w.text else { return .None }
+        return .Some(.Changed { doc, version, text: text.clone() })
+    }
+    if w.kind == "kept" {
+        let .Some(anchor) = w.anchor else { return .None }
+        let .Some(head) = w.head else { return .None }
+        let .Some(history) = w.history else { return .None }
+        return .Some(.Kept { doc, anchor, head, history: history.clone() })
+    }
+    .None
+}
+
+/// What mint tells a view.
+@derive(Eq, Show)
+pub enum ToView {
+    Open { doc: editor.Doc }
+    /// Report the caret and history with \`kept\`, then let the document go.
+    Close { doc: editor.DocKey }
+}
+
+pub fn ToView.encode(t: editor.ToView) -> str {
+    match t {
+        .Open { doc } => {
+            let (format, language, title) = match doc.format {
+                .Note { title, format } => (if format == .Html { "html" } else { "markdown" }, "", title.clone())
+                .Code { language } => ("code", language.name(), "")
+            }
+            let w = editor.Wire { kind: "open", doc: .Some(doc.key.text()), version: .Some(doc.version), text: .Some(doc.snapshot.text.clone()), anchor: .Some(doc.snapshot.anchor), head: .Some(doc.snapshot.head), history: .Some(doc.snapshot.history.clone()) }
+            let base = std.json.encode(w)
+            "${base[..base.len() - 1]},\"format\":${std.json.encode(format)},\"language\":${std.json.encode(language)},\"title\":${std.json.encode(title)}}"
+        }
+        .Close { doc } => std.json.encode(editor.Wire { kind: "close", doc: .Some(doc.text()) })
+    }
+}
+
+@derive(Eq, Show)
+pub struct State {
+    pub docs: Vec<editor.Doc> = []
+    /// Which document each place shows.
+    pub shown: Vec<(host.EditorPlace, editor.DocKey)> = []
+    /// The place the larger editor's document came from, while it is open.
+    pub larger_from: Option<host.EditorPlace> = .None
+    /// Messages a view sent that do not fit what it was given.
+    pub dropped: u64 = 0
+    priv outgoing: Vec<(host.EditorPlace, editor.ToView)> = []
+    /// Places told to close a document, whose snapshot has not come back yet.
+    priv closing: Vec<(host.EditorPlace, editor.DocKey)> = []
+    /// Places that open a document once its snapshot comes back from the place it left.
+    priv waiting: Vec<(host.EditorPlace, editor.DocKey)> = []
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    /// Show a document in a place: the stored one if mint has it, else this one.
+    Show { place: host.EditorPlace, doc: editor.Doc }
+    /// A checked message from the view in \`place\`.
+    Arrived { place: host.EditorPlace, body: str }
+    Enlarge { place: host.EditorPlace }
+    Shrink
+    /// Close what `place` shows: its view reports the caret and undo, then lets it go.
+    Hide { place: host.EditorPlace }
+}
+
+/// An editor with nothing shown. The root keeps one for the larger editor; each feature that
+/// edits keeps its own.
+pub fn State.new() -> editor.State { editor.State {} }
+
+/// Whether `place` needs its view: it shows a document, or closed one whose caret and undo have
+/// not come back yet, or waits to open one. The root keeps a place's view exactly that long.
+pub fn State.holds(s: editor.State, place: host.EditorPlace) -> bool {
+    s.shown.any({ e => e.0 == place }) || s.closing.any({ e => e.0 == place }) || s.waiting.any({ e => e.0 == place })
+}
+
+/// Every place that needs its view, each once.
+pub fn State.places(s: editor.State) -> Vec<host.EditorPlace> {
+    let out: Vec<host.EditorPlace> = []
+    for (p, _) in s.shown { if !out.contains(p) { out.push(p.clone()) } }
+    for (p, _) in s.closing { if !out.contains(p) { out.push(p.clone()) } }
+    for (p, _) in s.waiting { if !out.contains(p) { out.push(p.clone()) } }
+    out
+}
+
+/// What to send to which place's view, oldest first.
+pub fn State.take_outgoing(mut s: editor.State) -> Vec<(host.EditorPlace, editor.ToView)> { std.mem.take(mut s.outgoing) }
+
+priv fn shown_at(s: editor.State, place: host.EditorPlace) -> Option<editor.DocKey> {
+    for (p, k) in s.shown { if p == place { return .Some(k.clone()) } }
+    .None
+}
+
+priv fn doc_index(s: editor.State, key: editor.DocKey) -> Option<u64> {
+    for i in 0..s.docs.len() { if s.docs[i].key == key { return .Some(i) } }
+    .None
+}
+
+priv fn open(mut s: editor.State, place: host.EditorPlace, key: editor.DocKey) {
+    if doc_index(s, key) is .Some(i) { s.outgoing.push((place.clone(), .Open { doc: s.docs[i].clone() })) }
+}
+
+/// Shows \`key\` in \`place\`. Where it is shown elsewhere, that view is closed first. While any
+/// view is closing it, this one opens only once that view's snapshot is back, so the caret, the
+/// undo and any change it sent on the way come along.
+priv fn show(mut s: editor.State, place: host.EditorPlace, key: editor.DocKey) {
+    if shown_at(s, place) is .Some(other) {
+        if other == key {
+            if !s.waiting.contains((place.clone(), key.clone())) { open(mut s, place, key) }
+            return
+        }
+        hide(mut s, place)
+    }
+    let elsewhere: Option<host.EditorPlace> = .None
+    for (p, k) in s.shown { if k == key { elsewhere = .Some(p.clone()) } }
+    s.shown.push((place.clone(), key.clone()))
+    if elsewhere is .Some(from) { hide(mut s, from) }
+    if s.closing.any({ e => e.1 == key }) {
+        s.waiting.push((place.clone(), key.clone()))
+    } else {
+        open(mut s, place, key)
+    }
+}
+
+priv fn hide(mut s: editor.State, place: host.EditorPlace) {
+    let .Some(key) = shown_at(s, place) else { return }
+    s.shown.retain { e => e.0 != place }
+    s.closing.push((place.clone(), key.clone()))
+    s.outgoing.push((place.clone(), .Close { doc: key }))
+}
+
+/// The snapshot from a place that was closing \`key\` is in: open it wherever it waits.
+priv fn kept(mut s: editor.State, place: host.EditorPlace, key: editor.DocKey) {
+    s.closing.retain { e => !(e.0 == place && e.1 == key) }
+    let ready: Vec<host.EditorPlace> = []
+    for (p, k) in s.waiting { if k == key { ready.push(p.clone()) } }
+    s.waiting.retain { e => e.1 != key }
+    for p in ready { open(mut s, p, key) }
+}
+
+priv fn arrived(mut s: editor.State, place: host.EditorPlace, body: str, mut out: model.Outbox) -> bool {
+    let .Some(msg) = editor.FromView.read(body) else { return false }
+    let (key, i) = match msg {
+        .Ready => {
+            if shown_at(s, place) is .Some(k) { show(mut s, place, k) }
+            return true
+        }
+        .Changed { doc, .. } => {
+            // A view told to close may still send what was typed before it read that.
+            let closing = s.closing.contains((place.clone(), doc.clone()))
+            if !closing && shown_at(s, place) != .Some(doc.clone()) { return false }
+            let .Some(i) = doc_index(s, doc) else { return false }
+            (doc.clone(), i)
+        }
+        .Kept { doc, .. } => {
+            let closing = s.closing.contains((place.clone(), doc.clone()))
+            if !closing && shown_at(s, place) != .Some(doc.clone()) { return false }
+            let .Some(i) = doc_index(s, doc) else { return false }
+            (doc.clone(), i)
+        }
+    }
+    match msg {
+        .Changed { version, text, .. } => {
+            if version <= s.docs[i].version { return true }
+            if model.utf16_len(text) > s.docs[i].format.max() { return false }
+            s.docs[i].version = version
+            s.docs[i].snapshot.text = text.clone()
+            if key is .Note { class, note } && s.docs[i].format is .Note { title, format } {
+                out.autosave(.Note { class: class.clone(), note: note.clone(), title: model.Text.make<model.limit.NoteTitle>(title), body: model.Text.make<model.limit.NoteBody>(text), format: .Some(format) })
+            }
+        }
+        .Kept { anchor, head, history, .. } => {
+            // Past the end only when a change of the view's never arrived. Dropping the snapshot
+            // would lose the undo history and leave the next view waiting for good.
+            let length = model.utf16_len(s.docs[i].snapshot.text)
+            s.docs[i].snapshot.anchor = std.num.min(anchor, length)
+            s.docs[i].snapshot.head = std.num.min(head, length)
+            s.docs[i].snapshot.history = history.clone()
+            kept(mut s, place, key)
+        }
+        .Ready => {}
+    }
+    true
+}
+
+pub fn update(mut s: editor.State, move m: editor.Msg, d: model.Desk, mut _cmds: ui.Cmds<editor.Msg>, mut out: model.Outbox) {
+    let _ = d
+    match move m {
+        .Show { place, doc } => {
+            let key = doc.key.clone()
+            if doc_index(s, key).is_none() { s.docs.push(doc) }
+            show(mut s, place, key)
+        }
+        .Arrived { place, body } => { if !arrived(mut s, place, body, mut out) { s.dropped += 1 } }
+        .Enlarge { place } => {
+            let .Some(key) = shown_at(s, place) else { return }
+            if s.larger_from.is_some() { return }
+            s.larger_from = .Some(place)
+            show(mut s, .Larger, key)
+        }
+        .Shrink => {
+            let .Some(from) = s.larger_from.clone() else { return }
+            let .Some(key) = shown_at(s, .Larger) else { return }
+            s.larger_from = .None
+            show(mut s, from, key)
+        }
+        .Hide { place } => hide(mut s, place)
+    }
+}
+
+/// Puts an editor's place in a feature's layout. lessons, notes, chat and sandbox call it; the
+/// root moves the place's view onto the slot.
+pub fn put<M>(mut v: ui.View<M>, key: str, place: host.EditorPlace, w: ui.Sizing, h: ui.Sizing) { host.put(mut v, key, .Editor(place.clone()), w, h) }
+
+/// The larger editor, over the app while it is open.
+pub fn draw(s: editor.State, d: model.Desk, mut v: ui.View<editor.Msg>) {
+    let _ = d
+    if s.larger_from.is_none() { return }
+    v.col("larger", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }) { mut v =>
+        v.button("shrink", "Done", .Shrink)
+        put(mut v, "larger-editor", .Larger, .Fill, .Fill)
+    }
+}
