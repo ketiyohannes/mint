@@ -1,0 +1,159 @@
+/// Keys mint does not know survive a read and a write. Blood's derived JSON skips unknown keys,
+/// so instead of a catch-all field in every record, the store keeps the document it read and
+/// lays the unknown parts of it back over what it writes.
+namespace model
+
+/// Whether two JSON values say the same thing: numbers by value (`1` and `1.0`), objects by
+/// their keys whatever their order, lists element by element.
+pub fn same_meaning(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool { value } => b is .Bool { value: w } && w == value
+        .Number { value } => {
+            let .Number { value: w } = b else { return false }
+            if value.text == w.text { return true }
+            let x = std.num.parse_f64(value.text) ?? std.f64.NAN
+            let y = std.num.parse_f64(w.text) ?? std.f64.NAN
+            x == y
+        }
+        .Str { value } => b is .Str { value: w } && w == value
+        .List { items } => {
+            let .List { items: others } = b else { return false }
+            if items.len() != others.len() { return false }
+            for i in 0..items.len() { if !model.same_meaning(items[i], others[i]) { return false } }
+            true
+        }
+        .Object { keys, values } => {
+            let .Object { keys: ok, values: ov } = b else { return false }
+            if keys.len() != ok.len() { return false }
+            for i in 0..keys.len() {
+                let .Some(j) = index_of(ok, keys[i]) else { return false }
+                if !model.same_meaning(values[i], ov[j]) { return false }
+            }
+            true
+        }
+    }
+}
+
+priv fn index_of(keys: buf<str>, k: str) -> Option<u64> {
+    for i in 0..keys.len() { if keys[i] == k { return .Some(i) } }
+    .None
+}
+
+/// The keys array elements are matched by, in the order they are tried.
+pub const ELEMENT_KEYS: [str; 2] = ["id", "topicId"]
+
+/// `after` with every part of `raw` that mint does not know put back in.
+///
+/// `raw` is a document as read from disk, `before` is what mint makes of it
+/// (`encode(decode(raw))`) and `after` is the encoding of the record once edited. A key of an
+/// object in `raw` that `before` lacks is one mint does not know: it goes into the matching
+/// object of `after`, right after the key that came before it in `raw`. A part of `after` that
+/// means the same as `before` is written as `raw` had it, so numbers keep their spelling.
+///
+/// Array elements are matched in two passes. First every element with an `id` (or `topicId`)
+/// is matched by it and every other one by being equal to an unused element of `before`, so an
+/// element moved, inserted or removed never shifts another's keys. Then the elements still
+/// unmatched are paired by position within their gap, the run between two matched neighbours:
+/// when a gap holds as many unmatched elements in `after` as in `before`, they are edits and
+/// pair in order. When the counts differ, an edit sits beside an insert or a removal and which
+/// is which cannot be known, so no element of that gap takes keys from `before`: the unknown
+/// keys of the old elements there are lost rather than given to the wrong one. Elements with
+/// an id never pair by position.
+pub fn keep_unknown(raw: std.json.Value, before: std.json.Value, after: std.json.Value) -> std.json.Value {
+    if model.same_meaning(before, after) { return raw.clone() }
+    match after {
+        .Object { keys, values } => {
+            let .Object { keys: rk, values: rv } = raw else { return after.clone() }
+            let .Object { keys: bk, values: bv } = before else { return after.clone() }
+            let out_k: Vec<str> = []
+            let out_v: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                out_k.push(keys[i].clone())
+                let r = index_of(rk, keys[i])
+                let b = index_of(bk, keys[i])
+                if r is .Some(ri) && b is .Some(bi) {
+                    out_v.push(model.keep_unknown(rv[ri], bv[bi], values[i]))
+                } else {
+                    out_v.push(values[i].clone())
+                }
+            }
+            let at: u64 = 0
+            for i in 0..rk.len() {
+                let k = rk[i]
+                if index_of(bk, k) is .Some(_) {
+                    for j in 0..out_k.len() { if out_k[j] == k { at = j + 1 } }
+                } else if !out_k.contains(k) {
+                    // `at` never passes the end; were it to, the key is still kept, last.
+                    try { out_k.insert(at, k.clone())? } catch { std.NotFound { .. } => out_k.push(k.clone()) }
+                    try { out_v.insert(at, rv[i].clone())? } catch { std.NotFound { .. } => out_v.push(rv[i].clone()) }
+                    at += 1
+                }
+            }
+            model.object_of(move out_k, move out_v)
+        }
+        .List { items } => {
+            let .List { items: ri } = raw else { return after.clone() }
+            let .List { items: bi } = before else { return after.clone() }
+            if ri.len() != bi.len() { return after.clone() }
+            let pairs = match_elements(bi, items)
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                match pairs[i] {
+                    .Some(j) => out.push(model.keep_unknown(ri[j], bi[j], items[i]))
+                    .None => out.push(items[i].clone())
+                }
+            }
+            std.json.Value.List { items: out }
+        }
+        _ => after.clone()
+    }
+}
+
+/// The element of `before` each element of `after` came from, as `keep_unknown` describes.
+priv fn match_elements(before: buf<std.json.Value>, after: buf<std.json.Value>) -> Vec<Option<u64>> {
+    let used: Vec<bool> = []
+    for _j in 0..before.len() { used.push(false) }
+    let pairs: Vec<Option<u64>> = []
+    let keyed: Vec<bool> = []
+    for i in 0..after.len() {
+        let id = element_id(after[i])
+        keyed.push(id.is_some())
+        let found: Option<u64> = .None
+        for j in 0..before.len() {
+            if used[j] { continue }
+            let same = match id {
+                .Some((key, v)) => before[j].get_view(key) is .Some(other) && model.same_meaning(v, other)
+                .None => element_id(before[j]).is_none() && model.same_meaning(before[j], after[i])
+            }
+            if same { found = .Some(j); break }
+        }
+        if found is .Some(j) { used[j] = true }
+        pairs.push(found)
+    }
+    let i: u64 = 0
+    while i < after.len() {
+        if pairs[i].is_some() { i += 1; continue }
+        let end = i
+        while end < after.len() && pairs[end].is_none() { end += 1 }
+        let lo = if i > 0 { (pairs[i - 1] ?? 0) + 1 } else { 0 }
+        let hi = if end < after.len() { pairs[end] ?? 0 } else { before.len() }
+        let free: Vec<u64> = []
+        for j in lo..hi { if !used[j] && element_id(before[j]).is_none() { free.push(j) } }
+        let open: Vec<u64> = []
+        for k in i..end { if !keyed[k] { open.push(k) } }
+        if lo <= hi && free.len() == open.len() {
+            for n in 0..open.len() { pairs[open[n]] = .Some(free[n]) }
+        }
+        i = end
+    }
+    pairs
+}
+
+/// The key and value an element is matched by, when it has one of `ELEMENT_KEYS`.
+priv fn element_id(x: std.json.Value) -> Option<(str, std.json.Value)> {
+    for key in model.ELEMENT_KEYS {
+        if x.get_view(key) is .Some(v) { return .Some((key.clone(), v.to_owned())) }
+    }
+    .None
+}

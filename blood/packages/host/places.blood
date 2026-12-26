@@ -1,0 +1,136 @@
+/// Where a native view sits. A feature's `draw` puts a slot for a place with `host.put`; after
+/// every present the root hands `Scene.surfaces()` to `host.placements`, and the live layer
+/// moves each place's one view onto its slot's rectangle (the embed spike's rule). A view is
+/// keyed by its place, not its window, so moving a panel to another window moves the view
+/// without reloading it.
+namespace host
+
+/// The places that edit: one view each. Neighbouring code blocks of one answer share a place.
+@derive(Eq, Hash, Show)
+pub enum EditorPlace {
+    Note { class: model.Id<model.id.Class> }
+    /// The code exercise a chat message holds.
+    Exercise { message: model.Id<model.id.Message> }
+    /// The code blocks of one check's answer in a lesson.
+    Answer { session: model.Id<model.id.Session>, kind: model.CheckKind }
+    /// The larger editor over the app; one at a time.
+    Larger
+}
+
+/// Every place a native view can be shown. The importer and the code runner work hidden, so
+/// they have no place.
+@derive(Eq, Hash, Show)
+pub enum Place {
+    /// A class's Browser tab.
+    Browser { class: model.Id<model.id.Class> }
+    /// A video source's player in the reader.
+    Video { source: model.Id<model.id.Source> }
+    /// The diagram a chat message holds.
+    Diagram { message: model.Id<model.id.Message> }
+    Editor(host.EditorPlace)
+    /// A PDF source's pages in the reader.
+    Pdf { source: model.Id<model.id.Source> }
+    /// The secure field a secret is typed into.
+    Secret { name: model.SecretName }
+}
+
+/// The text a place is known by; two places are the same place exactly when it is equal.
+pub fn Place.text(p: host.Place) -> str {
+    match p {
+        .Browser { class } => "browser/${class.text()}"
+        .Video { source } => "video/${source.text()}"
+        .Diagram { message } => "diagram/${message.text()}"
+        .Editor(e) => match e {
+            .Note { class } => "editor/note/${class.text()}"
+            .Exercise { message } => "editor/exercise/${message.text()}"
+            .Answer { session, kind } => "editor/answer/${session.text()}/${std.json.encode(kind)}"
+            .Larger => "editor/larger"
+        }
+        .Pdf { source } => "pdf/${source.text()}"
+        .Secret { name } => "secret/${std.json.encode(name)}"
+    }
+}
+
+priv fn tag(p: host.Place) -> u32 {
+    match p {
+        .Browser { .. } => 1
+        .Video { .. } => 2
+        .Diagram { .. } => 3
+        .Editor(_) => 4
+        .Pdf { .. } => 5
+        .Secret { .. } => 6
+    }
+}
+
+/// The slot id a place's view sits on. The top three bits name the kind of place, so a view
+/// never lands on a slot of another kind; the rest is a hash of the place's text, and
+/// `Places.claim` refuses the rare two places that share one.
+@derive(Copy, Eq, Hash, Show)
+pub struct Slot { priv raw: u32 }
+
+pub fn Slot.of(p: host.Place) -> host.Slot { host.Slot { raw: (tag(p) << 29) | (fnv1a(p.text()) & 0x1FFF_FFFF) } }
+
+pub fn Slot.raw(s: host.Slot) -> u32 { s.raw }
+
+@overflow(wrap)
+priv fn fnv1a(s: str) -> u32 {
+    let h: u32 = 0x811C_9DC5
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u32()) * 0x0100_0193
+    }
+    h
+}
+
+/// Declares the slot of `place` in a feature's `draw`.
+pub fn put<Msg>(mut v: ui.View<Msg>, key: str, place: host.Place, w: ui.Sizing, h: ui.Sizing) {
+    v.surface(key, host.Slot.of(place).raw, w, h)
+}
+
+/// Where one slot was drawn in the frame just presented, in window points.
+@derive(Copy, Eq)
+pub struct Placement {
+    pub slot: host.Slot
+    pub rect: ui.Rect
+    pub radii: ui.CornerRadii
+    /// `ui.Rect.zero()` when unclipped.
+    pub clip: ui.Rect
+    pub visible: bool
+    /// Inside an overlay, above every other view.
+    pub overlay: bool
+}
+
+/// Two places were drawn on one slot: one view cannot be in two places.
+@derive(Copy, Eq, Show)
+pub struct SamePlace { pub slot: host.Slot }
+
+/// The placements of a presented frame, from `Scene.surfaces()`.
+pub fn placements(shown: [ui.engine.SurfacePlacement]) -> Vec<host.Placement> fails { host.SamePlace } {
+    let out: Vec<host.Placement> = []
+    for p in shown {
+        let slot = host.Slot { raw: p.slot_id }
+        for q in out { if q.slot == slot { fail host.SamePlace { slot } } }
+        out.push(host.Placement { slot, rect: p.rect, radii: p.radii, clip: p.clip, visible: p.visible, overlay: p.overlay })
+    }
+    out
+}
+
+/// The places that have a view, by slot. The root claims a place before it opens its view, so
+/// two different places can never share one.
+@derive(Eq, Show)
+pub struct Places { priv taken: Map<u32, host.Place> }
+
+pub fn Places.new() -> host.Places { host.Places { taken: Map.new() } }
+
+pub fn Places.claim(mut ps: host.Places, p: host.Place) -> host.Slot fails { host.SamePlace } {
+    let slot = host.Slot.of(p)
+    if ps.taken.get_view(slot.raw) is .Some(held) {
+        if held != p { fail host.SamePlace { slot } }
+        return slot
+    }
+    ps.taken.insert(slot.raw, p.clone())
+    slot
+}
+
+pub fn Places.release(mut ps: host.Places, slot: host.Slot) { let _ = ps.taken.remove(slot.raw) }
+
+pub fn Places.place(ps: host.Places, slot: host.Slot) -> Option<host.Place> { ps.taken.get_cloned(slot.raw) }

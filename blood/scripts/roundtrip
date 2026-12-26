@@ -1,0 +1,76 @@
+#!/bin/sh
+# Proof 3 under a real Runner: Ping round trips from the UI thread to the state thread and back,
+# with Runner.open_headless and Shell.fd watching the wake pipe, then an Ask whose answer must
+# reach the chat's state. Needs Metal; opens no window. `blood test` covers the same path
+# without a GPU (app/roundtrip_tests.blood).
+set -eu
+
+usage() {
+    cat <<'TXT'
+usage: blood/scripts/roundtrip [--trips N] [--runs K] [--timeout SEC] [--allow-no-gpu] [--no-build]
+
+  --trips N       round trips per run (default: 2000)
+  --runs K        how many runs (default: 1)
+  --timeout SEC   kill a run after SEC seconds (default: 60)
+  --allow-no-gpu  exit 0 with a warning when there is no Metal device (CI runners)
+  --no-build      reuse blood/out/mint-probe
+
+Exit: 0 every run passed, 1 a run failed, 2 usage, 10 no Metal device, 124 timed out.
+TXT
+}
+
+trips=2000
+runs=1
+limit=60
+allow_no_gpu=0
+build=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h | --help) usage; exit 0 ;;
+        --trips) [ $# -ge 2 ] || { usage >&2; exit 2; }; trips=$2; shift 2 ;;
+        --runs) [ $# -ge 2 ] || { usage >&2; exit 2; }; runs=$2; shift 2 ;;
+        --timeout) [ $# -ge 2 ] || { usage >&2; exit 2; }; limit=$2; shift 2 ;;
+        --allow-no-gpu) allow_no_gpu=1; shift ;;
+        --no-build) build=0; shift ;;
+        *) echo "roundtrip: unknown argument '$1'" >&2; usage >&2; exit 2 ;;
+    esac
+done
+for n in "$trips" "$runs" "$limit"; do
+    case "$n" in '' | *[!0-9]* | 0*) echo "roundtrip: numbers must be positive integers" >&2; exit 2 ;; esac
+done
+[ "$(uname -s)" = Darwin ] || { echo "roundtrip: needs macOS (Metal)" >&2; exit 2; }
+
+here=$(cd "$(dirname "$0")/.." && pwd)
+cd "$here"
+if [ "$build" -eq 1 ]; then
+    blood=${BLOOD:-}
+    if [ -z "$blood" ]; then
+        if command -v blood >/dev/null 2>&1; then blood=blood
+        elif [ -x "$HOME/.blood/bin/blood" ]; then blood="$HOME/.blood/bin/blood"
+        else echo "roundtrip: blood not found; install 0.0.22 or set BLOOD" >&2; exit 2
+        fi
+    fi
+    mkdir -p out
+    "$blood" build probe.main -o out/mint-probe
+fi
+[ -x out/mint-probe ] || { echo "roundtrip: out/mint-probe is missing; drop --no-build" >&2; exit 1; }
+
+i=1
+while [ "$i" -le "$runs" ]; do
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/mint-roundtrip.XXXXXX")
+    set +e
+    perl -e 'alarm shift; exec @ARGV or exit 127' "$limit" out/mint-probe roundtrip "$dir" "$trips"
+    code=$?
+    set -e
+    rm -rf "$dir"
+    case "$code" in
+        0) ;;
+        10)
+            if [ "$allow_no_gpu" -eq 1 ]; then echo "::warning::roundtrip skipped: no Metal device"; exit 0; fi
+            echo "roundtrip: no Metal device" >&2; exit 10 ;;
+        142) echo "roundtrip: run $i timed out after ${limit}s" >&2; exit 124 ;;
+        *) echo "roundtrip: run $i failed with exit $code" >&2; exit 1 ;;
+    esac
+    i=$((i + 1))
+done
+echo "ok: $runs run(s) of $trips round trips"

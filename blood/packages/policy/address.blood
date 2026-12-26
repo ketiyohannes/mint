@@ -1,0 +1,215 @@
+namespace policy
+
+/// An http or https address mint may fetch. The only ways to make one are
+/// [[policy.WebAddress.parse]] and [[policy.WebAddress.resolve_redirect]], which refuse what
+/// Electron refuses and what the plan's safety rules add (see [[policy.Refused]]). Its text is
+/// the WHATWG serialization, rebuilt from the parsed parts, and parses back to the same address.
+pub struct WebAddress {
+    priv parts: Parts
+    priv redirects: u64
+}
+
+/// Two addresses are equal when their text is: redirects followed do not count.
+impl std.Eq for WebAddress {
+    fn eq(a: WebAddress, b: WebAddress) -> bool { a.text() == b.text() }
+}
+
+/// Parses a link as a learner, a document or a model gives it, trimmed as Electron trims it.
+pub fn WebAddress.parse(text: str) -> WebAddress fails { Refused } {
+    let trimmed = js_trim(text)
+    let .Some(p) = whatwg(trimmed, .None) else { fail Refused.NotALink { text: text.clone() } }
+    admit(move p, has_control(trimmed), 0)?
+}
+
+/// The address a redirect from `from` leads to, checked from the start like a new link. Its
+/// `Location` may be relative. Refuses past [[policy.MAX_REDIRECTS]] redirects, counted on the
+/// address itself, so a caller cannot forget to count.
+pub fn WebAddress.resolve_redirect(from: WebAddress, location: str) -> WebAddress fails { Refused } {
+    let host = from.bare_host()
+    let target = header_trim(location)
+    if target.is_empty() { fail Refused.NoDestination { host } }
+    if from.redirects >= MAX_REDIRECTS { fail Refused.TooManyRedirects }
+    let .Some(p) = whatwg(target, .Some(from.parts.clone())) else { fail Refused.BadRedirect { host } }
+    admit(move p, has_control(target), from.redirects + 1)?
+}
+
+pub fn WebAddress.scheme(a: WebAddress) -> Scheme { if a.parts.scheme == "https" { .Https } else { .Http } }
+
+pub fn WebAddress.host(a: WebAddress) -> Host {
+    if a.parts.ip is .Some(ip) { return .Ip { ip } }
+    .Name { name: a.parts.host.clone() }
+}
+
+/// The port to connect to: the written one, else 80 or 443.
+pub fn WebAddress.port(a: WebAddress) -> u64 { a.parts.port ?? default_port(a.parts.scheme) }
+
+/// How many redirects led here; 0 for a parsed link.
+pub fn WebAddress.redirects(a: WebAddress) -> u64 { a.redirects }
+
+/// The address as Electron's `URL.href` writes it, except that a backslash in the query or
+/// fragment is `%5C`. Every byte is safe for curl (see [[policy.SAFE_TEXT]]).
+pub fn WebAddress.text(a: WebAddress) -> str {
+    let p = a.parts
+    let out = "${p.scheme}://${p.host}"
+    if p.port is .Some(port) { out.push(":$port") }
+    out.push(p.path)
+    if p.query is .Some(q) { out.push("?$q") }
+    if p.fragment is .Some(f) { out.push("#$f") }
+    out
+}
+
+/// The host as Electron's messages name it: no brackets, one trailing dot dropped.
+pub fn WebAddress.bare_host(a: WebAddress) -> str { bare(a.parts.host) }
+
+/// The address to pin, given every DNS answer for `at`'s name: Electron's rule, every answer
+/// public or the import is refused, then the first answer in the resolver's order. A host
+/// written as an IP address needs no lookup and is its own answer.
+pub fn pick_address(at: WebAddress, answers: [IpAddress]) -> IpAddress fails { Refused } {
+    if at.parts.ip is .Some(ip) { return ip }
+    let host = at.bare_host()
+    if answers.len() == 0 { fail Refused.NotFound { host } }
+    for ip in answers {
+        if ip.is_private() { fail Refused.PrivateHost { host } }
+    }
+    answers[0]
+}
+
+/// mint's rules on top of a URL `new URL` accepted, Electron's first so its message wins
+/// wherever Electron refuses too.
+priv fn admit(move p: Parts, control: bool, redirects: u64) -> WebAddress fails { Refused } {
+    if p.scheme != "http" && p.scheme != "https" { fail Refused.NotWeb { scheme: p.scheme.clone() } }
+    let host = bare(p.host)
+    if host.is_empty() { fail Refused.NoHost }
+    if !p.ascii { fail Refused.NonAsciiHost { host } }
+    if private_name(host) { fail Refused.PrivateHost { host } }
+    if p.ip is .Some(ip) {
+        if ip.is_private() { fail Refused.PrivateHost { host } }
+    }
+    if p.ip.is_none() && !dns_name(host) { fail Refused.BadHostName { host } }
+    if p.userinfo { fail Refused.Credentials { host } }
+    let port = p.port ?? default_port(p.scheme)
+    if bad_port(port) { fail Refused.BadPort { host } }
+    if control { fail Refused.ControlCharacter }
+    if port == 0 { fail Refused.BadPort { host } }
+    WebAddress { parts: p, redirects }
+}
+
+/// Electron's `isPrivateHostname` for names, and the same after every trailing dot is dropped
+/// (`localhost..`), which Electron misses.
+priv fn private_name(host: str) -> bool {
+    let h = host.clone()
+    while h.ends_with(".") { h = h[..h.len() - 1].clone() }
+    for name in [host.clone(), h] {
+        if name == "localhost" || name.ends_with(".localhost") || name.ends_with(".local") || name.ends_with(".internal") {
+            return true
+        }
+    }
+    false
+}
+
+/// Letters, digits, `-`, `_` and dots: what a DNS name is made of in practice, and nothing
+/// curl's own URL parser refuses in a host. Not starting with `-`: `net` pins the address with
+/// curl's `resolve`, which reads an entry starting with `-` as "forget this name" and then looks
+/// the name up itself. `+` and `*`, its other prefixes, are refused as characters already.
+priv fn dns_name(host: str) -> bool {
+    if host.starts_with("-") { return false }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.') { return false }
+    }
+    true
+}
+
+priv fn bare(host: str) -> str {
+    let h = host.clone()
+    if h.starts_with("[") && h.ends_with("]") { h = h[1..h.len() - 1].clone() }
+    if h.ends_with(".") { h = h[..h.len() - 1].clone() }
+    h
+}
+
+/// The fetch standard's bad ports, as Electron 45's fetch refuses them (read from it by
+/// probing every port).
+priv fn bad_port(p: u64) -> bool {
+    p == 1 || p == 7 || p == 9 || p == 11 || p == 13 || p == 15 || p == 17 || p == 19 || p == 20 || p == 21
+        || p == 22 || p == 23 || p == 25 || p == 37 || p == 42 || p == 43 || p == 53 || p == 69 || p == 77
+        || p == 79 || p == 87 || p == 95 || p == 101 || p == 102 || p == 103 || p == 104 || p == 109
+        || p == 110 || p == 111 || p == 113 || p == 115 || p == 117 || p == 119 || p == 123 || p == 135
+        || p == 137 || p == 139 || p == 143 || p == 161 || p == 179 || p == 389 || p == 427 || p == 465
+        || p == 512 || p == 513 || p == 514 || p == 515 || p == 526 || p == 530 || p == 531 || p == 532
+        || p == 540 || p == 548 || p == 554 || p == 556 || p == 563 || p == 587 || p == 601 || p == 636
+        || p == 989 || p == 990 || p == 993 || p == 995 || p == 1719 || p == 1720 || p == 1723 || p == 2049
+        || p == 3659 || p == 4045 || p == 4190 || p == 5060 || p == 5061 || p == 6000 || p == 6566
+        || p == 6665 || p == 6666 || p == 6667 || p == 6668 || p == 6669 || p == 6679 || p == 6697 || p == 10080
+}
+
+/// A header value without the spaces, tabs and line breaks around it, as fetch reads one.
+priv fn header_trim(value: str) -> str {
+    let from: u64 = 0
+    let to = value.len()
+    while from < to && is_http_space(value.byte(from)) { from += 1 }
+    while to > from && is_http_space(value.byte(to - 1)) { to -= 1 }
+    value[from..to].clone()
+}
+
+priv fn is_http_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+/// A control character (Unicode Cc: C0, DEL, C1) anywhere but in the spaces trimmed off.
+priv fn has_control(text: str) -> bool {
+    let b = std.bytes.of_str(text)
+    let from: u64 = 0
+    let to = b.len()
+    while from < to && (b[from] == ' ' || b[from] == '\t') { from += 1 }
+    while to > from && (b[to - 1] == ' ' || b[to - 1] == '\t') { to -= 1 }
+    for i in from..to {
+        let c = b[i]
+        if c < 0x20 || c == 0x7f { return true }
+        if c == 0xc2 && i + 1 < to && b[i + 1] >= 0x80 && b[i + 1] <= 0x9f { return true }
+    }
+    false
+}
+
+/// JavaScript's `String.prototype.trim`: ASCII and Unicode white space and line terminators.
+priv fn js_trim(text: str) -> str {
+    let from: u64 = 0
+    let to = text.len()
+    loop {
+        let w = space_at(text, from, to)
+        if w == 0 { break }
+        from += w
+    }
+    loop {
+        let w = space_before(text, from, to)
+        if w == 0 { break }
+        to -= w
+    }
+    text[from..to].clone()
+}
+
+/// The length of the white space character starting at `i`, or 0.
+priv fn space_at(text: str, i: u64, to: u64) -> u64 {
+    for w in [1u64, 2, 3] {
+        if i + w <= to && is_js_space(text, i, w) { return w }
+    }
+    0
+}
+
+/// The length of the white space character ending at `to`, or 0.
+priv fn space_before(text: str, from: u64, to: u64) -> u64 {
+    for w in [1u64, 2, 3] {
+        if to >= from + w && is_js_space(text, to - w, w) { return w }
+    }
+    0
+}
+
+priv fn is_js_space(text: str, i: u64, w: u64) -> bool {
+    let a = text.byte(i)
+    if w == 1 { return a == ' ' || (a >= 0x09 && a <= 0x0d) }
+    let b = text.byte(i + 1)
+    if w == 2 { return a == 0xc2 && b == 0xa0 }
+    let c = text.byte(i + 2)
+    if a == 0xe1 { return b == 0x9a && c == 0x80 }
+    if a == 0xe2 && b == 0x80 { return c <= 0x8a || c == 0xa8 || c == 0xa9 || c == 0xaf }
+    if a == 0xe2 && b == 0x81 { return c == 0x9f }
+    if a == 0xe3 { return b == 0x80 && c == 0x80 }
+    a == 0xef && b == 0xbb && c == 0xbf
+}

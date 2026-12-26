@@ -1,0 +1,95 @@
+/// The focus timer in the pane head: a button while idle, a countdown while a block runs, and a
+/// menu with the controls and today's tally. Its state is the desk's (\`model.Focus\`), so every
+/// window shows the same timer; changes go to the state thread as \`UiChange.Focus\`.
+namespace timer
+
+/// A phase that ended. The root chimes for it when the spec asks and it is not late, and posts a
+/// notification when no mint window is focused, as Electron's \`FocusHost\` does.
+@derive(Eq, Show)
+pub struct Ended {
+    pub phase: model.FocusPhase
+    pub message: str
+    pub late: bool
+}
+
+@derive(Eq, Show)
+pub struct State {
+    pub open: bool = false
+    /// The time of the message being handled, in Unix milliseconds: the root sets it from its
+    /// clock before every message, and the countdown is drawn at it.
+    pub now: f64 = 0.0
+    priv ended: Vec<timer.Ended> = []
+}
+
+pub fn State.new() -> timer.State { timer.State {} }
+
+/// Phases that ended since the last call, oldest first.
+pub fn State.take_ended(mut s: timer.State) -> Vec<timer.Ended> { std.mem.take(mut s.ended) }
+
+/// The timer reads no clock. A press takes \`State.now\`, which the root sets as the press arrives:
+/// a time drawn into the button would be that of the last tick, long past after an idle spell.
+/// \`Tick\` carries the time and the local date from the same clock.
+@derive(Eq, Show)
+pub enum Msg {
+    Toggle
+    Skip
+    Reset
+    /// Sent by the root at a block's deadline and once a second while one runs.
+    Tick { now: f64, day: str }
+    Menu
+}
+
+priv fn spec(d: model.Desk) -> model.FocusSpec { d.settings.settings.focus }
+
+pub fn update(mut s: timer.State, move m: timer.Msg, d: model.Desk, mut _cmds: ui.Cmds<timer.Msg>, mut out: model.Outbox) {
+    let state = d.ui.focus.state
+    match m {
+        .Tick { now, .. } => s.now = now
+        .Toggle | .Skip | .Reset | .Menu => {}
+    }
+    match move m {
+        .Toggle => {
+            let now = s.now
+            let next = if is_running(state) { pause(state, spec(d), now) } else { start(state, spec(d), now) }
+            out.change(.Focus { state: next })
+        }
+        .Skip => out.change(.Focus { state: advance(state, spec(d), s.now, is_running(state)) })
+        .Reset => out.change(.Focus { state: model.FocusState {} })
+        .Menu => s.open = !s.open
+        .Tick { now, day } => {
+            let .Some(end) = state.ends_at else { return }
+            if now < end { return }
+            let late = now - end > LATE_MS
+            let sp = spec(d)
+            if state.phase == .Focus {
+                let today = d.ui.focus.today ?? model.FocusDay { day: day.clone() }
+                let tally = if today.day == day { today.clone() } else { model.FocusDay { day: day.clone() } }
+                out.change(.FocusToday { day: model.FocusDay { day: tally.day.clone(), blocks: tally.blocks + 1, minutes: tally.minutes + sp.focus_minutes } })
+            }
+            let next = advance(state, sp, now, sp.auto_start && !late)
+            out.change(.Focus { state: next })
+            s.ended.push(timer.Ended { phase: state.phase, message: end_message(state.phase, next, sp), late })
+        }
+    }
+}
+
+pub fn draw(s: timer.State, d: model.Desk, mut v: ui.View<timer.Msg>) {
+    let now = s.now
+    let state = d.ui.focus.state
+    let sp = spec(d)
+    let label = if is_running(state) || state.left.is_some() { clock(remaining(state, sp, now)) } else { "Focus" }
+    v.col("focus-timer", ui.Box { gap: 6.0 }) { mut v =>
+        v.button("focus-pill", label, .Menu)
+        if s.open {
+            v.text("focus-phase", phase_name(state.phase), ui.StyleId.none())
+            v.text("focus-clock", clock(remaining(state, sp, now)), ui.StyleId.none())
+            v.row("focus-controls", ui.Box { gap: 6.0 }) { mut v =>
+                v.button("focus-start", if is_running(state) { "Pause" } else { "Start" }, .Toggle)
+                v.button("focus-skip", if state.phase == .Focus { "Skip" } else { "End break" }, .Skip)
+                v.button("focus-reset", "Reset", .Reset)
+            }
+            let today = d.ui.focus.today ?? model.FocusDay { day: "" }
+            v.text("focus-today", "Today: ${today.blocks} blocks, ${today.minutes} minutes", ui.StyleId.none())
+        }
+    }
+}

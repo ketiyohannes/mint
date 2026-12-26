@@ -1,0 +1,52 @@
+namespace services.start_tests
+
+// What the state thread reads when it starts, when a document cannot even be kept aside.
+
+priv fn class(name: str) -> model.Id<model.id.Class> { model.Id.of<model.id.Class>(name) }
+
+/// The real disk, except that nothing can be renamed: a read-only folder, say.
+priv layer NoRename: store.Disk needs { store.Disk } {
+    fn rename(from: str, to: str) fails { store.DiskError } {
+        let _ = to
+        fail store.DiskError { path: from.clone() }
+    }
+    ..
+}
+
+priv const GARBLED: str = "{\"chat\": oops"
+
+priv fn held(root: str) needs { std.sys.Fs, store.Disk, store.SecretStore, std.test.Asserts } {
+    let ui_dir = std.path.join(root, "interface")
+    let cdir = std.path.join(std.path.join(root, "classes"), "algebra")
+    let _ = try {
+        std.sys.Fs.make_dir_all(ui_dir)?
+        std.sys.write_text(std.path.join(ui_dir, "drafts.json"), GARBLED)?
+        std.sys.Fs.make_dir_all(cdir)?
+        std.sys.write_text(std.path.join(cdir, "class.json"), std.json.encode(model.ClassMeta.new(class("algebra"), "Algebra", model.Stamp.from_unix_ms(0), [], 0.0)))?
+    }
+    let st = services.Store.open(root)
+    let first = st.start(model.Stamp.from_unix_ms(0))
+    assert first.events.len() == 1
+    assert first.events[0] is .Started { ui, .. } && ui.drafts == model.Drafts {}
+    let _ = st.apply(.Ask { request: model.RequestId { raw: 1 }, op: .Classes(.Load { class: class("algebra") }) }, model.Stamp.from_unix_ms(0))
+    let _ = st.apply(.Ui { change: .ChatDraft { class: class("algebra"), thread: .None, text: "new" } }, model.Stamp.from_unix_ms(0))
+    let _ = st.apply(.Ui { change: .PanelWidth { width: 700 } }, model.Stamp.from_unix_ms(0))
+    // The drafts typed now cannot be saved: said once, and quit will not report them saved.
+    let first_flush = st.flush()
+    assert first_flush.len() == 1 && first_flush[0] is .SaveFailed { key, .. } && key == "drafts.json"
+    assert st.has_unsaved()
+    let _ = st.apply(.Ui { change: .ChatDraft { class: class("algebra"), thread: .None, text: "newer" } }, model.Stamp.from_unix_ms(0))
+    assert st.flush().is_empty() && st.flush().is_empty()
+    assert st.has_unsaved()
+    // The garbled file is left as it was; the other documents are written as usual.
+    assert (std.sys.Fs.read_text(std.path.join(ui_dir, "drafts.json")) ?? "") == GARBLED
+    assert std.sys.Fs.exists(std.path.join(ui_dir, "layout.json")) ?? false
+}
+
+test "a document that can be neither read nor kept aside is never written in that run" {
+    provide { std.sys.Host, std.os.Libc, store.SecretStore.Memory, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-start-held")?
+        provide { NoRename } { held(dir.path()) }
+        dir.close()?
+    }
+}

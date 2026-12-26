@@ -1,0 +1,45 @@
+namespace mint.runtime_tests
+
+// A child's stderr is collected while mint reads its stdout. Only its last part is kept, so a
+// child that writes far more to stderr than to stdout cannot make mint grow without limit.
+
+/// The most mint's memory may grow while a child writes `fixtures.NOISE_MIB` MiB to stderr.
+priv const NOISE_GROWTH_LIMIT: u64 = 8 * 1048576
+
+/// What the `noisy` job read from its child's stdout, once it has said.
+priv fn noisy_read(seen: Vec<model.Event>, k: Key) -> Option<str> {
+    for e in seen {
+        if e is .Stream { request, piece: .Delta(t) } && request == k.request && t.starts_with("read:") { return .Some(t[5..].clone()) }
+    }
+    .None
+}
+
+priv fn noisy(mut link: mint.Link, rt: mint.Runtime, root: str) -> u64 needs { mint.Pipe, std.sys.Clock, std.sys.Fs, std.r#test.Asserts } {
+    make_class(root, "algebra")
+    let seen: Vec<model.Event> = []
+    assert load(mut link, rt, mut seen, "algebra")
+    let before = std.perf.peak_rss_bytes() ?? 0
+    let k = key("algebra", 1)
+    let _ = link.send(rt, ask(k, "noisy"))
+    let until = now() + 60_000_000_000
+    while noisy_read(seen, k) is .None && now() < until { let _ = link.wait(rt, 20i32); step(mut link, rt, mut seen) }
+    let after = std.perf.peak_rss_bytes() ?? 0
+    let read = noisy_read(seen, k)
+    std.r#test.assert_msg(read == .Some("done\n"), "stdout read as ${read}")
+    assert seen.contains(delta(k, "tail:${services.STDERR_TAIL}:true"))
+    assert before > 0
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    if after > before { after - before } else { 0 }
+}
+
+test "a child that writes far more to stderr than to stdout leaves mint's memory bounded, and its stdout is read whole" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-stderr")?
+        let rt = mint.Runtime.open()
+        let grew: u64 = 0
+        rt.serve(dir.path()) { mut link => grew = noisy(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+        std.r#test.assert_msg(grew < NOISE_GROWTH_LIMIT, "peak memory grew ${grew / 1048576} MiB while the child wrote ${fixtures.NOISE_MIB} MiB to stderr")
+    }
+}

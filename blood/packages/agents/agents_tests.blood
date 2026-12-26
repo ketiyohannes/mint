@@ -1,0 +1,77 @@
+namespace agents.agents_tests
+
+priv fn request(demo: str) -> agents.Request {
+    agents.Request {
+        purpose: "chat"
+        system: "You are a tutor."
+        prompt: "Explain eigenvalues"
+        model: ""
+        limits: agents.Limits { files: .ClassFolder { root: "/tmp/class" }, web: .Nothing }
+        demo: demo.clone()
+    }
+}
+
+priv fn run_demo(req: agents.Request, stop_after: u64) -> (Result<agents.Answer, agents.AgentError>, agents.Transcript) {
+    let t = std.sync.Shared.new_mutex(agents.Transcript {})
+    let r = provide { agents.Agent.Demo, agents.Turn.Script(t.share(), stop_after) } {
+        try { agents.Agent.run(req)? }
+    }
+    let heard = std.sync.Shared.with_mutex(t) { mut x => x.clone() }
+    std.sync.Shared.release_mutex(move t)
+    (r, heard)
+}
+
+test "Demo cuts its answer the way Electron streams it" {
+    assert agents.demo_pieces("  one two  three four five six seven") == ["one two  three ", "four five six ", "seven"]
+    assert agents.demo_pieces("") == [""]
+    assert agents.demo_pieces("  ") == ["  "]
+    assert agents.demo_pieces("a\nb") == ["a\nb"]
+}
+
+test "Demo streams the job's demo answer and returns it whole" {
+    let (r, heard) = run_demo(request("Try the next step on your own first, then check it."), 1000)
+    assert r == .Ok(agents.Answer { text: "Try the next step on your own first, then check it." })
+    assert heard.pieces == ["Try the next ", "step on your ", "own first, then ", "check it."]
+}
+
+test "Demo stops between pieces once its turn is stopped" {
+    let (r, heard) = run_demo(request("one two three four five six seven eight nine ten"), 2)
+    assert r == .Err(agents.AgentError.Stopped)
+    assert heard.pieces == ["one two three ", "four five six "]
+    let (before, none) = run_demo(request("one two"), 0)
+    assert before == .Err(agents.AgentError.Stopped) && none.pieces.is_empty()
+}
+
+test "Demo says it is offline and offers no models" {
+    let t = std.sync.Shared.new_mutex(agents.Transcript {})
+    provide { agents.Agent.Demo, agents.Turn.Script(t.share(), 0) } {
+        let c = agents.Agent.check()
+        assert c.ok && c.message == "Demo mode is offline and scripted. Answers are not from a model."
+        let m = try { agents.Agent.models()? }
+        assert m == .Ok([])
+    }
+    std.sync.Shared.release_mutex(move t)
+}
+
+test "the web limit allows only trusted sites, and no web allows nothing" {
+    let wiki = policy.WebAddress.parse("https://en.wikipedia.org/wiki/Eigenvalue")?
+    let evil = policy.WebAddress.parse("https://wikipedia.org.evil.com/")?
+    let trusted = agents.Web.Trusted { domains: ["https://www.Wikipedia.org/"] }
+    assert trusted.allows(wiki) && !trusted.allows(evil)
+    assert !agents.Web.Nothing.allows(wiki)
+}
+
+test "a failed turn shows the learner what a harness says, and keeps anything else as a cause" {
+    assert agents.AgentError.Auth { message: "Log in to Claude." }.failure() == model.Failure.Learner { message: "Log in to Claude." }
+    assert agents.AgentError.Unavailable { message: "codex is not installed." }.failure().text() == "codex is not installed."
+    assert agents.AgentError.InvalidOutput { message: "bad json" }.failure() == model.Failure.Internal { cause: "bad json" }
+}
+
+test "the test turn starts no process" {
+    let t = std.sync.Shared.new_mutex(agents.Transcript {})
+    provide { agents.Turn.Script(t.share(), 10) } {
+        let r = try { agents.Turn.start(["/usr/bin/true"], [], "/tmp")? }
+        assert r is .Err(.Unavailable { .. })
+    }
+    std.sync.Shared.release_mutex(move t)
+}

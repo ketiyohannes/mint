@@ -1,0 +1,181 @@
+namespace mint.runtime_tests
+
+// Quit, in the test process: what the last turn queued is saved, children are ended and the
+// deadline holds whatever another thread does. scripts/quit measures the real exit from outside.
+
+priv fn last_turn(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, services.Signal, std.sys.Clock, std.sys.Fs } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    // The window loop's last turn ends with this in the outbox, and no turn sends it.
+    let s = mint.State { screen: .Study }
+    s.out.send(draft("algebra", "draft", "typed last"))
+    let report = link.quit(rt, mut s.out, now() + mint.QUIT_DEADLINE_NS, mut seen)
+    assert report.complete()
+    assert saved_draft(root, "algebra", "draft") == "typed last"
+}
+
+test "quit saves what the last turn left in the outbox" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-quit-last")?
+        let rt = mint.Runtime.open()
+        rt.serve(dir.path()) { mut link => last_turn(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}
+
+/// How long `hold_children` keeps the registry's lock if `done` never comes. Only a quit that
+/// waits for the lock gets near it.
+priv const HOLD_CAP_NS: u64 = 60_000_000_000
+
+/// Holds the registry's lock until `done`, setting `held` once it has it. Gives up after
+/// `HOLD_CAP_NS`, setting `gave_up`, so a quit that waits for the lock fails instead of hanging.
+priv fn hold_children(rt: mint.Runtime, held: std.sync.Atomic<bool>, done: std.sync.Atomic<bool>, gave_up: std.sync.Atomic<bool>) needs { std.tasks.Tasks, std.sys.Clock } {
+    std.sync.Shared.with_mutex(rt.children) { _reg =>
+        held.store(true, std.sync.Ordering.Release)
+        let until = now() + HOLD_CAP_NS
+        while !done.load(std.sync.Ordering.Acquire) {
+            if now() > until {
+                gave_up.store(true, std.sync.Ordering.Release)
+                break
+            }
+            let _ = std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled {} => break }
+        }
+    }
+}
+
+priv fn lock_held(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, services.Signal, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    let held = std.sync.Atomic.new(false)
+    let done = std.sync.Atomic.new(false)
+    let gave_up = std.sync.Atomic.new(false)
+    scope {
+        // Another thread sits on the registry's lock until quit has returned.
+        let holder = fork { hold_children(rt, held, done, gave_up) }
+        while !held.load(std.sync.Ordering.Acquire) {
+            let _ = std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled {} => break }
+        }
+        let start = now()
+        let out = model.Outbox.new()
+        let report = link.quit(rt, mut out, start + 1_000_000_000, mut seen)
+        let took = now() - start
+        // Quit returned while the lock was still held, so it never waited for it.
+        let waited = gave_up.load(std.sync.Ordering.Acquire)
+        done.store(true, std.sync.Ordering.Release)
+        holder.join_ok()
+        say("quit with the children's lock held until it returned: deadline_ms=1000 took_ms=${took / 1_000_000} children_ended=${report.children_ended}")
+        assert !waited
+        assert !report.children_ended
+        assert !report.complete()
+    }
+}
+
+test "quit keeps its deadline while another thread holds the children's lock" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-quit-lock")?
+        let rt = mint.Runtime.open()
+        rt.serve(dir.path()) { mut link => lock_held(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}
+
+priv fn state_kills(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, services.Signal, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    let k = key("algebra", 1)
+    let _ = link.send(rt, ask(k, "child"))
+    assert await_event(mut link, rt, mut seen, delta(k, fixtures.CHILD_READY), 10_000_000_000)
+    let groups = rt.child_groups()
+    let held = std.sync.Atomic.new(false)
+    let done = std.sync.Atomic.new(false)
+    let gave_up = std.sync.Atomic.new(false)
+    let alive = true
+    scope {
+        // The UI thread cannot reach the registry before its deadline, so its own kill never
+        // happens; the state thread gets the lock once quit has returned, and must then kill the
+        // child itself.
+        let holder = fork { hold_children(rt, held, done, gave_up) }
+        while !held.load(std.sync.Ordering.Acquire) {
+            let _ = std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled {} => break }
+        }
+        let start = now()
+        let out = model.Outbox.new()
+        let report = link.quit(rt, mut out, start + mint.QUIT_DEADLINE_NS, mut seen)
+        let waited = gave_up.load(std.sync.Ordering.Acquire)
+        done.store(true, std.sync.Ordering.Release)
+        holder.join_ok()
+        assert !waited
+        assert !report.children_ended
+        // Only a failing run waits this long for the state thread's kill.
+        let until = now() + mint.QUIT_GRACE_NS + 20_000_000_000
+        while groups.any({ g => services.group_alive(g) }) && now() < until {
+            let _ = std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled {} => break }
+        }
+        alive = groups.any({ g => services.group_alive(g) })
+    }
+    if alive { services.signal_groups(groups, services.SIGKILL) }
+    let _ = settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    assert !alive
+}
+
+test "the state thread's quit kills children that ignore SIGTERM by itself, when the UI thread could not" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-quit-kill")?
+        // No late kill from the Stop that quit begins with: only quit's own may end the child.
+        let rt = mint.Runtime.open_with(60_000_000_000)
+        rt.serve(dir.path()) { mut link => state_kills(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}
+
+/// The real disk, except that nothing can be renamed, so a garbled document can be neither read
+/// nor kept aside.
+priv layer NoRename: store.Disk needs { store.Disk } {
+    fn rename(from: str, to: str) fails { store.DiskError } {
+        let _ = to
+        fail store.DiskError { path: from.clone() }
+    }
+    ..
+}
+
+priv fn held_drafts(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, services.Signal, std.sys.Clock, std.sys.Fs } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    // Several passes of the state loop, each with a draft to save.
+    for i in 0..5u64 {
+        let _ = link.send(rt, draft("algebra", "draft", "typed $i"))
+        let _ = link.send(rt, .Ping { seq: i + 1 })
+        assert await_event(mut link, rt, mut seen, .Pong { seq: i + 1 }, 5_000_000_000)
+    }
+    let s = mint.State { screen: .Study }
+    let report = link.quit(rt, mut s.out, now() + mint.QUIT_DEADLINE_NS, mut seen)
+    assert report.confirmed && !report.saved && !report.complete()
+    let failures: u64 = 0
+    for e in seen { if e is .SaveFailed { key, .. } && key == "drafts.json" { failures += 1 } }
+    assert failures == 1
+    assert (std.sys.Fs.read_text(std.path.join(std.path.join(root, "interface"), "drafts.json")) ?? "") == "{\"chat\": oops"
+}
+
+test "drafts that cannot be saved this run are reported once, never written, and quit says it is incomplete" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-quit-held")?
+        let ui_dir = std.path.join(dir.path(), "interface")
+        let _ = try {
+            std.sys.Fs.make_dir_all(ui_dir)?
+            std.sys.write_text(std.path.join(ui_dir, "drafts.json"), "{\"chat\": oops")?
+        }
+        provide { store.Disk.Live, NoRename } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => held_drafts(mut link, rt, dir.path()) }
+            rt.close()
+        }
+        dir.close()?
+    }
+}

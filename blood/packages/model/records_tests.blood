@@ -1,0 +1,116 @@
+namespace model.records_tests
+
+priv const DATA: str = "packages/model/testdata/electron"
+
+priv fn read_value(path: str) -> std.json.Value needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(DATA, path)) ?? "<missing $path>"
+    std.json.Value.parse(text) ?? std.json.Value.Str { value: "<unreadable $path>" }
+}
+
+/// Decodes one file into `T`, writes it again and checks that it means what the file said.
+priv fn check_round_trip<T: std.Json>(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text(std.path.join(DATA, path)) ?? ""
+    if text.is_empty() { return false }
+    let decoded = try { std.json.decode<T>(text)? }
+    let .Ok(record) = move decoded else { std.sys.Stdio.eprintln("refused: $path"); return false }
+    let again = std.json.Value.parse(std.json.encode(record)) ?? std.json.Value.Null
+    let same = model.same_meaning(read_value(path), again)
+    if !same { std.sys.Stdio.eprintln("changed: $path") }
+    same
+}
+
+priv fn check_class(name: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let ok = check_round_trip<model.ClassMeta>("$name/class.json")
+    let state = std.path.join(std.path.join(DATA, name), "state")
+    let files = std.sys.Fs.list(state) ?? []
+    for f in files {
+        let n = f.name.clone()
+        let p = "$name/state/$n"
+        let one = match n {
+            "sources.json" => check_round_trip<Vec<model.SourceMeta>>(p)
+            "proposals.json" => check_round_trip<Vec<model.SourceProposal>>(p)
+            "diagnostic.json" => check_round_trip<Option<model.Diagnostic>>(p)
+            "curriculum.json" => check_round_trip<Option<model.Curriculum>>(p)
+            "curriculumProposals.json" => check_round_trip<Vec<model.CurriculumProposal>>(p)
+            "contents.json" => check_round_trip<Option<model.Contents>>(p)
+            "quickCourse.json" => check_round_trip<Option<model.QuickCourse>>(p)
+            "progress.json" => check_round_trip<model.IdMap<model.id.Topic, model.TopicProgress>>(p)
+            "sessions.json" => check_round_trip<Vec<model.Session>>(p)
+            "threads.json" => check_round_trip<Vec<model.Thread>>(p)
+            "annotations.json" => check_round_trip<Vec<model.Annotation>>(p)
+            "helpEvents.json" => check_round_trip<Vec<model.HelpEvent>>(p)
+            "records.json" => check_round_trip<Vec<model.LearningRecord>>(p)
+            "glossary.json" => check_round_trip<Vec<model.GlossaryTerm>>(p)
+            "notes.json" => check_round_trip<Vec<model.NoteDoc>>(p)
+            "explorables.json" => check_round_trip<Vec<model.Explorable>>(p)
+            "independenceHistory.json" => check_round_trip<Vec<model.ScorePoint>>(p)
+            _ => { std.sys.Stdio.eprintln("no type for $p"); false }
+        }
+        if !one { ok = false }
+    }
+    let sources = std.path.join(std.path.join(DATA, name), "sources")
+    if std.sys.Fs.exists(sources) ?? false {
+        for s in std.sys.Fs.list(sources) ?? [] {
+            if !check_round_trip<model.SourceDoc>("$name/sources/${s.name}/doc.json") { ok = false }
+        }
+    }
+    ok && files.len() > 0
+}
+
+test "every file of Electron's course decodes and writes back meaning the same" {
+    provide { std.sys.Host } { assert check_class("course") }
+}
+
+test "every file of a course with suggested sources, a simple class and a quick course round-trips" {
+    provide { std.sys.Host } {
+        assert check_class("bare")
+        assert check_class("simple")
+        assert check_class("quick")
+    }
+}
+
+test "Electron's settings decode, round-trip and survive sanitizing unchanged" {
+    provide { std.sys.Host } {
+        assert check_round_trip<model.Settings>("settings.json")
+        let s = model.Settings.sanitize(read_value("settings.json"))
+        assert s.theme == model.ThemePref.Palette(.Midnight)
+        assert s.mono_font == model.MonoFontId.FiraCode
+        assert s.trusted_domains == ["example.org", "mit.edu"]
+        assert s.focus == model.FocusSpec { focus_minutes: 50, short_break_minutes: 10, long_break_minutes: 30, rounds: 3, auto_start: true, sound: false }
+        assert model.same_meaning(read_value("settings.json"), std.json.Value.parse(std.json.encode(s)) ?? std.json.Value.Null)
+    }
+}
+
+test "a class made before modes has no mode and is a course" {
+    provide { std.sys.Host } {
+        assert check_round_trip<model.ClassMeta>("older/class.json")
+        let text = std.sys.Fs.read_text(std.path.join(DATA, "older/class.json")) ?? ""
+        let meta = std.json.decode<model.ClassMeta>(text)?
+        assert meta.mode is .None
+        assert meta.mode_or_course() == model.ClassMode.Course
+        assert !std.json.encode(meta).contains("\"mode\"")
+    }
+}
+
+test "the data holds every widget kind and every anchor kind" {
+    provide { std.sys.Host } {
+        let kinds: Vec<str> = []
+        let anchors: Vec<str> = []
+        for c in ["course", "bare", "quick"] {
+            let text = std.sys.Fs.read_text(std.path.join(DATA, "$c/state/threads.json")) ?? "[]"
+            let threads = std.json.decode<Vec<model.Thread>>(text)?
+            for t in threads {
+                let a = std.json.Value.parse(std.json.encode(t.anchor))?
+                anchors.push((a.get_view("kind") ?? std.json.Value.Null).as_str() ?? "")
+                for m in t.messages {
+                    if m.widget is .Some(w) {
+                        let v = std.json.Value.parse(std.json.encode(w))?
+                        kinds.push((v.get_view("kind") ?? std.json.Value.Null).as_str() ?? "")
+                    }
+                }
+            }
+        }
+        for k in ["questions", "plan", "lesson", "quiz", "code", "diagram", "sources", "course"] { assert kinds.contains(k) }
+        for k in ["source", "message", "diagram", "general"] { assert anchors.contains(k) }
+    }
+}

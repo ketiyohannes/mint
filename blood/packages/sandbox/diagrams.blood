@@ -1,0 +1,133 @@
+/// The diagrams shown in chat: each in its own Diagram view, keyed by the message that holds it.
+/// chat (S11) shows a diagram with [[sandbox.Msg.Show]], draws it with [[sandbox.put]], and
+/// passes the tutor's \`set\` and \`highlight\` directives on as [[sandbox.Msg.Set]] and
+/// [[sandbox.Msg.Highlight]]. The root sends [[sandbox.State.take_outgoing]] to the views and
+/// hands each checked message back as [[sandbox.Msg.Arrived]]. S12 adds exercises, repairs of a
+/// broken sketch and the escape suite.
+namespace sandbox
+
+@derive(Eq, Show)
+pub struct Diagram {
+    pub message: model.Id<model.id.Message>
+    pub spec: model.DiagramSpec
+    /// The elements the sketch registered: the only ones a highlight may name.
+    pub registered: Vec<str> = []
+    pub hovered: Option<str> = .None
+    /// The sketch's last error, which S12 sends back to the model to repair.
+    pub error: Option<str> = .None
+}
+
+/// The diagrams kept at once, each with its own view. Showing one more lets the oldest go.
+pub const MAX_DIAGRAMS: u64 = 8
+
+@derive(Eq, Show)
+pub struct State {
+    pub diagrams: Vec<sandbox.Diagram> = []
+    pub dropped: u64 = 0
+    priv clicks: Vec<(model.Id<model.id.Message>, str, str)> = []
+    priv outgoing: Vec<(model.Id<model.id.Message>, sandbox.ToDiagram)> = []
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Show { message: model.Id<model.id.Message>, spec: model.DiagramSpec }
+    Arrived { message: model.Id<model.id.Message>, body: str }
+    Set { message: model.Id<model.id.Message>, id: str, value: f64 }
+    Highlight { message: model.Id<model.id.Message>, ids: Vec<str> }
+}
+
+pub fn State.new() -> sandbox.State { sandbox.State {} }
+
+/// Elements the learner clicked, as (message, element id, label): chat (S11) opens a side chat
+/// anchored to each, as Electron does.
+pub fn State.take_clicks(mut s: sandbox.State) -> Vec<(model.Id<model.id.Message>, str, str)> { std.mem.take(mut s.clicks) }
+
+/// What to send to which message's Diagram view, oldest first.
+pub fn State.take_outgoing(mut s: sandbox.State) -> Vec<(model.Id<model.id.Message>, sandbox.ToDiagram)> { std.mem.take(mut s.outgoing) }
+
+priv fn index(s: sandbox.State, message: model.Id<model.id.Message>) -> Option<u64> {
+    for i in 0..s.diagrams.len() { if s.diagrams[i].message == message { return .Some(i) } }
+    .None
+}
+
+/// A slider value the diagram allows: a parameter it declares, clamped to its range.
+priv fn param_value(spec: model.DiagramSpec, id: str, value: f64) -> Option<f64> {
+    for p in spec.params {
+        if p.id == id { return .Some(std.num.min(p.max, std.num.max(p.min, value))) }
+    }
+    .None
+}
+
+priv fn arrived(mut s: sandbox.State, i: u64, body: str) -> bool {
+    let .Some(m) = sandbox.FromDiagram.read_text(body) else { return false }
+    let message = s.diagrams[i].message.clone()
+    match m {
+        .Ready => s.outgoing.push((message, .Load { spec: s.diagrams[i].spec.clone() }))
+        .Loaded { registered } => {
+            s.diagrams[i].registered = registered
+            s.diagrams[i].error = .None
+        }
+        .Hover { id } => {
+            if id is .Some(e) { if !s.diagrams[i].registered.contains(e) { return false } }
+            s.diagrams[i].hovered = id
+        }
+        .ElementClick { id, label } => {
+            if !s.diagrams[i].registered.contains(id) { return false }
+            s.clicks.push((message, id, label))
+        }
+        .Error { message: text, .. } => s.diagrams[i].error = .Some(text)
+        .ParamChanged { id, value } => {
+            let .Some(v) = param_value(s.diagrams[i].spec, id, value) else { return false }
+            for p in mut s.diagrams[i].spec.params { if p.id == id { p.value = v } }
+        }
+    }
+    true
+}
+
+pub fn update(mut s: sandbox.State, move m: sandbox.Msg, d: model.Desk, mut _cmds: ui.Cmds<sandbox.Msg>, mut _out: model.Outbox) {
+    let _ = d
+    match move m {
+        .Show { message, spec } => {
+            if index(s, message).is_none() {
+                if s.diagrams.len() >= MAX_DIAGRAMS { let _ = s.diagrams.remove(0) catch { NotFound {} => return } }
+                s.diagrams.push(sandbox.Diagram { message: message.clone(), spec: spec.clone() })
+            }
+            s.outgoing.push((message, .Load { spec }))
+        }
+        .Arrived { message, body } => {
+            let ok = if index(s, message) is .Some(i) { arrived(mut s, i, body) } else { false }
+            if !ok { s.dropped += 1 }
+        }
+        .Set { message, id, value } => {
+            let .Some(i) = index(s, message) else { return }
+            let .Some(v) = param_value(s.diagrams[i].spec, id, value) else { return }
+            for p in mut s.diagrams[i].spec.params { if p.id == id { p.value = v } }
+            s.outgoing.push((message, .Param { id, value: v }))
+        }
+        .Highlight { message, ids } => {
+            let .Some(i) = index(s, message) else { return }
+            let known: Vec<str> = []
+            for id in ids { if s.diagrams[i].registered.contains(id) { known.push(id.clone()) } }
+            s.outgoing.push((message, .Highlight { ids: known }))
+        }
+    }
+}
+
+/// Puts a message's diagram in chat's layout.
+pub fn put<M>(mut v: ui.View<M>, key: str, message: model.Id<model.id.Message>, w: ui.Sizing, h: ui.Sizing) { host.put(mut v, key, .Diagram { message: message.clone() }, w, h) }
+
+/// Each diagram with its title, its view and its caption, or the sketch's error.
+pub fn draw(s: sandbox.State, d: model.Desk, mut v: ui.View<sandbox.Msg>) {
+    let _ = d
+    v.col("diagrams", ui.Box { gap: 12.0 }) { mut v =>
+        for g in s.diagrams {
+            let k = g.message.text()
+            v.col("diagram-$k", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("title-$k", g.spec.title, ui.StyleId.none())
+                put(mut v, "view-$k", g.message, .Fill, .Fixed { pt: 320.0 })
+                let caption = if g.error is .Some(e) { "This diagram failed: $e" } else { g.spec.caption.clone() }
+                v.text("caption-$k", caption, ui.StyleId.none())
+            }
+        }
+    }
+}

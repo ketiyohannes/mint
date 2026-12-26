@@ -1,0 +1,73 @@
+/// A JSON file as mint read it, so writing it back keeps what mint does not know. Electron's
+/// files carry keys this build has no field for; `Doc` keeps the file as read and lays those
+/// keys back over every write with `model.keep_unknown`.
+namespace store
+
+/// A file that exists and is not the record it should be: unreadable JSON, or the wrong
+/// shape. It is reported, never overwritten, so nothing the learner had is lost.
+@derive(Eq, Show)
+pub struct Corrupt {
+    pub path: str
+    pub why: str
+}
+
+/// One file and the record read from it. Change `value`, then `save`.
+pub struct Doc<T> {
+    priv path: str
+    /// The file as read, or as last saved; `.None` while it does not exist.
+    priv raw: Option<std.json.Value>
+    /// `value` as it was read, encoded: what `keep_unknown` compares the edit with.
+    priv known: std.json.Value
+    pub value: T
+}
+
+pub fn Doc.path<T>(d: store.Doc<T>) -> str { d.path.clone() }
+
+/// True once the file exists on disk.
+pub fn Doc.exists<T>(d: store.Doc<T>) -> bool { d.raw.is_some() }
+
+priv fn value_of<T: std.Json>(x: T) -> std.json.Value {
+    std.json.Value.parse(std.json.encode(x)) ?? std.json.Value.Null
+}
+
+/// The text of `path` parsed as JSON, or `.None` when there is no such file.
+priv fn read_json(path: str) -> Option<std.json.Value> needs { store.Disk } fails { store.DiskError, store.Corrupt } {
+    if !store.Disk.exists(path) { return .None }
+    let text = store.Disk.read_text(path)?
+    let parsed = try { std.json.Value.parse(text)? }
+    let .Ok(v) = move parsed else { fail store.Corrupt { path: path.clone(), why: "not JSON" } }
+    .Some(v)
+}
+
+/// Reads `path` as a `T`, or `fallback` when the file does not exist yet.
+pub fn Doc.read<T: std.Json>(path: str, move fallback: T) -> store.Doc<T> needs { store.Disk } fails { store.DiskError, store.Corrupt } {
+    let .Some(raw) = read_json(path)? else {
+        let known = value_of(fallback)
+        return store.Doc { path: path.clone(), raw: .None, known, value: fallback }
+    }
+    let decoded = try { std.json.decode<T>(raw.encode())? }
+    let .Ok(value) = move decoded else { fail store.Corrupt { path: path.clone(), why: "not the record mint keeps there" } }
+    let known = value_of(value)
+    store.Doc { path: path.clone(), raw: .Some(raw), known, value }
+}
+
+/// A `Doc` read by a reader of its own, such as the settings' `sanitize`.
+priv fn doc_of<T: std.Json>(path: str, move raw: Option<std.json.Value>, move value: T) -> store.Doc<T> {
+    let known = value_of(value)
+    store.Doc { path: path.clone(), raw, known, value }
+}
+
+/// Writes `value`, with every key of the file mint does not know put back where it was. The
+/// parent folder must exist.
+pub fn Doc.save<T: std.Json>(mut d: store.Doc<T>) needs { store.Disk } fails { store.DiskError } {
+    let after = value_of(d.value)
+    let merged = match d.raw {
+        .Some(r) => model.keep_unknown(r, d.known, after)
+        .None => after.clone()
+    }
+    let text = merged.encode()
+    let pretty = std.json.format_pretty(text) ?? text
+    store.Disk.save(d.path, std.bytes.of_str(pretty))?
+    d.raw = .Some(merged)
+    d.known = after
+}

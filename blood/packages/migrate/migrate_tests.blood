@@ -1,0 +1,39 @@
+namespace migrate.migrate_tests
+
+priv const ABC: str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+priv const EMPTY: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+priv fn manifest(files: str) -> str { "{\"format\":1,\"app\":\"mint\",\"version\":\"0.9.0\",\"files\":[$files]}" }
+
+priv fn entry(path: str, bytes: u64, sha: str) -> str { "{\"path\":\"$path\",\"bytes\":$bytes,\"sha256\":\"$sha\"}" }
+
+priv fn refused(text: str) -> Option<migrate.Refused> {
+    match try { migrate.Manifest.read(text)? } {
+        .Ok(_) => .None
+        .Err(r) => .Some(r)
+    }
+}
+
+test "a manifest is read only when it is mint's, of a known format, with safe paths and real hashes" {
+    let m = migrate.Manifest.read(manifest("${entry("classes/la/class.json", 3, ABC)},${entry("settings.json", 0, EMPTY)}"))?
+    assert m.files.len() == 2 && m.files[0].path == "classes/la/class.json"
+    assert refused("{}") == .Some(.NotAManifest)
+    assert refused("{\"format\":2,\"app\":\"mint\",\"version\":\"9\",\"files\":[]}") == .Some(.FutureFormat { format: 2 })
+    for bad in ["../secrets", "/etc/passwd", "classes/../../x", "a\\\\b", "c:x", "a//b", "./a", "mint-export.json"] {
+        let r = refused(manifest(entry(bad, 1, ABC)))
+        std.r#test.assert_msg(r is .Some(.UnsafePath { .. }), "path ${bad} was not refused")
+    }
+    assert refused(manifest("${entry("a", 3, ABC)},${entry("a", 3, ABC)}")) == .Some(.Duplicate { path: "a" })
+    assert refused(manifest(entry("a", 3, "ABC"))) == .Some(.BadHash { path: "a" })
+}
+
+test "the copy passes only when every file is there with its length and SHA-256" {
+    let m = migrate.Manifest.read(manifest("${entry("a.txt", 3, ABC)},${entry("dir/empty", 0, EMPTY)}"))?
+    let ok = provide { migrate.Copy.Memory([("a.txt", "abc"), ("dir/empty", "")]) } { try { migrate.check(m)? } }
+    assert ok is .Ok(_)
+    let changed = provide { migrate.Copy.Memory([("a.txt", "abd"), ("dir/empty", "")]) } { try { migrate.check(m)? } }
+    assert changed is .Err(e) && e == migrate.Refused.Changed { path: "a.txt" }
+    let missing = provide { migrate.Copy.Memory([("a.txt", "abc")]) } { try { migrate.check(m)? } }
+    assert missing is .Err(e) && e == migrate.Refused.Missing { path: "dir/empty" }
+    assert migrate.Refused.Changed { path: "a.txt" }.message() == "A file of the export changed after it was written: a.txt"
+}

@@ -1,0 +1,179 @@
+namespace mint.views_tests
+
+// The root's native views on the memory host: one per place, message or class, each with its own
+// inbox, kept while its feature holds what it shows; and every page message routed to the feature
+// whose document it is, or dropped.
+
+priv fn deliver(mut s: mint.State, move msg: mint.Msg) {
+    let c = ui.Cmds.new<mint.Msg>()
+    mint.update(mut s, move msg, mut c)
+}
+
+priv fn class() -> model.Id<model.id.Class> { model.Id.of<model.id.Class>("algebra") }
+
+priv fn note_id(id: str) -> model.Id<model.id.Note> { model.Id.of<model.id.Note>(id) }
+
+priv fn message(id: str) -> model.Id<model.id.Message> { model.Id.of<model.id.Message>(id) }
+
+priv fn note(id: str, body: str) -> model.NoteDoc {
+    model.NoteDoc { id: note_id(id), class_id: class(), kind: .Note, title: "Week 1", body: body.clone(), format: .Some(.Html), authored_by: .Learner, created_at: model.Stamp.from_unix_ms(0), updated_at: model.Stamp.from_unix_ms(0) }
+}
+
+priv fn bundle(id: model.Id<model.id.Class>) -> model.ClassBundle {
+    let b = model.ClassBundle.new(model.ClassMeta.new(id, "Linear algebra", model.Stamp.from_unix_ms(0), [], 0.0))
+    if id == class() { b.notes = [note("n1", "<p>one</p>"), note("n2", "<p>two</p>")] }
+    b
+}
+
+priv fn spec() -> model.DiagramSpec {
+    model.DiagramSpec {
+        engine: .P5
+        title: "A stretch"
+        code: "draw()"
+        elements: [model.DiagramElement { id: "v", label: "vector", description: "" }]
+        params: [model.DiagramParam { id: "angle", label: "Angle", min: 0.0, max: 90.0, step: 1.0, value: 30.0 }]
+        caption: "Drag the slider."
+    }
+}
+
+priv fn loaded() -> mint.State {
+    let s = mint.State { screen: .Study }
+    deliver(mut s, .Event { e: .ClassLoaded { bundle: bundle(class()) } })
+    s
+}
+
+priv fn note_place() -> host.Place { .Editor(.Note { class: class() }) }
+
+priv fn larger() -> host.Place { .Editor(.Larger) }
+
+priv fn diagram(id: str) -> host.Place { .Diagram { message: message(id) } }
+
+priv fn view_on(p: host.Place) -> u64 needs { host.Native.MemoryControl } { host.Native.MemoryControl.view_on(p) }
+
+/// One turn of the host side, delivering what the host reports.
+priv fn serve(mut s: mint.State, mut v: mint.Views) -> u64 needs { host.Native, host.Sound } {
+    let back: Vec<mint.Msg> = []
+    let _ = mint.serve_host(mut s, mut v, mut back)
+    let n = back.len()
+    for m in move back { deliver(mut s, move m) }
+    n
+}
+
+/// The notes editor and the larger editor each show a note; two diagrams are shown.
+priv fn two_and_two(mut s: mint.State) {
+    deliver(mut s, .Notes { m: .Open { note: note_id("n1") } })
+    deliver(mut s, .Editor { m: .Show { place: .Larger, doc: notes.document(note("n2", "<p>two</p>")) } })
+    deliver(mut s, .Sandbox { m: .Show { message: message("m1"), spec: spec() } })
+    deliver(mut s, .Sandbox { m: .Show { message: message("m2"), spec: spec() } })
+}
+
+test "two editors and two diagrams used in turn keep their own views, and close leaves none" {
+    provide { host.Native.Memory, host.Sound.Count() } {
+        let s = loaded()
+        let v = mint.Views.new()
+        two_and_two(mut s)
+        let _ = serve(mut s, mut v)
+        let ids: Vec<u64> = [view_on(note_place()), view_on(larger()), view_on(diagram("m1")), view_on(diagram("m2"))]
+        assert !ids.contains(0u64) && host.Native.open_count() == 4
+        for _ in 0..3u64 {
+            deliver(mut s, .Notes { m: .Open { note: note_id("n1") } })
+            let _ = serve(mut s, mut v)
+            deliver(mut s, .Editor { m: .Show { place: .Larger, doc: notes.document(note("n2", "<p>two</p>")) } })
+            let _ = serve(mut s, mut v)
+            deliver(mut s, .Sandbox { m: .Set { message: message("m1"), id: "angle", value: 10.0 } })
+            let _ = serve(mut s, mut v)
+            deliver(mut s, .Sandbox { m: .Set { message: message("m2"), id: "angle", value: 20.0 } })
+            let _ = serve(mut s, mut v)
+        }
+        assert [view_on(note_place()), view_on(larger()), view_on(diagram("m1")), view_on(diagram("m2"))] == ids
+        assert host.Native.open_count() == 4
+        // Each view was sent only its own document's messages.
+        assert host.Native.MemoryControl.sent_to(ids[0]).all({ b => b.contains("note/algebra/n1") })
+        assert host.Native.MemoryControl.sent_to(ids[1]).all({ b => b.contains("note/algebra/n2") })
+        assert host.Native.MemoryControl.sent_to(ids[2]).len() == 4 && host.Native.MemoryControl.sent_to(ids[3]).len() == 4
+        v.close()
+        assert host.Native.open_count() == 0
+    }
+}
+
+test "a view lives while its feature holds what it shows: a closed note, a replaced class and an old diagram each let theirs go" {
+    provide { host.Native.Memory, host.Sound.Count() } {
+        let s = loaded()
+        let v = mint.Views.new()
+        two_and_two(mut s)
+        deliver(mut s, .Browser { m: .Typed { text: "example.com" } })
+        deliver(mut s, .Browser { m: .Go })
+        let _ = serve(mut s, mut v)
+        let browser = view_on(.Browser { class: class() })
+        let notes_view = view_on(note_place())
+        assert browser != 0 && notes_view != 0 && host.Native.open_count() == 5
+        // Removing the open note closes it: the view stays until it reports what it kept.
+        deliver(mut s, .Notes { m: .Remove { note: note_id("n1") } })
+        let _ = serve(mut s, mut v)
+        assert view_on(note_place()) == notes_view
+        host.Native.MemoryControl.page_says(notes_view, 0, 0, "{\"type\":\"kept\",\"doc\":\"note/algebra/n1\",\"anchor\":0,\"head\":0,\"history\":\"\"}")
+        let _ = serve(mut s, mut v)
+        let _ = serve(mut s, mut v)
+        assert view_on(note_place()) == 0 && host.Native.open_count() == 4
+        // Diagrams past the most sandbox keeps let the oldest views go.
+        for i in 3..3 + sandbox.MAX_DIAGRAMS { deliver(mut s, .Sandbox { m: .Show { message: message("m$i"), spec: spec() } }) }
+        let _ = serve(mut s, mut v)
+        assert view_on(diagram("m1")) == 0 && view_on(diagram("m2")) == 0
+        assert host.Native.open_count() == 2 + sandbox.MAX_DIAGRAMS
+        // Another class replaces this one: its Browser view and its note's view go with it.
+        deliver(mut s, .Notes { m: .Open { note: note_id("n2") } })
+        let _ = serve(mut s, mut v)
+        assert view_on(note_place()) != 0 && host.Native.open_count() == 3 + sandbox.MAX_DIAGRAMS
+        deliver(mut s, .Event { e: .ClassLoaded { bundle: bundle(model.Id.of<model.id.Class>("geometry")) } })
+        let _ = serve(mut s, mut v)
+        assert view_on(.Browser { class: class() }) == 0 && view_on(note_place()) == 0
+        assert host.Native.open_count() == 1 + sandbox.MAX_DIAGRAMS
+        v.close()
+        assert host.Native.open_count() == 0
+    }
+}
+
+priv fn says(view: u64, page: u64, body: str) needs { host.Native.MemoryControl } { host.Native.MemoryControl.page_says(view, page, 0, body) }
+
+test "a page's message reaches the feature whose document it shows, and one from a closed view, an old page or another kind is dropped" {
+    provide { host.Native.Memory, host.Sound.Count() } {
+        let s = loaded()
+        let v = mint.Views.new()
+        two_and_two(mut s)
+        deliver(mut s, .Browser { m: .Typed { text: "example.com" } })
+        deliver(mut s, .Browser { m: .Go })
+        let _ = serve(mut s, mut v)
+        let _ = s.out.take_commands()
+        let notes_view = view_on(note_place())
+        says(notes_view, 0, "{\"type\":\"changed\",\"doc\":\"note/algebra/n1\",\"version\":1,\"text\":\"<p>one!</p>\"}")
+        assert serve(mut s, mut v) == 1
+        assert s.notes.editor.docs[0].snapshot.text == "<p>one!</p>" && s.editor.docs[0].version == 0
+        says(view_on(larger()), 0, "{\"type\":\"changed\",\"doc\":\"note/algebra/n2\",\"version\":1,\"text\":\"<p>two!</p>\"}")
+        assert serve(mut s, mut v) == 1
+        assert s.editor.docs[0].snapshot.text == "<p>two!</p>" && s.notes.editor.docs[0].version == 1
+        let saved: Vec<model.Command> = s.out.take_commands()
+        assert saved.len() == 2 && saved.all({ c => c is .Autosave { .. } })
+        says(view_on(diagram("m2")), 0, "{\"type\":\"loaded\",\"registered\":[\"v\"]}")
+        assert serve(mut s, mut v) == 1
+        assert s.sandbox.diagrams[0].registered.is_empty() && s.sandbox.diagrams[1].registered == ["v"]
+        // The notes view loads a new page: messages from the old one are dropped.
+        host.Native.MemoryControl.report(.Loaded { view: notes_view, page: 2 })
+        says(notes_view, 0, "{\"type\":\"changed\",\"doc\":\"note/algebra/n1\",\"version\":2,\"text\":\"old page\"}")
+        assert serve(mut s, mut v) == 0
+        says(notes_view, 2, "{\"type\":\"changed\",\"doc\":\"note/algebra/n1\",\"version\":2,\"text\":\"new page\"}")
+        assert serve(mut s, mut v) == 1 && s.notes.editor.docs[0].snapshot.text == "new page"
+        // The Browser view's page passes nothing, whatever it claims to be.
+        says(view_on(.Browser { class: class() }), 0, "{\"type\":\"loaded\",\"registered\":[\"v\"]}")
+        assert serve(mut s, mut v) == 0
+        // A view that is gone: m1's, after newer diagrams pushed it out.
+        let old = view_on(diagram("m1"))
+        for i in 3..3 + sandbox.MAX_DIAGRAMS { deliver(mut s, .Sandbox { m: .Show { message: message("m$i"), spec: spec() } }) }
+        let _ = serve(mut s, mut v)
+        says(old, 0, "{\"type\":\"loaded\",\"registered\":[\"v\"]}")
+        assert serve(mut s, mut v) == 0
+        // A view id nothing opened.
+        says(9_999, 0, "{\"type\":\"ready\"}")
+        assert serve(mut s, mut v) == 0
+        v.close()
+    }
+}

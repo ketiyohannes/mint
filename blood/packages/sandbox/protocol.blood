@@ -1,0 +1,187 @@
+/// The messages between mint and the two pages that run model-written or learner-written code:
+/// the diagram page in a Diagram view and the code runner in an Exercise view (S12 bundles both
+/// under \`web/sandbox\`). Everything a page sends is hostile: \`host.Inbox\` has already checked
+/// the view, frame, page, run, size and rate, and here each message is checked again against
+/// Electron's \`isSandboxMessage\` and \`isRunnerMessage\` before mint reads it.
+namespace sandbox
+
+/// Electron's \`SANDBOX_LIMITS\`, in UTF-16 units and items.
+pub const MAX_ID: u64 = 200
+pub const MAX_LABEL: u64 = 500
+pub const MAX_MESSAGE: u64 = 4_000
+pub const MAX_STACK: u64 = 16_000
+pub const MAX_REGISTERED: u64 = 500
+
+@derive(Eq, Show)
+pub enum FromDiagram {
+    /// The page booted; mint (re)sends the diagram.
+    Ready
+    /// The sketch started with these elements registered so far.
+    Loaded { registered: Vec<str> }
+    ElementClick { id: str, label: str }
+    Hover { id: Option<str> }
+    Error { message: str, stack: Option<str> }
+    /// The sketch moved one of its own sliders.
+    ParamChanged { id: str, value: f64 }
+}
+
+priv fn short(v: Option<std.json.Value>, max: u64) -> Option<str> {
+    let .Some(x) = v else { return .None }
+    let .Some(s) = x.as_str() else { return .None }
+    if model.utf16_len(s) <= max { .Some(s) } else { .None }
+}
+
+priv fn element_id(v: Option<std.json.Value>) -> Option<str> {
+    let .Some(s) = short(v, MAX_ID) else { return .None }
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+priv fn field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(x) { return .Some(x.to_owned()) }
+    .None
+}
+
+priv fn kind_of(v: std.json.Value) -> Option<str> {
+    if !(v is .Object { .. }) { return .None }
+    short(field(v, "type"), 64)
+}
+
+/// A finite JSON number. JSON cannot write NaN or Infinity, but a number too large for a double
+/// reads as Infinity in JavaScript, and Electron refuses it.
+priv fn finite(v: Option<std.json.Value>) -> Option<f64> {
+    let .Some(x) = v else { return .None }
+    if !(x is .Number { .. }) { return .None }
+    let n = model.js_number(x)
+    if model.is_finite(n) { .Some(n) } else { .None }
+}
+
+pub fn FromDiagram.read(v: std.json.Value) -> Option<sandbox.FromDiagram> {
+    let .Some(kind) = kind_of(v) else { return .None }
+    if kind == "ready" { return .Some(.Ready) }
+    if kind == "loaded" {
+        let .Some(list) = field(v, "registered") else { return .None }
+        if !(list is .List { .. }) || list.len() > MAX_REGISTERED { return .None }
+        let ids: Vec<str> = []
+        for i in 0..list.len() {
+            let .Some(id) = element_id(if list.at_view(i) is .Some(x) { .Some(x.to_owned()) } else { .None }) else { return .None }
+            ids.push(id)
+        }
+        return .Some(.Loaded { registered: ids })
+    }
+    if kind == "element-click" {
+        let .Some(id) = element_id(field(v, "id")) else { return .None }
+        let .Some(label) = short(field(v, "label"), MAX_LABEL) else { return .None }
+        return .Some(.ElementClick { id, label })
+    }
+    if kind == "hover" {
+        let id = field(v, "id")
+        if id is .Some(.Null) { return .Some(.Hover { id: .None }) }
+        let .Some(e) = element_id(id) else { return .None }
+        return .Some(.Hover { id: .Some(e) })
+    }
+    if kind == "error" {
+        let .Some(message) = short(field(v, "message"), MAX_MESSAGE) else { return .None }
+        let stack_field = field(v, "stack")
+        if stack_field.is_none() { return .Some(.Error { message, stack: .None }) }
+        let .Some(stack) = short(stack_field, MAX_STACK) else { return .None }
+        return .Some(.Error { message, stack: .Some(stack) })
+    }
+    if kind == "param-changed" {
+        let .Some(id) = element_id(field(v, "id")) else { return .None }
+        let .Some(value) = finite(field(v, "value")) else { return .None }
+        return .Some(.ParamChanged { id, value })
+    }
+    .None
+}
+
+/// A message body from a Diagram view, or \`.None\` when it is not JSON or not a message.
+pub fn FromDiagram.read_text(body: str) -> Option<sandbox.FromDiagram> {
+    let .Ok(v) = try { std.json.Value.parse(body)? } else { return .None }
+    sandbox.FromDiagram.read(v)
+}
+
+@derive(Eq, Show)
+pub enum ToDiagram {
+    Load { spec: model.DiagramSpec }
+    Param { id: str, value: f64 }
+    /// Elements to emphasize; none clears the highlight.
+    Highlight { ids: Vec<str> }
+    Resize
+}
+
+pub fn ToDiagram.encode(t: sandbox.ToDiagram) -> str {
+    match t {
+        .Load { spec } => "{\"type\":\"load\",\"spec\":${std.json.encode(spec)}}"
+        .Param { id, value } => "{\"type\":\"param\",\"id\":${std.json.encode(id)},\"value\":${std.json.encode(value)}}"
+        .Highlight { ids } => "{\"type\":\"highlight\",\"ids\":${std.json.encode(ids)}}"
+        .Resize => "{\"type\":\"resize\"}"
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum RunLanguage { Javascript, Python }
+
+/// One run of learner code in the code runner, named by the run \`host.Inbox\` started for it.
+@derive(Eq, Show)
+pub struct RunRequest {
+    pub run: host.RunId
+    pub language: sandbox.RunLanguage
+    pub code: str
+    pub tests: str
+    pub timeout_ms: u64
+}
+
+pub fn RunRequest.encode(r: sandbox.RunRequest) -> str {
+    "{\"type\":\"run\",\"id\":${std.json.encode(r.run.text())},\"language\":${std.json.encode(r.language)},\"code\":${std.json.encode(r.code)},\"tests\":${std.json.encode(r.tests)},\"timeoutMs\":${r.timeout_ms}}"
+}
+
+@derive(Eq, Show)
+pub enum FromRunner {
+    Ready
+    Result { id: str, result: model.CodeRunResult }
+}
+
+/// Electron's \`isRunnerMessage\`, keeping what it checks: a run id of at most 100, at most 1,000
+/// output lines of at most 10,000 each, at most 100 tests named in at most 500, an error of at
+/// most 20,000. A test's message is not checked there, so here one that is not text is dropped.
+pub fn FromRunner.read(v: std.json.Value) -> Option<sandbox.FromRunner> {
+    if !(v is .Object { .. } || v is .List { .. }) { return .None }
+    let kind = short(field(v, "type"), 64) ?? ""
+    if kind == "runner-ready" { return .Some(.Ready) }
+    if kind != "result" { return .None }
+    let .Some(id) = short(field(v, "id"), 100) else { return .None }
+    let .Some(ok) = (field(v, "ok") ?? .Null).as_bool() else { return .None }
+    let .Some(lines) = field(v, "output") else { return .None }
+    if !(lines is .List { .. }) || lines.len() > 1000 { return .None }
+    let output: Vec<str> = []
+    for i in 0..lines.len() {
+        let .Some(line) = short(if lines.at_view(i) is .Some(x) { .Some(x.to_owned()) } else { .None }, 10_000) else { return .None }
+        output.push(line)
+    }
+    let .Some(list) = field(v, "tests") else { return .None }
+    if !(list is .List { .. }) || list.len() > 100 { return .None }
+    let tests: Vec<model.TestResult> = []
+    for i in 0..list.len() {
+        let .Some(t) = (if list.at_view(i) is .Some(x) { .Some(x.to_owned()) } else { .None }) else { return .None }
+        if !(t is .Object { .. } || t is .List { .. }) { return .None }
+        let .Some(name) = short(field(t, "name"), 500) else { return .None }
+        let .Some(pass) = (field(t, "pass") ?? .Null).as_bool() else { return .None }
+        let message = (field(t, "message") ?? .Null).as_str()
+        tests.push(model.TestResult { name, pass, message })
+    }
+    let error_field = field(v, "error")
+    let error: Option<str> = if error_field.is_none() { .None } else {
+        let .Some(e) = short(error_field, 20_000) else { return .None }
+        .Some(e)
+    }
+    .Some(.Result { id, result: model.CodeRunResult { ok, output, tests, error } })
+}
+
+/// The result of \`run\`, or \`.None\` when the body is not a result or names another run: a page
+/// cannot make up a result for a run mint did not start.
+pub fn FromRunner.result_for(body: str, run: host.RunId) -> Option<model.CodeRunResult> {
+    let .Ok(v) = try { std.json.Value.parse(body)? } else { return .None }
+    let .Some(.Result { id, result }) = sandbox.FromRunner.read(v) else { return .None }
+    if id == run.text() { .Some(result) } else { .None }
+}

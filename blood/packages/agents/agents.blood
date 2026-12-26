@@ -1,0 +1,216 @@
+/// The tutors mint can ask: an `Agent` runs one turn, checks that it can run, and lists the
+/// models it offers. Demo is the offline agent every test runs on; Codex and Claude are S06's,
+/// as layers of the same service that start the user's own `codex` and `claude` through
+/// `Turn.start`. Nothing here starts either.
+///
+/// How a turn reaches its job, and how Stop reaches the agent. `services.Provider.answer`
+/// (services/jobs.blood) runs on a job's thread with a `services.JobCtx`. S08 provides
+/// `agents.Turn` there with a layer over that context: `say` is `JobCtx.say`, `stopped` is
+/// `JobCtx.cancelled`, `wait` is `JobCtx.pause`, and `start` is `JobCtx.spawn`, which registers
+/// the process group before the agent can block on it. Stop cancels the job and then kills every
+/// group the job registered, so an agent sees Stop either as `stopped()` turning true between
+/// steps or as its process's output ending while it reads. There is no `stop` method: nothing
+/// can call into an agent that is blocked on its own thread. Either way the agent fails with
+/// `AgentError.Stopped`, and the runtime answers the request `Stopped`, keeping the text said.
+namespace agents
+
+/// What a turn may read on disk.
+@derive(Eq, Show)
+pub enum Files {
+    Nothing
+    /// Only inside the class folder, by real path, so a link cannot lead out of it.
+    ClassFolder { root: str }
+}
+
+/// What a turn may fetch.
+@derive(Eq, Show)
+pub enum Web {
+    Nothing
+    /// Only sites on this trusted list, written the way a class keeps it.
+    Trusted { domains: Vec<str> }
+}
+
+/// Whether a fetch of `address` is within the limit, as Electron's `isDomainAllowed` decides it.
+/// S06's guards answer the harness's web tool requests with it.
+pub fn Web.allows(w: agents.Web, address: policy.WebAddress) -> bool {
+    match w {
+        .Nothing => false
+        .Trusted { domains } => policy.is_domain_allowed(address, domains.view_of())
+    }
+}
+
+/// A request's limits. Neither has a default, so no request can leave one out.
+@derive(Eq, Show)
+pub struct Limits {
+    pub files: agents.Files
+    pub web: agents.Web
+}
+
+/// One turn of one job. Every turn carries everything it needs: mint never asks a harness to
+/// remember anything between turns.
+@derive(Eq, Show)
+pub struct Request {
+    /// The job's short name, for logs.
+    pub purpose: str
+    pub system: str
+    pub prompt: str
+    /// The model to ask for; empty means the harness's own default.
+    pub model: str
+    /// The JSON schema a structured answer must match.
+    pub schema: Option<str> = .None
+    pub limits: agents.Limits
+    /// The answer Demo gives, computed by the job from the real inputs, so every job can run
+    /// offline (CLAUDE.md: every state-changing job has one).
+    pub demo: str
+}
+
+/// A finished turn. For a structured job `text` is the JSON the job checks.
+@derive(Eq, Show)
+pub struct Answer { pub text: str }
+
+/// What Test connection shows.
+@derive(Eq, Show)
+pub struct Check {
+    pub ok: bool
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub enum AgentError {
+    /// The harness is not installed or cannot start.
+    Unavailable { message: str }
+    /// Logged out, or the key was refused. A 401 or 403 ends the turn at once instead of letting
+    /// the harness retry for three minutes.
+    Auth { message: str }
+    /// The harness will not run under mint's rules: unsigned, a version mint does not support, or
+    /// one that did not accept mint's file and web limits.
+    Refused { message: str }
+    /// The answer does not match the job's schema.
+    InvalidOutput { message: str }
+    Stopped
+    Failed { message: str }
+}
+
+/// What a failed request shows. The services that answer requests turn every failure but
+/// `Stopped` into one; `Stopped` is answered `Outcome.Stopped` instead.
+pub fn AgentError.failure(e: agents.AgentError) -> model.Failure {
+    match e {
+        .Unavailable { message } | .Auth { message } | .Refused { message } => .Learner { message: message.clone() }
+        .InvalidOutput { message } | .Failed { message } => .Internal { cause: message.clone() }
+        .Stopped => .Internal { cause: "Stopped" }
+    }
+}
+
+/// A process a turn started, registered with its job.
+@derive(Copy, Eq, Hash, Show)
+pub struct ProcId { pub raw: u64 }
+
+/// The job a turn runs in.
+pub shareable service Turn {
+    /// Streams a piece of the answer.
+    fn say(text: str);
+    /// Forgets the text said so far: the turn is retrying a malformed answer.
+    fn reset();
+    fn stopped() -> bool;
+    /// Waits up to `ns`, returning early with true once the turn is stopped.
+    fn wait(ns: u64) -> bool;
+    /// Starts a harness in a clean environment, in its own process group, registered so Stop
+    /// can kill it.
+    fn start(argv: Vec<str>, env: Vec<(str, str)>, cwd: str) -> agents.ProcId fails { agents.AgentError };
+    /// Reads what the process wrote; 0 once it closed its output or was killed.
+    fn read(p: agents.ProcId, mut into: std.bytes.Bytes) -> u64 fails { agents.AgentError };
+    fn write(p: agents.ProcId, bytes: [u8]) fails { agents.AgentError };
+    /// Ends the process, whether it exited or not.
+    fn end(p: agents.ProcId);
+}
+
+pub shareable service Agent {
+    fn run(req: agents.Request) -> agents.Answer fails { agents.AgentError };
+    fn check() -> agents.Check;
+    /// The models the harness offers; empty when it has no choice of model.
+    fn models() -> Vec<model.ModelOption> fails { agents.AgentError };
+}
+
+/// How long Demo waits between pieces, so the interface exercises its streaming path.
+pub const DEMO_DELAY_NS: u64 = 8_000_000
+
+/// Demo's answer in the pieces it streams: runs of non-space followed by their spaces, three at
+/// a time, as Electron's `text.match(/\S+\s*/g)` cuts it. Leading white space is dropped, and
+/// text with no non-space at all is one piece.
+pub fn demo_pieces(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if model.is_js_space(d.c) { i += d.len; continue }
+        let start = i
+        while i < text.len() && !model.is_js_space(std.text.decode_char(text, i).c) { i += std.text.decode_char(text, i).len }
+        while i < text.len() && model.is_js_space(std.text.decode_char(text, i).c) { i += std.text.decode_char(text, i).len }
+        parts.push(text[start..i].clone())
+    }
+    if parts.is_empty() { return [text.clone()] }
+    let out: Vec<str> = []
+    let k: u64 = 0
+    while k < parts.len() {
+        let group: str = ""
+        for j in k..std.num.min(k + 3, parts.len()) { group.push(parts[j]) }
+        out.push(group)
+        k += 3
+    }
+    out
+}
+
+/// The offline, scripted agent. It never pretends to be a model: Settings labels it Demo.
+pub layer agents.Agent.Demo: agents.Agent needs { agents.Turn } {
+    fn run(req: agents.Request) -> agents.Answer fails { agents.AgentError } {
+        if agents.Turn.stopped() { fail agents.AgentError.Stopped }
+        if !req.demo.is_empty() {
+            for piece in demo_pieces(req.demo) {
+                if agents.Turn.stopped() { fail agents.AgentError.Stopped }
+                agents.Turn.say(piece)
+                let _ = agents.Turn.wait(DEMO_DELAY_NS)
+            }
+        }
+        agents.Answer { text: req.demo.clone() }
+    }
+    fn check() -> agents.Check { agents.Check { ok: true, message: "Demo mode is offline and scripted. Answers are not from a model." } }
+    fn models() -> Vec<model.ModelOption> fails { agents.AgentError } { [] }
+}
+
+/// What a test turn heard.
+@derive(Eq, Show)
+pub struct Transcript {
+    pub pieces: Vec<str> = []
+    pub resets: u64 = 0
+}
+
+priv fn heard(t: std.sync.Shared<std.sync.Mutex<agents.Transcript>>) -> u64 { std.sync.Shared.with_mutex(t) { mut x => x.pieces.len() } }
+
+/// A turn for tests: keeps what is said in `into`, reports itself stopped once `stop_after`
+/// pieces were said, and starts no process.
+pub layer agents.Turn.Script(move into: std.sync.Shared<std.sync.Mutex<agents.Transcript>>, move stop_after: u64): agents.Turn {
+    fn say(text: str) { std.sync.Shared.with_mutex(into) { mut t => t.pieces.push(text.clone()) } }
+    fn reset() { std.sync.Shared.with_mutex(into) { mut t => { t.pieces.clear(); t.resets += 1 } } }
+    fn stopped() -> bool { heard(into) >= stop_after }
+    fn wait(ns: u64) -> bool {
+        let _ = ns
+        heard(into) >= stop_after
+    }
+    fn start(argv: Vec<str>, env: Vec<(str, str)>, cwd: str) -> agents.ProcId fails { agents.AgentError } {
+        let _ = argv
+        let _ = env
+        let _ = cwd
+        fail agents.AgentError.Unavailable { message: "This test turn starts no process." }
+    }
+    fn read(p: agents.ProcId, mut into_bytes: std.bytes.Bytes) -> u64 fails { agents.AgentError } {
+        let _ = p
+        let _ = into_bytes
+        0
+    }
+    fn write(p: agents.ProcId, bytes: [u8]) fails { agents.AgentError } {
+        let _ = p
+        let _ = bytes
+        fail agents.AgentError.Failed { message: "This test turn has no process." }
+    }
+    fn end(p: agents.ProcId) { let _ = p }
+}

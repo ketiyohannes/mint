@@ -1,0 +1,147 @@
+namespace mint.runtime_tests
+
+// The test hooks, through the real runtime: the scripted provider that stands in for a model,
+// and the disk whose saves a test can hold. And what a failed job shows the learner.
+
+/// Turns the root until every request in `keys` is answered.
+priv fn root_answers(mut link: mint.Link, rt: mint.Runtime, mut s: mint.State, mut seen: Vec<model.Event>, keys: Vec<Key>) -> bool needs {
+    mint.Pipe, std.sys.Clock
+} {
+    let until = now() + 10_000_000_000
+    loop {
+        let all = true
+        for k in keys { if answers_to(seen, k.request).is_empty() { all = false } }
+        if all { return true }
+        if now() > until { return false }
+        let _ = link.wait(rt, 20i32)
+        root_turn(mut link, rt, mut s, mut seen)
+    }
+}
+
+priv const LEARNER_TEXT: str = "No readable text was found in that source."
+priv const CAUSE: str = "ENOENT: no such file or directory, open '/x/class.json'"
+
+priv fn failed_jobs(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, std.sys.Clock, std.sys.Fs } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    let s = mint.State { screen: .Study }
+    let learner = key("algebra", 1)
+    let crash = key("algebra", 2)
+    s.out.send(ask(learner, "fail:$LEARNER_TEXT"))
+    s.out.send(ask(crash, "crash:$CAUSE"))
+    assert root_answers(mut link, rt, mut s, mut seen, [learner.clone(), crash.clone()])
+    assert answers_to(seen, learner.request) == [model.Outcome.Failed { failure: .Learner { message: LEARNER_TEXT } }]
+    assert answers_to(seen, crash.request) == [model.Outcome.Failed { failure: .Internal { cause: CAUSE } }]
+    let texts: Vec<str> = []
+    for n in s.notices.items() { texts.push(n.text.clone()) }
+    texts.sort()
+    assert texts == [LEARNER_TEXT, "Something went wrong: $CAUSE"]
+}
+
+test "[F-027.2] a job's error meant for the learner shows its own words, and any other shows Something went wrong" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-failures")?
+        let rt = mint.Runtime.open()
+        rt.serve(dir.path()) { mut link => failed_jobs(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}
+
+priv fn scripted(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, std.sys.Clock, std.sys.Fs } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    let talk = key("algebra", 1)
+    let refuse = key("algebra", 2)
+    let crash = key("algebra", 3)
+    let borrow = key("algebra", 4)
+    let _ = link.send(rt, ask(talk, "say:one;say:two, three"))
+    let _ = link.send(rt, ask(refuse, "say:partial;fail:Not today."))
+    let _ = link.send(rt, ask(crash, "crash:boom"))
+    let _ = link.send(rt, ask(borrow, "key"))
+    assert await_event(mut link, rt, mut seen, done(talk), 5_000_000_000)
+    assert replies(seen, talk) == "onetwo, three" && count_replies(seen, talk) == 2
+    assert await_event(mut link, rt, mut seen, .Answer { request: refuse.request, outcome: .Failed { failure: .Learner { message: "Not today." } } }, 5_000_000_000)
+    assert replies(seen, refuse) == "partial"
+    assert await_event(mut link, rt, mut seen, .Answer { request: crash.request, outcome: .Failed { failure: .Internal { cause: "boom" } } }, 5_000_000_000)
+    assert replies(seen, crash) == ""
+    // No key is saved, and the job says so without failing.
+    assert await_event(mut link, rt, mut seen, done(borrow), 5_000_000_000)
+    assert replies(seen, borrow) == "key:no"
+}
+
+test "[F-032.1] the scripted provider stands in for a model and answers each job from its own script" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-script")?
+        let rt = mint.Runtime.open()
+        rt.serve(dir.path()) { mut link => scripted(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}
+
+priv fn held_save(mut link: mint.Link, rt: mint.Runtime, root: str, gate: fixtures.Gate) needs { mint.Pipe, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    gate.hold("interface")
+    let entered = gate.entered()
+    let left = gate.left()
+    let _ = link.send(rt, draft("algebra", "draft", "typed while held"))
+    assert gate.wait_entered(entered + 1, 5_000_000_000)
+    // Held for as long as the test likes: half a second here, and nothing is written.
+    let until = now() + 500_000_000
+    while now() < until { let _ = link.wait(rt, 20i32); step(mut link, rt, mut seen) }
+    assert gate.left() == left
+    assert saved_draft(root, "algebra", "draft") != "typed while held"
+    gate.release()
+    let by = now() + 5_000_000_000
+    while gate.left() == left && now() < by { let _ = link.wait(rt, 20i32); step(mut link, rt, mut seen) }
+    assert gate.left() == left + 1
+    assert saved_draft(root, "algebra", "draft") == "typed while held"
+}
+
+test "[F-032.2] a disk whose saves can be held lets a test stall a save and release it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-held-save")?
+        let gate = fixtures.Gate.new()
+        provide { store.Disk.Live, fixtures.SlowDisk(gate.share()) } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => held_save(mut link, rt, dir.path(), gate) }
+            rt.close()
+        }
+        gate.close()
+        dir.close()?
+    }
+}
+
+priv fn child_env(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, std.sys.Clock, std.sys.Fs, std.test.Asserts } {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    let given = std.path.join(root, "work")
+    let _ = try { std.sys.Fs.make_dir_all(given)? }
+    let shown = key("algebra", 1)
+    let nowhere = key("algebra", 2)
+    let _ = link.send(rt, ask(shown, "env:$given"))
+    let _ = link.send(rt, ask(nowhere, "env:"))
+    assert await_event(mut link, rt, mut seen, done(shown), 5_000_000_000)
+    let lines = replies(seen, shown).split("\n")
+    // The folder it runs in, as the child sees it (macOS may show /private in front), then its
+    // whole environment: the one variable it was given, none of this process's own.
+    std.r#test.assert_msg(lines.len() == 3 && lines[0].ends_with("/work") && lines[1] == "MINT_GIVEN=only this" && lines[2] == "", "the child saw ${replies(seen, shown)}")
+    // No folder is not "the current one": the spawn is refused.
+    assert await_event(mut link, rt, mut seen, .Answer { request: nowhere.request, outcome: .Failed { failure: .Internal { cause: "could not start the child" } } }, 5_000_000_000)
+}
+
+test "a job's child sees only the environment and the folder it was given" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-child-env")?
+        let rt = mint.Runtime.open()
+        rt.serve(dir.path()) { mut link => child_env(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}

@@ -1,0 +1,118 @@
+namespace services.refusals_tests
+
+// A command that names nothing the state thread holds, or carries an empty message, is refused
+// with its typed reason before anything changes: the store and every file under the profile
+// are the same afterwards. Ids and bounded text from outside are parsed before they become a
+// command, and what does not parse never becomes one.
+
+priv fn class(name: str) -> model.Id<model.id.Class> { model.Id.of<model.id.Class>(name) }
+
+priv fn rid(n: u64) -> model.RequestId { model.RequestId { raw: n } }
+
+priv fn t0() -> model.Stamp { model.Stamp.from_unix_ms(0) }
+
+priv fn make_class(root: str, name: str) needs { std.sys.Fs } {
+    let dir = std.path.join(std.path.join(root, "classes"), name)
+    let meta = model.ClassMeta.new(class(name), name, t0(), [], 0.0)
+    let _ = try { std.sys.Fs.make_dir_all(dir)? }
+    let _ = try { std.sys.write_text(std.path.join(dir, "class.json"), std.json.encode(meta))? }
+}
+
+/// Every folder and file under `dir` with each file's contents, in listing order.
+priv fn disk_of(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        let path = std.path.join(dir, e.name)
+        if e.kind == std.sys.FileKind.Dir {
+            out.push("$path/")
+            disk_of(path, mut out)
+        } else {
+            out.push("$path = ${std.sys.Fs.read_text(path) ?? "<unreadable>"}")
+        }
+    }
+}
+
+priv fn snapshot(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    disk_of(root, mut out)
+    out
+}
+
+/// The commands that must be refused, each with the reason it must carry.
+priv fn refusable() -> Vec<(model.Op, model.Refusal)> {
+    let a = class("algebra")
+    let send = model.ChatOp.Send { class: class("ghost"), thread: .None, message: model.Text.make("hello"), study: .None, minutes: .None }
+    let blank = model.ChatOp.Send { class: a.clone(), thread: .None, message: model.Text.make(" \n\t "), study: .None, minutes: .None }
+    let in_gone_thread = model.ChatOp.Send { class: a.clone(), thread: .Some(model.Id.of<model.id.Thread>("t-gone")), message: model.Text.make("hello"), study: .None, minutes: .None }
+    [
+        (.Chat(send), .ClassGone),
+        (.Classes(.Load { class: class("ghost") }), .ClassGone),
+        (.Classes(.Remove { class: class("ghost") }), .ClassGone),
+        (.Sources(.AddUrl { class: class("ghost"), url: "https://example.com/" }), .ClassGone),
+        (.Sources(.Get { class: a.clone(), source: model.Id.of<model.id.Source>("s-gone") }), .SourceGone),
+        (.Sessions(.Finish { class: a.clone(), session: model.Id.of<model.id.Session>("l-gone"), accept_records: [], accept_terms: [] }), .SessionGone),
+        (.Threads(.Remove { class: a.clone(), thread: model.Id.of<model.id.Thread>("t-gone") }), .ThreadGone),
+        (.Chat(in_gone_thread), .ThreadGone),
+        (.Notebook(.RemoveNote { class: a.clone(), note: model.Id.of<model.id.Note>("n-gone") }), .NoteGone),
+        (.Diagrams(.Repair { class: a.clone(), explorable: model.Id.of<model.id.Explorable>("d-gone"), error: model.Text.make("bad") }), .DiagramGone),
+        (.Chat(blank), .EmptyChatMessage),
+    ]
+}
+
+priv fn refuse_all(root: str) needs { std.sys.Fs, store.Disk, store.SecretStore, std.test.Asserts } {
+    make_class(root, "algebra")
+    let st = services.Store.open(root)
+    let loaded = st.apply(.Ask { request: rid(1), op: .Classes(.Load { class: class("algebra") }) }, t0())
+    assert loaded.events.contains(.Answer { request: rid(1), outcome: .Done { reply: .Class(class("algebra")) } })
+    let _ = st.apply(.Ui { change: .ChatDraft { class: class("algebra"), thread: .None, text: "kept" } }, t0())
+    for d in st.flush() { let _ = d }
+    let store_before = "$st"
+    let disk_before = snapshot(root)
+    assert disk_before.len() > 2
+    let n: u64 = 100
+    for (op, why) in refusable() {
+        n += 1
+        let step = st.apply(.Ask { request: rid(n), op: op.clone() }, t0())
+        std.r#test.assert_msg(step.events == [model.Event.Answer { request: rid(n), outcome: .Refused { refusal: why.clone() } }], "$op gave ${step.events}")
+        assert step.start is .None && step.cancel.is_empty()
+    }
+    // Nothing to answer: a request never asked, and interface state of a class that is not open.
+    let stop = st.apply(.Stop { request: rid(999) }, t0())
+    assert stop.events.is_empty() && stop.start is .None && stop.cancel.is_empty()
+    let stray = st.apply(.Ui { change: .ChatDraft { class: class("ghost"), thread: .None, text: "lost" } }, t0())
+    assert stray.events.is_empty()
+    assert "$st" == store_before
+    assert snapshot(root) == disk_before
+}
+
+test "[F-027.1] a command that names nothing known, or carries no text, is refused with a typed reason and changes nothing" {
+    provide { std.sys.Host, std.os.Libc, store.Disk.Live, store.SecretStore.Memory } {
+        let dir = std.r#test.TempDir.with_prefix("mint-refusals")?
+        refuse_all(dir.path())
+        dir.close()?
+    }
+    // What comes from outside is parsed before it becomes a command.
+    assert model.Id.parse<model.id.Class>("../etc") is .None
+    assert model.Id.parse<model.id.Class>("") is .None
+    assert model.Id.parse<model.id.Class>("a/b") is .None
+    assert model.Id.parse<model.id.Class>("algebra") == .Some(class("algebra"))
+    let long: str = ""
+    for _i in 0..2001u64 { long.push("x") }
+    assert model.Text.whole<model.limit.Goal>(long) is .None
+}
+
+priv fn add_url(root: str) needs { std.sys.Fs, store.Disk, store.SecretStore, std.test.Asserts } {
+    make_class(root, "algebra")
+    let st = services.Store.open(root)
+    let _ = st.apply(.Ask { request: rid(1), op: .Classes(.Load { class: class("algebra") }) }, t0())
+    let step = st.apply(.Ask { request: rid(2), op: .Sources(.AddUrl { class: class("algebra"), url: "https://example.com/" }) }, t0())
+    assert step.events == [model.Event.Answer { request: rid(2), outcome: .Failed { failure: .Internal { cause: "sources.addUrl is not in this build yet" } } }]
+}
+
+test "a page added by its address is answered as not built yet once its class is known" {
+    provide { std.sys.Host, std.os.Libc, store.Disk.Live, store.SecretStore.Memory } {
+        let dir = std.r#test.TempDir.with_prefix("mint-add-url")?
+        add_url(dir.path())
+        dir.close()?
+    }
+}

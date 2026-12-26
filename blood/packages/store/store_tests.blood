@@ -1,0 +1,180 @@
+namespace store.store_tests
+
+priv const ELECTRON: str = "packages/model/testdata/electron"
+
+priv fn class(name: str) -> model.Id<model.id.Class> { model.Id.of<model.id.Class>(name) }
+
+priv fn parse(t: str) -> std.json.Value { std.json.Value.parse(t) ?? std.json.Value.Null }
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "<missing>" }
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")? }
+    let _ = try { std.sys.write_text(path, text)? }
+}
+
+/// Electron's course, its `class.json` and `threads.json` with a key mint does not know added at
+/// the top and inside the first message.
+priv fn course(root: str) -> model.Id<model.id.Class> needs { std.sys.Fs } {
+    let meta = parse(read(std.path.join(ELECTRON, "course/class.json")))
+    let name: str = if meta.get_view("id") is .Some(v) { v.as_str() ?? "none" } else { "none" }
+    let id = class(name)
+    let dir = std.path.join(std.path.join(root, "classes"), id.text().to_owned())
+    let with_key = model.merge_objects(meta, parse("{\"futureField\":{\"kept\":true}}"))
+    write(std.path.join(dir, "class.json"), with_key.encode())
+    let threads = read(std.path.join(ELECTRON, "course/state/threads.json")).replace("\"role\":", "\"reaction\":\"thumbs-up\",\"role\":")
+    write(std.path.join(std.path.join(dir, "state"), "threads.json"), threads)
+    id
+}
+
+/// True when reading the state file fails as corrupt, rather than any other way.
+priv fn corrupt(cs: store.ClassStore, id: model.Id<model.id.Class>, file: store.StateFile) -> bool needs { store.Disk } {
+    let _ = cs.state<Vec<model.Session>>(id, file, []) catch { store.Corrupt { .. } => return true, store.DiskError { .. } | store.NoClass { .. } => return false }
+    false
+}
+
+priv fn no_class(cs: store.ClassStore, id: model.Id<model.id.Class>) -> bool needs { store.Disk } {
+    let _ = cs.meta(id) catch { store.NoClass { .. } => return true, store.DiskError { .. } | store.Corrupt { .. } => return false }
+    false
+}
+
+priv fn settings_corrupt(root: str) -> bool needs { store.Disk } {
+    let _ = store.Settings.open(root) catch { store.Corrupt { .. } => return true, store.DiskError { .. } => return false }
+    false
+}
+
+priv fn count(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+priv fn class_edit(root: str) needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.Corrupt, store.NoClass } {
+    let id = course(root)
+    write(std.path.join(std.path.join(std.path.join(root, "classes"), "not an id!"), "class.json"), "{}")
+    let cs = store.ClassStore.open(root)
+    assert cs.list()? == [id.clone()]
+    let meta = cs.meta(id)?
+    meta.value.title = "Renamed"
+    meta.save()?
+    let on_disk = parse(read(meta.path()))
+    assert on_disk.get_view("title") == .Some(std.json.Value.Str { value: "Renamed" })
+    assert on_disk.get_view("futureField") == .Some(parse("{\"kept\":true}"))
+    assert cs.meta(id)?.value.title == "Renamed"
+}
+
+test "a class is listed, its class.json edited and saved, and the keys mint does not know stay on disk" {
+    provide { std.sys.Host, std.os.Libc, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-class")?
+        let r: Option<()> = try class_edit(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+priv fn state_edit(root: str) needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.Corrupt, store.NoClass, std.NotFound } {
+    let id = course(root)
+    let cs = store.ClassStore.open(root)
+    let threads = cs.state<Vec<model.Thread>>(id, .Threads, [])?
+    let before = count(read(threads.path()), "thumbs-up")
+    assert before > 1
+    let t = threads.value[0].clone()
+    let first = t.messages[0].clone()
+    threads.value[0].messages.insert(0, model.ThreadMessage { id: model.Id.of<model.id.Message>("new-first"), role: .User, text: "inserted", at: first.at.clone() })?
+    threads.value[0].messages[1].text = "edited"
+    cs.save_state(id, mut threads)?
+    let again = cs.state<Vec<model.Thread>>(id, .Threads, [])?
+    assert again.value[0].messages[0].text == "inserted"
+    assert again.value[0].messages[1].text == "edited"
+    let text = read(again.path())
+    assert count(text, "thumbs-up") == before
+    let saved = parse(text)
+    let msgs = saved.at_view(0) ?? std.json.Value.Null
+    let list = msgs.get_view("messages") ?? std.json.Value.Null
+    assert (list.at_view(0) ?? std.json.Value.Null).get_view("reaction") is .None
+    assert (list.at_view(1) ?? std.json.Value.Null).get_view("reaction") is .Some(_)
+    let missing = cs.state<Vec<model.Annotation>>(id, .Annotations, [])?
+    assert !missing.exists() && missing.value.is_empty()
+}
+
+test "a state file edited and saved keeps each message's unknown key with its message" {
+    provide { std.sys.Host, std.os.Libc, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-state")?
+        let r: Option<()> = try state_edit(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+priv fn corrupt_left(root: str) needs { std.sys.Fs, store.Disk } {
+    let id = course(root)
+    let cs = store.ClassStore.open(root)
+    let state = std.path.join(std.path.join(cs.dir(id), "state"), "sessions.json")
+    write(state, "{\"not\": \"a list\"")
+    assert corrupt(cs, id, .Sessions)
+    write(state, "{\"not\": \"a list\"}")
+    assert corrupt(cs, id, .Sessions)
+    assert read(state) == "{\"not\": \"a list\"}"
+    assert no_class(cs, class("nobody"))
+    write(std.path.join(root, "settings.json"), "[oops")
+    assert settings_corrupt(root)
+    assert read(std.path.join(root, "settings.json")) == "[oops"
+}
+
+test "a file that does not decode is reported as corrupt and left as it was" {
+    provide { std.sys.Host, std.os.Libc, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-corrupt")?
+        corrupt_left(dir.path())
+        dir.close()?
+    }
+}
+
+priv fn settings_patch(root: str) needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.Corrupt } {
+    let fresh = store.Settings.open(root)?
+    assert fresh.get() == model.Settings {}
+    let path = std.path.join(root, "settings.json")
+    let raw = model.merge_objects(parse(read(std.path.join(ELECTRON, "settings.json"))), parse("{\"betaFeatures\":[\"x\"]}"))
+    write(path, raw.encode())
+    let s = store.Settings.open(root)?
+    assert s.get().theme == model.ThemePref.Palette(.Midnight)
+    s.patch(model.SettingsPatch { theme: .Some(.Palette(.Sepia)), trusted_domains: .Some(["https://www.Example.com/x", "bad"]) })?
+    let on_disk = parse(read(path))
+    assert on_disk.get_view("theme") == .Some(std.json.Value.Str { value: "sepia" })
+    assert on_disk.get_view("trustedDomains") == .Some(parse("[\"example.com\"]"))
+    assert on_disk.get_view("betaFeatures") == .Some(parse("[\"x\"]"))
+    assert store.Settings.open(root)?.get().theme == model.ThemePref.Palette(.Sepia)
+}
+
+test "settings are cleaned on read and patched in place, keeping keys mint does not know" {
+    provide { std.sys.Host, std.os.Libc, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-settings")?
+        let r: Option<()> = try settings_patch(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+priv fn secret(text: str) -> model.Secret {
+    let b = std.bytes.of_str(text)
+    model.Secret.take(mut b)
+}
+
+test "the in-memory secret store keeps a secret, lends one-use copies of it and forgets it" {
+    provide { store.SecretStore.Memory } {
+        assert !store.SecretStore.has(.Anthropic)
+        store.SecretStore.save(.Anthropic, secret("first"))?
+        store.SecretStore.save(.Anthropic, secret("sk-second"))?
+        assert store.SecretStore.has(.Anthropic)
+        let .Some(lent) = store.SecretStore.lend(.Anthropic) else { fail store.SecretRefused {} }
+        assert lent.consume({ b => b.eq(std.bytes.of_str("sk-second").view_of()) })
+        store.SecretStore.forget(.Anthropic)?
+        assert !store.SecretStore.has(.Anthropic)
+        let none = store.SecretStore.lend(.Anthropic)
+        assert none.is_none()
+        if move none is .Some(s) { s.discard() }
+    }
+}
+
+test "without secure storage a secret is refused, wiped and never kept" {
+    provide { store.SecretStore.Unavailable } {
+        let r = try { store.SecretStore.save(.Anthropic, secret("sk-x"))? }
+        assert r is .Err(store.SecretRefused {})
+        assert !store.SecretStore.has(.Anthropic)
+    }
+}

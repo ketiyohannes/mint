@@ -1,0 +1,56 @@
+/// Layers of the resolver and curl for tests, which touch no network.
+namespace net
+
+/// A resolver that knows the names in \`table\` and fails on any other.
+pub layer net.Dns.Table(move table: Vec<(str, Vec<str>)>): net.Dns {
+    fn lookup(name: str) -> Vec<policy.IpAddress> fails { net.Ended } {
+        for (known, ips) in table {
+            if known == name {
+                let out: Vec<policy.IpAddress> = []
+                for text in ips { if policy.IpAddress.parse(text) is .Some(ip) { out.push(ip) } }
+                return out
+            }
+        }
+        fail net.Ended { code: 6, message: "Could not resolve host: $name", answered: false }
+    }
+}
+
+/// What a scripted curl answers, in order, and what it was asked.
+@derive(Eq, Show)
+pub struct Script {
+    pub replies: Vec<Result<net.Reply, net.Ended>> = []
+    pub saves: Vec<Result<net.Saved, net.Ended>> = []
+    /// The config of every hop curl was given.
+    pub configs: Vec<str> = []
+}
+
+priv fn next_reply(mut s: net.Script, config: str) -> Result<net.Reply, net.Ended> {
+    s.configs.push(config.clone())
+    if s.replies.is_empty() { return .Err(net.Ended { code: 7, message: "nothing scripted", answered: false }) }
+    s.replies.remove(0) catch { NotFound {} => .Err(net.Ended { code: 7, message: "nothing scripted", answered: false }) }
+}
+
+priv fn next_save(mut s: net.Script, config: str) -> Result<net.Saved, net.Ended> {
+    s.configs.push(config.clone())
+    if s.saves.is_empty() { return .Err(net.Ended { code: 7, message: "nothing scripted", answered: false }) }
+    s.saves.remove(0) catch { NotFound {} => .Err(net.Ended { code: 7, message: "nothing scripted", answered: false }) }
+}
+
+/// curl as a script: each hop takes the next answer and records its config.
+pub layer net.Curl.Scripted(move script: std.sync.Shared<std.sync.Mutex<net.Script>>): net.Curl {
+    fn fetch(h: net.Hop) -> net.Reply fails { net.Ended } {
+        let r = std.sync.Shared.with_mutex(script) { mut s => next_reply(mut s, h.config()) }
+        match r {
+            .Ok(r) => r
+            .Err(e) => fail e
+        }
+    }
+    fn save(h: net.Hop, path: str) -> net.Saved fails { net.Ended } {
+        let _ = path
+        let r = std.sync.Shared.with_mutex(script) { mut s => next_save(mut s, h.config()) }
+        match r {
+            .Ok(r) => r
+            .Err(e) => fail e
+        }
+    }
+}

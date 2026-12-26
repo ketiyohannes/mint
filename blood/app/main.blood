@@ -1,4 +1,5 @@
-/// The desktop shell: declares the windows and runs the loop. It holds no state of its own.
+/// The desktop shell: declares the windows, runs the loop on the UI thread next to the runtime's
+/// threads, and quits by the deadline. It holds no state of its own.
 namespace mint
 
 pub const WIDTH: f32 = 960.0
@@ -6,6 +7,10 @@ pub const HEIGHT: f32 = 640.0
 /// The welcome card is a fixed 520 pt wide; below this the window would clip its controls.
 pub const MIN_WIDTH: f32 = 600.0
 pub const MIN_HEIGHT: f32 = 420.0
+/// The exit code when quit could not confirm that everything was saved.
+pub const QUIT_INCOMPLETE: u8 = 3u8
+/// The exit code when there is no HOME to keep data in.
+pub const NO_HOME: u8 = 4u8
 
 pub fn main_spec() -> ui.app.WindowSpec {
     ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(WIDTH, HEIGHT), min: .Some(ui.app.Size.new(MIN_WIDTH, MIN_HEIGHT)) } }
@@ -17,17 +22,74 @@ pub fn windows(_s: State, mut sh: ui.app.Shell<WindowId, Msg>) {
 
 pub fn draw_window(_id: WindowId, s: State, mut v: ui.View<Msg>) { draw(s, mut v) }
 
+/// Where the Blood app keeps its data. It is not Electron mint's folder: moving data over is a
+/// later slice's job. `.None` without a HOME: a shared folder such as /tmp would let anyone on
+/// the machine read or replace a learner's classes.
+pub fn data_root() -> Option<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { return .None }
+    .Some(std.path.join(std.path.join(home, "Library/Application Support"), "mint-blood"))
+}
+
 /// Exit 2 when the main window cannot open, as `ui.run` does: the runner only quits after a
-/// window has existed, so a persistent open failure would otherwise retry forever.
+/// window has existed, so a persistent open failure would otherwise retry forever. Exit 3 when
+/// quit could not confirm that everything was saved. Exit 4, before anything opens, without a
+/// HOME.
 pub fn main() -> u8 {
-    provide { ui.WindowHost } {
-        let r = ui.app.Runner.open<WindowId, Msg>()
-        defer r.close()
-        let s = State {}
-        r.wake_now()
-        let running = r.next(mut s, windows, draw_window, update)
-        if r.has_open_error(.Main) { return 2u8 }
-        while running && r.next(mut s, windows, draw_window, update) {}
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks, mint.Pipe, services.Signal, store.Disk.Live, services.Provider.Demo, store.SecretStore.Unavailable, host.Native.Unavailable, host.Sound.Silent } {
+        let .Some(root) = data_root() else {
+            std.sys.Stdio.eprintln("mint: HOME is not set, so there is no folder to keep your classes in")
+            return NO_HOME
+        }
+        let rt = mint.Runtime.open()
+        if !rt.is_open() { rt.close(); return 1u8 }
+        rt.serve(root) { mut link => run_ui(rt, mut link) }
+        rt.close()
         0u8
     }
+}
+
+/// The UI thread's clock, as the root reads it before every message: Unix milliseconds and the
+/// learner's local date.
+priv fn stamp_now(mut s: State) needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    s.stamp((t.ns / 1_000_000).to_f64(), local_day(t))
+}
+
+/// The learner's date at `t` (`2026-12-25`), in the zone the system reads, daylight saving
+/// included, as Electron's `new Date()` gives it. A zone that cannot answer reads as UTC, so the
+/// tally still has a day.
+pub fn local_day(t: std.time.Timestamp) -> str needs { std.sys.Clock } {
+    let offset_s = std.sys.Clock.zone_offset(t) ?? 0
+    let at = model.Stamp.from_unix_ms(t.ns / 1_000_000 + offset_s * 1000)
+    let text = at.text()
+    if text.len() >= 10 { text[0..10].clone() } else { "" }
+}
+
+/// `update` at the moment the message arrives.
+pub fn update_now(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { std.sys.Clock } {
+    stamp_now(mut s)
+    update(mut s, move msg, mut cmds)
+}
+
+/// The UI thread: the window loop, the events the state thread sends, the host's side of each
+/// feature, and quit. Never returns while the process lives: quit ends in `Process.exit`.
+pub fn run_ui(rt: mint.Runtime, mut link: mint.Link) needs { ui.WindowHost, mint.Pipe, services.Signal, std.sys.Clock, std.sys.Process, host.Native, host.Sound } {
+    let r = ui.app.Runner.open<WindowId, Msg>()
+    let s = State {}
+    let views = mint.Views.new()
+    let wake = rt.wake_fd()
+    let events: Vec<model.Event> = []
+    r.wake_now()
+    let running = r.next(mut s, { st, mut sh => { windows(st, mut sh); sh.fd(wake, .Wake) } }, draw_window, { st, move m, mut c => update_now(mut st, move m, mut c) })
+    let code: u8 = if r.has_open_error(.Main) { 2u8 } else { 0u8 }
+    while running && code == 0u8 {
+        let _ = mint.serve_turn(mut s, mut views, mut link, rt) { st, move m => { let _ = r.send(mut st, .Main, move m, { st2, move m2, mut c => update_now(mut st2, move m2, mut c) }) } }
+        running = r.next(mut s, { st, mut sh => { windows(st, mut sh); sh.fd(wake, .Wake) } }, draw_window, { st, move m, mut c => update_now(mut st, move m, mut c) })
+    }
+    r.close()
+    views.close()
+    let report = link.quit(rt, mut s.out, std.sys.Clock.now() + QUIT_DEADLINE_NS, mut events)
+    if code == 0u8 && !report.complete() { code = QUIT_INCOMPLETE }
+    std.sys.Process.exit(code)
 }

@@ -1,0 +1,70 @@
+namespace reader.reader_tests
+
+priv fn block(id: str, text: str) -> model.SourceBlock { model.SourceBlock { id: model.Id.of<model.id.Block>(id), kind: .Paragraph, text: text.clone() } }
+
+priv fn doc() -> model.SourceDoc {
+    let meta = model.SourceMeta { id: model.Id.of<model.id.Source>("src1"), class_id: model.Id.of<model.id.Class>("algebra"), kind: .Text, title: "Notes", origin: .User, added_at: model.Stamp.from_unix_ms(0), word_count: 9, section_count: 2 }
+    model.SourceDoc {
+        meta
+        sections: [
+            model.SourceSection { id: model.Id.of<model.id.Block>("s0"), label: "Part 1", blocks: [block("s0b0", "An \u{1F600} eigenvector keeps"), block("s0b1", "its   direction.")] }
+            model.SourceSection { id: model.Id.of<model.id.Block>("s1"), label: "Part 2", blocks: [block("s1b0", "Scaling is all.")] }
+        ]
+    }
+}
+
+priv fn at(block: str, offset: u64) -> reader.Point { reader.Point { block: model.Id.of<model.id.Block>(block), offset } }
+
+test "segmentText: every recorded answer" {
+    provide { std.sys.Host } {
+        let cs = replay.cases("src/renderer/src/lib/anchors.ts", "segmentText")
+        assert cs.len() == 1
+        for c in cs {
+            let marks = std.json.decode<Vec<reader.Mark>>(std.json.encode(c.args[1]))?
+            let want = std.json.decode<Vec<reader.Run>>(std.json.encode(c.returns ?? .Null))?
+            assert reader.segment_text(c.args[0].as_str() ?? "", marks.view_of()) == want
+        }
+    }
+}
+
+test "a selection becomes block ranges in UTF-16 offsets and a squashed quote, as Electron saves them" {
+    let a = reader.anchor(doc(), at("s0b0", 3), at("s0b1", 6))
+    assert a == .Some(model.SourceAnchor {
+        source_id: model.Id.of<model.id.Source>("src1")
+        section_label: "Part 1"
+        ranges: [model.TextRange { block_id: model.Id.of<model.id.Block>("s0b0"), start: 3, end: 23 }, model.TextRange { block_id: model.Id.of<model.id.Block>("s0b1"), start: 0, end: 6 }]
+        quote: "\u{1F600} eigenvector keeps its"
+    })
+    assert reader.slice16("An \u{1F600} x", 3, 5) == "\u{1F600}"
+    assert reader.anchor(doc(), at("s1b0", 2), at("s0b0", 1)) == .None
+    assert reader.anchor(doc(), at("s0b0", 4), at("s0b0", 4)) == .None
+    assert reader.anchor(doc(), at("nope", 0), at("s0b0", 4)) == .None
+}
+
+priv fn desk() -> model.Desk {
+    let meta = model.ClassMeta.new(model.Id.of<model.id.Class>("algebra"), "Linear algebra", model.Stamp.from_unix_ms(0), [], 0.0)
+    model.Desk { class: .Some(model.ClassBundle.new(meta)) }
+}
+
+priv fn step(mut s: reader.State, move m: reader.Msg, d: model.Desk) -> Vec<model.Command> {
+    let cmds = ui.Cmds.new<reader.Msg>()
+    let out = model.Outbox.new()
+    reader.update(mut s, move m, d, mut cmds, mut out)
+    out.take_commands()
+}
+
+test "opening a source asks for its text, and a selection is saved as a highlight" {
+    let s = reader.State {}
+    let class = model.Id.of<model.id.Class>("algebra")
+    let asked = step(mut s, .Open { source: model.Id.of<model.id.Source>("src1") }, desk())
+    assert asked == [model.Command.Ask { request: model.RequestId { raw: 1 }, op: .Sources(.Get { class: class.clone(), source: model.Id.of<model.id.Source>("src1") }) }]
+    reader.on_event(mut s, .Answer { request: model.RequestId { raw: 9 }, outcome: .Done { reply: .SourceDoc(doc()) } })
+    assert s.doc.is_none()
+    reader.on_event(mut s, .Answer { request: model.RequestId { raw: 1 }, outcome: .Done { reply: .SourceDoc(doc()) } })
+    assert s.doc == .Some(doc())
+    let _ = step(mut s, .Select { from: at("s1b0", 0), to: at("s1b0", 7) }, desk())
+    let saved = step(mut s, .Highlight, desk())
+    let passage = model.SourceAnchor { source_id: model.Id.of<model.id.Source>("src1"), section_label: "Part 2", ranges: [model.TextRange { block_id: model.Id.of<model.id.Block>("s1b0"), start: 0, end: 7 }], quote: "Scaling" }
+    assert saved == [model.Command.Ask { request: model.RequestId { raw: 1 }, op: .Notebook(.Annotate { class, passage, kind: .Highlight, text: .None }) }]
+    assert s.selection == .None
+}

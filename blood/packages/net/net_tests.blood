@@ -1,0 +1,260 @@
+namespace net.net_tests
+
+priv fn dns() -> Vec<(str, Vec<str>)> {
+    [
+        ("example.com", ["93.184.215.14"]),
+        ("v6.example.com", ["2606:2800:21f:cb07::1"]),
+        ("mixed.example.com", ["93.184.215.14", "10.0.0.5"]),
+        ("github.com", ["140.82.112.3"]),
+        ("objects.githubusercontent.com", ["185.199.108.133"]),
+    ]
+}
+
+priv fn ok(status: u64, ip: str, location: str, body: str) -> Result<net.Reply, net.Ended> {
+    .Ok(net.Reply { status, remote_ip: ip.clone(), location: location.clone(), content_type: "text/html", answered_ms: 100, body: std.bytes.of_str(body) })
+}
+
+priv fn run_import(link: str, move script: net.Script) -> (Result<net.Page, net.NetError>, net.Script) {
+    let s = std.sync.Shared.new_mutex(move script)
+    let r = provide { net.Dns.Table(dns()), net.Curl.Scripted(s.share()) } {
+        try {
+            let a = match try { policy.WebAddress.parse(link)? } {
+                .Ok(a) => a
+                .Err(why) => fail net.NetError.Refused { why }
+            }
+            net.import(a)?
+        }
+    }
+    let after = std.sync.Shared.with_mutex(s) { mut x => x.clone() }
+    std.sync.Shared.release_mutex(move s)
+    (r, after)
+}
+
+priv fn message(r: Result<net.Page, net.NetError>) -> str {
+    match r {
+        .Ok(_) => "ok"
+        .Err(e) => e.message()
+    }
+}
+
+test "an import pins the address DNS gave and hands curl everything on standard input" {
+    let (r, s) = run_import("https://example.com/a?b=1", net.Script { replies: [ok(200, "93.184.215.14", "", "<p>hi</p>")] })
+    assert r is .Ok(_)
+    assert s.configs[0].contains("url = \"https://example.com/a?b=1\"\n")
+    assert s.configs[0].contains("resolve = \"example.com:443:93.184.215.14\"\n")
+    assert s.configs[0].contains("max-filesize = 26214400\n")
+    assert s.configs[0].contains("max-time = 140\n")
+    assert !net.curl_argv().contains("https://example.com/a?b=1")
+    let (_, v6) = run_import("http://v6.example.com:8080/", net.Script { replies: [ok(200, "2606:2800:21f:cb07::1", "", "x")] })
+    assert v6.configs[0].contains("resolve = \"v6.example.com:8080:[2606:2800:21f:cb07::1]\"\n")
+}
+
+test "an import refuses a name with any private DNS answer, and a curl that ignored the pin" {
+    let (mixed, s) = run_import("https://mixed.example.com/", net.Script { replies: [ok(200, "93.184.215.14", "", "x")] })
+    assert message(mixed) == "Blocked: mixed.example.com is a private address" && s.configs.is_empty()
+    let (moved, _) = run_import("https://example.com/", net.Script { replies: [ok(200, "10.0.0.5", "", "x")] })
+    assert message(moved) == "Could not reach example.com: the connection went to another address."
+    let (unknown, _) = run_import("https://nowhere.example/", net.Script {})
+    assert message(unknown) == "Could not find nowhere.example. Check the link and your internet connection."
+}
+
+test "every redirect is checked from the start, and the sixth is refused" {
+    let (r, s) = run_import("https://example.com/", net.Script { replies: [ok(302, "93.184.215.14", "/next", ""), ok(200, "93.184.215.14", "", "done")] })
+    assert r is .Ok(net.Page { address, .. }) && address.text() == "https://example.com/next"
+    assert s.configs.len() == 2
+    let (meta, s2) = run_import("https://example.com/", net.Script { replies: [ok(302, "93.184.215.14", "http://169.254.169.254/x", "")] })
+    assert message(meta) == "Blocked: 169.254.169.254 is a private address" && s2.configs.len() == 1
+    let loop_: Vec<Result<net.Reply, net.Ended>> = []
+    for _ in 0..7u64 { loop_.push(ok(301, "93.184.215.14", "/again", "")) }
+    let (many, s3) = run_import("https://example.com/", net.Script { replies: loop_ })
+    assert message(many) == "Too many redirects (more than 5)." && s3.configs.len() == 6
+}
+
+test "the import's answer limit is shared by every hop" {
+    let slow = net.Reply { status: 302, remote_ip: "93.184.215.14", location: "/b", answered_ms: 15_000 }
+    let (_, s) = run_import("https://example.com/", net.Script { replies: [.Ok(slow), ok(200, "93.184.215.14", "", "x")] })
+    assert s.configs[1].contains("max-time = 125\n")
+    assert s.configs[0].contains("connect-timeout = 20\n") && s.configs[1].contains("connect-timeout = 5\n")
+    assert !net.curl_argv().contains("--connect-timeout")
+}
+
+test "curl's limits and failures reach the learner in Electron's words" {
+    let (big, _) = run_import("https://example.com/", net.Script { replies: [.Err(net.Ended { code: 63, message: "Exceeded the maximum allowed file size", answered: true })] })
+    assert message(big) == "Page is larger than 25 MB"
+    let (waiting, _) = run_import("https://example.com/", net.Script { replies: [.Err(net.Ended { code: 28, message: "timed out", answered: false })] })
+    assert message(waiting) == "Timed out after 20 s waiting for example.com."
+    let (reading, _) = run_import("https://example.com/", net.Script { replies: [.Err(net.Ended { code: 28, message: "timed out", answered: true })] })
+    assert message(reading) == "Timed out after 120 s waiting for example.com."
+    let (cert, _) = run_import("https://example.com/", net.Script { replies: [.Err(net.Ended { code: 60, message: "SSL certificate problem", answered: false })] })
+    assert message(cert) == "Could not reach example.com: SSL certificate problem"
+    let (missing, _) = run_import("https://example.com/", net.Script { replies: [ok(404, "93.184.215.14", "", "")] })
+    assert message(missing) == "example.com answered HTTP 404."
+}
+
+priv fn hex(b: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for x in b { out.push(digits[(x >> 4).to_u64()..(x >> 4).to_u64() + 1].clone()); out.push(digits[(x & 15).to_u64()..(x & 15).to_u64() + 1].clone()) }
+    out
+}
+
+priv fn run_release(move script: net.Script, length: u64, digest: Vec<u8>) -> (Result<net.ReleaseFile, net.NetError>, net.Script) {
+    let s = std.sync.Shared.new_mutex(move script)
+    let r = provide { net.Dns.Table(dns()), net.Curl.Scripted(s.share()) } {
+        try {
+            let d = match try { policy.ReleaseDownload.approve("https://github.com/ketiyohannes/mint/releases/download/v2.0.0/mint.zip", length, hex(digest.view_of()))? } {
+                .Ok(d) => d
+                .Err(why) => fail net.NetError.Refused { why }
+            }
+            net.download_release(d, "/tmp/mint.zip")?
+        }
+    }
+    let after = std.sync.Shared.with_mutex(s) { mut x => x.clone() }
+    std.sync.Shared.release_mutex(move s)
+    (r, after)
+}
+
+test "a release downloads past 25 MiB with no time limit, and only when it is the approved one" {
+    let digest: Vec<u8> = []
+    for i in 0..32u64 { digest.push(i.to_u8()) }
+    let length: u64 = 340_000_000
+    let redirect = net.Saved { status: 302, remote_ip: "140.82.112.3", location: "https://objects.githubusercontent.com/github-production-release-asset-2e65be/1/mint.zip", length: 0, sha256: [] }
+    let file = net.Saved { status: 200, remote_ip: "185.199.108.133", length, sha256: digest.clone() }
+    let (got, s) = run_release(net.Script { saves: [.Ok(redirect), .Ok(file)] }, length, digest)
+    assert got is .Ok(f) && f.length() == length && f.path() == "/tmp/mint.zip"
+    let configs = s.configs
+    assert configs[1].contains("connect-timeout = 20\n")
+    assert configs[1].contains("max-filesize = 340000000\n") && configs[1].contains("speed-time = 30\n") && !configs[1].contains("max-time")
+    let wrong: Vec<u8> = digest.clone()
+    wrong[0] = 99
+    let bad = net.Saved { status: 200, remote_ip: "140.82.112.3", length, sha256: wrong }
+    let (mismatch, _) = run_release(net.Script { saves: [.Ok(bad)] }, length, digest)
+    assert mismatch == .Err(net.NetError.NotTheRelease)
+    let off_site = net.Saved { status: 302, remote_ip: "140.82.112.3", location: "https://example.com/mint.zip", length: 0, sha256: [] }
+    let (r, _) = run_release(net.Script { saves: [.Ok(off_site)] }, length, digest)
+    assert r is .Err(.Refused { why: .NotARelease { .. } })
+}
+
+// What curl gives a meaning to in the lines `Hop.config` writes: a `resolve` entry that starts
+// with `-` (forget the entry, then look the name up), `+` (an entry that expires) or `*` (every
+// host), a quote or a backslash inside a quoted value, and a line break, which starts another
+// option. None may come from a link.
+
+priv fn options() -> Vec<str> { ["url", "resolve", "connect-timeout", "max-filesize", "max-time", "speed-limit", "speed-time", "user-agent", "header"] }
+
+/// Why `config` could make curl do something other than fetch `at` from its pin, or "".
+priv fn config_broken(config: str, at: policy.WebAddress) -> str {
+    if !config.ends_with("\n") { return "no line break after the last option: $config" }
+    let urls: u64 = 0
+    let resolves: u64 = 0
+    let body = config[..config.len() - 1].clone()
+    for line in body.split("\n") {
+        let eq = line.find(" = ") ?? line.len()
+        if eq == line.len() { return "not an option: $line" }
+        let name = line[..eq].clone()
+        let value = line[eq + 3..].clone()
+        if !options().contains(name) { return "unknown option $name in $line" }
+        if !value.starts_with("\"") {
+            for i in 0..value.len() {
+                if value.byte(i) < '0' || value.byte(i) > '9' { return "unquoted value that is not a number: $line" }
+            }
+            continue
+        }
+        if value.len() < 2 || !value.ends_with("\"") { return "unterminated value: $line" }
+        let inner = value[1..value.len() - 1].clone()
+        for i in 0..inner.len() {
+            let b = inner.byte(i)
+            if b == '"' || b == '\\' || b < 0x20 || b == 0x7f { return "byte $b inside a quoted value: $line" }
+        }
+        if name == "url" {
+            urls += 1
+            let .Ok(back) = try policy.WebAddress.parse(inner) else { return "url does not parse: $line" }
+            if back != at { return "url names ${back.text()}, not ${at.text()}" }
+        }
+        if name == "resolve" {
+            resolves += 1
+            let .Name { name: host } = at.host() else { return "a resolve line for an IP address: $line" }
+            let first = inner.byte(0)
+            if first == '-' || first == '+' || first == '*' || first == '[' { return "resolve entry starts with $first: $line" }
+            if !inner.starts_with("$host:${at.port()}:") { return "resolve entry is not for $host: $line" }
+        }
+    }
+    if urls != 1 { return "$urls url lines" }
+    if resolves > 1 { return "$resolves resolve lines" }
+    ""
+}
+
+priv fn hostile_pieces() -> Vec<str> {
+    [
+        "-", "+", "*", "\"", "\\", "\n", "\r", "\t", " ", "#", "[", "]", ":", ",", "=", "a", "b", "0", "9", ".", "_",
+        "%22", "%5c", "%0a", "%2d", "%2a", "url = ", "-K", "@", "?", "/", "'", "$$", "{", "}", "example.com", "x-"
+    ]
+}
+
+@overflow(wrap)
+priv fn next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33
+}
+
+priv fn hostile_link(mut state: u64) -> str {
+    let p = hostile_pieces()
+    let out = if next(mut state) % 2 == 0 { "http://" } else { "https://" }
+    for _i in 0..1 + next(mut state) % 6 { out.push(p[next(mut state) % p.len()]) }
+    if next(mut state) % 3 == 0 { out.push(":8080") }
+    out.push("/")
+    for _i in 0..next(mut state) % 6 { out.push(p[next(mut state) % p.len()]) }
+    out
+}
+
+/// Imports `at` with a resolver that knows only its name, and answers curl's config.
+priv fn config_of(at: policy.WebAddress) -> (bool, str) {
+    let name = if at.host() is .Name { name } { name } else { "" }
+    let s = std.sync.Shared.new_mutex(net.Script { replies: [ok(200, "93.184.215.14", "", "x")] })
+    let r = provide { net.Dns.Table([(name, ["93.184.215.14"])]), net.Curl.Scripted(s.share()) } { try net.import(at) }
+    let after = std.sync.Shared.with_mutex(s) { mut x => x.clone() }
+    std.sync.Shared.release_mutex(move s)
+    (r is .Ok(_) || r is .Err(.PinIgnored { .. }), if after.configs.is_empty() { "" } else { after.configs[0].clone() })
+}
+
+test "every line curl reads is one option holding plain data, whatever a link's host and path hold" (seed: u64) {
+    let state = seed + 7
+    let imported: u64 = 0
+    for _i in 0..600u64 {
+        let text = hostile_link(mut state)
+        let .Ok(at) = try policy.WebAddress.parse(text) else { continue }
+        let (done, config) = config_of(at)
+        std.r#test.assert_msg(done && !config.is_empty(), "$text was accepted but not fetched")
+        let broken = config_broken(config, at)
+        std.r#test.assert_msg(broken.is_empty(), "$text: $broken")
+        imported += 1
+    }
+    assert imported > 0
+}
+
+test "a host that starts with a hyphen never reaches curl's resolve line" {
+    let s = std.sync.Shared.new_mutex(net.Script { replies: [ok(200, "93.184.215.14", "", "x")] })
+    let r = provide { net.Dns.Table([("-x.example.com", ["93.184.215.14"])]), net.Curl.Scripted(s.share()) } {
+        try {
+            let a = match try { policy.WebAddress.parse("http://-x.example.com:18099/")? } {
+                .Ok(a) => a
+                .Err(why) => fail net.NetError.Refused { why }
+            }
+            net.import(a)?
+        }
+    }
+    let after = std.sync.Shared.with_mutex(s) { mut x => x.clone() }
+    std.sync.Shared.release_mutex(move s)
+    std.r#test.assert_msg(message(r) == "Blocked: -x.example.com is not a valid site name." && after.configs.is_empty(), "${message(r)}; configs=${after.configs}")
+}
+
+test "a release download refuses a connection that went to another address than the pinned one" {
+    let digest: Vec<u8> = []
+    for i in 0..32u64 { digest.push(i.to_u8()) }
+    let moved = net.Saved { status: 200, remote_ip: "10.0.0.5", length: 1000, sha256: digest.clone() }
+    let (r, s) = run_release(net.Script { saves: [.Ok(moved)] }, 1000, digest)
+    assert r == .Err(net.NetError.PinIgnored { host: "github.com" }) && s.configs.len() == 1
+    let hop = net.Saved { status: 302, remote_ip: "185.199.108.133", location: "https://objects.githubusercontent.com/github-production-release-asset-2e65be/1/mint.zip", length: 0, sha256: [] }
+    let (redirected, s2) = run_release(net.Script { saves: [.Ok(hop)] }, 1000, digest)
+    assert redirected == .Err(net.NetError.PinIgnored { host: "github.com" }) && s2.configs.len() == 1
+}

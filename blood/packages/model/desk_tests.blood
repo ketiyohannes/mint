@@ -1,0 +1,359 @@
+namespace model.desk_tests
+
+priv const COURSE: str = "packages/model/testdata/electron/course"
+
+priv fn read_file<T: std.Json>(path: str, move fallback: T) -> T needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(COURSE, path)) ?? ""
+    let r = try { std.json.decode<T>(text)? }
+    match move r {
+        .Ok(t) => t
+        .Err(_) => fallback
+    }
+}
+
+/// Electron's course class, every part from its own files.
+priv fn course() -> Option<model.ClassBundle> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(COURSE, "class.json")) ?? ""
+    let decoded = try { std.json.decode<model.ClassMeta>(text)? }
+    let .Ok(meta) = move decoded else { return .None }
+    let b = model.ClassBundle.new(meta)
+    b.sources = read_file("state/sources.json", [])
+    b.source_proposals = read_file("state/proposals.json", [])
+    b.diagnostic = read_file("state/diagnostic.json", .None)
+    b.curriculum = read_file("state/curriculum.json", .None)
+    b.curriculum_proposals = read_file("state/curriculumProposals.json", [])
+    b.progress = read_file("state/progress.json", model.IdMap.new())
+    b.sessions = read_file("state/sessions.json", [])
+    b.threads = read_file("state/threads.json", [])
+    b.annotations = read_file("state/annotations.json", [])
+    b.records = read_file("state/records.json", [])
+    b.glossary = read_file("state/glossary.json", [])
+    b.notes = read_file("state/notes.json", [])
+    b.explorables = read_file("state/explorables.json", [])
+    b.help_events = read_file("state/helpEvents.json", [])
+    b.independence.history = read_file("state/independenceHistory.json", [])
+    let topics = model.all_topics(b.curriculum)
+    if topics.len() > 0 { b.next_topic_id = .Some(topics[0].id.clone()) }
+    .Some(b)
+}
+
+priv fn part(b: model.ClassBundle, move p: model.ClassPart) -> model.Event { .ClassPart { class: b.meta.id.clone(), part: p } }
+
+test "every part the course has is real: the proof below starts from a full class" {
+    provide { std.sys.Host } {
+        let .Some(b) = course() else { assert false; return }
+        assert b.sources.len() > 0 && b.sessions.len() > 0 && b.threads.len() >= 3 && b.notes.len() >= 2
+        assert b.curriculum is .Some(_) && b.progress.len() > 0 && b.explorables.len() > 0
+        assert b.annotations.len() > 0 && b.records.len() > 0 && b.glossary.len() > 0 && b.help_events.len() > 0
+        assert b.threads[0].messages.len() >= 4
+    }
+}
+
+test "loading a class and applying its ClassPart events equals loading the final class" {
+    provide { std.sys.Host } {
+        let .Some(fin) = course() else { assert false; return }
+        // An older copy of the class: every part differs from the final one, a different way each.
+        let old = fin.clone()
+        old.meta.title = "Old title"
+        old.sources = []
+        old.source_proposals = []
+        old.diagnostic = .None
+        old.curriculum = .None
+        old.curriculum_proposals = []
+        old.progress = model.IdMap.new()
+        old.sessions = []
+        let _ = try old.threads[0].messages.pop()
+        old.threads[0].messages[1].text = "an earlier version of this message"
+        let _ = try old.threads.remove(1)
+        old.threads[1].title = "Old chat title"
+        old.threads[1].pinned = !fin.threads[2].pinned
+        let gone = fin.threads[3].clone()
+        gone.id = model.Id.of<model.id.Thread>("thread_gone")
+        old.threads.push(gone)
+        old.annotations = []
+        old.records = []
+        old.glossary = []
+        old.notes[0].body = "an older body"
+        let _ = try old.notes.pop()
+        let stale = fin.notes[0].clone()
+        stale.id = model.Id.of<model.id.Note>("note_gone")
+        old.notes.push(stale)
+        old.explorables = []
+        old.independence = model.IndependenceState.none()
+        old.help_events = []
+        old.next_topic_id = .None
+        assert old != fin
+
+        let d = model.Desk {}
+        d.apply(.ClassLoaded { bundle: old.clone() })
+        let t0 = fin.threads[0].clone()
+        let events: Vec<model.Event> = [
+            part(fin, .Meta(fin.meta.clone())),
+            part(fin, .Sources(fin.sources.clone())),
+            part(fin, .SourceProposals(fin.source_proposals.clone())),
+            part(fin, .Diagnostic(fin.diagnostic.clone())),
+            part(fin, .Curriculum(fin.curriculum.clone())),
+            part(fin, .CurriculumProposals(fin.curriculum_proposals.clone())),
+            part(fin, .Progress(fin.progress.clone())),
+            part(fin, .Session(fin.sessions[0].clone())),
+            // A changed message is replaced where it is; a new one is appended.
+            part(fin, .Message { thread: t0.id.clone(), message: t0.messages[1].clone() }),
+            part(fin, .Message { thread: t0.id.clone(), message: t0.messages[t0.messages.len() - 1].clone() }),
+            part(fin, .ThreadHead { thread: fin.threads[2].id.clone(), title: fin.threads[2].title.clone(), rung: fin.threads[2].rung, pinned: fin.threads[2].pinned, updated_at: fin.threads[2].updated_at.clone() }),
+            part(fin, .ThreadRemoved(model.Id.of<model.id.Thread>("thread_gone"))),
+            part(fin, .Thread(fin.threads[1].clone())),
+            part(fin, .Annotations(fin.annotations.clone())),
+            part(fin, .Records(fin.records.clone())),
+            part(fin, .Glossary(fin.glossary.clone())),
+            part(fin, .Note(fin.notes[0].clone())),
+            part(fin, .Note(fin.notes[1].clone())),
+            part(fin, .NoteRemoved(model.Id.of<model.id.Note>("note_gone"))),
+            part(fin, .Explorable(fin.explorables[0].clone())),
+            part(fin, .Independence(fin.independence.clone())),
+            part(fin, .HelpEvents(fin.help_events.clone())),
+            part(fin, .Next { topic: fin.next_topic_id.clone(), reviews_due: fin.reviews_due.clone() }),
+        ]
+        for e in move events { d.apply(move e) }
+        // A thread removed from the middle comes back at the end: compare by id order of `fin`.
+        let .Some(got) = d.class else { assert false; return }
+        assert got.threads.len() == fin.threads.len()
+        let moved = got.threads.clone()
+        let reordered: Vec<model.Thread> = []
+        for t in fin.threads {
+            for m in moved { if m.id == t.id { reordered.push(m.clone()) } }
+        }
+        let same = got.clone()
+        same.threads = reordered
+        assert same == fin
+    }
+}
+
+test "a whole thread part adds a chat, and parts for another class change nothing" {
+    provide { std.sys.Host } {
+        let .Some(fin) = course() else { assert false; return }
+        let old = fin.clone()
+        let _ = try old.threads.remove(1)
+        let d = model.Desk {}
+        d.apply(.ClassLoaded { bundle: old.clone() })
+        d.apply(.ClassPart { class: model.Id.of<model.id.Class>("other"), part: .Thread(fin.threads[1].clone()) })
+        assert d.class == .Some(old.clone())
+        d.apply(part(fin, .Thread(fin.threads[1].clone())))
+        let .Some(got) = d.class else { assert false; return }
+        assert got.threads.len() == fin.threads.len()
+        assert got.threads[got.threads.len() - 1] == fin.threads[1]
+        d.apply(part(fin, .SessionRemoved(fin.sessions[0].id.clone())))
+        d.apply(part(fin, .ExplorableRemoved(fin.explorables[0].id.clone())))
+        let .Some(after) = d.class else { assert false; return }
+        assert after.sessions.is_empty() && after.explorables.is_empty()
+    }
+}
+
+test "deleting the open class empties the desk and forgets its interface state" {
+    let c = model.Id.of<model.id.Class>("algebra")
+    let d = model.Desk { class: .Some(model.ClassBundle.new(model.ClassMeta.new(c, "Algebra", model.Stamp.from_unix_ms(0), [], 0.0))) }
+    let change: model.UiChange = .ChatDraft { class: c.clone(), thread: .None, text: "half a question" }
+    let save: model.Command = .Ui { change: change.clone() }
+    assert save.coalesce_key() == .Some("ui/chat/algebra/")
+    d.change(change)
+    assert d.ui.drafts.chat_text(c, .None) == "half a question"
+    d.apply(.ClassDeleted { class: c.clone() })
+    assert d.class is .None
+    assert d.ui.drafts.chat_text(c, .None) == ""
+}
+
+test "until Started the desk shows defaults, and a change made before it is laid over what it brings" {
+    let c = model.Id.of<model.id.Class>("algebra")
+    let d = model.Desk {}
+    assert d.ui == model.Ui {} && !d.started
+    d.change(.PanelWidth { width: 700 })
+    d.change(.ChatDraft { class: c.clone(), thread: .None, text: "typed early" })
+    assert d.ui.layout.panel_width == 700
+    let saved = model.Ui {}
+    saved.apply(.Sidebar { shown: false })
+    saved.apply(.PanelWidth { width: 600 })
+    saved.apply(.ChatDraft { class: c.clone(), thread: .None, text: "from last time" })
+    saved.apply(.ChatDraft { class: c.clone(), thread: .Some(model.Id.of<model.id.Thread>("t1")), text: "kept" })
+    let view = model.SettingsView { data_dir: "/profile" }
+    d.apply(.Started { settings: view.clone(), classes: [], ui: saved })
+    assert d.started && d.settings == view
+    assert d.ui.layout.panel_width == 700 && !d.ui.layout.sidebar
+    assert d.ui.drafts.chat_text(c, .None) == "typed early"
+    assert d.ui.drafts.chat_text(c, .Some(model.Id.of<model.id.Thread>("t1"))) == "kept"
+    assert d.early.is_empty()
+    // Once started, changes are not kept for later.
+    d.change(.PanelWidth { width: 800 })
+    assert d.early.is_empty() && d.ui.layout.panel_width == 800
+}
+
+test "background progress is kept while it runs, and a failure only when nobody awaits it" {
+    let c = model.Id.of<model.id.Class>("algebra")
+    let d = model.Desk {}
+    let job = model.JobId { raw: 7 }
+    d.apply(.Progress { progress: model.Progress { class: c.clone(), job, kind: .Import, label: "Importing", state: .Running, notice: false } })
+    assert d.progress.len() == 1
+    d.apply(.Progress { progress: model.Progress { class: c.clone(), job, kind: .Import, label: "Importing", state: .Done, notice: false } })
+    assert d.progress.is_empty()
+    d.apply(.Progress { progress: model.Progress { class: c.clone(), job, kind: .Import, label: "Importing", state: .Error { failure: .Learner { message: "No readable text was found in that source." } }, notice: true } })
+    assert d.progress.len() == 1
+}
+
+test "opening a class while its import runs keeps the import's progress" {
+    let c = model.Id.of<model.id.Class>("algebra")
+    let other = model.Id.of<model.id.Class>("geometry")
+    let d = model.Desk {}
+    let importing = model.Progress { class: c.clone(), job: model.JobId { raw: 3 }, kind: .Import, label: "Importing", state: .Running, notice: false }
+    let planning = model.Progress { class: other.clone(), job: model.JobId { raw: 4 }, kind: .Curriculum, label: "Planning your curriculum", state: .Running, notice: false }
+    d.apply(.Progress { progress: importing.clone() })
+    d.apply(.Progress { progress: planning.clone() })
+    d.apply(.ClassLoaded { bundle: model.ClassBundle.new(model.ClassMeta.new(c, "Algebra", model.Stamp.from_unix_ms(0), [], 0.0)) })
+    assert d.progress == [importing.clone(), planning.clone()]
+    d.apply(.ClassLoaded { bundle: model.ClassBundle.new(model.ClassMeta.new(other, "Geometry", model.Stamp.from_unix_ms(0), [], 0.0)) })
+    assert d.progress == [importing, planning]
+}
+
+priv fn pages_at(c: model.Id<model.id.Class>, job: model.JobId, pdf: model.Id<model.id.Source>, pages: u64) -> model.Progress {
+    model.Progress { class: c.clone(), job, kind: .Import, label: "Importing", state: .PagesReady { source: pdf.clone(), pages, of: .Some(40) }, notice: false }
+}
+
+test "a PDF whose first pages are ready can be opened before its import ends, and the desk says how far it got" {
+    let c = model.Id.of<model.id.Class>("algebra")
+    let pdf = model.Id.of<model.id.Source>("s-pdf")
+    let job = model.JobId { raw: 9 }
+    let d = model.Desk {}
+    assert d.pages_ready(c, pdf) is .None
+    d.apply(.Progress { progress: model.Progress { class: c.clone(), job, kind: .Import, label: "Importing", state: .Running, notice: false } })
+    assert d.pages_ready(c, pdf) is .None
+    d.apply(.Progress { progress: pages_at(c, job, pdf, 3) })
+    assert d.pages_ready(c, pdf) == .Some(model.PagesReady { pages: 3, of: .Some(40) })
+    d.apply(.Progress { progress: pages_at(c, job, pdf, 12) })
+    assert d.progress.len() == 1
+    assert d.pages_ready(c, pdf) == .Some(model.PagesReady { pages: 12, of: .Some(40) })
+    // Opening the class keeps it, as it keeps a running import.
+    d.apply(.ClassLoaded { bundle: model.ClassBundle.new(model.ClassMeta.new(c, "Algebra", model.Stamp.from_unix_ms(0), [], 0.0)) })
+    assert d.pages_ready(c, pdf) == .Some(model.PagesReady { pages: 12, of: .Some(40) })
+    assert d.pages_ready(c, model.Id.of<model.id.Source>("s-other")) is .None
+    d.apply(.Progress { progress: model.Progress { class: c.clone(), job, kind: .Import, label: "Importing", state: .Done, notice: false } })
+    assert d.pages_ready(c, pdf) is .None && d.progress.is_empty()
+}
+
+test "a quick-course part being written streams by class and part and leaves the desk alone" {
+    let c = model.Id.of<model.id.Class>("quick")
+    let d = model.Desk { class: .Some(model.ClassBundle.new(model.ClassMeta.new(c, "Quick", model.Stamp.from_unix_ms(0), [], 0.0))) }
+    let before = d.clone()
+    d.apply(.Writing { class: c.clone(), part: model.Id.of<model.id.Part>("p2"), piece: .Delta("Eigenvectors keep") })
+    d.apply(.Writing { class: c.clone(), part: model.Id.of<model.id.Part>("p2"), piece: .Reset })
+    assert d == before
+}
+
+/// Every label Electron's services give a job or a notice (`k.job(` and `notice(` in
+/// src/main/services), with the kind S08 gives it. `notice_only`: Electron only ever reports it
+/// failed, so it is never in the renderer's list of running jobs.
+priv fn electron_labels() -> Vec<(str, model.JobKind, bool)> {
+    [
+        ("Writing a short diagnostic", .Diagnostic, false),
+        ("Reading your answers", .ReadingAnswers, false),
+        ("Planning your curriculum", .Curriculum, false),
+        ("Revising your curriculum", .Curriculum, false),
+        ("Preparing your review", .Brief, false),
+        ("Writing your session brief", .Brief, false),
+        ("Preparing a check", .Check, false),
+        ("Wrapping up", .Wrap, false),
+        ("Checking your answer", .JudgingAnswer, false),
+        ("Listing what is in your materials", .Listing, false),
+        ("Planning your course", .QuickPlan, false),
+        ("Writing your course", .QuickWrite, false),
+        ("Setting up the class", .Setup, true),
+        ("Import", .Import, true),
+        ("Reading notes.pdf", .Import, false),
+        ("Importing en.wikipedia.org", .Import, false),
+        ("Importing link", .Import, false),
+        ("Reading the playlist", .Import, false),
+        ("Reading example.com", .Import, false),
+        ("Reading the page", .Import, false),
+        ("Finding trusted sources", .TrustedSources, false),
+        ("Drafting a reference sheet", .ReferenceSheet, false),
+        ("Checking your definition", .GlossaryCheck, false),
+        ("Writing a quiz", .Quiz, false),
+        ("Writing a code exercise", .Exercise, false),
+        ("Reading your materials", .IntakeQuestions, false),
+        ("Building an interactive diagram", .Diagram, false),
+        ("Repairing the diagram", .DiagramRepair, false),
+    ]
+}
+
+priv fn starts(s: str, word: str) -> bool { s.starts_with(word) }
+
+priv fn has_ci(s: str, word: str) -> bool { model.ascii_lower(s).contains(word) }
+
+test "each Electron job label has the kind its renderer pattern picks, but reading answers or materials is not an import" {
+    for (label, kind, notice_only) in electron_labels() {
+        // ContentsPanel and ChatView: /^Listing/. LessonsPanel: /curriculum/i. Proposals:
+        // /trusted sources/i. ContentsPanel and Workspace: /^(Reading|Importing)/.
+        std.r#test.assert_msg(starts(label, "Listing") == (kind == .Listing), label)
+        std.r#test.assert_msg(has_ci(label, "curriculum") == (kind == .Curriculum), label)
+        std.r#test.assert_msg(has_ci(label, "trusted sources") == (kind == .TrustedSources), label)
+        let electron_import = starts(label, "Reading") || starts(label, "Importing")
+        if kind == .ReadingAnswers || kind == .IntakeQuestions {
+            // Electron shows these as an import running; they read the learner's own words.
+            assert electron_import
+        } else if !notice_only {
+            std.r#test.assert_msg(electron_import == (kind == .Import), label)
+        }
+    }
+}
+
+test "a kind runs in a class while a job of it runs there, and a failure kept as a notice does not count" {
+    let c = model.Id.of<model.id.Class>("algebra")
+    let other = model.Id.of<model.id.Class>("geometry")
+    let d = model.Desk {}
+    assert !d.running(c, .Listing)
+    d.apply(.Progress { progress: model.Progress { class: c.clone(), job: model.JobId { raw: 1 }, kind: .Listing, label: "Listing what is in your materials", state: .Running, notice: false } })
+    assert d.running(c, .Listing) && !d.running(other, .Listing) && !d.running(c, .Import)
+    d.apply(.Progress { progress: model.Progress { class: c.clone(), job: model.JobId { raw: 1 }, kind: .Listing, label: "Listing what is in your materials", state: .Error { failure: .Learner { message: "No sources yet." } }, notice: true } })
+    assert d.progress.len() == 1 && !d.running(c, .Listing)
+    let pdf = model.Id.of<model.id.Source>("s1")
+    d.apply(.Progress { progress: model.Progress { class: c.clone(), job: model.JobId { raw: 2 }, kind: .Import, label: "Reading notes.pdf", state: .PagesReady { source: pdf, pages: 3, of: .None }, notice: false } })
+    assert d.running(c, .Import)
+}
+
+priv fn summary(c: model.Id<model.id.Class>, title: str) -> model.ClassSummary {
+    model.ClassSummary { id: c.clone(), title: title.clone(), stage: .Active, mode: .Course, topic: "", created_at: model.Stamp.from_unix_ms(0), updated_at: model.Stamp.from_unix_ms(0), hue: 0.0, topics_total: 0, topics_mastered: 0, reviews_due: 0, next_topic: .None, independence: model.IndependenceState.none() }
+}
+
+test "an import shows how far it got, belongs to no class, and its end refreshes the class list, settings and interface without a restart" {
+    let mine = model.Id.of<model.id.Class>("algebra")
+    let came = model.Id.of<model.id.Class>("geometry")
+    let request = model.RequestId { raw: 41 }
+    let d = model.Desk {}
+    d.apply(.Started { settings: model.SettingsView { data_dir: "/profile" }, classes: [summary(mine, "Algebra")], ui: model.Ui {} })
+    d.apply(.Importing { request, progress: model.ImportProgress { step: .Copying, done: 3, of: 12 } })
+    assert d.import == .Some(model.ImportUnderWay { request, progress: model.ImportProgress { step: .Copying, done: 3, of: 12 } })
+    assert d.progress.is_empty()
+    // Typed while the import runs, after the state thread read the interface state it brings.
+    d.change(.PanelWidth { width: 720 })
+    let imported_settings = model.SettingsView { settings: model.Settings { claude_model: "imported" }, data_dir: "/profile" }
+    let brought: Vec<model.UiChange> = [.ChatDraft { class: came.clone(), thread: .None, text: "from Electron" }, .PanelWidth { width: 500 }]
+    d.apply(.Imported { settings: imported_settings.clone(), classes: [summary(mine, "Algebra"), summary(came, "Geometry")], ui: brought })
+    assert d.settings == imported_settings
+    assert d.classes.len() == 2 && d.classes[1].id == came
+    assert d.ui.drafts.chat_text(came, .None) == "from Electron"
+    assert d.ui.layout.panel_width == 720
+    let report = model.ImportReport { came: ["classes/geometry/class.json"], kept: ["settings.json"], left_out: [model.LeftOut { path: "classes/x/class.json", why: "damaged" }] }
+    d.apply(.Answer { request, outcome: .Done { reply: .Imported(report) } })
+    assert d.import is .None
+    // Once it has ended, changes are not kept for later.
+    d.change(.PanelWidth { width: 800 })
+    d.apply(.Imported { settings: imported_settings, classes: [], ui: [.PanelWidth { width: 500 }] })
+    assert d.ui.layout.panel_width == 500
+}
+
+test "an import that is stopped or fails leaves the desk as it was, and an answer to another request does not end it" {
+    let request = model.RequestId { raw: 5 }
+    let d = model.Desk {}
+    d.apply(.Importing { request, progress: model.ImportProgress { step: .Checking, done: 0, of: 0 } })
+    d.apply(.Answer { request: model.RequestId { raw: 6 }, outcome: .Stopped })
+    assert d.import is .Some(_)
+    d.apply(.Answer { request, outcome: .Failed { failure: .Learner { message: "This folder is not an export from mint." } } })
+    assert d.import is .None && d.classes.is_empty()
+    assert model.Op.Migrate(.Import { folder: "/Users/x/mint-export" }).class() is .None
+}

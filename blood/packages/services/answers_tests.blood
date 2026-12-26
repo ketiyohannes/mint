@@ -1,0 +1,133 @@
+namespace services.answers_tests
+
+// Every Command.Ask is answered exactly once, whatever comes before or after it: stops of
+// requests unknown, running or finished, a repeated id, a job that fails at once as when the
+// job queue is full, late results, a deleted class and quit. Random sequences of commands and
+// job reports, from a seeded generator, are applied to the state the state thread owns.
+
+@overflow(wrap)
+priv fn next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33
+}
+
+priv const NAMES: [str; 3] = ["algebra", "geometry", "ghost"]
+
+priv fn class(name: str) -> model.Id<model.id.Class> { model.Id.of<model.id.Class>(name) }
+
+priv fn make_class(root: str, name: str) needs { std.sys.Fs } {
+    let dir = std.path.join(std.path.join(root, "classes"), name)
+    let meta = model.ClassMeta.new(class(name), name, model.Stamp.from_unix_ms(0), [], 0.0)
+    let _ = try { std.sys.Fs.make_dir_all(dir)? }
+    let _ = try { std.sys.write_text(std.path.join(dir, "class.json"), std.json.encode(meta))? }
+}
+
+priv struct Sim {
+    asked: Vec<u64> = []
+    answered: Vec<u64> = []
+    jobs: Vec<services.JobKey> = []
+    next_id: u64 = 1
+}
+
+priv fn take_events(mut sim: Sim, events: Vec<model.Event>) {
+    for e in events { if e is .Answer { request, .. } { sim.answered.push(request.raw) } }
+}
+
+priv fn apply(mut sim: Sim, mut st: services.Store, move c: model.Command) needs { store.Disk, store.SecretStore } {
+    if c is .Ask { request, .. } { sim.asked.push(request.raw) }
+    let step = st.apply(move c, model.Stamp.from_unix_ms(0))
+    take_events(mut sim, step.events)
+    if step.start is .Some(job) { sim.jobs.push(job.key()) }
+}
+
+priv fn report(mut sim: Sim, mut st: services.Store, i: u64, move output: services.JobOutput, ends: bool) needs { store.Disk, store.SecretStore, services.Importer } {
+    if sim.jobs.is_empty() { return }
+    let at = i % sim.jobs.len()
+    let key = sim.jobs[at].clone()
+    if ends { let _ = sim.jobs.remove(at) catch { NotFound {} => return } }
+    let events = st.accept(services.JobReport { key, output }, model.Stamp.from_unix_ms(0))
+    take_events(mut sim, events)
+}
+
+priv fn fresh(mut sim: Sim) -> model.RequestId {
+    let r = model.RequestId { raw: sim.next_id }
+    sim.next_id += 1
+    r
+}
+
+priv fn run(root: str, seed: u64) -> bool needs { std.sys.Fs, std.sys.Stdio, store.Disk, store.SecretStore, services.Importer } {
+    make_class(root, "algebra")
+    make_class(root, "geometry")
+    let st = services.Store.open(root)
+    let sim = Sim {}
+    let state = seed * 7919 + 3
+    for _i in 0..300u64 {
+        let pick = next(mut state)
+        let name = NAMES[next(mut state) % 3]
+        match pick % 12 {
+            0 => { let r = fresh(mut sim); apply(mut sim, mut st, .Ask { request: r, op: .Classes(.Load { class: class(name) }) }) }
+            1 => {
+                // One in four reuses an id already given, which may still be running.
+                let r = if sim.next_id > 1 && next(mut state) % 4 == 0 { model.RequestId { raw: 1 + next(mut state) % (sim.next_id - 1) } } else { fresh(mut sim) }
+                let text = if next(mut state) % 5 == 0 { "   " } else { "go on" }
+                let send = model.ChatOp.Send { class: class(name), thread: .None, message: model.Text.make(text), study: .None, minutes: .None }
+                apply(mut sim, mut st, .Ask { request: r, op: .Chat(send) })
+            }
+            2 => apply(mut sim, mut st, .Stop { request: model.RequestId { raw: next(mut state) % (sim.next_id + 3) } })
+            3 => { let r = fresh(mut sim); apply(mut sim, mut st, .Ask { request: r, op: .Classes(.Remove { class: class(name) }) }) }
+            4 => { let r = fresh(mut sim); apply(mut sim, mut st, .Ask { request: r, op: .Settings(.Get) }) }
+            5 => {
+                let r = fresh(mut sim)
+                apply(mut sim, mut st, .Ask { request: r, op: .Threads(.Remove { class: class(name), thread: model.Id.of<model.id.Thread>("t1") }) })
+            }
+            6 => report(mut sim, mut st, next(mut state), .Text { text: "x" }, false)
+            7 => report(mut sim, mut st, next(mut state), .Done, true)
+            // What the runtime reports when the job host's queue is full, or the job fails.
+            8 => report(mut sim, mut st, next(mut state), .Failed { failure: .Internal { cause: "too many jobs are waiting to start" } }, true)
+            9 => { let r = fresh(mut sim); apply(mut sim, mut st, .Ask { request: r, op: .Migrate(.Import { folder: "/old/export" }) }) }
+            10 => report(mut sim, mut st, next(mut state), .Importing { progress: model.ImportProgress { step: .Copying, done: 1, of: 2 } }, false)
+            _ => if name != "ghost" { make_class(root, name) }
+        }
+    }
+    // Quit: the state thread stops every request still running, then late results arrive.
+    for key in st.live_keys() {
+        let .Some(request) = key.request() else { continue }
+        apply(mut sim, mut st, .Stop { request })
+    }
+    while !sim.jobs.is_empty() { report(mut sim, mut st, 0, .Done, true) }
+    let asked = sim.asked.clone()
+    let answered = sim.answered.clone()
+    asked.sort()
+    answered.sort()
+    if asked != answered { std.sys.Stdio.eprintln("seed $seed: asked ${asked.len()} answered ${answered.len()}") }
+    asked == answered && st.live_keys().is_empty()
+}
+
+test "every request is answered exactly once over random commands, stops, deletes, imports, job results and quit" (seed: u64) {
+    provide { std.sys.Host, std.os.Libc, store.Disk.Live, store.SecretStore.Memory, services.Importer.NotBuilt } {
+        let dir = std.r#test.TempDir.with_prefix("mint-answers")?
+        let ok = run(dir.path(), seed)
+        dir.close()?
+        assert ok
+    }
+}
+
+test "a key saved or forgotten while settings.json is corrupt is answered as done, and every window hears where it stands" {
+    provide { std.sys.Host, std.os.Libc, store.Disk.Live, store.SecretStore.Memory } {
+        let dir = std.r#test.TempDir.with_prefix("mint-key-corrupt")?
+        let _ = try { std.sys.write_text(std.path.join(dir.path(), "settings.json"), "[oops")? }
+        let st = services.Store.open(dir.path())
+        let b = std.bytes.of_str("sk-x")
+        let step = st.save_secret(model.RequestId { raw: 1 }, .Anthropic, model.Secret.take(mut b))
+        let kept = store.SecretStore.has(.Anthropic)
+        let forget = st.apply(.Ask { request: model.RequestId { raw: 2 }, op: .Settings(.ForgetSecret { name: .Anthropic }) }, model.Stamp.from_unix_ms(0))
+        let forgotten = !store.SecretStore.has(.Anthropic)
+        let left = std.sys.Fs.read_text(std.path.join(dir.path(), "settings.json")) ?? ""
+        dir.close()?
+        assert kept && forgotten && left == "[oops"
+        std.r#test.assert_msg(step.events.len() == 2 && step.events[0] == model.Event.Answer { request: model.RequestId { raw: 1 }, outcome: .Done { reply: .Nothing } }, "${step.events}")
+        assert step.events[1] is .Settings { view } && view.has_anthropic_key
+        std.r#test.assert_msg(forget.events.len() == 2 && forget.events[0] == model.Event.Answer { request: model.RequestId { raw: 2 }, outcome: .Done { reply: .Nothing } }, "${forget.events}")
+        assert forget.events[1] is .Settings { view: v } && !v.has_anthropic_key
+    }
+}

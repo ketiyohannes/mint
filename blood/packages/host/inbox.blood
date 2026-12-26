@@ -1,0 +1,96 @@
+/// Messages from pages. Everything a page sends is untrusted: the glue hands it over as an
+/// `Arrival`, whose body nothing outside `host` can read, and only `Inbox.check` turns it into a
+/// `Checked` message, after the frame, page, run, size and rate checks. Even a checked message
+/// may be made up by the learner's own code, so it never unlocks anything by itself.
+namespace host
+
+/// One message as the glue received it.
+pub struct Arrival {
+    priv view: u64
+    priv main_frame: bool
+    priv page: u64
+    priv run: u64
+    priv at_ms: u64
+    priv body: str
+}
+
+/// The view an arrival came from, so the root can find its inbox. The body stays sealed.
+pub fn Arrival.view(a: host.Arrival) -> u64 { a.view }
+
+/// A run of code in an exercise or a diagram load. A message carries the run it belongs to;
+/// one from an earlier run is dropped.
+@derive(Copy, Eq, Hash, Show)
+pub struct RunId { priv raw: u64 }
+
+/// The run as the page sees it, the id a result names (`run-3`); sandbox (S12) checks a code
+/// runner's result against it.
+pub fn RunId.text(r: host.RunId) -> str { "run-${r.raw}" }
+
+/// A message that passed every check for a view of kind `K`.
+@derive(Eq, Show)
+pub struct Checked<K> {
+    priv run: Option<host.RunId>
+    priv body: str
+}
+
+pub fn Checked.body<K>(c: host.Checked<K>) -> view str { c.body }
+
+/// The run it belongs to; `.None` for a kind that has no runs.
+pub fn Checked.run<K>(c: host.Checked<K>) -> Option<host.RunId> { c.run }
+
+/// The checks of one view's messages.
+@derive(Copy, Eq, Show)
+pub struct Inbox<K> {
+    priv view: u64
+    priv page: u64
+    priv run: Option<host.RunId>
+    priv next_run: u64 = 1
+    priv window_ms: u64 = 0
+    priv in_window: u64 = 0
+    priv dropped: u64 = 0
+}
+
+pub fn Inbox.of<K: host.Kind>(w: host.WebView<K>) -> host.Inbox<K> { host.Inbox<K> { view: w.id, page: 0, run: .None } }
+
+/// The view loaded a new page: messages from the old one are dropped.
+pub fn Inbox.navigated<K>(mut i: host.Inbox<K>, page: u64) {
+    i.page = page
+    i.run = .None
+}
+
+/// Starts a run. From now on only messages of this run pass.
+pub fn Inbox.start_run<K>(mut i: host.Inbox<K>) -> host.RunId {
+    let r = host.RunId { raw: i.next_run }
+    i.next_run += 1
+    i.run = .Some(r)
+    r
+}
+
+/// How many messages were dropped.
+pub fn Inbox.dropped<K>(i: host.Inbox<K>) -> u64 { i.dropped }
+
+/// The arrival as a checked message, or `.None` when it is from another view, a frame inside
+/// the page, an earlier page or run, larger than the kind allows, or one too many this second.
+pub fn Inbox.check<K: host.Kind>(mut i: host.Inbox<K>, move a: host.Arrival) -> Option<host.Checked<K>> {
+    let rules = host.Kind.web<K>().rules()
+    let host.Arrival { view, main_frame, page, run, at_ms, body } = move a
+    let from_run: bool = match i.run {
+        .Some(r) => r.raw == run
+        .None => run == 0
+    }
+    let ok = view == i.view && main_frame && page == i.page && from_run && body.len() <= rules.max_message && rules.max_message > 0
+    if !ok {
+        i.dropped += 1
+        return .None
+    }
+    if at_ms >= i.window_ms + 1000 || at_ms < i.window_ms {
+        i.window_ms = at_ms
+        i.in_window = 0
+    }
+    if i.in_window >= rules.max_per_second {
+        i.dropped += 1
+        return .None
+    }
+    i.in_window += 1
+    .Some(host.Checked<K> { run: i.run, body })
+}

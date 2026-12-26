@@ -1,0 +1,227 @@
+namespace mint.runtime_tests
+
+// Proof 6: a burst of typing while a save is stalled never blocks the UI thread, keeps every
+// queue bounded, and loses no final text. Every send returns while the save is still held, so no
+// send waited for it, however slowly the machine runs.
+
+priv const EDITS: u64 = 12_000
+priv const DOCS: u64 = 8
+
+priv fn class_of(j: u64) -> str { if j % 2 == 0 { "algebra" } else { "geometry" } }
+
+priv fn draft_of(j: u64, text: str) -> model.Command { draft(class_of(j), "draft-$j", text) }
+
+priv fn text_of(j: u64, i: u64) -> str { "doc $j rev $i: é ✓ 🙂 the quick brown fox" }
+
+priv fn idle(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, timeout_ns: u64) -> bool needs { mint.Pipe, std.sys.Clock } {
+    let until = now() + timeout_ns
+    while link.pending() > 0 || rt.in_flight() > 0 {
+        if now() > until { return false }
+        let _ = link.wait(rt, 5i32)
+        step(mut link, rt, mut seen)
+    }
+    ping(mut link, rt, mut seen, 777_777, timeout_ns).is_some()
+}
+
+/// How long the burst may take before `release_if_stuck` frees the save. Only a send that waits
+/// for the save gets near it.
+priv const STUCK_NS: u64 = 60_000_000_000
+
+/// Releases the stalled save if `sent` is still false `limit_ns` from now, so a send that waits
+/// for the save fails the test instead of hanging it, and records that in `stuck`.
+priv fn release_if_stuck(move disk: fixtures.Gate, sent: std.sync.Atomic<bool>, stuck: std.sync.Atomic<bool>, limit_ns: u64) needs { std.tasks.Tasks, std.sys.Clock } {
+    let until = now() + limit_ns
+    while !sent.load(std.sync.Ordering.Acquire) {
+        if now() > until {
+            stuck.store(true, std.sync.Ordering.Release)
+            disk.release()
+            break
+        }
+        let _ = std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled {} => break }
+    }
+    disk.close()
+}
+
+priv fn burst(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fixtures.Gate) needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    make_class(root, "geometry")
+    assert load(mut link, rt, mut seen, "algebra")
+    assert load(mut link, rt, mut seen, "geometry")
+    // Stall the save of doc 0 with its first text.
+    disk.hold("interface")
+    let entered = disk.entered()
+    let _ = link.send(rt, draft_of(0, "first"))
+    assert disk.wait_entered(entered + 1, 5_000_000_000)
+    let finals: Vec<str> = []
+    for _j in 0..DOCS { finals.push("") }
+    let slowest_send: u64 = 0
+    let peak_flight: u64 = 0
+    let peak_bytes: u64 = 0
+    let left = disk.left()
+    let sent = std.sync.Atomic.new(false)
+    let stuck = std.sync.Atomic.new(false)
+    let start = now()
+    scope {
+        let dog = fork { release_if_stuck(disk.share(), sent, stuck, STUCK_NS) }
+        for i in 0..EDITS {
+            let j = i % DOCS
+            let t = text_of(j, i)
+            let t0 = now()
+            assert link.send(rt, draft_of(j, t)) == mint.Taken.Queued
+            let d = now() - t0
+            if d > slowest_send { slowest_send = d }
+            if rt.in_flight() > peak_flight { peak_flight = rt.in_flight() }
+            let bytes = link.pending_bytes()
+            if bytes > peak_bytes { peak_bytes = bytes }
+            finals[j] = t
+        }
+        sent.store(true, std.sync.Ordering.Release)
+        dog.join_ok()
+    }
+    let burst_ns = now() - start
+    // Every send returned while the save stayed held: none of them waited for it.
+    assert !stuck.load(std.sync.Ordering.Acquire)
+    assert disk.left() == left
+    // The command queue filled; past it, unsent text waits one entry per document.
+    assert peak_flight == mint.CMD_CAP
+    assert link.peak_pending() <= DOCS
+    assert peak_bytes <= DOCS * 64
+    // Doc 0 had newer edits queued while its own save was stalled.
+    assert disk.entered() == entered + 1
+    disk.release()
+    assert idle(mut link, rt, mut seen, 20_000_000_000)
+    for j in 0..DOCS {
+        assert saved_draft(root, class_of(j), "draft-$j") == finals[j]
+    }
+    assert !seen.any({ e => e is .SaveFailed { .. } })
+    say("burst: edits=$EDITS docs=$DOCS burst_ms=${burst_ns / 1_000_000} slowest_send_us=${slowest_send / 1000} peak_in_flight=$peak_flight peak_pending=${link.peak_pending()} peak_pending_bytes=$peak_bytes saves=${disk.left()}")
+}
+
+test "twelve thousand edits during a stalled save keep the queues bounded and the last text of every document" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-burst")?
+        let gate = fixtures.Gate.new()
+        provide { store.Disk.Live, fixtures.SlowDisk(gate.share()) } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => burst(mut link, rt, dir.path(), gate) }
+            rt.close()
+        }
+        gate.close()
+        dir.close()?
+    }
+}
+
+priv fn backlog(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fixtures.Gate) needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, std.tasks.Tasks
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    disk.hold("interface")
+    let entered = disk.entered()
+    let _ = link.send(rt, draft_of(0, "x"))
+    assert disk.wait_entered(entered + 1, 5_000_000_000)
+    // Commands that cannot coalesce fill the queue, then wait in order on the UI side.
+    let total = mint.CMD_CAP + mint.BACKLOG_CAP
+    for seq in 1..=total {
+        assert link.send(rt, .Ping { seq }) == mint.Taken.Queued
+    }
+    assert rt.in_flight() == mint.CMD_CAP
+    assert link.pending() == mint.BACKLOG_CAP
+    // One more is refused, visibly, and nothing already taken is dropped.
+    assert link.send(rt, .Ping { seq: total + 1 }) == mint.Taken.Refused
+    assert link.refused() == 1
+    // The root's commands go through the turn, which tells the root how many were refused.
+    let s = mint.State { screen: .Study }
+    s.out.send(.Ping { seq: total + 2 })
+    link.turn(rt, mut s) { st, move m => {
+        let cmds = ui.Cmds.new<mint.Msg>()
+        mint.update(mut st, move m, mut cmds)
+    } }
+    assert link.refused() == 2
+    assert s.refused == 1
+    disk.release()
+    assert idle(mut link, rt, mut seen, 20_000_000_000)
+    let pongs: Vec<u64> = []
+    for e in seen { if e is .Pong { seq } && seq <= total + 2 { pongs.push(seq) } }
+    assert pongs.len() == total
+    for i in 0..total { assert pongs[i] == i + 1 }
+}
+
+test "commands that cannot coalesce wait in order behind a full queue, and past the backlog cap are refused, never dropped" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-backlog")?
+        let gate = fixtures.Gate.new()
+        provide { store.Disk.Live, fixtures.SlowDisk(gate.share()) } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => backlog(mut link, rt, dir.path(), gate) }
+            rt.close()
+        }
+        gate.close()
+        dir.close()?
+    }
+}
+
+/// A wake and one UI turn through `mint.update`, as the app's loop runs them.
+priv fn woken_turn(mut link: mint.Link, rt: mint.Runtime, mut s: mint.State) needs { mint.Pipe } {
+    { let cmds = ui.Cmds.new<mint.Msg>(); mint.update(mut s, .Wake, mut cmds) }
+    let seen: Vec<model.Event> = []
+    root_turn(mut link, rt, mut s, mut seen)
+}
+
+priv fn refused_ask(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fixtures.Gate) needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, std.r#test.Asserts
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    make_class(root, "geometry")
+    assert load(mut link, rt, mut seen, "algebra")
+    disk.hold("interface")
+    let entered = disk.entered()
+    let _ = link.send(rt, draft("algebra", "draft", "x"))
+    assert disk.wait_entered(entered + 1, 5_000_000_000)
+    for seq in 1..=(mint.CMD_CAP + mint.BACKLOG_CAP) { let _ = link.send(rt, .Ping { seq }) }
+    // A feature reveals a lesson of a class that is not open: the router asks for its load,
+    // and the full backlog refuses that request.
+    let s = mint.State { screen: .Study }
+    let reveal: model.Intent = .RevealLesson { class: class("geometry"), session: model.Id.of<model.id.Session>("s1") }
+    s.out.intend(reveal.clone())
+    woken_turn(mut link, rt, mut s)
+    let notices = s.notices.items()
+    let busy = s.refused
+    let held = s.intents.held_count()
+    disk.release()
+    let until = now() + 10_000_000_000
+    while (link.pending() > 0 || rt.in_flight() > 0) && now() < until {
+        let _ = link.wait(rt, 5i32)
+        woken_turn(mut link, rt, mut s)
+    }
+    // The learner tries again, as the notice says.
+    s.out.intend(reveal)
+    woken_turn(mut link, rt, mut s)
+    let opened = now() + 5_000_000_000
+    while s.desk.class_id() != .Some(class("geometry")) && now() < opened {
+        let _ = link.wait(rt, 5i32)
+        woken_turn(mut link, rt, mut s)
+    }
+    std.r#test.assert_msg(notices.len() == 1 && notices[0].text == mint.BUSY_TEXT && busy == 0, "after the refusal: notices=$notices busy=$busy")
+    std.r#test.assert_msg(held == 0, "the refused load still holds $held intents")
+    std.r#test.assert_msg(s.desk.class_id() == .Some(class("geometry")) && s.intents.held_count() == 0, "after trying again: open=${s.desk.class_id()} held=${s.intents.held_count()}")
+}
+
+test "a request the full backlog refuses is answered, so whoever asked can try again, with one notice" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-refused-ask")?
+        let gate = fixtures.Gate.new()
+        provide { store.Disk.Live, fixtures.SlowDisk(gate.share()) } {
+            let rt = mint.Runtime.open()
+            rt.serve(dir.path()) { mut link => refused_ask(mut link, rt, dir.path(), gate) }
+            rt.close()
+        }
+        gate.close()
+        dir.close()?
+    }
+}

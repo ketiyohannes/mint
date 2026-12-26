@@ -1,0 +1,90 @@
+/// The reader: a source's sections and blocks, the learner's highlights over them, and a
+/// selection that becomes a saved highlight. S13 adds the PDF page view, the video player,
+/// notes, side chats, drag and drop and the reading position.
+namespace reader
+
+@derive(Eq, Show)
+pub struct State {
+    pub source: Option<model.Id<model.id.Source>> = .None
+    pub doc: Option<model.SourceDoc> = .None
+    pub error: Option<str> = .None
+    pub selection: Option<model.SourceAnchor> = .None
+    /// The request for the open source's text.
+    pub loading: Option<model.RequestId> = .None
+}
+
+@derive(Eq, Show)
+pub enum Msg {
+    Open { source: model.Id<model.id.Source> }
+    Select { from: reader.Point, to: reader.Point }
+    Highlight
+}
+
+pub fn update(mut s: reader.State, move m: reader.Msg, d: model.Desk, mut _cmds: ui.Cmds<reader.Msg>, mut out: model.Outbox) {
+    let .Some(class) = d.class_id() else { return }
+    match move m {
+        .Open { source } => {
+            s.source = .Some(source.clone())
+            s.doc = .None
+            s.error = .None
+            s.selection = .None
+            s.loading = .Some(out.ask(.Sources(.Get { class, source })))
+        }
+        .Select { from, to } => {
+            let .Some(doc) = s.doc else { return }
+            s.selection = anchor(doc, from, to)
+        }
+        .Highlight => {
+            let .Some(passage) = s.selection.clone() else { return }
+            let _ = out.ask(.Notebook(.Annotate { class, passage, kind: .Highlight, text: .None }))
+            s.selection = .None
+        }
+    }
+}
+
+/// Keeps the text of the source this reader asked for.
+pub fn on_event(mut s: reader.State, e: model.Event) {
+    let .Answer { request, outcome } = e else { return }
+    if s.loading != .Some(request) { return }
+    s.loading = .None
+    match outcome {
+        .Done { reply: .SourceDoc(doc) } => s.doc = .Some(doc.clone())
+        .Done { .. } => s.error = .Some("This source could not be opened.")
+        .Refused { refusal } => s.error = .Some(refusal.text())
+        .Failed { failure } => s.error = .Some(failure.text())
+        .Stopped => {}
+    }
+}
+
+/// The learner's highlights and notes on one block, from the desk.
+priv fn marks(d: model.Desk, block: model.Id<model.id.Block>, source: model.Id<model.id.Source>) -> Vec<reader.Mark> {
+    let out: Vec<reader.Mark> = []
+    let .Some(b) = d.class else { return out }
+    for a in b.annotations {
+        let passage = a.anchor.passage()
+        if passage.source_id != source { continue }
+        for r in passage.ranges {
+            if r.block_id == block { out.push(reader.Mark { start: r.start, end: r.end, kind: if a.kind == .Note { .Note } else { .Highlight }, id: a.id.text().to_owned() }) }
+        }
+    }
+    out
+}
+
+pub fn draw(s: reader.State, d: model.Desk, mut v: ui.View<reader.Msg>) {
+    v.col("reader", ui.Box { gap: 8.0 }) { mut v =>
+        if s.error is .Some(e) { v.text("reader-error", e, ui.StyleId.none()) }
+        if s.doc is .Some(doc) {
+            v.text("reader-title", doc.meta.title, ui.StyleId.none())
+            for section in doc.sections {
+                v.text("section-${section.id.text()}", section.label, ui.StyleId.none())
+                for b in section.blocks {
+                    let runs = segment_text(b.text, marks(d, b.id, doc.meta.id).view_of())
+                    v.row("block-${b.id.text()}", ui.Box { gap: 0.0 }) { mut v =>
+                        for i in 0..runs.len() { v.text("run-${b.id.text()}-$i", runs[i].text, ui.StyleId.none()) }
+                    }
+                }
+            }
+            if s.selection.is_some() { v.button("reader-highlight", "Highlight", .Highlight) }
+        }
+    }
+}
