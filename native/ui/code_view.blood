@@ -1,3 +1,144 @@
 namespace mint.ui
 
-// Read-only code with a Copy button. Owned by U1b.
+// Read-only code: fenced code in tutor text with its Copy button (`.md .code-block`), and code
+// shown with its language named (`CodeBlock.tsx`). Both colour code as the editor does.
+//
+// Public API:
+//   code_block(mut v, i, code, lang_name, width, size, copied, f) -> height
+//   code_shown(mut v, key, code, language_id, width, size, f) -> height
+// The Copy button sends `Msg.Text(.CopyCode(code))`; it reads "Copied" while `copied` is set.
+
+/// Spaces a tab stands for in shown code.
+priv const TAB_WIDTH: u64 = 4
+/// Shown code's line height, as a share of its size.
+pub const CODE_LINE: f32 = 1.55
+
+/// Tabs as spaces, so columns line up in the monospaced face.
+pub fn untab(line: str) -> str {
+    if !line.contains("\t") {
+        return line.clone()
+    }
+    let out = ""
+    let col: u64 = 0
+    for c in line.chars() {
+        if c == 9 {
+            let n = TAB_WIDTH - col % TAB_WIDTH
+            for _ in 0..n {
+                out.push(" ")
+            }
+            col += n
+        } else {
+            std.text.push_scalar(mut out, c)
+            col += 1
+        }
+    }
+    out
+}
+
+/// The character column of byte `at` in `line`, tabs expanded.
+priv fn column_of(line: str, at: u64) -> u64 {
+    let col: u64 = 0
+    let i: u64 = 0
+    while i < at && i < line.len() {
+        let d = std.text.decode_char(line, i)
+        if line.byte(i) == '\t' {
+            col += TAB_WIDTH - col % TAB_WIDTH
+        } else {
+            col += 1
+        }
+        i += std.num.max(d.len, 1)
+    }
+    col
+}
+
+/// Paints coloured lines of code from (`x`, `y`), one every `lh` points, `cw` points a column.
+priv fn paint_code(mut v: ui.View<Msg>, lines: [str], spans: [Vec<TokSpan>], x: f32, y: f32, lh: f32, cw: f32, size: f32, l: Look) {
+    let font = ui.Font.sized(size, ui.FACE_MONO)
+    for k in 0..lines.len() {
+        let line = lines[k].clone()
+        let top = y + k.to_f64().to_f32() * lh + (lh - size * (TEXT_ASCENT + TEXT_DESCENT)) / 2.0
+        let row: Vec<TokSpan> = if k < spans.len() { spans[k].clone() } else { [] }
+        if row.is_empty() && !line.is_empty() {
+            row.push(TokSpan { start: 0, end: line.len(), tok: .Plain })
+        }
+        for s in row {
+            if s.end > line.len() || s.start >= s.end || !line.is_char_boundary(s.start) || !line.is_char_boundary(s.end) {
+                continue
+            }
+            let text = untab(line[s.start..s.end].clone())
+            if text.trim().is_empty() {
+                continue
+            }
+            let cx = x + column_of(line, s.start).to_f64().to_f32() * cw
+            let w = (char_count(text).to_f64().to_f32() + 1.0) * cw
+            let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(cx, top, w, size * (TEXT_ASCENT + TEXT_DESCENT) + 2.0), color: tok_color(s.tok, l), font })
+        }
+    }
+}
+
+/// The width of one column of the monospaced face at `size`.
+pub fn mono_width(mut v: ui.View<Msg>, size: f32) -> f32 {
+    let w = v.measure_text("0000000000", ui.Font.sized(size, ui.FACE_MONO)) / 10.0
+    if w > 0.0 { w } else { size * 0.6 }
+}
+
+/// Fenced code from tutor text, coloured for `lang_name` (whatever the fence said; unknown names
+/// stay plain), with a Copy button in its corner. Returns its height.
+pub fn code_block(mut v: ui.View<Msg>, i: u64, code: str, lang_name: str, width: f32, size: f32, copied: bool, f: Frame) -> f32 {
+    let l = f.look
+    let font_size = size * 0.88
+    let lh = font_size * CODE_LINE
+    let lines = code.split("\n")
+    let id = language_from_name(lang_name) ?? "plain"
+    let spans = highlight_lines(code, id)
+    let cw = mono_width(mut v, font_size)
+    let h = lines.len().to_f64().to_f32() * lh + 16.0 + 2.0
+    let frame = v.style(ui.Style { bg: .Some(l.code_bg), border_w: 1.0, border: .Some(l.border), radius: 8.0, clip_children: true })
+    v.stack_ix(i, ui.Box { w: .Fixed(width), h: .Fixed(h), style: frame }) { mut v =>
+        paint_code(mut v, lines, spans, 11.0, 9.0, lh, cw, font_size, l)
+        v.row("bar", ui.Box { h: .Fixed(h), justify: .End, pad: ui.Insets { left: 0.0, top: 6.0, right: 6.0, bottom: 0.0, specified: true } }) { mut v =>
+            let label = if copied { "Copied" } else { "Copy" }
+            let button = v.style(ui.Style {
+                bg: .Some(l.surface),
+                hover_bg: .Some(l.surface),
+                border_w: 1.0,
+                border: .Some(l.border),
+                radius: 5.0,
+                pad: ui.Insets.xy(7.0, 0.0),
+                color: .Some(if copied { l.text } else { l.muted }),
+                hover_color: .Some(l.text),
+                font: ui.Font.sized(11.0, ui.FACE_MEDIUM),
+                // Faint until the pointer is over the block; a hidden control could not be pressed.
+                opacity: if copied { 1.0 } else { 0.35 },
+                hover_opacity: .Some(1.0),
+                inherit_hover: true,
+            })
+            v.button_box("copy", label, .Hug, .Fixed(20.0), button, Msg.Text(.CopyCode(code.clone())))
+        }
+    }
+    // The block counts as interactive, so its Copy button shows while the pointer is over it.
+    v.on_input { move _e => .Pass }
+    h
+}
+
+/// Code as it was written, coloured, with its language named above it. Not editable.
+pub fn code_shown(mut v: ui.View<Msg>, key: str, code: str, language: str, width: f32, size: f32, f: Frame) -> f32 {
+    let l = f.look
+    let lh = size * CODE_LINE
+    let lines = code.split("\n")
+    let spans = highlight_lines(code, language)
+    let cw = mono_width(mut v, size)
+    let head: f32 = 22.0
+    let h = head + lines.len().to_f64().to_f32() * lh + 16.0 + 2.0
+    let frame = v.style(ui.Style { bg: .Some(l.surface), border_w: 1.0, border: .Some(l.border), radius: 8.0, clip_children: true })
+    v.col(key, ui.Box { w: .Fixed(width), h: .Fixed(h), style: frame }) { mut v =>
+        v.row("lang", ui.Box { h: .Fixed(head), align: .Center, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.text("label", language_label(language), v.style(ink(l.muted, 11.0, ui.FACE_MEDIUM)))
+        }
+        v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.border) }) })
+        v.col("code", ui.Box { h: .Fixed(h - head - 1.0) }) { mut v =>
+            paint_code(mut v, lines, spans, 10.0, 8.0, lh, cw, size, l)
+        }
+    }
+    h
+}

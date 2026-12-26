@@ -1,3 +1,102 @@
 namespace mint.ui
 
-// Formulas in tutor text. Owned by U1b.
+// Formulas in tutor text: LaTeX laid out by `math.tex` and painted as glyphs and rules on the
+// group that holds them, so a formula sits inside a line of text like a word. A formula that does
+// not parse shows its source as code, as KaTeX does with `throwOnError: false`.
+
+/// KaTeX sets formulas at 1.21 times the text around them.
+pub const MATH_SCALE: f32 = 1.21
+/// Where the system font's baseline sits below the top of a painted run, as a share of its size.
+pub const TEXT_ASCENT: f32 = 0.95
+/// How far the system font reaches below its baseline, as a share of its size.
+pub const TEXT_DESCENT: f32 = 0.25
+
+/// A formula laid out for drawing: its extent around the baseline and what to paint.
+pub struct Formula {
+    pub width: f32,
+    /// Above the baseline.
+    pub ascent: f32,
+    /// Below the baseline.
+    pub descent: f32,
+    pub b: math.tex.MathBox,
+}
+
+/// `tex` laid out at `size` points, or `None` when it does not parse.
+pub fn typeset_math(tex: str, display: bool, size: f32) -> Option<Formula> {
+    let options = if display { math.tex.LayoutOptions.display(size) } else { math.tex.LayoutOptions.inline(size) }
+    let b = (try math.tex.typeset(tex, options)).ok()?
+    if !(b.width > 0.0) {
+        return .None
+    }
+    // Leave room for glyph ink past the metric box, which `FallbackMetrics` estimates.
+    let ascent = std.num.max(b.height, size * 0.75)
+    let descent = std.num.max(b.depth, size * 0.2)
+    .Some(Formula { width: b.width, ascent, descent, b })
+}
+
+/// Paints `f` on the open group with its baseline at (`x`, `base`) in the group's points.
+pub fn paint_formula(mut v: ui.View<Msg>, f: Formula, x: f32, base: f32, color: ui.Color) {
+    for item in f.b.items {
+        match item {
+            .Glyph { x: gx, y: gy, size, codepoint, .. } => {
+                let .Some(c) = std.text.Char.check(codepoint) else {
+                    continue
+                }
+                let s = ""
+                std.text.push_char(mut s, c)
+                paint_glyph(mut v, s, x + gx, base - gy, size, color, ui.FACE_REGULAR)
+            },
+            .Rule { x: rx, y: ry, width, height } => {
+                let h = std.num.max(height, 0.6)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + rx, base - ry - h, std.num.max(width, 0.6), h), fill: color })
+            },
+            .Text { x: tx, y: ty, size, byte_off, byte_len } => {
+                let off = byte_off.to_u64()
+                let end = off + byte_len.to_u64()
+                if end <= f.b.text.len() && f.b.text.is_char_boundary(off) && f.b.text.is_char_boundary(end) {
+                    paint_glyph(mut v, f.b.text[off..end], x + tx, base - ty, size, color, ui.FACE_REGULAR)
+                }
+            },
+        }
+    }
+}
+
+/// Paints `text` with its baseline at (`x`, `base`).
+priv fn paint_glyph(mut v: ui.View<Msg>, text: str, x: f32, base: f32, size: f32, color: ui.Color, face: u8) {
+    if text.is_empty() || !(size > 0.0) {
+        return
+    }
+    let top = base - size * TEXT_ASCENT
+    let w = std.num.max(size * 1.4 * char_count(text).to_f64().to_f32(), size)
+    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, top, w, size * (TEXT_ASCENT + TEXT_DESCENT) + 2.0), color, font: ui.Font.sized(size, face) })
+}
+
+/// A display formula on a line of its own, centred in `width`, or its source as code when it
+/// does not parse.
+pub fn display_math(mut v: ui.View<Msg>, i: u64, tex: str, size: f32, width: f32, f: Frame) -> f32 {
+    let l = f.look
+    let .Some(m) = typeset_math(tex, true, size * MATH_SCALE) else {
+        return source_block(mut v, i, tex, size, width, f)
+    }
+    let h = m.ascent + m.descent + 8.0
+    v.col_ix(i, ui.Box { w: .Fixed(width), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let x = std.num.max((width - m.width) / 2.0, 0.0)
+        paint_formula(mut v, m, x, 4.0 + m.ascent, l.text)
+    }
+    h
+}
+
+/// TeX that does not parse, as code.
+priv fn source_block(mut v: ui.View<Msg>, i: u64, tex: str, size: f32, width: f32, f: Frame) -> f32 {
+    let l = f.look
+    let font = ui.Font.sized(size * 0.88, ui.FACE_MONO)
+    let lines = tex.split("\n")
+    let lh = size * 0.88 * 1.6
+    let h = lines.len().to_f64().to_f32() * lh + 16.0
+    v.col_ix(i, ui.Box { w: .Fixed(width), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(l.code_bg), border_w: 1.0, border: .Some(l.border), radius: 8.0, clip_children: true }) }) { mut v =>
+        for k in 0..lines.len() {
+            let _ = v.paint_text(lines[k], ui.PaintText { at: ui.Rect.new(10.0, 8.0 + k.to_f64().to_f32() * lh, width, lh), color: l.text, font })
+        }
+    }
+    h
+}

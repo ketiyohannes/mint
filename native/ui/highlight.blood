@@ -1,3 +1,451 @@
 namespace mint.ui
 
-// Syntax colours for code blocks. Owned by U1b.
+// Syntax colours for code, shown and edited, in the 18 languages of `src/shared/languages.ts`
+// plus plain text. The `syntax` package lexes the ten it knows; the other eight (Zig, Go, Java,
+// C#, Kotlin, Ruby, Haskell, Lua, R) go through a small table-driven lexer here. Past 40 000
+// characters code stays plain, as in `lib/codeLanguages.ts`.
+
+/// Past this many bytes, code is shown uncoloured.
+pub const MAX_HIGHLIGHT: u64 = 40000
+
+/// A language a learner can write code in.
+pub struct CodeLang {
+    pub id: str,
+    pub label: str,
+    pub aliases: Vec<str>,
+    /// Spaces per indent step.
+    pub indent: u64,
+}
+
+pub fn code_languages() -> Vec<CodeLang> {
+    [
+        CodeLang { id: "python", label: "Python", aliases: ["py", "python3"], indent: 4 },
+        CodeLang { id: "javascript", label: "JavaScript", aliases: ["js", "jsx", "node", "mjs"], indent: 2 },
+        CodeLang { id: "typescript", label: "TypeScript", aliases: ["ts", "tsx"], indent: 2 },
+        CodeLang { id: "c", label: "C", aliases: ["h"], indent: 4 },
+        CodeLang { id: "cpp", label: "C++", aliases: ["c++", "cc", "cxx", "hpp"], indent: 4 },
+        CodeLang { id: "rust", label: "Rust", aliases: ["rs"], indent: 4 },
+        CodeLang { id: "zig", label: "Zig", aliases: [], indent: 4 },
+        CodeLang { id: "go", label: "Go", aliases: ["golang"], indent: 4 },
+        CodeLang { id: "java", label: "Java", aliases: [], indent: 4 },
+        CodeLang { id: "csharp", label: "C#", aliases: ["c#", "cs", "dotnet"], indent: 4 },
+        CodeLang { id: "kotlin", label: "Kotlin", aliases: ["kt"], indent: 4 },
+        CodeLang { id: "swift", label: "Swift", aliases: [], indent: 4 },
+        CodeLang { id: "ruby", label: "Ruby", aliases: ["rb"], indent: 2 },
+        CodeLang { id: "sql", label: "SQL", aliases: ["postgres", "postgresql", "mysql", "sqlite"], indent: 2 },
+        CodeLang { id: "shell", label: "Shell", aliases: ["sh", "bash", "zsh"], indent: 2 },
+        CodeLang { id: "haskell", label: "Haskell", aliases: ["hs"], indent: 2 },
+        CodeLang { id: "lua", label: "Lua", aliases: [], indent: 2 },
+        CodeLang { id: "r", label: "R", aliases: [], indent: 2 },
+        CodeLang { id: "plain", label: "Plain text", aliases: ["text", "txt", "pseudocode", "pseudo", "none"], indent: 2 },
+    ]
+}
+
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// The language a name means ("py", "C++", "TSX"), or `None` when it is not one of ours.
+pub fn language_from_name(name: str) -> Option<str> {
+    let n = lower(name.trim())
+    if n.is_empty() {
+        return .None
+    }
+    for l in code_languages() {
+        if l.id == n || lower(l.label) == n || l.aliases.contains(n) {
+            return .Some(l.id.clone())
+        }
+    }
+    .None
+}
+
+pub fn language_label(id: str) -> str {
+    for l in code_languages() {
+        if l.id == id {
+            return l.label.clone()
+        }
+    }
+    id.clone()
+}
+
+/// Spaces per indent step: 4 or 2 by language, 2 for plain text.
+pub fn indent_size(id: str) -> u64 {
+    for l in code_languages() {
+        if l.id == id {
+            return l.indent
+        }
+    }
+    2
+}
+
+/// What a run of code is, which picks its colour (`.tok-*` in `styles.css`).
+@derive(std.Eq, Show, Copy)
+pub enum Tok {
+    Plain,
+    Keyword,
+    Str,
+    Number,
+    Comment,
+    Type,
+    /// A defined name: a function or a definition.
+    Name,
+    /// true, false, null and constants.
+    Atom,
+    /// Macros, builtins, meta.
+    Builtin,
+    Operator,
+}
+
+/// A run `[start, end)` of bytes on one line.
+@derive(std.Eq, Show, Copy)
+pub struct TokSpan {
+    pub start: u64,
+    pub end: u64,
+    pub tok: Tok,
+}
+
+/// The colour of a run. `look` has no code palette yet, so these are its nearest colours.
+pub fn tok_color(t: Tok, l: Look) -> ui.Color {
+    match t {
+        .Plain => l.text,
+        .Keyword => l.accent,
+        .Str => l.good,
+        .Number => l.warn,
+        .Comment => l.muted,
+        .Type => l.accent,
+        .Name => l.text,
+        .Atom => l.bad,
+        .Builtin => l.warn,
+        .Operator => l.muted,
+    }
+}
+
+/// The name the `syntax` package knows a language by, when it knows it.
+priv fn syntax_name(id: str) -> Option<str> {
+    if id == "python" { return .Some("python") }
+    if id == "javascript" { return .Some("jsx") }
+    if id == "typescript" { return .Some("tsx") }
+    if id == "c" { return .Some("c") }
+    if id == "cpp" { return .Some("cpp") }
+    if id == "rust" { return .Some("rust") }
+    if id == "swift" { return .Some("swift") }
+    if id == "sql" { return .Some("sql") }
+    if id == "shell" { return .Some("bash") }
+    .None
+}
+
+priv fn tok_of(t: syntax.Tone) -> Tok {
+    match t {
+        .Keyword => .Keyword,
+        .StringLit => .Str,
+        .Comment => .Comment,
+        .Number => .Number,
+        .Type => .Type,
+        .Function => .Name,
+        .Constant => .Atom,
+        .Operator => .Operator,
+        .Punctuation => .Operator,
+        .Addition => .Str,
+        .Deletion => .Atom,
+        .Info => .Builtin,
+        _ => .Plain,
+    }
+}
+
+/// Code as lines of coloured runs. A language that is not ours, or code past `MAX_HIGHLIGHT`,
+/// has one plain run per line.
+pub fn highlight_lines(code: str, id: str) -> Vec<Vec<TokSpan>> {
+    let lines = code.split("\n")
+    let out: Vec<Vec<TokSpan>> = []
+    if code.len() > MAX_HIGHLIGHT || id == "plain" {
+        for line in lines {
+            out.push([TokSpan { start: 0, end: line.len(), tok: .Plain }])
+        }
+        return out
+    }
+    if syntax_name(id) is .Some(name) {
+        let lexer = syntax.start(name)
+        let spans: Vec<syntax.Span> = []
+        for line in lines {
+            spans.clear()
+            syntax.lex_line(mut lexer, line, mut spans)
+            let row: Vec<TokSpan> = []
+            for s in spans {
+                push_span(mut row, s.start, s.end, tok_of(s.tone))
+            }
+            out.push(row)
+        }
+        return out
+    }
+    let .Some(table) = table_for(id) else {
+        for line in lines {
+            out.push([TokSpan { start: 0, end: line.len(), tok: .Plain }])
+        }
+        return out
+    }
+    let state = LexState { comment: false, string_close: "" }
+    for line in lines {
+        out.push(lex_table_line(table, line, mut state))
+    }
+    out
+}
+
+/// Adds a run, joining it to the last one when they look the same.
+priv fn push_span(mut row: Vec<TokSpan>, start: u64, end: u64, tok: Tok) {
+    if end <= start {
+        return
+    }
+    let n = row.len()
+    if n > 0 && row[n - 1].tok == tok && row[n - 1].end == start {
+        row[n - 1].end = end
+        return
+    }
+    row.push(TokSpan { start, end, tok })
+}
+
+/// How one of the languages `syntax` does not know is written.
+priv struct LangTable {
+    line_comments: Vec<str>,
+    block_open: str,
+    block_close: str,
+    /// Quote characters that open strings on one line.
+    quotes: str,
+    /// Openers of strings that may span lines, with their closers.
+    long_open: str,
+    long_close: str,
+    keywords: Vec<str>,
+    atoms: Vec<str>,
+    builtins: Vec<str>,
+    /// Prefix of builtins such as Zig's `@import`.
+    builtin_prefix: str,
+}
+
+/// Lexer state carried from one line to the next.
+priv struct LexState {
+    comment: bool,
+    /// The closer of a string still open at the end of the last line, empty when none.
+    string_close: str,
+}
+
+priv fn words(s: str) -> Vec<str> {
+    s.split(" ")
+}
+
+priv fn table_for(id: str) -> Option<LangTable> {
+    if id == "zig" {
+        return .Some(LangTable {
+            line_comments: ["//"], block_open: "", block_close: "", quotes: "\"'", long_open: "\\\\", long_close: "",
+            keywords: words("addrspace align allowzero and anyframe anytype asm async await break callconv catch comptime const continue defer else enum errdefer error export extern fn for if inline linksection noalias noinline nosuspend opaque or orelse packed pub resume return struct suspend switch test threadlocal try union unreachable usingnamespace var volatile while"),
+            atoms: words("true false null undefined"), builtins: [], builtin_prefix: "@",
+        })
+    }
+    if id == "go" {
+        return .Some(LangTable {
+            line_comments: ["//"], block_open: "/*", block_close: "*/", quotes: "\"'", long_open: "`", long_close: "`",
+            keywords: words("break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var"),
+            atoms: words("true false nil iota"), builtins: words("append cap close complex copy delete imag len make new panic print println real recover"), builtin_prefix: "",
+        })
+    }
+    if id == "java" {
+        return .Some(LangTable {
+            line_comments: ["//"], block_open: "/*", block_close: "*/", quotes: "\"'", long_open: "\"\"\"", long_close: "\"\"\"",
+            keywords: words("abstract assert break case catch class const continue default do else enum extends final finally for goto if implements import instanceof interface native new package private protected public return static strictfp super switch synchronized this throw throws transient try var void volatile while record yield sealed permits"),
+            atoms: words("true false null"), builtins: [], builtin_prefix: "@",
+        })
+    }
+    if id == "csharp" {
+        return .Some(LangTable {
+            line_comments: ["//"], block_open: "/*", block_close: "*/", quotes: "\"'", long_open: "@\"", long_close: "\"",
+            keywords: words("abstract as base break case catch checked class const continue default delegate do else enum event explicit extern finally fixed for foreach goto if implicit in interface internal is lock namespace new operator out override params private protected public readonly ref return sealed sizeof stackalloc static struct switch this throw try typeof unchecked unsafe using virtual void volatile while var async await get set record init yield"),
+            atoms: words("true false null"), builtins: words("bool byte char decimal double float int long object sbyte short string uint ulong ushort"), builtin_prefix: "",
+        })
+    }
+    if id == "kotlin" {
+        return .Some(LangTable {
+            line_comments: ["//"], block_open: "/*", block_close: "*/", quotes: "\"'", long_open: "\"\"\"", long_close: "\"\"\"",
+            keywords: words("as break class continue do else for fun if in interface is object package return super this throw try typealias typeof val var when while by catch constructor delegate dynamic field file finally get import init param property receiver set setparam where actual abstract annotation companion const crossinline data enum expect external final infix inline inner internal lateinit noinline open operator out override private protected public reified sealed suspend tailrec vararg"),
+            atoms: words("true false null"), builtins: words("println print listOf mapOf setOf arrayOf mutableListOf"), builtin_prefix: "@",
+        })
+    }
+    if id == "ruby" {
+        return .Some(LangTable {
+            line_comments: ["#"], block_open: "=begin", block_close: "=end", quotes: "\"'`", long_open: "", long_close: "",
+            keywords: words("alias and begin break case class def defined? do else elsif end ensure for if in module next not or redo rescue retry return self super then undef unless until when while yield"),
+            atoms: words("true false nil"), builtins: words("puts print require require_relative attr_accessor attr_reader attr_writer include extend raise lambda proc"), builtin_prefix: "",
+        })
+    }
+    if id == "haskell" {
+        return .Some(LangTable {
+            line_comments: ["--"], block_open: "{-", block_close: "-}", quotes: "\"", long_open: "", long_close: "",
+            keywords: words("case class data default deriving do else foreign if import in infix infixl infixr instance let module newtype of then type where"),
+            atoms: words("True False Nothing"), builtins: words("map filter foldr foldl print putStrLn show head tail length sum product return mapM_"), builtin_prefix: "",
+        })
+    }
+    if id == "lua" {
+        return .Some(LangTable {
+            line_comments: ["--"], block_open: "--[[", block_close: "]]", quotes: "\"'", long_open: "[[", long_close: "]]",
+            keywords: words("and break do else elseif end for function goto if in local not or repeat return then until while"),
+            atoms: words("true false nil"), builtins: words("print pairs ipairs table string math require type tostring tonumber"), builtin_prefix: "",
+        })
+    }
+    if id == "r" {
+        return .Some(LangTable {
+            line_comments: ["#"], block_open: "", block_close: "", quotes: "\"'`", long_open: "", long_close: "",
+            keywords: words("if else repeat while function for in next break return"),
+            atoms: words("TRUE FALSE NULL NA NaN Inf T F"), builtins: words("c list print cat paste library vector matrix data.frame length sum mean"), builtin_prefix: "",
+        })
+    }
+    .None
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn starts_at(line: str, at: u64, s: str) -> bool {
+    !s.is_empty() && line[at..line.len()].starts_with(s)
+}
+
+/// Where a string or comment closed by `close` ends from `from`: just past the closer, or the end
+/// of the line with `None` when it stays open.
+priv fn close_at(line: str, from: u64, close: str, escapes: bool) -> Option<u64> {
+    let j = from
+    while j < line.len() {
+        if escapes && line.byte(j) == '\\' {
+            j += 2
+            continue
+        }
+        if starts_at(line, j, close) {
+            return .Some(j + close.len())
+        }
+        j += 1
+    }
+    .None
+}
+
+priv fn lex_table_line(t: LangTable, line: str, mut st: LexState) -> Vec<TokSpan> {
+    let row: Vec<TokSpan> = []
+    let i: u64 = 0
+    if st.comment {
+        if close_at(line, 0, t.block_close, false) is .Some(e) {
+            push_span(mut row, 0, e, .Comment)
+            st.comment = false
+            i = e
+        } else {
+            push_span(mut row, 0, line.len(), .Comment)
+            return row
+        }
+    }
+    if !st.string_close.is_empty() {
+        if close_at(line, 0, st.string_close, false) is .Some(e) {
+            push_span(mut row, 0, e, .Str)
+            st.string_close = ""
+            i = e
+        } else {
+            push_span(mut row, 0, line.len(), .Str)
+            return row
+        }
+    }
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == ' ' || b == '\t' {
+            push_span(mut row, i, i + 1, .Plain)
+            i += 1
+            continue
+        }
+        if starts_at(line, i, t.block_open) {
+            if close_at(line, i + t.block_open.len(), t.block_close, false) is .Some(e) {
+                push_span(mut row, i, e, .Comment)
+                i = e
+            } else {
+                push_span(mut row, i, line.len(), .Comment)
+                st.comment = true
+                i = line.len()
+            }
+            continue
+        }
+        if t.line_comments.any({ c => starts_at(line, i, c) }) {
+            push_span(mut row, i, line.len(), .Comment)
+            break
+        }
+        if starts_at(line, i, t.long_open) {
+            if t.long_close.is_empty() {
+                // Zig's multiline string lines run to the end of the line.
+                push_span(mut row, i, line.len(), .Str)
+                break
+            }
+            if close_at(line, i + t.long_open.len(), t.long_close, false) is .Some(e) {
+                push_span(mut row, i, e, .Str)
+                i = e
+            } else {
+                push_span(mut row, i, line.len(), .Str)
+                st.string_close = t.long_close.clone()
+                i = line.len()
+            }
+            continue
+        }
+        if t.quotes.contains(line[i..i + 1]) {
+            let quote = line[i..i + 1].clone()
+            let e = close_at(line, i + 1, quote, true) ?? line.len()
+            push_span(mut row, i, std.num.min(e, line.len()), .Str)
+            i = std.num.min(e, line.len())
+            continue
+        }
+        if b >= '0' && b <= '9' {
+            let e = i + 1
+            while e < line.len() && (is_ident_byte(line.byte(e)) || line.byte(e) == '.') {
+                e += 1
+            }
+            push_span(mut row, i, e, .Number)
+            i = e
+            continue
+        }
+        if !t.builtin_prefix.is_empty() && starts_at(line, i, t.builtin_prefix) && i + 1 < line.len() && is_ident_start(line.byte(i + 1)) {
+            let e = i + 1
+            while e < line.len() && is_ident_byte(line.byte(e)) {
+                e += 1
+            }
+            push_span(mut row, i, e, .Builtin)
+            i = e
+            continue
+        }
+        if is_ident_start(b) {
+            let e = i + 1
+            while e < line.len() && (is_ident_byte(line.byte(e)) || line.byte(e) == '?' || line.byte(e) == '!') {
+                e += 1
+            }
+            let word = line[i..e].clone()
+            let tok: Tok = if t.keywords.contains(word) {
+                .Keyword
+            } else if t.atoms.contains(word) {
+                .Atom
+            } else if t.builtins.contains(word) {
+                .Builtin
+            } else if b >= 'A' && b <= 'Z' {
+                .Type
+            } else if e < line.len() && line.byte(e) == '(' {
+                .Name
+            } else {
+                .Plain
+            }
+            push_span(mut row, i, e, tok)
+            i = e
+            continue
+        }
+        let d = std.text.decode_char(line, i)
+        let step = std.num.max(d.len, 1)
+        let op = b == '+' || b == '-' || b == '*' || b == '/' || b == '%' || b == '=' || b == '<' || b == '>' || b == '!' || b == '&' || b == '|' || b == '^' || b == '~' || b == '?' || b == ':'
+        push_span(mut row, i, i + step, if op { .Operator } else { .Plain })
+        i += step
+    }
+    row
+}

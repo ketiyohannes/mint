@@ -1,83 +1,986 @@
 namespace mint.ui
 
-// Drawing tutor text parsed by `rich.blood`. Owned by U1b.
+// Laying out and drawing tutor text parsed by `rich.blood`. pkg/ui text nodes carry one style and
+// wrap on their own, so a line of mixed text is laid out here: words are measured, broken into
+// lines at the width the caller gives, painted as runs on each line, and chips, formulas and links
+// sit between the words where the tutor wrote them. Every block has a height computed here, so the
+// same layout answers where a click landed (`hit_offset`) and what a selection covers.
+
+/// How tutor text is drawn.
+pub struct RichOpts {
+    /// The width the text wraps at, in points.
+    pub width: f32,
+    /// The block id selection reports; empty when the text cannot be selected.
+    pub block_id: str = "",
+    pub selection: Option<mint.model.TextRange> = .None,
+    /// The pointer is held after going down in selectable text.
+    pub dragging: bool = false,
+    /// A reply still arriving: a caret follows the last word.
+    pub streaming: bool = false,
+    /// Body size in points, before the text scale.
+    pub size: f32 = 13.5,
+    /// Text colour; `None` is the body colour.
+    pub color: Option<ui.Color> = .None,
+    /// The code whose Copy button reads "Copied".
+    pub copied: Option<str> = .None,
+}
+
+/// Plain options at `width`.
+pub fn RichOpts.at(width: f32) -> RichOpts {
+    RichOpts { width }
+}
+
+/// Options for text a learner can select, reporting `block_id`, with the window's text state.
+pub fn RichOpts.selectable(width: f32, block_id: str, t: TextLocal) -> RichOpts {
+    let selection: Option<mint.model.TextRange> = if t.selection is .Some(r) && r.block_id == block_id { .Some(r.clone()) } else { .None }
+    let dragging = t.dragging && t.anchor is .Some(a) && a.block_id == block_id
+    RichOpts { width, block_id: block_id.clone(), selection, dragging, copied: t.copied.clone() }
+}
+
+/// Body line height, as a share of the size.
+priv const BODY_LINE: f32 = 1.7
+/// Heading line height, as a share of their size.
+priv const HEADING_LINE: f32 = 1.3
+/// The gutter of one list level.
+priv const LIST_INDENT: f32 = 20.0
+/// Inline code: its size against the text around it, and its side padding.
+priv const CODE_SCALE: f32 = 0.88
+priv const CODE_PAD: f32 = 4.0
+/// The streaming caret.
+priv const CARET: str = "▍"
+
+priv const KIND_WORD: u8 = 0
+priv const KIND_SPACE: u8 = 1
+priv const KIND_MATH: u8 = 2
+priv const KIND_CHIP: u8 = 3
+priv const KIND_CARET: u8 = 4
+
+/// A unit of inline layout: a word, a space, a formula or a chip.
+priv struct Token {
+    kind: u8,
+    text: str,
+    ink: Ink,
+    link: str,
+    /// The characters it adds to the block's text.
+    count: u64,
+    /// The run it came from, for formulas and chips.
+    span: u64,
+}
+
+/// The tokens of some runs. Spaces collapse to one, and none starts or ends a block, so the
+/// block's text is what shows.
+priv fn tokens_of(spans: [Inline]) -> Vec<Token> {
+    let out: Vec<Token> = []
+    for k in 0..spans.len() {
+        match spans[k] {
+            .Text { text, ink, link } => {
+                if ink.code {
+                    // A code span breaks only when it is wider than the line.
+                    let clean = text.replace("\n", " ")
+                    out.push(Token { kind: KIND_WORD, text: clean.clone(), ink, link: link.clone(), count: char_count(clean), span: k })
+                    continue
+                }
+                let i: u64 = 0
+                while i < text.len() {
+                    if is_blank(text.byte(i)) {
+                        while i < text.len() && is_blank(text.byte(i)) {
+                            i += 1
+                        }
+                        push_space(mut out, ink, link)
+                        continue
+                    }
+                    let j = i
+                    while j < text.len() && !is_blank(text.byte(j)) {
+                        j += 1
+                    }
+                    let word = text[i..j].clone()
+                    out.push(Token { kind: KIND_WORD, text: word.clone(), ink, link: link.clone(), count: char_count(word), span: k })
+                    i = j
+                }
+            },
+            .Math(tex) => {
+                let shown = "$$$tex$$"
+                out.push(Token { kind: KIND_MATH, text: tex.clone(), ink: Ink {}, link: "", count: char_count(shown), span: k })
+            },
+            _ => out.push(Token { kind: KIND_CHIP, text: "", ink: Ink {}, link: "", count: 0, span: k }),
+        }
+    }
+    while !out.is_empty() && out[out.len() - 1].kind == KIND_SPACE {
+        let _ = out.pop() catch { NotFound { .. } => Token { kind: KIND_SPACE, text: "", ink: Ink {}, link: "", count: 0, span: 0 } }
+    }
+    out
+}
+
+priv fn is_blank(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn push_space(mut out: Vec<Token>, ink: Ink, link: str) {
+    if out.is_empty() || out[out.len() - 1].kind == KIND_SPACE {
+        return
+    }
+    out.push(Token { kind: KIND_SPACE, text: " ", ink, link: link.clone(), count: 1, span: 0 })
+}
+
+/// The text of some runs as selection counts it.
+priv fn tokens_text(tokens: [Token]) -> str {
+    let out = ""
+    for t in tokens {
+        if t.kind == KIND_MATH {
+            out.push("$$${t.text}$$")
+        } else if t.kind == KIND_WORD || t.kind == KIND_SPACE {
+            out.push(t.text)
+        }
+    }
+    out
+}
+
+/// The text of one block as selection counts it: inline text as shown, formulas as their TeX
+/// between dollars, code as written, table and grid cells separated by tabs. Chips add nothing.
+priv fn block_text(b: Block) -> str {
+    match b {
+        .Para(spans) => tokens_text(tokens_of(spans)),
+        .Heading { spans, .. } => tokens_text(tokens_of(spans)),
+        .Item { spans, .. } => tokens_text(tokens_of(spans)),
+        .Quote(spans) => tokens_text(tokens_of(spans)),
+        .Code { text, .. } => text.clone(),
+        .Math(tex) => "$$$$$tex$$$$",
+        .Table { head, rows, .. } => {
+            let lines: Vec<str> = []
+            for r in table_plain(head, rows) {
+                lines.push(std.text.join(r, "\t"))
+            }
+            std.text.join(lines, "\n")
+        },
+        .Array { rows, .. } => {
+            let lines: Vec<str> = []
+            for r in rows {
+                lines.push(std.text.join(r, "\t"))
+            }
+            std.text.join(lines, "\n")
+        },
+        .Rule => "",
+    }
+}
+
+/// The text selection offsets count in, for tutor text `text`: each block's text, one line apart.
+pub fn rich_block_text(text: str) -> str {
+    let parts: Vec<str> = []
+    for b in parse(text) {
+        parts.push(block_text(b))
+    }
+    std.text.join(parts, "\n")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layout
+// ---------------------------------------------------------------------------------------------
+
+/// A chip between the words: its label, look and message.
+priv struct Chip {
+    label: str,
+    /// 0 cite, 1 offer, 2 diagram.
+    look: u8,
+    msg: Msg,
+}
+
+/// Something placed on a line.
+priv struct Piece {
+    kind: u8,
+    x: f32,
+    w: f32,
+    text: str,
+    font: ui.Font,
+    ink: Ink,
+    link: str,
+    /// First character in the block's text.
+    start: u64,
+    count: u64,
+    /// The advance of each character, for text.
+    adv: Vec<f32>,
+    asc: f32,
+    desc: f32,
+    formula: Option<Formula>,
+    chip: Option<Chip>,
+}
+
+/// One laid-out line, `y` from the top of its block.
+priv struct Line {
+    y: f32,
+    h: f32,
+    /// The baseline, from the top of the line.
+    base: f32,
+    pieces: Vec<Piece>,
+}
+
+/// How a block of inline text is set.
+priv struct Setting {
+    size: f32,
+    face: u8,
+    line: f32,
+    color: ui.Color,
+    /// Left edge of the text and the width it wraps in.
+    x0: f32,
+    width: f32,
+}
+
+/// One block as laid out: where it is, its text's place in the whole, and its lines.
+pub struct FlowBlock {
+    pub y: f32,
+    pub h: f32,
+    pub text_start: u64,
+    pub text_len: u64,
+    lines: Vec<Line>,
+}
+
+/// The font of a run in `s`.
+priv fn run_font(s: Setting, ink: Ink) -> ui.Font {
+    if ink.code {
+        return ui.Font.sized(s.size * CODE_SCALE, ui.FACE_MONO)
+    }
+    let face = if ink.bold && s.face == ui.FACE_REGULAR { ui.FACE_SEMIBOLD } else { s.face }
+    ui.Font.sized(s.size, face)
+}
+
+/// The width of `text` and of each of its characters, the characters scaled to the whole so a
+/// click lands where the drawn word is.
+priv fn measure_chars(mut v: ui.View<Msg>, text: str, font: ui.Font) -> (f32, Vec<f32>) {
+    let whole = v.measure_text(text, font)
+    let adv: Vec<f32> = []
+    let sum: f32 = 0.0
+    for c in text.chars() {
+        let one = ""
+        std.text.push_scalar(mut one, c)
+        let w = v.measure_text(one, font)
+        adv.push(w)
+        sum += w
+    }
+    if sum > 0.0 && whole > 0.0 {
+        let k = whole / sum
+        for i in 0..adv.len() {
+            adv[i] = adv[i] * k
+        }
+    }
+    (if whole > 0.0 { whole } else { sum }, adv)
+}
+
+/// The label, look and message of a chip run.
+priv fn chip_of(x: Inline, f: Frame) -> Option<Chip> {
+    match x {
+        .Cite(c) => {
+            let title = f.titles.get_cloned(c.source_id)
+            let label = if !c.section.is_empty() { c.section.clone() } else if title is .Some(t) { t } else { "source" }
+            let section: Option<str> = if c.section.is_empty() { .None } else { .Some(c.section.clone()) }
+            .Some(Chip { label: "↗ $label", look: 0, msg: Msg.App(.OpenSource { source_id: c.source_id.clone(), section }) })
+        },
+        .Offer { tool, arg } => {
+            let name = if tool == "code" { "Code exercise" } else if tool == "diagram" { "Draw it" } else { "Quiz me" }
+            let command: mint.model.ChatCommand = if tool == "code" { .Code } else if tool == "diagram" { .Diagram } else { .Quiz }
+            let shown = if char_count(arg) > 60 { "${mint.learning.clip(arg, 57)}…" } else { arg.clone() }
+            let label = if arg.is_empty() { "▸ $name" } else { "▸ $name: $shown" }
+            .Some(Chip { label, look: 1, msg: Msg.App(.RunCommand { command, arg: arg.clone() }) })
+        },
+        .Highlight(e) => .Some(Chip { label: "◎ $e", look: 2, msg: Msg.Text(.Diagram(.Highlight(e.clone()))) }),
+        .Set { param, value } => .Some(Chip { label: "⇄ $param = $value", look: 2, msg: Msg.Text(.Diagram(.Set { param: param.clone(), value: value.clone() })) }),
+        _ => .None,
+    }
+}
+
+/// A chip's font, height and side padding by look (`.cite-chip`, `.offer-chip`, `.dir-chip`).
+priv fn chip_metrics(look: u8) -> (ui.Font, f32, f32) {
+    if look == 0 {
+        (ui.Font.sized(11.5, ui.FACE_MEDIUM), 20.0, 7.0)
+    } else if look == 1 {
+        (ui.Font.sized(12.0, ui.FACE_MEDIUM), 26.0, 11.0)
+    } else {
+        (ui.Font.sized(11.0, ui.FACE_SEMIBOLD), 18.0, 6.0)
+    }
+}
+
+/// A piece for one token, measured, at x 0.
+priv fn piece_of(mut v: ui.View<Msg>, t: Token, start: u64, spans: [Inline], s: Setting, f: Frame) -> Piece {
+    let font = run_font(s, t.ink)
+    let blank = Piece { kind: t.kind, x: 0.0, w: 0.0, text: t.text.clone(), font, ink: t.ink, link: t.link.clone(), start, count: t.count, adv: [], asc: 0.0, desc: 0.0, formula: .None, chip: .None }
+    if t.kind == KIND_WORD || t.kind == KIND_SPACE || t.kind == KIND_CARET {
+        let (w, adv) = measure_chars(mut v, t.text, font)
+        let pad = if t.ink.code { CODE_PAD * 2.0 } else { 0.0 }
+        let size = font.size_pt
+        return Piece { w: w + pad, adv, asc: size * TEXT_ASCENT, desc: size * TEXT_DESCENT, ..blank }
+    }
+    if t.kind == KIND_MATH {
+        if typeset_math(t.text, false, s.size * MATH_SCALE) is .Some(m) {
+            return Piece { w: m.width + 2.0, asc: m.ascent, desc: m.descent, formula: .Some(m), ..blank }
+        }
+        // TeX that does not parse shows as code.
+        let code_font = ui.Font.sized(s.size * CODE_SCALE, ui.FACE_MONO)
+        let shown = "$$${t.text}$$"
+        let (w, adv) = measure_chars(mut v, shown, code_font)
+        return Piece { kind: KIND_WORD, w: w + CODE_PAD * 2.0, text: shown, font: code_font, ink: Ink { code: true }, adv, asc: code_font.size_pt * TEXT_ASCENT, desc: code_font.size_pt * TEXT_DESCENT, ..blank }
+    }
+    let .Some(chip) = chip_of(spans[t.span], f) else {
+        return blank
+    }
+    let (cf, ch, cpad) = chip_metrics(chip.look)
+    let w = v.measure_text(chip.label, cf) + cpad * 2.0 + 2.0 + 4.0
+    Piece { w, asc: ch / 2.0 + s.size * 0.3, desc: ch / 2.0 - s.size * 0.3, chip: .Some(chip), ..blank }
+}
+
+/// Breaks a piece of text wider than `width` into pieces that fit, by characters.
+priv fn split_piece(p: Piece, width: f32) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let chars: Vec<str> = []
+    for c in p.text.chars() {
+        let one = ""
+        std.text.push_scalar(mut one, c)
+        chars.push(one)
+    }
+    let pad = if p.ink.code { CODE_PAD * 2.0 } else { 0.0 }
+    let i: u64 = 0
+    while i < chars.len() {
+        let w = pad
+        let j = i
+        while j < chars.len() && (j == i || w + p.adv[j] <= width) {
+            w += p.adv[j]
+            j += 1
+        }
+        let text = ""
+        let adv: Vec<f32> = []
+        for k in i..j {
+            text.push(chars[k])
+            adv.push(p.adv[k])
+        }
+        out.push(Piece { w, text, adv, start: p.start + i, count: j - i, ..p.clone() })
+        i = j
+    }
+    out
+}
+
+/// Lines of inline runs set in `s`, at the block's own top. `caret` adds the streaming caret.
+priv fn lay_out_inline(mut v: ui.View<Msg>, spans: [Inline], text_start: u64, s: Setting, caret: bool, f: Frame) -> Vec<Line> {
+    let tokens = tokens_of(spans)
+    if caret {
+        tokens.push(Token { kind: KIND_CARET, text: CARET, ink: Ink {}, link: "", count: 0, span: 0 })
+    }
+    // Words with no space between them stay together.
+    let groups: Vec<Vec<Piece>> = []
+    let spaces: Vec<Option<Piece>> = []
+    let at = text_start
+    let pending_space: Option<Piece> = .None
+    let group: Vec<Piece> = []
+    for t in tokens {
+        let p = piece_of(mut v, t, at, spans, s, f)
+        at += t.count
+        if t.kind == KIND_SPACE {
+            if !group.is_empty() {
+                groups.push(std.mem.replace(mut group, []))
+                spaces.push(std.mem.replace(mut pending_space, .None))
+            }
+            pending_space = .Some(p)
+        } else {
+            group.push(p)
+        }
+    }
+    if !group.is_empty() {
+        groups.push(group)
+        spaces.push(pending_space)
+    }
+    let lines: Vec<Line> = []
+    let current: Vec<Piece> = []
+    let x: f32 = 0.0
+    for g in 0..groups.len() {
+        let gw: f32 = 0.0
+        for p in groups[g] {
+            gw += p.w
+        }
+        let space = spaces[g].clone()
+        let sw = if space is .Some(sp) && !current.is_empty() { sp.w } else { 0.0 }
+        if !current.is_empty() && x + sw + gw > s.width {
+            // The space stays at the end of the line it ends, taking no room.
+            if space is .Some(sp) {
+                current.push(Piece { x: s.x0 + x, w: 0.0, ..sp })
+            }
+            lines.push(finish_line(std.mem.replace(mut current, []), s))
+            x = 0.0
+        } else if space is .Some(sp) {
+            if current.is_empty() {
+                // A space after a line break is part of the text but takes no room.
+                current.push(Piece { x: s.x0, w: 0.0, ..sp })
+            } else {
+                current.push(Piece { x: s.x0 + x, ..sp })
+                x += sp.w
+            }
+        }
+        for p in groups[g] {
+            if p.w > s.width && (p.kind == KIND_WORD) {
+                for part in split_piece(p, s.width) {
+                    if !current.is_empty() && x + part.w > s.width {
+                        lines.push(finish_line(std.mem.replace(mut current, []), s))
+                        x = 0.0
+                    }
+                    current.push(Piece { x: s.x0 + x, ..part.clone() })
+                    x += part.w
+                }
+                continue
+            }
+            if !current.is_empty() && x + p.w > s.width && x > 0.0 && gw > s.width {
+                lines.push(finish_line(std.mem.replace(mut current, []), s))
+                x = 0.0
+            }
+            current.push(Piece { x: s.x0 + x, ..p.clone() })
+            x += p.w
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(finish_line(current, s))
+    }
+    let y: f32 = 0.0
+    for i in 0..lines.len() {
+        lines[i].y = y
+        y += lines[i].h
+    }
+    lines
+}
+
+/// A line's height and baseline from what is on it.
+priv fn finish_line(move pieces: Vec<Piece>, s: Setting) -> Line {
+    let lead = std.num.max(s.size * s.line - s.size * (TEXT_ASCENT + TEXT_DESCENT), 0.0)
+    let asc = s.size * TEXT_ASCENT + lead / 2.0
+    let desc = s.size * TEXT_DESCENT + lead / 2.0
+    for p in pieces {
+        asc = std.num.max(asc, p.asc + 2.0)
+        desc = std.num.max(desc, p.desc + 2.0)
+    }
+    Line { y: 0.0, h: asc + desc, base: asc, pieces }
+}
+
+priv fn lines_height(lines: [Line]) -> f32 {
+    let h: f32 = 0.0
+    for l in lines {
+        h += l.h
+    }
+    h
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hit testing
+// ---------------------------------------------------------------------------------------------
+
+/// The character offset in the whole text nearest to (`x`, `y`), in the text's own points.
+pub fn hit_offset(flow: [FlowBlock], x: f32, y: f32) -> u64 {
+    if flow.is_empty() {
+        return 0
+    }
+    if y < flow[0].y {
+        return flow[0].text_start
+    }
+    for b in flow {
+        if y >= b.y + b.h {
+            continue
+        }
+        if y < b.y {
+            // Between blocks: the start of the next.
+            return b.text_start
+        }
+        if b.lines.is_empty() {
+            return if y - b.y < b.h / 2.0 { b.text_start } else { b.text_start + b.text_len }
+        }
+        let ly = y - b.y
+        for line in b.lines {
+            if ly < line.y + line.h {
+                return line_offset(line, x, b.text_start + b.text_len)
+            }
+        }
+        return b.text_start + b.text_len
+    }
+    let last = flow[flow.len() - 1]
+    last.text_start + last.text_len
+}
+
+/// The offset on `line` nearest to `x`; `fallback` when the line holds no text.
+priv fn line_offset(line: Line, x: f32, fallback: u64) -> u64 {
+    let best: Option<u64> = .None
+    for p in line.pieces {
+        if p.kind == KIND_CARET {
+            continue
+        }
+        if best.is_none() || x >= p.x {
+            best = .Some(if x <= p.x { p.start } else { p.start + p.count })
+        }
+        if x < p.x || x >= p.x + p.w {
+            continue
+        }
+        if p.kind == KIND_MATH || p.kind == KIND_CHIP {
+            return if x < p.x + p.w / 2.0 { p.start } else { p.start + p.count }
+        }
+        let cx = p.x + (if p.ink.code { CODE_PAD } else { 0.0 })
+        for k in 0..p.adv.len() {
+            if x < cx + p.adv[k] / 2.0 {
+                return p.start + k
+            }
+            cx += p.adv[k]
+        }
+        return p.start + p.count
+    }
+    best ?? fallback
+}
+
+/// The word around offset `at` of `text`, by characters: letters, digits and joiners, or the
+/// single other character there.
+pub fn word_at(text: str, at: u64) -> (u64, u64) {
+    let chars: Vec<u32> = []
+    for c in text.chars() {
+        let code: u32 = c
+        chars.push(code)
+    }
+    if chars.is_empty() {
+        return (0, 0)
+    }
+    let i = std.num.min(at, chars.len() - 1)
+    if !is_word_char(chars[i]) && i > 0 && is_word_char(chars[i - 1]) {
+        i -= 1
+    }
+    if !is_word_char(chars[i]) {
+        return (i, i + 1)
+    }
+    let start = i
+    while start > 0 && is_word_char(chars[start - 1]) {
+        start -= 1
+    }
+    let end = i
+    while end < chars.len() && is_word_char(chars[end]) {
+        end += 1
+    }
+    (start, end)
+}
+
+priv fn is_word_char(c: u32) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 39 || c >= 0xC0
+}
+
+/// The block holding offset `at`: its first offset and its length.
+priv fn block_span(flow: [FlowBlock], at: u64) -> (u64, u64) {
+    for b in flow {
+        if at <= b.text_start + b.text_len {
+            return (b.text_start, b.text_len)
+        }
+    }
+    (0, 0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------------------------
+
+/// The width tutor text wraps at when its caller does not say: half the window less the chat's
+/// padding, within the chat column's 732 points.
+priv fn default_width(mut v: ui.View<Msg>) -> f32 {
+    std.num.clamp(v.width() * 0.5 - 48.0, 240.0, 732.0)
+}
 
 /// Tutor-written text: the one place it is drawn.
 pub fn rich_text(mut v: ui.View<Msg>, key: str, text: str, f: Frame) {
+    let width = default_width(mut v)
+    let _ = rich_text_in(mut v, key, text, f, RichOpts.at(width))
+}
+
+/// Tutor-written text at `o.width`, selectable when `o.block_id` is set. Returns its height.
+pub fn rich_text_in(mut v: ui.View<Msg>, key: str, text: str, f: Frame, o: RichOpts) -> f32 {
     let blocks = parse(text)
-    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+    let flow = lay_out(mut v, blocks, f, o)
+    let total: f32 = 0.0
+    if flow.len() > 0 {
+        total = flow[flow.len() - 1].y + flow[flow.len() - 1].h
+    }
+    let whole = std.text.join(block_texts(blocks), "\n")
+    v.col(key, ui.Box { w: .Fixed(o.width), h: .Fixed(total) }) { mut v =>
+        let y: f32 = 0.0
         for i in 0..blocks.len() {
-            draw_block(mut v, i, blocks[i], f)
+            let fb = flow[i]
+            if fb.y > y {
+                v.spacer("g$i", .Fixed(1.0), .Fixed(fb.y - y))
+            }
+            draw_block(mut v, i, blocks[i], fb, f, o)
+            y = fb.y + fb.h
         }
+    }
+    if !o.block_id.is_empty() {
+        let id = o.block_id.clone()
+        let dragging = o.dragging
+        let sel = o.selection.clone()
+        v.on_input { move e =>
+            match e.kind {
+                .Down { clicks, .. } => {
+                    let at = hit_offset(flow, e.x, e.y)
+                    if clicks >= 3 {
+                        let (start, len) = block_span(flow, at)
+                        .Send(Msg.Text(.Select(mint.model.TextRange { block_id: id.clone(), start, end: start + len })))
+                    } else if clicks == 2 {
+                        let (start, end) = word_at(whole, at)
+                        .Send(Msg.Text(.Select(mint.model.TextRange { block_id: id.clone(), start, end })))
+                    } else {
+                        .Send(Msg.Text(.Press { block_id: id.clone(), at, extend: e.mods.shift }))
+                    }
+                },
+                .Move => if dragging { .Send(Msg.Text(.DragTo { block_id: id.clone(), at: hit_offset(flow, e.x, e.y) })) } else { .Pass },
+                .Up { .. } => if dragging { .Send(Msg.Text(.Release)) } else { .Pass },
+                .Key { key: .Char { ch }, .. } => {
+                    if e.mods.cmd && (ch == 'c' || ch == 'C') && sel is .Some(r) {
+                        .Send(Msg.Text(.Copy(selection_quote(whole, r))))
+                    } else {
+                        .Pass
+                    }
+                },
+                .Key { key: .Escape, .. } => if sel.is_some() { .Send(Msg.Text(.ClearSelection)) } else { .Pass },
+                _ => .Pass,
+            }
+        }
+    }
+    total
+}
+
+priv fn block_texts(blocks: [Block]) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in blocks {
+        out.push(block_text(b))
+    }
+    out
+}
+
+/// The space above a block of this kind, after the one before it.
+priv fn gap_before(b: Block, prev: Option<Block>) -> f32 {
+    let .Some(p) = prev else {
+        return 0.0
+    }
+    let heading = b is .Heading { .. }
+    let in_list = (b is .Item { .. }) && (p is .Item { .. })
+    if heading { 12.0 } else if in_list { 2.0 } else if p is .Heading { .. } { 4.0 } else { 8.0 }
+}
+
+/// Every block laid out, top to bottom.
+priv fn lay_out(mut v: ui.View<Msg>, blocks: [Block], f: Frame, o: RichOpts) -> Vec<FlowBlock> {
+    let l = f.look
+    let color = o.color ?? l.text
+    let out: Vec<FlowBlock> = []
+    let y: f32 = 0.0
+    let at: u64 = 0
+    // The caret follows the last inline block.
+    let caret_at: Option<u64> = .None
+    if o.streaming {
+        for i in 0..blocks.len() {
+            if inline_spans(blocks[i]).is_some() {
+                caret_at = .Some(i)
+            }
+        }
+    }
+    for i in 0..blocks.len() {
+        let b = blocks[i]
+        let prev: Option<Block> = if i > 0 { .Some(blocks[i - 1].clone()) } else { .None }
+        y += gap_before(b, prev)
+        let text_len = char_count(block_text(b))
+        let caret = caret_at == .Some(i)
+        let body = Setting { size: o.size, face: ui.FACE_REGULAR, line: BODY_LINE, color, x0: 0.0, width: o.width }
+        let lines: Vec<Line> = []
+        let h: f32 = 0.0
+        match b {
+            .Para(spans) => {
+                lines = lay_out_inline(mut v, spans, at, body, caret, f)
+                h = lines_height(lines)
+            },
+            .Heading { level, spans } => {
+                let scale: f32 = if level <= 1 { 1.38 } else if level == 2 { 1.2 } else if level == 3 { 1.06 } else { 1.0 }
+                let s = Setting { size: o.size * scale, face: ui.FACE_SEMIBOLD, line: HEADING_LINE, ..body }
+                lines = lay_out_inline(mut v, spans, at, s, caret, f)
+                h = lines_height(lines)
+            },
+            .Item { depth, spans, .. } => {
+                let x0 = (depth.to_u64() + 1).to_f64().to_f32() * LIST_INDENT
+                let s = Setting { x0, width: std.num.max(o.width - x0, 40.0), ..body }
+                lines = lay_out_inline(mut v, spans, at, s, caret, f)
+                h = lines_height(lines)
+            },
+            .Quote(spans) => {
+                let s = Setting { color: o.color ?? l.muted, x0: 13.0, width: std.num.max(o.width - 13.0, 40.0), ..body }
+                lines = lay_out_inline(mut v, spans, at, s, caret, f)
+                h = lines_height(lines)
+            },
+            .Code { text, .. } => h = text.split("\n").len().to_f64().to_f32() * o.size * CODE_SCALE * CODE_LINE + 18.0,
+            .Math(tex) => {
+                h = if typeset_math(tex, true, o.size * MATH_SCALE) is .Some(m) { m.ascent + m.descent + 8.0 } else { tex.split("\n").len().to_f64().to_f32() * o.size * CODE_SCALE * 1.6 + 16.0 }
+            },
+            .Table { rows, .. } => h = (rows.len() + 1).to_f64().to_f32() * table_row_h(o.size) + 1.0,
+            .Array { rows, matrix } => h = if matrix { (rows.len() + 1).to_f64().to_f32() * 31.0 + 2.0 } else { 31.0 + 20.0 },
+            .Rule => h = 9.0,
+        }
+        out.push(FlowBlock { y, h, text_start: at, text_len, lines })
+        y += h
+        at += text_len + 1
+    }
+    out
+}
+
+priv fn inline_spans(b: Block) -> Option<Vec<Inline>> {
+    match b {
+        .Para(spans) => .Some(spans.clone()),
+        .Heading { spans, .. } => .Some(spans.clone()),
+        .Item { spans, .. } => .Some(spans.clone()),
+        .Quote(spans) => .Some(spans.clone()),
+        _ => .None,
     }
 }
 
-priv fn draw_block(mut v: ui.View<Msg>, i: u64, b: Block, f: Frame) {
+priv fn table_row_h(size: f32) -> f32 {
+    size * BODY_LINE + 7.0
+}
+
+priv fn draw_block(mut v: ui.View<Msg>, i: u64, b: Block, fb: FlowBlock, f: Frame, o: RichOpts) {
     let l = f.look
     match b {
-        .Para(spans) => {
-            let face = if all_strong(spans) { ui.FACE_SEMIBOLD } else if only_code(spans) { ui.FACE_MONO } else { ui.FACE_REGULAR }
-            spans_block(mut v, i, spans, ink(l.text, 13.5, face), f)
+        .Code { lang, text } => {
+            let copied = o.copied == .Some(text.clone())
+            let _ = code_block(mut v, i, text, lang, o.width, o.size, copied, f)
         },
-        .Heading { level, spans } => {
-            let size: f32 = if level <= 1 { 18.0 } else if level == 2 { 16.0 } else { 14.5 }
-            spans_block(mut v, i, spans, ink(l.text, size, ui.FACE_SEMIBOLD), f)
+        .Math(tex) => {
+            let _ = display_math(mut v, i, tex, o.size, o.width, f)
         },
-        .Item { marker, spans } => {
-            v.row_ix(i, ui.Box { gap: 8.0 }) { mut v =>
-                v.text("marker", marker, v.style(ink(l.muted, 13.5, ui.FACE_REGULAR)))
-                spans_block(mut v, 0, spans, ink(l.text, 13.5, if all_strong(spans) { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }), f)
+        .Table { head, rows, align } => draw_table(mut v, i, head, rows, align, fb.h, f, o),
+        .Array { rows, matrix } => draw_array(mut v, i, rows, matrix, fb.h, f),
+        .Rule => {
+            v.col_ix(i, ui.Box { w: .Fixed(o.width), h: .Fixed(fb.h) }) { mut v =>
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 4.0, o.width, 1.0), fill: l.border })
             }
         },
-        .Quote(spans) => {
-            v.col_ix(i, ui.Box { style: v.style(ui.Style { bg: .Some(l.raised), radius: 6.0, pad: ui.Insets.xy(12.0, 8.0) }) }) { mut v =>
-                spans_block(mut v, 0, spans, ink(l.muted, 13.5, ui.FACE_REGULAR), f)
+        _ => {
+            v.col_ix(i, ui.Box { w: .Fixed(o.width), h: .Fixed(fb.h) }) { mut v =>
+                if b is .Quote(_) {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 3.0, fb.h), fill: l.border })
+                }
+                if b is .Item { marker, depth, .. } && fb.lines.len() > 0 {
+                    let first = fb.lines[0]
+                    let font = ui.Font.sized(o.size, ui.FACE_REGULAR)
+                    let mw = v.measure_text(marker, font)
+                    let x0 = (depth.to_u64() + 1).to_f64().to_f32() * LIST_INDENT
+                    let mx = std.num.max(x0 - mw - 6.0, x0 - LIST_INDENT)
+                    let _ = v.paint_text(marker, ui.PaintText { at: ui.Rect.new(mx, first.base - o.size * TEXT_ASCENT, mw + 4.0, o.size * 1.3), color: o.color ?? l.text, font })
+                }
+                let color = if b is .Quote(_) { o.color ?? l.muted } else { o.color ?? l.text }
+                for li in 0..fb.lines.len() {
+                    draw_line(mut v, li, fb.lines[li], fb.text_start, color, f, o)
+                }
             }
         },
-        .Code { lang: _, text } => mono_block(mut v, i, text, f),
-        .Math(tex) => mono_block(mut v, i, tex, f),
-        .Table(rows) => mono_block(mut v, i, table_text(rows), f),
     }
 }
 
-priv fn mono_block(mut v: ui.View<Msg>, i: u64, text: str, f: Frame) {
+/// One line of inline text: selection, code backgrounds, words and formulas painted on the row,
+/// then chips and link targets placed between them.
+priv fn draw_line(mut v: ui.View<Msg>, li: u64, line: Line, block_start: u64, color: ui.Color, f: Frame, o: RichOpts) {
     let l = f.look
-    v.col_ix(i, ui.Box { style: v.style(ui.Style { bg: .Some(l.code_bg), radius: 6.0, pad: ui.Insets.xy(12.0, 10.0) }) }) { mut v =>
-        v.text("code", text, v.style(ink(l.text, 12.5, ui.FACE_MONO)))
-    }
-}
-
-/// A block's text, then its chips.
-priv fn spans_block(mut v: ui.View<Msg>, i: u64, spans: [Inline], style: ui.Style, f: Frame) {
-    let text = plain(spans)
-    let found = chips(spans)
-    v.col_ix(i, ui.Box { gap: 6.0 }) { mut v =>
-        if !text.is_empty() {
-            v.text("text", text, v.style(style))
-        }
-        if !found.is_empty() {
-            v.row("chips", ui.Box { gap: 6.0 }) { mut v =>
-                for j in 0..found.len() {
-                    chip(mut v, j, found[j], f)
+    v.row_ix(li, ui.Box { w: .Fixed(o.width), h: .Fixed(line.h) }) { mut v =>
+        if o.selection is .Some(r) {
+            for p in line.pieces {
+                if let_select(p, r.start, r.end) is .Some((x0, x1)) {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x0, 0.0, x1 - x0, line.h), fill: l.accent.with_alpha(0.2) })
                 }
             }
         }
+        for p in line.pieces {
+            if p.kind == KIND_WORD && p.ink.code {
+                let size = p.font.size_pt
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x, line.base - size * TEXT_ASCENT - 1.0, p.w, size * (TEXT_ASCENT + TEXT_DESCENT) + 2.0), fill: l.raised, radius: 4.0 })
+            }
+        }
+        for p in line.pieces {
+            if p.kind == KIND_WORD || p.kind == KIND_CARET {
+                let size = p.font.size_pt
+                let x = p.x + (if p.ink.code { CODE_PAD } else { 0.0 })
+                let ink_color = if p.kind == KIND_CARET { l.muted } else if !p.link.is_empty() { l.accent } else { color }
+                let _ = v.paint_text(p.text, ui.PaintText { at: ui.Rect.new(x, line.base - size * TEXT_ASCENT, p.w + size, size * (TEXT_ASCENT + TEXT_DESCENT) + 2.0), color: ink_color, font: p.font })
+                if !p.link.is_empty() {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x, line.base + 1.5, p.w, 1.0), fill: l.accent.with_alpha(0.6) })
+                }
+                if p.ink.strike {
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x, line.base - size * 0.3, p.w, 1.0), fill: ink_color })
+                }
+            } else if p.kind == KIND_SPACE && (p.ink.strike || !p.link.is_empty()) && p.w > 0.0 {
+                let y = if p.ink.strike { line.base - o.size * 0.3 } else { line.base + 1.5 }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(p.x, y, p.w, 1.0), fill: if p.ink.strike { color } else { l.accent.with_alpha(0.6) } })
+            } else if p.kind == KIND_MATH && p.formula is .Some(m) {
+                paint_formula(mut v, m, p.x + 1.0, line.base, color)
+            }
+        }
+        let cursor: f32 = 0.0
+        for j in 0..line.pieces.len() {
+            let p = line.pieces[j]
+            if p.kind == KIND_CHIP && p.chip is .Some(chip) {
+                if p.x > cursor {
+                    v.spacer("s$j", .Fixed(p.x - cursor), .Fixed(1.0))
+                }
+                draw_chip(mut v, j, chip, p.w, line, o.size, f)
+                cursor = p.x + p.w
+            } else if !p.link.is_empty() && p.kind == KIND_WORD {
+                if p.x > cursor {
+                    v.spacer("s$j", .Fixed(p.x - cursor), .Fixed(1.0))
+                }
+                let target = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.accent.with_alpha(0.08)), radius: 3.0 })
+                v.button_box("link$j", "", .Fixed(p.w), .Fixed(line.h), target, Msg.Text(.OpenLink(p.link.clone())))
+                cursor = p.x + p.w
+            }
+        }
     }
 }
 
-priv fn chip(mut v: ui.View<Msg>, j: u64, c: Inline, f: Frame) {
+/// The x range a selection `[start, end)` covers on a piece, if any.
+priv fn let_select(p: Piece, start: u64, end: u64) -> Option<(f32, f32)> {
+    if p.kind == KIND_CHIP || p.kind == KIND_CARET {
+        return .None
+    }
+    let a = std.num.max(start, p.start)
+    let b = std.num.min(end, p.start + p.count)
+    if b <= a {
+        return .None
+    }
+    if p.kind == KIND_MATH || p.kind == KIND_SPACE || p.adv.is_empty() {
+        return .Some((p.x, p.x + std.num.max(p.w, 3.0)))
+    }
+    let x = p.x + (if p.ink.code { CODE_PAD } else { 0.0 })
+    let x0 = x
+    for k in 0..(a - p.start) {
+        x0 += p.adv[k]
+    }
+    let x1 = x0
+    for k in (a - p.start)..(b - p.start) {
+        x1 += p.adv[k]
+    }
+    .Some((x0, x1))
+}
+
+priv fn draw_chip(mut v: ui.View<Msg>, j: u64, chip: Chip, w: f32, line: Line, size: f32, f: Frame) {
     let l = f.look
-    match c {
-        .Cite(cite) => {
-            let title = f.titles.get_cloned(cite.source_id) ?? "source"
-            let label = if cite.section.is_empty() { title } else { cite.section.clone() }
-            let section: Option<str> = if cite.section.is_empty() { .None } else { .Some(cite.section.clone()) }
-            v.button_styled("c$j", "↗ $label", v.style(l.chip()), Msg.App(.OpenSource { source_id: cite.source_id.clone(), section }))
-        },
-        .Offer(focus) => {
-            let label = if focus.is_empty() { "▸ Quiz me" } else { "▸ Quiz me: ${mint.learning.clip(focus, 60)}" }
-            v.button_styled("c$j", label, v.style(l.chip()), Msg.App(.RunCommand { command: .Quiz, arg: focus.clone() }))
-        },
-        _ => {},
+    let (font, h, pad) = chip_metrics(chip.look)
+    // Centred on the middle of the small letters around it.
+    let top = std.num.clamp(line.base - size * 0.35 - h / 2.0, 0.0, std.num.max(line.h - h, 0.0))
+    let style = if chip.look == 0 {
+        ui.Style { bg: .Some(l.code_bg), hover_bg: .Some(l.raised), border_w: 1.0, border: .Some(l.border), radius: 99.0, pad: ui.Insets.xy(pad, 0.0), color: .Some(l.muted), hover_color: .Some(l.text), font }
+    } else if chip.look == 1 {
+        ui.Style { bg: .Some(l.surface), hover_bg: .Some(l.code_bg), border_w: 1.0, border: .Some(l.border), radius: 7.0, pad: ui.Insets.xy(pad, 0.0), color: .Some(l.text), font, shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: 0.08 }
+    } else {
+        ui.Style { bg: .Some(l.raised), hover_bg: .Some(l.border), radius: 99.0, pad: ui.Insets.xy(pad, 0.0), color: .Some(l.muted), hover_color: .Some(l.text), font }
+    }
+    v.col("chip$j", ui.Box { w: .Fixed(w), h: .Fixed(line.h), pad: ui.Insets { left: 3.0, top, right: 3.0, bottom: 0.0, specified: true } }) { mut v =>
+        v.button_box("c", chip.label, .Hug, .Fixed(h), v.style(style), chip.msg.clone())
+    }
+}
+
+/// A pipe table: header in bold, cells padded, a border around each.
+priv fn draw_table(mut v: ui.View<Msg>, i: u64, head: [Vec<Inline>], rows: [Vec<Vec<Inline>>], align: [Align], h: f32, f: Frame, o: RichOpts) {
+    let l = f.look
+    let cells = table_plain(head, rows)
+    let cols: u64 = 0
+    for r in cells {
+        cols = std.num.max(cols, r.len())
+    }
+    let body = ui.Font.sized(o.size, ui.FACE_REGULAR)
+    let bold = ui.Font.sized(o.size, ui.FACE_SEMIBOLD)
+    let widths: Vec<f32> = []
+    for c in 0..cols {
+        let w: f32 = 0.0
+        for r in 0..cells.len() {
+            if c < cells[r].len() {
+                w = std.num.max(w, v.measure_text(cells[r][c], if r == 0 { bold } else { body }))
+            }
+        }
+        widths.push(w + 14.0)
+    }
+    let rh = table_row_h(o.size)
+    let color = o.color ?? l.text
+    v.col_ix(i, ui.Box { w: .Fixed(o.width), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let y: f32 = 0.0
+        for r in 0..cells.len() {
+            let x: f32 = 0.0
+            for c in 0..cols {
+                let w = widths[c]
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w + 1.0, rh + 1.0), fill: ui.Color.clear(), border_w: 1.0, border_color: l.border })
+                if c < cells[r].len() {
+                    let font = if r == 0 { bold } else { body }
+                    let tw = v.measure_text(cells[r][c], font)
+                    let a: Align = if c < align.len() { align[c] } else { .Left }
+                    let tx = match a {
+                        .Left => x + 7.0,
+                        .Center => x + (w - tw) / 2.0,
+                        .Right => x + w - 7.0 - tw,
+                    }
+                    let _ = v.paint_text(cells[r][c], ui.PaintText { at: ui.Rect.new(tx, y + (rh - o.size * (TEXT_ASCENT + TEXT_DESCENT)) / 2.0, tw + o.size, o.size * 1.3), color, font })
+                }
+                x += w
+            }
+            y += rh
+        }
+    }
+}
+
+/// An ```` ```array ```` grid (`.array-view`): cells in boxes, with their indexes in small type.
+priv fn draw_array(mut v: ui.View<Msg>, i: u64, rows: [Vec<str>], matrix: bool, h: f32, f: Frame) {
+    let l = f.look
+    let font = ui.Font.sized(12.5, ui.FACE_REGULAR)
+    let small = ui.Font.sized(10.5, ui.FACE_REGULAR)
+    let ch: f32 = 30.0
+    let cols: u64 = 0
+    for r in rows {
+        cols = std.num.max(cols, r.len())
+    }
+    let widths: Vec<f32> = []
+    for c in 0..cols {
+        let w: f32 = 34.0
+        for r in rows {
+            if c < r.len() {
+                w = std.num.max(w, v.measure_text(r[c], font) + 16.0)
+            }
+        }
+        widths.push(w)
+    }
+    let label_w: f32 = if matrix { std.num.max(v.measure_text("${rows.len()}", small) + 12.0, 22.0) } else { 0.0 }
+    v.col_ix(i, ui.Box { h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let top: f32 = if matrix { 20.0 } else { 0.0 }
+        // Column numbers: above a matrix, under a list.
+        let index_y = if matrix { 2.0 } else { ch + 4.0 }
+        let x = label_w
+        for c in 0..cols {
+            let label = "$c"
+            let tw = v.measure_text(label, small)
+            let _ = v.paint_text(label, ui.PaintText { at: ui.Rect.new(x + (widths[c] - tw) / 2.0, index_y, tw + 10.0, 14.0), color: l.muted, font: small })
+            x += widths[c]
+        }
+        for r in 0..rows.len() {
+            let y = top + r.to_f64().to_f32() * ch
+            if matrix {
+                let label = "$r"
+                let tw = v.measure_text(label, small)
+                let _ = v.paint_text(label, ui.PaintText { at: ui.Rect.new(label_w - 6.0 - tw, y + (ch - 14.0) / 2.0, tw + 10.0, 14.0), color: l.muted, font: small })
+            }
+            let x = label_w
+            for c in 0..cols {
+                let filled = c < rows[r].len()
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, widths[c] + 1.0, ch + 1.0), fill: if filled { l.surface } else { l.code_bg }, border_w: 1.0, border_color: l.border })
+                if filled {
+                    let tw = v.measure_text(rows[r][c], font)
+                    let _ = v.paint_text(rows[r][c], ui.PaintText { at: ui.Rect.new(x + (widths[c] - tw) / 2.0, y + (ch - 12.5 * (TEXT_ASCENT + TEXT_DESCENT)) / 2.0, tw + 12.5, 16.0), color: l.text, font })
+                }
+                x += widths[c]
+            }
+        }
+    }
+}
+
+/// One line of inline Markdown (a title, an option label) in `style`'s colour and size, cut to
+/// the line. No chips, no selection.
+pub fn rich_line(mut v: ui.View<Msg>, key: str, text: str, f: Frame, width: f32, size: f32, color: ui.Color) {
+    let s = Setting { size, face: ui.FACE_REGULAR, line: BODY_LINE, color, x0: 0.0, width: 100000.0 }
+    let lines = lay_out_inline(mut v, parse_inline(text.replace("\n", " ")), 0, s, false, f)
+    let o = RichOpts { width, color: .Some(color), size }
+    let h = if lines.len() > 0 { lines[0].h } else { size * BODY_LINE }
+    v.col(key, ui.Box { w: .Fixed(width), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        if lines.len() > 0 {
+            draw_line(mut v, 0, lines[0], 0, color, f, o)
+        }
     }
 }

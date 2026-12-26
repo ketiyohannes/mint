@@ -1,6 +1,32 @@
 namespace mint.ui
 
-// The multi-line text box. Owned by U1b.
+// Text on screen that is not the app's data: the selection in rendered tutor and source text, the
+// clipboard and links it hands to the system, and the multi-line text boxes and code editors,
+// which are AppKit text views hosted in the window (`platform/darwin/textview_darwin.m`).
+//
+// Public API:
+//   Selection   rich_text_in(.., RichOpts.selectable(width, block_id, s.text)) makes text
+//               selectable; `s.text.selection` is the selected `TextRange` (block + character
+//               offsets into `rich_block_text`), `selection_quote(text, range)` its words.
+//   Text box    text_box(mut v, s.text, TextBoxSpec {..}) draws one; its text is
+//               `text_value(s.text, key)`; owners reset it with `set_text(mut s.text, key, text)`.
+//               Enter, Cmd+Enter, Escape and Up at the start send the spec's `on_*` messages.
+//   Code editor code_editor(mut v, s.text, CodeEditorSpec {..}) in `code_editor.blood`.
+//   Window loop `text_turn(..)` once a turn: it syncs the views and returns messages to send.
+
+/// A point in rendered text: a block and a character offset into its text.
+@derive(std.Eq, Show)
+pub struct TextPoint {
+    pub block_id: str,
+    pub at: u64,
+}
+
+/// A request for the diagram on screen, from a `[[highlight:...]]` or `[[set:...]]` chip.
+@derive(std.Eq, Show)
+pub enum DiagramCmd {
+    Highlight(str),
+    Set { param: str, value: str },
+}
 
 /// Which text field has the keyboard, by key, and the text selected in a rendered block. The
 /// selection is what the selection bar acts on, in the same terms as an anchor.
@@ -8,6 +34,35 @@ namespace mint.ui
 pub struct TextLocal {
     pub focused: Option<str>,
     pub selection: Option<mint.model.TextRange>,
+    /// Where the pointer went down to select, while it is held, and after for Shift-click.
+    pub anchor: Option<TextPoint> = .None,
+    pub dragging: bool = false,
+    /// Text to put on the clipboard; `clip_seq` counts requests so each is written once.
+    pub clip: str = "",
+    pub clip_seq: u64 = 0,
+    /// The code whose Copy button reads "Copied" for a moment.
+    pub copied: Option<str> = .None,
+    /// A link to open in the system browser; `open_seq` counts requests.
+    pub open: str = "",
+    pub open_seq: u64 = 0,
+    /// The last diagram request; `diagram_seq` counts them.
+    pub diagram: Option<DiagramCmd> = .None,
+    pub diagram_seq: u64 = 0,
+    /// Text boxes and code editors: what the view holds, by key.
+    pub values: Map<str, str> = Map.new(),
+    /// Text an owner put in a box, by key, with a count so the view takes each change once.
+    pub sets: Map<str, TextSet> = Map.new(),
+    /// The height each box's text needs, by key.
+    pub heights: Map<str, f32> = Map.new(),
+    /// The specs of the boxes on screen, by slot, as their owners last drew them.
+    pub specs: Map<u32, TextSpec> = Map.new(),
+}
+
+/// Text an owner put in a box, and how many times one was put there.
+@derive(std.Eq, Show)
+pub struct TextSet {
+    pub text: str,
+    pub seq: u64,
 }
 
 @derive(std.Eq)
@@ -16,6 +71,25 @@ pub enum TextMsg {
     Blur,
     Select(mint.model.TextRange),
     ClearSelection,
+    /// The pointer went down in selectable text; `extend` (Shift) keeps the old anchor.
+    Press { block_id: str, at: u64, extend: bool },
+    /// The held pointer moved over selectable text.
+    DragTo { block_id: str, at: u64 },
+    Release,
+    /// Puts text on the clipboard.
+    Copy(str),
+    /// A code block's Copy button.
+    CopyCode(str),
+    /// The "Copied" moment is over.
+    CopiedDone,
+    OpenLink(str),
+    Diagram(DiagramCmd),
+    /// A box's view changed its text.
+    Edited { key: str, text: str },
+    /// A box's text needs this height.
+    Height { key: str, h: f32 },
+    /// The boxes on screen and what their owners want from them.
+    Mount(Vec<TextSpec>),
 }
 
 priv fn update_text(mut s: Screen, move m: TextMsg) {
@@ -24,6 +98,137 @@ priv fn update_text(mut s: Screen, move m: TextMsg) {
         .Blur => s.text.focused = .None,
         // A range with no width is a caret: nothing is selected.
         .Select(r) => s.text.selection = if r.end > r.start { .Some(r) } else { .None },
-        .ClearSelection => s.text.selection = .None,
+        .ClearSelection => {
+            s.text.selection = .None
+            s.text.anchor = .None
+            s.text.dragging = false
+        },
+        .Press { block_id, at, extend } => {
+            let keep = extend && s.text.anchor is .Some(a) && a.block_id == block_id
+            if keep {
+                drag_to(mut s.text, block_id, at)
+            } else {
+                s.text.anchor = .Some(TextPoint { block_id, at })
+                s.text.selection = .None
+            }
+            s.text.dragging = true
+        },
+        .DragTo { block_id, at } => drag_to(mut s.text, block_id, at),
+        .Release => s.text.dragging = false,
+        .Copy(text) => put_clip(mut s.text, text),
+        .CopyCode(code) => {
+            put_clip(mut s.text, code.clone())
+            s.text.copied = .Some(code)
+        },
+        .CopiedDone => s.text.copied = .None,
+        .OpenLink(url) => {
+            let safe = safe_url(url)
+            if !safe.is_empty() {
+                s.text.open = safe
+                s.text.open_seq += 1
+            }
+        },
+        .Diagram(cmd) => {
+            s.text.diagram = .Some(cmd)
+            s.text.diagram_seq += 1
+        },
+        .Edited { key, text } => s.text.values.insert(key, text),
+        .Height { key, h } => s.text.heights.insert(key, h),
+        .Mount(specs) => {
+            s.text.specs = Map.new()
+            for spec in move specs {
+                s.text.specs.insert(spec.slot, spec)
+            }
+        },
     }
+}
+
+/// Extends the selection from the anchor to `at`, when both are in the same block.
+priv fn drag_to(mut t: TextLocal, block_id: str, at: u64) {
+    let .Some(a) = t.anchor.clone() else {
+        return
+    }
+    if a.block_id != block_id {
+        return
+    }
+    let start = std.num.min(a.at, at)
+    let end = std.num.max(a.at, at)
+    t.selection = if end > start { .Some(mint.model.TextRange { block_id: block_id.clone(), start, end }) } else { .None }
+}
+
+priv fn put_clip(mut t: TextLocal, text: str) {
+    if text.is_empty() {
+        return
+    }
+    t.clip = text.clone()
+    t.clip_seq += 1
+}
+
+/// The words a range covers in a block's text (`rich_block_text`), by character offsets.
+pub fn selection_quote(block_text: str, r: mint.model.TextRange) -> str {
+    char_slice(block_text, r.start, r.end)
+}
+
+/// Characters `start..end` of `s`.
+pub fn char_slice(s: str, start: u64, end: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n >= end {
+            break
+        }
+        if n >= start {
+            std.text.push_scalar(mut out, c)
+        }
+        n += 1
+    }
+    out
+}
+
+/// What a box holds: what its view last reported, else what its owner last put there.
+pub fn text_value(t: TextLocal, key: str) -> str {
+    if t.values.get_cloned(key) is .Some(v) {
+        return v
+    }
+    if t.sets.get_cloned(key) is .Some(set) {
+        return set.text
+    }
+    ""
+}
+
+/// Puts `text` in the box `key`, replacing what the learner typed (after sending, or a reset).
+pub fn set_text(mut t: TextLocal, key: str, text: str) {
+    let seq = if t.sets.get_cloned(key) is .Some(set) { set.seq + 1 } else { 1 }
+    t.sets.insert(key.clone(), TextSet { text: text.clone(), seq })
+    t.values.insert(key.clone(), text.clone())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text boxes and code editors
+// ---------------------------------------------------------------------------------------------
+
+/// What an owner wants from one hosted text view. The `on_*` lists hold at most one message each,
+/// sent when that key is pressed in the view (a list, as a message cannot hold itself directly).
+@derive(std.Eq)
+pub struct TextSpec {
+    pub key: str,
+    /// `SLOT_TEXT_FIRST` plus the box's index on screen, or `SLOT_CODE_EDITOR`.
+    pub slot: u32,
+    /// A code editor: monospaced, coloured, Tab indents.
+    pub code: bool = false,
+    /// The code's language id (`highlight.blood`).
+    pub language: str = "plain",
+    pub placeholder: str = "",
+    pub font_size: f32 = 13.5,
+    /// Enter sends `on_submit`, Shift+Enter breaks the line; otherwise Enter breaks the line.
+    pub submit_on_enter: bool = false,
+    pub read_only: bool = false,
+    pub on_submit: Vec<Msg> = [],
+    /// Cmd+Enter: run the code, or send the answer it is part of.
+    pub on_run: Vec<Msg> = [],
+    pub on_escape: Vec<Msg> = [],
+    /// Up with the caret at the very start (the composer edits the last message).
+    pub on_up: Vec<Msg> = [],
+    /// Sent after each change, once `text_value` has the new text.
+    pub on_change: Vec<Msg> = [],
 }

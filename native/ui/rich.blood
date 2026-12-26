@@ -1,9 +1,19 @@
 namespace mint.ui
 
-// RichText parsing: the Markdown subset mint renders for every tutor-written string, plus the
-// `[[cite:...]]` and `[[offer:...]]` directives of `src/shared/directives.ts`. pkg/ui text nodes
-// carry one style each and cannot wrap across nodes, so inline emphasis, links and inline math
-// become plain text inside their paragraph; directives become chips drawn after it.
+// Tutor text: the Markdown mint renders for every tutor-written string (GFM paragraphs, headings,
+// lists, quotes, tables, fenced code, rules), LaTeX formulas (`$..$`, `\(..\)`, `$$..$$`, `\[..\]`),
+// ```` ```array ```` JSON grids, and the directives of `src/shared/directives.ts`. This file parses;
+// `rich_draw.blood` lays it out and draws it.
+//
+// Public API (for every unit that shows tutor or source text):
+//   rich_text(mut v, key, text, f)               tutor text at a width taken from the window
+//   rich_text_in(mut v, key, text, f, opts)      the same at `opts.width`, selectable when
+//                                                `opts.block_id` is set (see `RichOpts`)
+//   rich_line(mut v, key, text, f, style)        one line of inline Markdown (titles, labels)
+//   rich_block_text(text) -> str                 the text selection offsets count in
+//   plain(parse_inline(text)) -> str             readable text without Markdown marks
+// Selection arrives as `Msg.Text(.Select(TextRange))`, highlights come back through
+// `RichOpts.selection`, Copy goes through `Msg.Text(.Copy(text))` (`text_box.blood`).
 
 /// The longest directive body, as `DIRECTIVE_RE` allows.
 priv const MAX_DIRECTIVE_BODY: u64 = 600
@@ -11,6 +21,13 @@ priv const MAX_DIRECTIVE_BODY: u64 = 600
 priv const MAX_OFFER_ARG: u64 = 300
 /// Opens and closes a display formula.
 priv const DISPLAY_MATH: str = "$$$$"
+/// An ```` ```array ```` grid shows at most this many rows, as `renderArray` allows.
+priv const MAX_ARRAY_ROWS: u64 = 200
+/// A 2-D grid row has at most this many cells.
+priv const MAX_ARRAY_COLS: u64 = 50
+/// A grid cell longer than this is cut, with an ellipsis, to `ARRAY_CELL_CUT` characters.
+priv const MAX_ARRAY_CELL: u64 = 40
+priv const ARRAY_CELL_CUT: u64 = 37
 
 /// A `[[cite:<sourceId>|<section label>|<short exact quote>]]` directive.
 @derive(std.Eq, Show)
@@ -26,37 +43,62 @@ pub enum Directive {
     Cite(Cite),
     /// `[[offer:<tool>|<arg>]]`: a button that runs a tool in the chat.
     Offer { tool: str, arg: str },
-    /// `[[highlight:...]]` and `[[set:...]]` move a diagram, which the port does not have.
-    Diagram,
+    /// `[[highlight:<elementId>]]`: emphasise a part of the diagram on screen.
+    Highlight(str),
+    /// `[[set:<paramId>=<number>]]`: move a slider of the diagram on screen; `value` as written.
+    Set { param: str, value: str },
 }
 
-/// A run of text inside a block.
+/// How a run of text is set.
+@derive(std.Eq, Show, Copy, Hash)
+pub struct Ink {
+    pub bold: bool = false,
+    pub italic: bool = false,
+    pub strike: bool = false,
+    pub code: bool = false,
+}
+
+/// A run inside a block.
 @derive(std.Eq, Show)
 pub enum Inline {
-    Text(str),
-    /// `**bold**` or `__bold__`.
-    Strong(str),
-    /// `` `code` ``.
-    Code(str),
+    /// Text set in `ink`; `link` is the address it opens, empty when it is no link.
+    Text { text: str, ink: Ink, link: str },
     /// `$...$` or `\(...\)`, kept as TeX source.
     Math(str),
     Cite(Cite),
-    /// A quiz offer; the text is its focus.
-    Offer(str),
+    /// A tool offer: `tool` is quiz, code or diagram.
+    Offer { tool: str, arg: str },
+    /// `[[highlight:...]]`.
+    Highlight(str),
+    /// `[[set:...]]`.
+    Set { param: str, value: str },
+}
+
+/// How a table column lines up its cells.
+@derive(std.Eq, Show, Copy)
+pub enum Align {
+    Left,
+    Center,
+    Right,
 }
 
 @derive(std.Eq, Show)
 pub enum Block {
     Para(Vec<Inline>),
     Heading { level: u8, spans: Vec<Inline> },
-    /// A list item; `marker` is "•" or its number, such as "2.".
-    Item { marker: str, spans: Vec<Inline> },
+    /// A list item; `marker` is "•" or its number, such as "2."; `depth` counts nesting from 0.
+    Item { marker: str, depth: u8, spans: Vec<Inline> },
     Quote(Vec<Inline>),
     Code { lang: str, text: str },
     /// A display formula (`$$...$$` or `\[...\]`), kept as TeX source.
     Math(str),
-    /// A pipe table, by row and cell.
-    Table(Vec<Vec<str>>),
+    /// A pipe table: its header row, its body rows, and each column's alignment.
+    Table { head: Vec<Vec<Inline>>, rows: Vec<Vec<Vec<Inline>>>, align: Vec<Align> },
+    /// An ```` ```array ```` block: cells by row. `matrix` is a 2-D array, drawn with row and
+    /// column numbers; otherwise one row with its indexes under it.
+    Array { rows: Vec<Vec<str>>, matrix: bool },
+    /// A `---` divider.
+    Rule,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -99,21 +141,21 @@ priv fn is_space(b: u8) -> bool {
     b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
-/// Whether `s` is `[\w.-]+ = -?\d+(\.\d+)?` with optional spaces, as `[[set:...]]` requires.
-priv fn is_setting(s: str) -> bool {
+/// The name and value of `[\w.-]+ = -?\d+(\.\d+)?` with optional spaces, as `[[set:...]]` requires.
+priv fn setting(s: str) -> Option<(str, str)> {
     let t = s.trim()
     let .Some(eq) = find_from(t, "=", 0) else {
-        return false
+        return .None
     }
     let name = t[0..eq].trim()
     let value = t[eq + 1..t.len()].trim()
     if name.is_empty() || value.is_empty() {
-        return false
+        return .None
     }
     for i in 0..name.len() {
         let b = name.byte(i)
         if !is_word_byte(b) && b != '.' && b != '-' {
-            return false
+            return .None
         }
     }
     let at: u64 = if value.starts_with("-") { 1 } else { 0 }
@@ -127,10 +169,10 @@ priv fn is_setting(s: str) -> bool {
         } else if b == '.' && !dot {
             dot = true
         } else {
-            return false
+            return .None
         }
     }
-    digits > 0 && (!dot || after_dot > 0)
+    if digits > 0 && (!dot || after_dot > 0) { .Some((name, value)) } else { .None }
 }
 
 /// One directive, or `None` when its body is invalid (it then stays as literal text).
@@ -150,7 +192,8 @@ pub fn parse_directive(kind: str, body: str) -> Option<Directive> {
         return .Some(.Cite(Cite { source_id: id, section, quote }))
     }
     if kind == "highlight" {
-        return if body.trim().is_empty() { .None } else { .Some(.Diagram) }
+        let element = body.trim()
+        return if element.is_empty() { .None } else { .Some(.Highlight(element)) }
     }
     if kind == "offer" {
         let parts = body.split("|")
@@ -166,7 +209,10 @@ pub fn parse_directive(kind: str, body: str) -> Option<Directive> {
         return .Some(.Offer { tool, arg })
     }
     if kind == "set" {
-        return if is_setting(body) { .Some(.Diagram) } else { .None }
+        let .Some((param, value)) = setting(body) else {
+            return .None
+        }
+        return .Some(.Set { param, value })
     }
     .None
 }
@@ -199,16 +245,24 @@ priv fn directive_at(text: str, at: u64) -> Option<(Directive, u64)> {
     .None
 }
 
+/// The directives in `text`, in order (`extractDirectives`).
+pub fn directives_in(text: str) -> Vec<Directive> {
+    let out: Vec<Directive> = []
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '[' && directive_at(text, i) is .Some((d, next)) {
+            out.push(d)
+            i = next
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------------------------
 // Inline runs
 // ---------------------------------------------------------------------------------------------
-
-priv fn push_text(mut out: Vec<Inline>, mut pending: str) {
-    if pending.is_empty() {
-        return
-    }
-    out.push(.Text(std.mem.replace(mut pending, "")))
-}
 
 /// Where inline math opened at `at` (a `$`) closes, by the rule of `markdown.ts`: no space just
 /// inside either `$`, no newline, and no digit right after the closing one (so "$5 and $10" is
@@ -247,85 +301,229 @@ priv fn closing(text: str, from: u64, marker: str) -> Option<u64> {
     .Some(i)
 }
 
-/// The inline runs of one block's text.
-pub fn parse_inline(text: str) -> Vec<Inline> {
-    let out: Vec<Inline> = []
-    let pending = ""
+/// Where a `*` or `_` emphasis opened at `at` closes: not before a space, and for `_` not inside
+/// a word, so `snake_case` stays text.
+priv fn emphasis_end(text: str, at: u64, marker: u8) -> Option<u64> {
+    let j = at + 1
+    while j < text.len() {
+        let b = text.byte(j)
+        if b == '\n' {
+            return .None
+        }
+        if b == marker && j > at + 1 && !is_space(text.byte(j - 1)) {
+            let doubled = j + 1 < text.len() && text.byte(j + 1) == marker
+            let word_after = j + 1 < text.len() && is_word_byte(text.byte(j + 1))
+            if !doubled && !(marker == '_' && word_after) {
+                return .Some(j)
+            }
+            if doubled {
+                j += 2
+                continue
+            }
+        }
+        j += 1
+    }
+    .None
+}
+
+/// The address of a bare `http://` or `https://` link starting at `at`, which ends before a
+/// space or `<`, without trailing punctuation.
+priv fn bare_url(text: str, at: u64) -> Option<str> {
+    let rest = text[at..text.len()]
+    if !rest.starts_with("http://") && !rest.starts_with("https://") {
+        return .None
+    }
+    if at > 0 && is_word_byte(text.byte(at - 1)) {
+        return .None
+    }
+    let end = at
+    while end < text.len() && !is_space(text.byte(end)) && text.byte(end) != '<' && text.byte(end) != '>' {
+        end += 1
+    }
+    while end > at {
+        let b = text.byte(end - 1)
+        if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == ')' || b == '\'' || b == '"' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    let url = text[at..end].clone()
+    if url.ends_with("://") { .None } else { .Some(url) }
+}
+
+/// Whether the opener of a link label at `at` (a `[`) closes as `[label](url)`: the label's end
+/// and the address's end, or `None`.
+priv fn link_at(text: str, at: u64) -> Option<(u64, u64)> {
+    let depth: u64 = 0
+    let j = at + 1
+    while j < text.len() {
+        let b = text.byte(j)
+        if b == '\n' {
+            return .None
+        }
+        if b == '[' {
+            depth += 1
+        } else if b == ']' {
+            if depth == 0 {
+                break
+            }
+            depth -= 1
+        }
+        j += 1
+    }
+    if j + 1 >= text.len() || text.byte(j + 1) != '(' {
+        return .None
+    }
+    let .Some(close) = find_from(text, ")", j + 2) else {
+        return .None
+    }
+    let url = text[j + 2..close].trim()
+    if url.is_empty() || url.contains(" ") || url.contains("\n") {
+        return .None
+    }
+    .Some((j, close))
+}
+
+/// The address a link opens: only web and mail links leave the app.
+pub fn safe_url(url: str) -> str {
+    let lower = ascii_lower(url.trim())
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") { url.trim() } else { "" }
+}
+
+/// Collects inline runs into `out`, keeping runs of the same look together.
+priv struct Runs {
+    out: Vec<Inline>,
+    pending: str,
+    ink: Ink,
+    link: str,
+}
+
+priv fn Runs.flush(mut r: Runs) {
+    if r.pending.is_empty() {
+        return
+    }
+    let text = std.mem.replace(mut r.pending, "")
+    r.out.push(.Text { text, ink: r.ink, link: r.link.clone() })
+}
+
+/// Text in a different look: what is pending first, then `text` in `ink`.
+priv fn Runs.styled(mut r: Runs, text: str, ink: Ink, link: str) {
+    r.flush()
+    if !text.is_empty() {
+        r.out.push(.Text { text: text.clone(), ink, link: link.clone() })
+    }
+}
+
+priv fn Runs.atom(mut r: Runs, move x: Inline) {
+    r.flush()
+    r.out.push(move x)
+}
+
+/// Parses `text` in `ink`, linked to `link`, into `out`.
+priv fn inline_into(mut out: Vec<Inline>, text: str, ink: Ink, link: str) {
+    let r = Runs { out: [], pending: "", ink, link: link.clone() }
     let i: u64 = 0
     while i < text.len() {
         let b = text.byte(i)
         if b == '[' {
             if directive_at(text, i) is .Some((d, next)) {
-                match d {
-                    .Cite(c) => {
-                        push_text(mut out, mut pending)
-                        out.push(.Cite(c))
-                    },
-                    .Offer { tool, arg } => {
-                        if tool == "quiz" {
-                            push_text(mut out, mut pending)
-                            out.push(.Offer(arg))
-                        }
-                    },
-                    .Diagram => {},
+                match move d {
+                    .Cite(c) => r.atom(.Cite(c)),
+                    .Offer { tool, arg } => r.atom(.Offer { tool, arg }),
+                    .Highlight(e) => r.atom(.Highlight(e)),
+                    .Set { param, value } => r.atom(.Set { param, value }),
                 }
                 i = next
                 continue
             }
-            // `[label](url)`: the label, as links open nowhere from a tutor message.
-            if find_from(text, "](", i) is .Some(mid) && !text[i + 1..mid].contains("\n") && !text[i + 1..mid].contains("[") {
-                if find_from(text, ")", mid) is .Some(close) && !text[mid..close].contains(" ") {
-                    pending.push(text[i + 1..mid])
-                    i = close + 1
-                    continue
-                }
+            if link_at(text, i) is .Some((label_end, close)) {
+                r.flush()
+                let url = safe_url(text[label_end + 2..close])
+                inline_into(mut r.out, text[i + 1..label_end], ink, if url.is_empty() { link.clone() } else { url })
+                i = close + 1
+                continue
+            }
+        }
+        if b == '<' {
+            // `<https://...>` autolinks.
+            if find_from(text, ">", i) is .Some(close) && bare_url(text[i + 1..close], 0) is .Some(url) && url.len() == close - i - 1 {
+                r.styled(url, ink, url)
+                i = close + 1
+                continue
+            }
+        }
+        if (b == 'h' || b == 'H') && link.is_empty() && !ink.code {
+            if bare_url(text, i) is .Some(url) {
+                r.styled(url, ink, url)
+                i += url.len()
+                continue
             }
         }
         if b == '\\' && i + 1 < text.len() {
             let n = text.byte(i + 1)
             if n == '(' {
                 if find_from(text, "\\)", i + 2) is .Some(close) {
-                    push_text(mut out, mut pending)
-                    out.push(.Math(text[i + 2..close].trim()))
+                    r.atom(.Math(text[i + 2..close].trim()))
                     i = close + 2
                     continue
                 }
             }
-            if n == '*' || n == '_' || n == '`' || n == '$' || n == '[' || n == '\\' {
-                pending.push(text[i + 1..i + 2])
+            if n == '*' || n == '_' || n == '`' || n == '$' || n == '[' || n == ']' || n == '\\' || n == '~' || n == '#' || n == '|' || n == '<' || n == '>' {
+                r.pending.push(text[i + 1..i + 2])
                 i += 2
                 continue
             }
         }
         if b == '`' {
-            if closing(text, i + 1, "`") is .Some(close) {
-                push_text(mut out, mut pending)
-                out.push(.Code(text[i + 1..close].clone()))
+            // A run of N backticks closes with the same run.
+            let n: u64 = 0
+            while i + n < text.len() && text.byte(i + n) == '`' {
+                n += 1
+            }
+            let fence = text[i..i + n]
+            if closing(text, i + n, fence) is .Some(close) {
+                let body = text[i + n..close]
+                let code = if body.len() > 2 && body.starts_with(" ") && body.ends_with(" ") { body[1..body.len() - 1].clone() } else { body.clone() }
+                r.styled(code, Ink { code: true, ..ink }, link)
+                i = close + n
+                continue
+            }
+            r.pending.push(fence)
+            i += n
+            continue
+        }
+        if b == '$' {
+            if math_end(text, i) is .Some(close) {
+                r.atom(.Math(text[i + 1..close].clone()))
                 i = close + 1
                 continue
             }
         }
-        if b == '$' {
-            if math_end(text, i) is .Some(close) {
-                push_text(mut out, mut pending)
-                out.push(.Math(text[i + 1..close].clone()))
-                i = close + 1
+        if b == '~' && i + 1 < text.len() && text.byte(i + 1) == '~' {
+            if closing(text, i + 2, "~~") is .Some(close) {
+                r.flush()
+                inline_into(mut r.out, text[i + 2..close], Ink { strike: true, ..ink }, link)
+                i = close + 2
                 continue
             }
         }
         if (b == '*' || b == '_') && i + 1 < text.len() && text.byte(i + 1) == b {
             let marker = text[i..i + 2]
-            if closing(text, i + 2, marker) is .Some(close) {
-                push_text(mut out, mut pending)
-                out.push(.Strong(plain(parse_inline(text[i + 2..close]))))
-                i = close + 2
-                continue
+            let left_ok = b == '*' || i == 0 || !is_word_byte(text.byte(i - 1))
+            if left_ok && i + 2 < text.len() && !is_space(text.byte(i + 2)) {
+                if closing(text, i + 2, marker) is .Some(close) && !is_space(text.byte(close - 1)) {
+                    r.flush()
+                    inline_into(mut r.out, text[i + 2..close], Ink { bold: true, ..ink }, link)
+                    i = close + 2
+                    continue
+                }
             }
         }
-        if (b == '*' || b == '_') && (i == 0 || !is_word_byte(text.byte(i - 1))) && i + 1 < text.len() && !is_space(text.byte(i + 1)) {
-            let marker = text[i..i + 1]
-            if closing(text, i + 1, marker) is .Some(close) && !is_space(text.byte(close - 1)) {
-                pending.push(plain(parse_inline(text[i + 1..close])))
+        if (b == '*' || b == '_') && (b == '*' || i == 0 || !is_word_byte(text.byte(i - 1))) && i + 1 < text.len() && !is_space(text.byte(i + 1)) {
+            if emphasis_end(text, i, b) is .Some(close) {
+                r.flush()
+                inline_into(mut r.out, text[i + 1..close], Ink { italic: true, ..ink }, link)
                 i = close + 1
                 continue
             }
@@ -335,81 +533,53 @@ pub fn parse_inline(text: str) -> Vec<Inline> {
         while j < text.len() && !is_marker(text.byte(j)) {
             j += 1
         }
-        pending.push(text[i..j])
+        r.pending.push(text[i..j])
         i = j
     }
-    push_text(mut out, mut pending)
-    out
+    r.flush()
+    for x in move r.out {
+        out.push(move x)
+    }
 }
 
 priv fn is_marker(b: u8) -> bool {
-    b == '[' || b == '\\' || b == '`' || b == '$' || b == '*' || b == '_'
+    b == '[' || b == '\\' || b == '`' || b == '$' || b == '*' || b == '_' || b == '~' || b == '<' || b == 'h' || b == 'H'
 }
 
-/// The readable text of some runs: emphasis unmarked, code and math as their source, directives
-/// left out (they draw as chips).
+/// The inline runs of one block's text.
+pub fn parse_inline(text: str) -> Vec<Inline> {
+    let out: Vec<Inline> = []
+    inline_into(mut out, text, Ink {}, "")
+    out
+}
+
+/// The readable text of some runs: emphasis unmarked, code as written, math as `$tex$`,
+/// directives left out (they draw as chips).
 pub fn plain(spans: [Inline]) -> str {
     let out = ""
     for s in spans {
         match s {
-            .Text(t) => out.push(t),
-            .Strong(t) => out.push(t),
-            .Code(t) => out.push(t),
+            .Text { text, .. } => out.push(text),
             .Math(t) => {
                 out.push("$$")
                 out.push(t)
                 out.push("$$")
             },
-            .Cite(_) => {},
-            .Offer(_) => {},
+            _ => {},
         }
     }
     out.trim()
 }
 
-/// Whether the visible runs are all bold, so the block can draw in a bold face.
-pub fn all_strong(spans: [Inline]) -> bool {
-    let any = false
-    for s in spans {
-        match s {
-            .Strong(_) => any = true,
-            .Text(t) => {
-                if !t.trim().is_empty() {
-                    return false
-                }
-            },
-            .Cite(_) => {},
-            .Offer(_) => {},
-            _ => return false,
-        }
-    }
-    any
-}
-
-/// Whether the runs are a single code span, so the block can draw in a monospaced face.
-pub fn only_code(spans: [Inline]) -> bool {
-    let any = false
-    for s in spans {
-        match s {
-            .Code(_) => any = true,
-            .Text(t) => {
-                if !t.trim().is_empty() {
-                    return false
-                }
-            },
-            _ => return false,
-        }
-    }
-    any
-}
-
-/// The chips of some runs: cites and quiz offers, in order.
+/// The chips of some runs, in order: cites, offers and diagram directives.
 pub fn chips(spans: [Inline]) -> Vec<Inline> {
     let out: Vec<Inline> = []
     for s in spans {
         match s {
-            .Cite(c) => out.push(.Cite(c.clone())),
-            .Offer(f) => out.push(.Offer(f.clone())),
+            .Cite(_) => out.push(s.clone()),
+            .Offer { .. } => out.push(s.clone()),
+            .Highlight(_) => out.push(s.clone()),
+            .Set { .. } => out.push(s.clone()),
             _ => {},
         }
     }
@@ -419,6 +589,22 @@ pub fn chips(spans: [Inline]) -> Vec<Inline> {
 // ---------------------------------------------------------------------------------------------
 // Blocks
 // ---------------------------------------------------------------------------------------------
+
+/// How many leading spaces `line` has, a tab counting as four.
+priv fn indent_of(line: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == ' ' {
+            n += 1
+        } else if b == '\t' {
+            n += 4
+        } else {
+            break
+        }
+    }
+    n
+}
 
 /// `line` without up to three leading spaces, as Markdown allows before a block marker.
 priv fn unindent(line: str) -> str {
@@ -454,10 +640,18 @@ priv fn heading(line: str) -> Option<(u8, str)> {
     .Some((level.to_u8(), body))
 }
 
-/// A list item's marker and text.
+/// A list item's marker and text, from a line without its indent.
 priv fn list_item(line: str) -> Option<(str, str)> {
     if line.starts_with("- ") || line.starts_with("* ") || line.starts_with("+ ") {
-        return .Some(("•", line[2..line.len()].trim()))
+        let rest = line[2..line.len()].trim()
+        // A task list item shows its box.
+        if rest.starts_with("[ ] ") {
+            return .Some(("☐", rest[4..rest.len()].trim()))
+        }
+        if rest.starts_with("[x] ") || rest.starts_with("[X] ") {
+            return .Some(("☑", rest[4..rest.len()].trim()))
+        }
+        return .Some(("•", rest))
     }
     let i: u64 = 0
     while i < line.len() && i < 9 && is_digit(line.byte(i)) {
@@ -478,35 +672,77 @@ priv fn is_rule(line: str) -> bool {
     if c != '-' && c != '*' && c != '_' {
         return false
     }
+    let count: u64 = 0
     for i in 0..t.len() {
-        if t.byte(i) != c && t.byte(i) != ' ' {
+        if t.byte(i) == c {
+            count += 1
+        } else if t.byte(i) != ' ' {
             return false
         }
     }
-    true
+    count >= 3
 }
 
-/// The cells of a table row, or `None` for its `|---|` separator.
-priv fn table_cells(line: str) -> Option<Vec<str>> {
+/// The cells of a table row, split on pipes that are not escaped or inside code.
+priv fn row_cells(line: str) -> Vec<str> {
     let t = line.trim()
-    let end = if t.len() > 1 && t.ends_with("|") { t.len() - 1 } else { t.len() }
-    let inner = t[1..end].clone()
+    let start: u64 = if t.starts_with("|") { 1 } else { 0 }
+    let end = if t.len() > start && t.ends_with("|") && !t.ends_with("\\|") { t.len() - 1 } else { t.len() }
     let cells: Vec<str> = []
-    let separator = true
-    for c in inner.split("|") {
-        let cell = c.trim()
-        for i in 0..cell.len() {
-            let b = cell.byte(i)
+    let cell = ""
+    let code = false
+    let i = start
+    while i < end {
+        let b = t.byte(i)
+        if b == '\\' && i + 1 < end && t.byte(i + 1) == '|' {
+            cell.push("|")
+            i += 2
+            continue
+        }
+        if b == '`' {
+            code = !code
+        }
+        if b == '|' && !code {
+            cells.push(cell.trim())
+            cell = ""
+        } else {
+            cell.push(t[i..i + 1])
+        }
+        i += 1
+    }
+    cells.push(cell.trim())
+    cells
+}
+
+/// The alignments of a `|---|:---:|` separator row, or `None` when `line` is not one.
+priv fn separator(line: str) -> Option<Vec<Align>> {
+    if !line.contains("-") {
+        return .None
+    }
+    let out: Vec<Align> = []
+    for c in row_cells(line) {
+        if c.is_empty() {
+            return .None
+        }
+        for i in 0..c.len() {
+            let b = c.byte(i)
             if b != '-' && b != ':' {
-                separator = false
+                return .None
             }
         }
-        if cell.is_empty() {
-            separator = false
-        }
-        cells.push(cell)
+        let left = c.starts_with(":")
+        let right = c.ends_with(":")
+        out.push(if left && right { .Center } else if right { .Right } else { .Left })
     }
-    if separator { .None } else { .Some(cells) }
+    .Some(out)
+}
+
+priv fn cell_spans(cells: [str]) -> Vec<Vec<Inline>> {
+    let out: Vec<Vec<Inline>> = []
+    for c in cells {
+        out.push(parse_inline(c))
+    }
+    out
 }
 
 priv fn flush_para(mut out: Vec<Block>, mut para: Vec<str>) {
@@ -517,11 +753,23 @@ priv fn flush_para(mut out: Vec<Block>, mut para: Vec<str>) {
     out.push(.Para(parse_inline(text)))
 }
 
+/// Whether line `i` starts a new block, so a paragraph or list item does not run into it.
+priv fn starts_block(lines: [str], i: u64) -> bool {
+    let t = lines[i].trim()
+    if t.is_empty() || t.starts_with("```") || t.starts_with("~~~") || t.starts_with(DISPLAY_MATH) || t.starts_with("\\[") || t.starts_with(">") {
+        return true
+    }
+    let line = unindent(lines[i])
+    heading(line).is_some() || is_rule(line) || list_item(t).is_some() || (t.starts_with("|") && i + 1 < lines.len() && separator(lines[i + 1]).is_some())
+}
+
 /// The blocks of a tutor-written string.
 pub fn parse(text: str) -> Vec<Block> {
     let lines = text.replace("\r\n", "\n").split("\n")
     let out: Vec<Block> = []
     let para: Vec<str> = []
+    // The indents of the open list levels, outermost first.
+    let levels: Vec<u64> = []
     let i: u64 = 0
     while i < lines.len() {
         let raw = lines[i].clone()
@@ -534,15 +782,26 @@ pub fn parse(text: str) -> Vec<Block> {
         }
         if t.starts_with("```") || t.starts_with("~~~") {
             flush_para(mut out, mut para)
-            let fence = t[0..3]
-            let lang = t[3..t.len()].trim()
+            let fence_char = t.byte(0)
+            let n: u64 = 0
+            while n < t.len() && t.byte(n) == fence_char {
+                n += 1
+            }
+            let fence = t[0..n].clone()
+            let info = t[n..t.len()].trim()
+            let lang = if find_from(info, " ", 0) is .Some(sp) { info[0..sp].clone() } else { info.clone() }
             let body: Vec<str> = []
             i += 1
-            while i < lines.len() && !lines[i].trim().starts_with(fence) {
+            while i < lines.len() && !(lines[i].trim().starts_with(fence) && lines[i].trim().len() >= fence.len() && lines[i].trim()[fence.len()..lines[i].trim().len()].trim().is_empty()) {
                 body.push(lines[i].clone())
                 i += 1
             }
-            out.push(.Code { lang, text: std.text.join(body, "\n") })
+            let code = std.text.join(body, "\n")
+            if ascii_lower(lang) == "array" && array_block(code) is .Some(grid) {
+                out.push(move grid)
+            } else {
+                out.push(.Code { lang, text: code })
+            }
             i += 1
             continue
         }
@@ -550,7 +809,7 @@ pub fn parse(text: str) -> Vec<Block> {
             flush_para(mut out, mut para)
             let close = if t.starts_with(DISPLAY_MATH) { DISPLAY_MATH } else { "\\]" }
             let rest = t[2..t.len()].clone()
-            if rest.trim().ends_with(close) {
+            if rest.trim().ends_with(close) && rest.trim().len() >= 2 {
                 let r = rest.trim()
                 out.push(.Math(r[0..r.len() - 2].trim()))
                 i += 1
@@ -579,6 +838,7 @@ pub fn parse(text: str) -> Vec<Block> {
         }
         if is_rule(line) {
             flush_para(mut out, mut para)
+            out.push(.Rule)
             i += 1
             continue
         }
@@ -593,29 +853,40 @@ pub fn parse(text: str) -> Vec<Block> {
             out.push(.Quote(parse_inline(std.text.join(body, " "))))
             continue
         }
-        if list_item(line) is .Some((marker, first)) {
+        if list_item(t) is .Some((marker, first)) {
             flush_para(mut out, mut para)
+            let indent = indent_of(raw)
+            while !levels.is_empty() && levels[levels.len() - 1] > indent {
+                let _ = levels.pop() catch { NotFound { .. } => 0 }
+            }
+            if levels.is_empty() || levels[levels.len() - 1] < indent {
+                levels.push(indent)
+            }
+            let depth = levels.len() - 1
             let body: Vec<str> = [first]
             i += 1
-            // Indented lines continue the item.
-            while i < lines.len() && lines[i].starts_with("  ") && !lines[i].trim().is_empty() && list_item(lines[i].trim()).is_none() {
+            // Lines indented past the marker, or lazy lines that start no block, continue the item.
+            while i < lines.len() && !lines[i].trim().is_empty() && !starts_block(lines, i) {
                 body.push(lines[i].trim())
                 i += 1
             }
-            out.push(.Item { marker, spans: parse_inline(std.text.join(body, " ")) })
+            out.push(.Item { marker, depth: std.num.min(depth, 6).to_u8(), spans: parse_inline(std.text.join(body, " ")) })
             continue
         }
-        if t.starts_with("|") {
-            flush_para(mut out, mut para)
-            let rows: Vec<Vec<str>> = []
-            while i < lines.len() && lines[i].trim().starts_with("|") {
-                if table_cells(lines[i]) is .Some(cells) {
-                    rows.push(cells)
+        levels.clear()
+        if t.starts_with("|") || (t.contains("|") && i + 1 < lines.len() && separator(lines[i + 1]).is_some()) {
+            if i + 1 < lines.len() && separator(lines[i + 1]) is .Some(align) {
+                flush_para(mut out, mut para)
+                let head = cell_spans(row_cells(t))
+                let rows: Vec<Vec<Vec<Inline>>> = []
+                i += 2
+                while i < lines.len() && lines[i].contains("|") && !lines[i].trim().is_empty() {
+                    rows.push(cell_spans(row_cells(lines[i])))
+                    i += 1
                 }
-                i += 1
+                out.push(.Table { head, rows, align })
+                continue
             }
-            out.push(.Table(rows))
-            continue
         }
         para.push(t)
         i += 1
@@ -624,12 +895,261 @@ pub fn parse(text: str) -> Vec<Block> {
     out
 }
 
-priv fn char_count(s: str) -> u64 {
+// ---------------------------------------------------------------------------------------------
+// ```array grids
+// ---------------------------------------------------------------------------------------------
+
+/// A JSON value read by `Json`: a scalar as the cell text it shows, or an array of values.
+@derive(std.Eq, Show)
+priv enum Jv {
+    Cell(str),
+    List(Vec<Jv>),
+}
+
+priv struct JsonReader {
+    s: str,
+    at: u64,
+}
+
+priv fn JsonReader.skip(mut r: JsonReader) {
+    while r.at < r.s.len() && is_space(r.s.byte(r.at)) {
+        r.at += 1
+    }
+}
+
+/// One value, or `None` when the text is not JSON.
+priv fn JsonReader.value(mut r: JsonReader, depth: u64) -> Option<Jv> {
+    r.skip()
+    if r.at >= r.s.len() || depth > 32 {
+        return .None
+    }
+    let b = r.s.byte(r.at)
+    if b == '[' {
+        r.at += 1
+        let items: Vec<Jv> = []
+        r.skip()
+        if r.at < r.s.len() && r.s.byte(r.at) == ']' {
+            r.at += 1
+            return .Some(.List(items))
+        }
+        loop {
+            let .Some(x) = r.value(depth + 1) else {
+                return .None
+            }
+            items.push(x)
+            r.skip()
+            if r.at >= r.s.len() {
+                return .None
+            }
+            let c = r.s.byte(r.at)
+            r.at += 1
+            if c == ']' {
+                return .Some(.List(items))
+            }
+            if c != ',' {
+                return .None
+            }
+        }
+    }
+    if b == '"' {
+        let .Some(text) = r.string() else {
+            return .None
+        }
+        return .Some(.Cell(text))
+    }
+    if b == '{' {
+        // An object shows as its compact JSON.
+        let start = r.at
+        let depth_in: u64 = 0
+        let quoted = false
+        while r.at < r.s.len() {
+            let c = r.s.byte(r.at)
+            if quoted {
+                if c == '\\' {
+                    r.at += 1
+                } else if c == '"' {
+                    quoted = false
+                }
+            } else if c == '"' {
+                quoted = true
+            } else if c == '{' || c == '[' {
+                depth_in += 1
+            } else if c == '}' || c == ']' {
+                depth_in -= 1
+                if depth_in == 0 {
+                    r.at += 1
+                    return .Some(.Cell(compact_json(r.s[start..r.at])))
+                }
+            }
+            r.at += 1
+        }
+        return .None
+    }
+    let start = r.at
+    while r.at < r.s.len() && !is_space(r.s.byte(r.at)) && r.s.byte(r.at) != ',' && r.s.byte(r.at) != ']' {
+        r.at += 1
+    }
+    let word = r.s[start..r.at].clone()
+    if word == "true" || word == "false" || word == "null" {
+        return .Some(.Cell(word))
+    }
+    if (try std.num.parse_f64(word)).is_ok() { .Some(.Cell(word)) } else { .None }
+}
+
+/// A JSON string at the reader, unescaped.
+priv fn JsonReader.string(mut r: JsonReader) -> Option<str> {
+    r.at += 1
+    let out = ""
+    while r.at < r.s.len() {
+        let c = r.s.byte(r.at)
+        if c == '"' {
+            r.at += 1
+            return .Some(out)
+        }
+        if c == '\\' && r.at + 1 < r.s.len() {
+            let e = r.s.byte(r.at + 1)
+            if e == 'n' {
+                out.push("\n")
+            } else if e == 't' {
+                out.push("\t")
+            } else if e == 'u' && r.at + 5 < r.s.len() {
+                let hex = r.s[r.at + 2..r.at + 6]
+                let code: u32 = 0
+                for k in 0..4 {
+                    let h = hex.byte(k)
+                    let d: u32 = if is_digit(h) { (h - '0').to_u32() } else if h >= 'a' && h <= 'f' { (h - 'a').to_u32() + 10 } else if h >= 'A' && h <= 'F' { (h - 'A').to_u32() + 10 } else { 0 }
+                    code = code * 16 + d
+                }
+                std.text.push_scalar(mut out, code)
+                r.at += 6
+                continue
+            } else {
+                out.push(r.s[r.at + 1..r.at + 2])
+            }
+            r.at += 2
+            continue
+        }
+        let j = r.at + 1
+        while j < r.s.len() && r.s.byte(j) != '"' && r.s.byte(j) != '\\' {
+            j += 1
+        }
+        out.push(r.s[r.at..j])
+        r.at = j
+    }
+    .None
+}
+
+/// JSON text without the spaces between its tokens.
+priv fn compact_json(s: str) -> str {
+    let out = ""
+    let quoted = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if quoted {
+            out.push(s[i..i + 1])
+            if c == '\\' && i + 1 < s.len() {
+                out.push(s[i + 1..i + 2])
+                i += 1
+            } else if c == '"' {
+                quoted = false
+            }
+        } else if c == '"' {
+            quoted = true
+            out.push("\"")
+        } else if !is_space(c) {
+            out.push(s[i..i + 1])
+        }
+        i += 1
+    }
+    out
+}
+
+/// The text a grid cell shows: a list as compact JSON, cut past 40 characters.
+priv fn cell_text(v: Jv) -> str {
+    let text = match v {
+        .Cell(t) => t.clone(),
+        .List(_) => compact_json(json_of(v)),
+    }
+    if char_count(text) > MAX_ARRAY_CELL { "${mint.learning.clip(text, ARRAY_CELL_CUT)}…" } else { text }
+}
+
+priv fn json_of(v: Jv) -> str {
+    match v {
+        .Cell(t) => t.clone(),
+        .List(items) => {
+            let parts: Vec<str> = []
+            for x in items {
+                parts.push(json_of(x))
+            }
+            "[${std.text.join(parts, ",")}]"
+        },
+    }
+}
+
+/// An ```` ```array ```` block's grid, or `None` when its body is not a JSON array of 1 to 200
+/// items (it then shows as code).
+pub fn array_block(body: str) -> Option<Block> {
+    let r = JsonReader { s: body.trim(), at: 0 }
+    let .Some(v) = r.value(0) else {
+        return .None
+    }
+    r.skip()
+    if r.at != r.s.len() {
+        return .None
+    }
+    let .List(items) = v else {
+        return .None
+    }
+    if items.is_empty() || items.len() > MAX_ARRAY_ROWS {
+        return .None
+    }
+    let matrix = items.all({ x => x is .List(row) && row.len() <= MAX_ARRAY_COLS })
+    let rows: Vec<Vec<str>> = []
+    if matrix {
+        for x in items {
+            let row: Vec<str> = []
+            if x is .List(cells) {
+                for c in cells {
+                    row.push(cell_text(c))
+                }
+            }
+            rows.push(row)
+        }
+    } else {
+        let row: Vec<str> = []
+        for x in items {
+            row.push(cell_text(x))
+        }
+        rows.push(row)
+    }
+    .Some(.Array { rows, matrix })
+}
+
+pub fn char_count(s: str) -> u64 {
     let n: u64 = 0
     for _ in s.chars() {
         n += 1
     }
     n
+}
+
+/// A table's cells as plain text, by row, header first.
+pub fn table_plain(head: [Vec<Inline>], rows: [Vec<Vec<Inline>>]) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let h: Vec<str> = []
+    for c in head {
+        h.push(plain(c))
+    }
+    out.push(h)
+    for r in rows {
+        let line: Vec<str> = []
+        for c in r {
+            line.push(plain(c))
+        }
+        out.push(line)
+    }
+    out
 }
 
 /// A table as aligned monospaced rows.
