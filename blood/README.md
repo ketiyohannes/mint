@@ -10,13 +10,15 @@ blood/scripts/roundtrip  # command and event round trips under Runner.open_headl
 blood/scripts/quit       # worst-case quit, timed from outside the process; no window
 blood/scripts/secrets    # a saved key reaches only the secret store, checked from outside; --breaks plants a leak per channel
 blood/scripts/refuses    # every way to leak a model.Secret, and an unanswered op, fails to compile
+blood/scripts/e2e        # the end-to-end scenarios in the app's real window, kept off screen; needs Metal
+blood/scripts/perf NAME  # a performance scenario, 5 runs against its budget; needs Metal
 blood/scripts/verify SNN # runs the tests the parity registry lists for a slice; --breaks proves each one catches its break
 ```
 
-Every script takes `--help`. None opens a window: `check` never runs the app, `render` runs
-only the test host, which draws to a headless surface and refuses if the host has an
-`NSWindow`, and `roundtrip` and `quit` run the test-only probe. Never run `out/mint` or
-`blood run` to check a change. `secrets` runs the probe too.
+Every script takes `--help`. None shows a window: `check` never runs the app, `render` draws to a
+headless surface, `roundtrip`, `quit` and `secrets` run the test-only probe, and `e2e` and `perf`
+run the test host, where the app has a real window that a guard keeps off screen. Never run
+`out/mint` or `blood run` to check a change.
 
 Run `blood check` and `blood test` from `blood/` while working; CI needs both because a test can
 pass while `check` fails.
@@ -35,7 +37,8 @@ app/                package mint, entry mint.main
   notices.blood     refused and failed requests, shown until the learner dismisses them
   router.blood      holds intents until their class has loaded
   runtime.blood     the state thread, the job host, the bounded queues and the wake pipe
-  main.blood        the shell: declares windows, runs ui.app.Runner, stamps the clock and the
+  main.blood        the shell: `Layers`, the one list of what the app runs on, and `start`, both
+                    shared with the test host; declares windows, runs host.next, stamps the clock and the
                     learner's local day before each message, serves the host and quits by the deadline
 packages/model/     commands, events, intents and the outbox; uses nothing
 packages/policy/    which web addresses may be fetched: parsing, private addresses, redirects, DNS
@@ -52,9 +55,10 @@ packages/reader/    a source's sections and blocks, highlights and the selection
 packages/sandbox/   the diagrams shown in chat, each in its own diagram view, at most eight at once
 packages/settings/  the tutor and its test, the Anthropic key, the look and the focus rhythm
 packages/timer/     the focus timer in the bar and today's tally
-packages/host/      native views, page messages, the secure field and sound; Memory layers for
-                    tests (steered through MemoryControl), and Unavailable and Silent layers the
-                    app runs on until S02
+packages/host/      everything native: web views, PDF text, spelling, menus and sound, their glue in
+                    native/macos/, and `host.next`, the only window loop, which puts each view on
+                    its slot after every frame and wakes for page messages; Memory layers for tests
+                    (steered through MemoryControl)
 packages/kit/       palettes and the theme drawn from one
 packages/richtext/  the directives a tutor may write inside its Markdown
 packages/agents/    the tutors mint can ask; Demo offline (no view reaches it yet)
@@ -72,8 +76,10 @@ packages/fixtures/  test-only: a scripted provider, a disk whose saves can be he
                     process
 packages/replay/    test-only: the answers today's TypeScript recorded in golden/answers
 packages/probe/     test-only binary behind scripts/roundtrip, scripts/quit and scripts/secrets
-packages/testhost/  test-only: offscreen PNG render of mint.draw and the window guard
-scripts/            check, render, roundtrip, quit, secrets, refuses, verify and golden
+packages/testhost/  test-only: the window guard, the driver scenarios speak to, and the modes
+                    `render` (one offscreen PNG), `app` and `editing` (the app itself) and `stage`
+                    (host views no feature shows yet)
+scripts/            the commands above, golden, and lib/ with what scenarios import
 ```
 
 A feature is a package under `packages/<name>/` that exports `State`, `Msg`,
@@ -86,7 +92,6 @@ state is not `Copy`. Each slice owns its directory, manifest and native code.
 
 Directories later slices will add, none of which exist yet:
 
-- `packages/<name>/native/macos/` for a package's Objective-C, linked through its own `ffi` block.
 - `web/` for the embedded web content a native view shows.
 - `workers/` for background work.
 
@@ -145,8 +150,14 @@ again; an unreadable interface document is renamed that way when the state threa
 | `app/secret_tests.blood` | a secret from the root reaches the store; refused, stopped, queued at quit or with no room; Save key through a secure field open while settings shows it |
 | `app/hooks_tests.blood` | the scripted provider, the held disk save, what a failed job shows, a child's environment and folder |
 | `app/started_tests.blood` | interface state from one run is on the desk in the next; an unreadable document is kept aside |
+| `packages/host/*_tests.blood` | placements, view kinds, inbox checks, PDF text against unpdf's answers, spelling, menus built and read but never shown, the chime's samples |
 | `packages/testhost/testhost_tests.blood` | step mapping, blank-frame detection, guard on a null host |
+| `app/e2e/*.e2e.mjs` | the app in its own hidden window: nothing on screen, a view on its slot, a page message that wakes it |
+| `packages/host/e2e/*.e2e.mjs` | web views in the stage: placement, order, input, sleep, teardown, their own pages and bridges |
+| `packages/testhost/e2e/*.e2e.mjs` | the driver, the runner's cleanup, and the test host refusing to start without its guard |
+| `app/perf/start-empty.perf.mjs` | start to usable and idle memory with no classes |
 
 CI (`.github/workflows/blood.yml`) installs the pinned release archive, verifies its SHA-256,
 runs `scripts/check`, then probes Metal with `scripts/render --allow-no-gpu`, because GitHub's
-macOS runners may have no GPU. On a real Mac, `scripts/render` must write the PNG.
+macOS runners may have no GPU. On a real Mac, `scripts/render` must write the PNG. It also
+runs `scripts/e2e`; without a Metal device that step warns instead of failing.
