@@ -1,0 +1,116 @@
+namespace mint.jobs
+
+// J8: a short retrieval-practice quiz on a focus, from `/quiz` or a tutor's offer chip.
+
+/// A quiz after the code check, ready for a `quiz` widget.
+@derive(std.Eq, Show)
+pub struct Quiz {
+    pub title: str,
+    /// 1 to 8 questions, each with 2 to 6 options and an answer index in range.
+    pub questions: Vec<mint.model.QuizQuestion>,
+}
+
+@derive(std.Json)
+priv struct QuizQuestionOut {
+    prompt: str,
+    options: Vec<str>,
+    // Signed, so a negative index fails the code check instead of the whole answer.
+    answer: i64,
+    explanation: str,
+}
+
+@derive(std.Json)
+priv struct QuizOut {
+    title: str,
+    questions: Vec<QuizQuestionOut>,
+}
+
+priv fn quiz_schema() -> str {
+    let question = object_of([("prompt", string_type()), ("options", array_of(string_type())), ("answer", integer_type()), ("explanation", string_type())])
+    object_of([("title", string_type()), ("questions", array_of(question))])
+}
+
+pub fn build_quiz(ctx: ClassContext, focus: str) -> mint.agent.JobRequest {
+    let access = read_sources(ctx, [])
+    let instructions = """
+        ${tutor([.Practice])}
+
+        Your job now: write a short retrieval-practice quiz (3 to 5 questions) grounded in the learner's materials. Each question has exactly 4 options and one correct answer (answer is its 0-based index). Distractors must be plausible misconceptions, not jokes. Options of one question have about the same length and form, and the correct option's position varies across questions. Mix recall, application to a new case, and distinguishing close ideas. "explanation": 1 or 2 sentences on why the answer is right, ending with a [[cite:...]] to the passage.
+        """
+    mint.agent.JobRequest {
+        purpose: "quiz",
+        system: system_blocks(instructions.trim_end(), access),
+        prompt: "${describe_class(ctx, false, true)}\n\nFocus: ${focus}\n\nWrite the quiz now.",
+        schema: .Some(quiz_schema()),
+        effort: .Low,
+        tools: access.tools.clone(),
+        demo: demo_quiz(ctx, focus),
+    }
+}
+
+/// The quiz with the code check: texts cut to size, at most 6 options and 8 questions, and only
+/// questions with a prompt, two options and an answer that points at one of them. None left fails
+/// `Unusable`.
+pub fn decode_quiz(text: str, focus: str) -> Quiz fails { JobError } {
+    let out = parse<QuizOut>(text)?
+    let questions: Vec<mint.model.QuizQuestion> = []
+    for q in out.questions {
+        let options: Vec<str> = []
+        for o in q.options {
+            if options.len() < 6 {
+                options.push(take_chars(o, 400))
+            }
+        }
+        let prompt = take_chars(q.prompt, 1000)
+        if prompt.trim().is_empty() || options.len() < 2 || q.answer < 0 || q.answer.to_u64() >= options.len() || questions.len() == 8 {
+            continue
+        }
+        questions.push(mint.model.QuizQuestion { prompt, options, answer: q.answer.to_u64(), explanation: take_chars(q.explanation, 1500) })
+    }
+    if questions.is_empty() {
+        fail unusable("The quiz came back empty. Try again.")
+    }
+    let title = clip(out.title, 120)
+    Quiz { title: if title.is_empty() { "Quiz: ${focus}" } else { title }, questions }
+}
+
+priv fn with_cite(text: str, cite: str) -> str {
+    "${text}${cite}"
+}
+
+priv fn demo_question(prompt: str, options: Vec<str>, answer: i64, explanation: str) -> QuizQuestionOut {
+    QuizQuestionOut { prompt: prompt.clone(), options: options.clone(), answer, explanation: explanation.clone() }
+}
+
+priv fn demo_quiz(ctx: ClassContext, focus: str) -> str {
+    let cite = if ctx.materials.get_view(0) is .Some(m) {
+        let label = if m.doc.sections.get_view(0) is .Some(s) { s.label.clone() } else { "" }
+        " [[cite:${m.doc.meta.id}|${label}|]]"
+    } else {
+        ""
+    }
+    let out = QuizOut {
+        title: "Quick check: ${take_chars(focus, 60)}",
+        questions: [
+            demo_question(
+                "What happens to an eigenvector when the matrix multiplies it?",
+                ["It rotates by 90 degrees", "It stays on its line and is only scaled", "It becomes the zero vector", "It always doubles in length"],
+                1,
+                with_cite(r"By definition $A x = \lambda x$: the direction is kept and only the length changes.", cite),
+            ),
+            demo_question(
+                r"An eigenvalue of $-1$ means the eigenvector…",
+                ["vanishes", "is unchanged", "flips to point the other way", "rotates slightly"],
+                2,
+                with_cite("A negative eigenvalue reverses the direction along the same line.", cite),
+            ),
+            demo_question(
+                "Which equation finds the eigenvalues?",
+                [r"$\det(A - \lambda I) = 0$", r"$A + \lambda I = 0$", r"$A x = 0$", r"$\lambda = \det A$"],
+                0,
+                with_cite(r"The characteristic equation: $A - \lambda I$ must squash some direction to zero.", cite),
+            ),
+        ],
+    }
+    std.json.encode(out)
+}

@@ -1,0 +1,226 @@
+namespace mint.jobs
+
+// J1: the first exchange of a class. The tutor asks a few multiple-choice questions before planning,
+// and code turns the answers into the mission notes and the diagnostic.
+
+/// The intake questions after the code check: what the chat shows and what may rename the class.
+@derive(std.Eq, Show)
+pub struct IntakeQuestions {
+    /// A 2-5 word class name, at most 80 characters. Use it only while the class is still unnamed.
+    pub title: str,
+    /// The tutor message above the question card, at most 600 characters.
+    pub intro: str,
+    /// At most 4. Empty means the intake is recorded as answered with no answers.
+    pub questions: Vec<mint.model.ChoiceQuestion>,
+}
+
+@derive(std.Json)
+priv struct IntakeOptionOut {
+    label: str,
+    description: str,
+}
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct IntakeQuestionOut {
+    header: str,
+    question: str,
+    multi_select: bool,
+    options: Vec<IntakeOptionOut>,
+}
+
+@derive(std.Json)
+priv struct IntakeQuestionsOut {
+    title: str,
+    intro: str,
+    questions: Vec<IntakeQuestionOut>,
+}
+
+priv fn intake_questions_schema() -> str {
+    let option = object_of([("label", string_type()), ("description", string_type())])
+    let question = object_of([("header", string_type()), ("question", string_type()), ("multiSelect", bool_type()), ("options", array_of(option))])
+    object_of([("title", string_type()), ("intro", string_type()), ("questions", array_of(question))])
+}
+
+pub fn build_intake_questions(ctx: ClassContext, first_message: str) -> mint.agent.JobRequest {
+    let access = read_sources(ctx, [])
+    let instructions = """
+        ${tutor([.Intake])}
+
+        Your job now: the learner just opened a new class and wrote their first message. Before planning, ask 2 to 4 short multiple-choice questions to learn their mission (why, and what success looks like), their prior experience, their time and constraints, and how they like to learn. Ask only what you cannot infer from their message and materials.
+        - header: a chip label of at most 12 characters ("Goal", "Background", "Time", "Style").
+        - question: one clear sentence ending with "?".
+        - options: 2 to 4 concrete, mutually exclusive choices (or combinable when multiSelect is true), each with a one-line description. The learner can always type their own answer instead, so do not add an "Other" option.
+        - intro: one or two friendly sentences acknowledging what they want and what you saw in their materials (no questions here).
+        - title: a 2 to 5 word name for the class (the subject, e.g. "Linear algebra for ML").
+        """
+    let step = by_access(access, "Skim the structure of the source text, then write the questions.", "Skim the materials' structure with your tools, then write the questions.")
+    mint.agent.JobRequest {
+        purpose: "intake-questions",
+        system: system_blocks(instructions.trim_end(), access),
+        prompt: "${describe_class(ctx, false, false)}\n\nLearner's first message:\n${first_message}\n\n${step}",
+        schema: .Some(intake_questions_schema()),
+        effort: .Low,
+        tools: access.tools.clone(),
+        demo: demo_intake_questions(ctx, first_message),
+    }
+}
+
+/// Whether an option label is the "Other" the UI already adds.
+priv fn is_other_label(label: str) -> bool {
+    let lower = std.text.ascii_lower_str(label)
+    lower.starts_with("other") && (lower.len() == 5 || !is_word_byte(lower.byte(5)))
+}
+
+pub fn decode_intake_questions(text: str) -> IntakeQuestions fails { JobError } {
+    let out = parse<IntakeQuestionsOut>(text)?
+    let questions: Vec<mint.model.ChoiceQuestion> = []
+    for i in 0..out.questions.len() {
+        let q = out.questions[i].clone()
+        let options: Vec<mint.model.QuestionOption> = []
+        for o in q.options {
+            let label = clip(o.label, 80)
+            if label.is_empty() || is_other_label(label) || options.len() == 5 {
+                continue
+            }
+            let description = clip(o.description, 200)
+            options.push(mint.model.QuestionOption { label, description: if description.is_empty() { .None } else { .Some(description) } })
+        }
+        let header = clip(q.header, 12)
+        let question = clip(q.question, 300)
+        if question.is_empty() || options.len() < 2 || questions.len() == 4 {
+            continue
+        }
+        questions.push(mint.model.ChoiceQuestion {
+            id: "q${i + 1}",
+            header: if header.is_empty() { "Q${i + 1}" } else { header },
+            question,
+            options,
+            multi_select: q.multi_select,
+        })
+    }
+    IntakeQuestions { title: clip(out.title, 80), intro: clip(out.intro, 600), questions }
+}
+
+/// The learner's subject from a first message: "I want to learn X. ..." gives "X".
+priv fn subject_of_message(message: str) -> str {
+    let rest = message.clone()
+    for prefix in ["i want to ", "teach me ", "help me "] {
+        if std.text.ascii_lower_str(rest).starts_with(prefix) {
+            rest = rest[prefix.len()..].clone()
+            break
+        }
+    }
+    for verb in ["learn", "understand", "study"] {
+        if std.text.ascii_lower_str(rest).starts_with(verb) {
+            rest = rest[verb.len()..].clone()
+            break
+        }
+    }
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '.' || b == '?' || b == '!' {
+            end = i
+            break
+        }
+    }
+    rest[0..end].trim()
+}
+
+priv fn option_out(label: str, description: str) -> IntakeOptionOut {
+    IntakeOptionOut { label: label.clone(), description: description.clone() }
+}
+
+priv fn demo_intake_questions(ctx: ClassContext, first_message: str) -> str {
+    let from_message = subject_of_message(first_message)
+    let subject = if ctx.materials.get_view(0) is .Some(m) {
+        m.doc.meta.title.clone()
+    } else if from_message.is_empty() {
+        "your topic"
+    } else {
+        from_message
+    }
+    let title = if ctx.meta.title != mint.model.UNNAMED_CLASS { ctx.meta.title.clone() } else { capitalize(first_words(subject, 5)) }
+    let seen = if ctx.materials.get_view(0) is .Some(m) {
+        let n = ctx.materials.len()
+        "I can see ${n} source${if n > 1 { "s" } else { "" }} in this class, starting with \"${m.doc.meta.title}\"."
+    } else {
+        "You have not added materials yet."
+    }
+    let out = IntakeQuestionsOut {
+        title,
+        intro: "Got it. ${seen} A few quick questions so the plan fits you:",
+        questions: [
+            IntakeQuestionOut {
+                header: "Goal",
+                question: "What do you want to be able to do when you are done?",
+                multi_select: false,
+                options: [
+                    option_out("Understand it deeply", "Explain the ideas and why they are true."),
+                    option_out("Use it in a project", "Apply it to real work, with practice."),
+                    option_out("Pass an exam", "Cover the syllabus and drill problems."),
+                    option_out("Get the big picture", "A quick, solid overview."),
+                ],
+            },
+            IntakeQuestionOut {
+                header: "Background",
+                question: "How much do you already know about this?",
+                multi_select: false,
+                options: [
+                    option_out("New to it", "Start from the foundations."),
+                    option_out("Some basics", "I have seen the core ideas before."),
+                    option_out("Comfortable", "Skip the basics, go deeper."),
+                ],
+            },
+            IntakeQuestionOut {
+                header: "Style",
+                question: "How do you like to practice?",
+                multi_select: true,
+                options: [
+                    option_out("Quizzes", "Quick retrieval practice."),
+                    option_out("Worked examples", "Step-by-step solutions."),
+                    option_out("Explaining back", "Put it in my own words and get feedback."),
+                ],
+            },
+        ],
+    }
+    std.json.encode(out)
+}
+
+/// What the intake answers tell the plan: `state/diagnostic.json` as code writes it after the
+/// questions are answered, skipped or typed over. `answers` maps question id to the picked labels,
+/// already clipped by the caller; `note` is what the learner typed instead.
+pub fn intake_diagnostic(questions: Vec<mint.model.ChoiceQuestion>, answers: Map<str, Vec<str>>, note: str) -> mint.model.Diagnostic {
+    let lines: Vec<str> = []
+    let texts: Vec<str> = []
+    let answer_lines: Vec<str> = []
+    let level = "unknown"
+    let background_found = false
+    for q in questions {
+        texts.push(q.question.clone())
+        let picked = answers.lookup(q.id) ?? []
+        answer_lines.push(std.text.join(picked, ", "))
+        if answers.contains(q.id) {
+            lines.push("${q.question} ${std.text.join(picked, ", ")}")
+        }
+        let about = std.text.lower("${q.header} ${q.question}")
+        if !background_found && (about.contains("background") || about.contains("experience") || about.contains("level") || about.contains("know")) {
+            background_found = true
+            if answers.contains(q.id) {
+                level = std.text.join(picked, ", ")
+            }
+        }
+    }
+    let summary = if lines.is_empty() && note.is_empty() {
+        "Intake skipped. The plan starts from the foundations and adapts as you go."
+    } else {
+        lines.push(note.clone())
+        take_chars("From the intake chat: ${join_present(lines, " ")}", 1000)
+    }
+    mint.model.Diagnostic {
+        questions: texts,
+        answers: answer_lines,
+        result: .Some(mint.model.DiagnosticResult { summary, starting_level: level, records: [] }),
+    }
+}

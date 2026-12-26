@@ -1,0 +1,126 @@
+namespace mint.jobs
+
+// J7: the tutor's reply in a chat, streamed. The port has the Teach style only, so every reply is a
+// teacher's explanation (help rung 4).
+
+/// What a reply needs beyond the class: the chat, the text around its anchor, and the open lesson.
+@derive(std.Eq, Show)
+pub struct ReplyInput {
+    pub thread: mint.model.Thread,
+    /// For a source anchor, the anchored section's blocks from 3 before the highlight to 3 after it,
+    /// each as `<text>  ^<blockId>`; for a message anchor, the quoted reply in full; otherwise empty.
+    pub anchor_context: str,
+    /// The class's open lesson, shown in every chat's study box.
+    pub lesson: Option<OpenLesson>,
+}
+
+priv const RUNG_EXPLAIN: str = """
+    EXPLAIN LIKE A TEACHER. Teach the idea completely, in your own words and in plain, friendly English. Never answer by pointing to the materials or restating them: first read what their materials say, then digest it for the learner.
+    - Open with the answer or the main idea in one or two plain sentences, so the learner has it before the detail.
+    - Then build it from the problem it answers (the method under "How to explain an idea"): what was needed, the natural first try and where it breaks, the idea as the fix, and the exact statement last.
+    - When you reach the exact statement, take it apart: every symbol of a formula and every condition of a definition, each with what it is for.
+    - Work through one small, concrete example step by step; add a second, contrasting one only when it sharpens the idea.
+    - Connect it to what the learner already knows and to their mission, and clear up the usual confusion before it happens.
+    - Go beyond the materials when it helps understanding (another angle, an analogy, where it is used), labeling what is outside their materials.
+    - Cite the passages you build on with [[cite:...]], woven into the explanation as references; a citation never replaces explaining.
+    Take the space the idea needs and no more: short paragraphs, headings or numbered steps only for longer answers, no padding, and a short answer for a small question. End with one short question that checks understanding.
+    """
+
+// The Electron app also offers code exercises and diagrams here; the port has only the quiz.
+priv const MAIN_CHAT_RULES: str = """
+    You are the tutor in the class's main chat. The learner's materials are open in a viewer beside the chat.
+    You have tools you can OFFER as buttons (the learner clicks to run them); offer at most one per reply, and only when it would genuinely help practice:
+    - [[offer:quiz|<focus>]] a short multiple-choice quiz on <focus>
+    """
+
+priv const STUDY_BOX_RULES: str = "The learner may point at anything in the study box (\"this question\", \"my answer\", \"the feedback\"); you can see it, so answer about it directly. For a check they have not passed yet, coach them toward their own answer instead of writing it for them (the help rung still decides how much you say), and judge a draft honestly against the question and their readings."
+
+priv const OUTSIDE_MATERIALS_RULE: str = "If the materials do not cover the question, say so in one sentence, then teach it anyway from general knowledge, labeled \"outside your materials\"."
+
+/// How many of the latest messages the reply sees.
+pub const HISTORY_WINDOW: u64 = 12
+
+priv fn describe_anchor(anchor: mint.model.Anchor, anchor_context: str) -> str {
+    match anchor {
+        .Source { source_id, section_label, quote, .. } => "The learner highlighted this passage in source ${source_id}, section [${section_label}]:\n\"${quote}\"\n\nSurrounding text:\n${anchor_context}",
+        .Message { quote, .. } => "The learner highlighted part of an earlier tutor reply:\n\"${quote}\"\n\nThat reply in full:\n${anchor_context}",
+        .General { context } => if context is .Some(c) && !c.is_empty() { "Context: ${c}" } else { "General question about the class." },
+    }
+}
+
+pub fn build_tutor_reply(ctx: ClassContext, input: ReplyInput) -> mint.agent.JobRequest {
+    let anchor = input.thread.anchor.clone()
+    // A highlight's own section comes inline even when the rest of the material is behind the tools.
+    let planned: Vec<mint.model.SourceRef> = []
+    if anchor is .Source { source_id, section_label, .. } {
+        planned.push(mint.model.SourceRef { source_id: source_id.clone(), section: section_label.clone(), note: .None })
+    }
+    let access = read_sources(ctx, planned)
+    let general = anchor is .General { .. }
+    let where_text = if general { MAIN_CHAT_RULES.trim_end() } else { "You are answering in a small Ask popover next to what the learner is reading." }
+    let box_rules = if input.lesson.is_some() { "\n${STUDY_BOX_RULES}" } else { "" }
+    let instructions = "${tutor([.Help, .Wisdom])}\n\n${where_text} ${RUNG_EXPLAIN.trim_end()}\n${OUTSIDE_MATERIALS_RULE}${box_rules}"
+    let messages = input.thread.messages.clone()
+    let from = if messages.len() > HISTORY_WINDOW { messages.len() - HISTORY_WINDOW } else { 0 }
+    let history: Vec<str> = []
+    for m in messages.slice(from, messages.len()) {
+        let who = if m.role == .User { "Learner" } else { "Tutor" }
+        let rung = if m.rung is .Some(r) && r > 0 { " (rung ${r})" } else { "" }
+        history.push("${who}${rung}: ${m.text}")
+    }
+    let study_box = if input.lesson is .Some(l) { "\n\n${describe_study_box(ctx, l)}" } else { "" }
+    mint.agent.JobRequest {
+        purpose: "tutor-rung-4",
+        system: system_blocks(instructions, access),
+        prompt: "${describe_class(ctx, false, true)}${study_box}\n\n${describe_anchor(anchor, input.anchor_context)}\n\nConversation so far:\n${std.text.join(history, "\n\n")}\n\nReply to the learner's last message now, following the help rung exactly.",
+        effort: .Medium,
+        stream: true,
+        tools: access.tools.clone(),
+        max_tokens: STREAM_MAX_TOKENS,
+        demo: demo_tutor_reply(input),
+    }
+}
+
+/// Shows that the tutor sees the open lesson's study box (the step, and an unsent answer), from any chat.
+priv fn demo_study_box_note(lesson: Option<OpenLesson>) -> str {
+    let .Some(l) = lesson else {
+        return ""
+    }
+    if l.session.ended_at.is_some() {
+        return ""
+    }
+    let draft = if l.draft is .Some(d) { d.text.trim() } else { "" }
+    let opening = if draft.is_empty() { "" } else { " Your answer so far starts \"${first_words(draft, 8)}\"; keep going and tie it back to the reading." }
+    "In your study box you are on the **${phase_label(l.session.phase)}** step.${opening}\n\n"
+}
+
+priv fn demo_tutor_reply(input: ReplyInput) -> str {
+    let last = ""
+    for m in input.thread.messages {
+        if m.role == .User {
+            last = m.text.clone()
+        }
+    }
+    let passage = match input.thread.anchor.clone() {
+        .Source { source_id, section_label, quote, .. } => "The passage [[cite:${source_id}|${section_label}|${first_words(quote, 6)}]] says: \"${take_chars(quote, 140)}\".",
+        _ => "",
+    }
+    let reply = "Here is the full explanation. ${passage} In plain terms, it is describing a relationship, and the example in the text shows it at work.\n\nYou asked: \"${take_chars(last, 120)}\". The short answer is that the text builds the idea step by step, so re-read it slowly with that in mind.\n\n**Check:** can you restate it in one sentence of your own?"
+    "${demo_study_box_note(input.lesson)}${reply}"
+}
+
+/// The learner's message that starts an explain chat about `title`.
+pub fn explain_request(title: str) -> str {
+    "Explain: ${title}"
+}
+
+/// The `context` of the general anchor for an explain chat about `topic`: what to explain and where
+/// the materials develop it.
+pub fn explain_context(ctx: ClassContext, topic: mint.model.Topic) -> str {
+    let places: Vec<str> = []
+    for s in topic.sources {
+        places.push("${source_title(ctx, s.source_id)} [${s.section}] (sourceId ${s.source_id})")
+    }
+    let where_text = if places.is_empty() { "" } else { " It is developed in: ${std.text.join(places, "; ")}." }
+    "The learner asked to have \"${topic.title}\" explained. Its objective: ${topic.objective}${where_text} Start from those passages."
+}

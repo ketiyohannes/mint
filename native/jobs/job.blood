@@ -1,0 +1,120 @@
+namespace mint.jobs
+
+/// What the learner sees when a structured answer still fails its schema after the one retry.
+pub const INVALID_OUTPUT_MESSAGE: str = "The tutor returned an answer mint could not use. Please try again."
+
+/// What the learner sees when a streamed reply comes back blank.
+pub const EMPTY_ANSWER_MESSAGE: str = "The tutor returned an empty answer. Please try again."
+
+/// Requests that stream (the tutor reply) get room for a long explanation.
+pub const STREAM_MAX_TOKENS: u64 = 64000
+
+@derive(std.Eq, Copy, Show)
+pub enum JobErrorKind {
+    /// The answer did not match the job's schema. Retry once with `retry_request`, then fail with
+    /// `INVALID_OUTPUT_MESSAGE`.
+    Schema,
+    /// The answer matched the schema but code found nothing usable in it. `message` is for the learner.
+    Unusable,
+}
+
+/// Why a model answer could not be used.
+@derive(std.Eq, Show)
+pub struct JobError {
+    pub kind: JobErrorKind,
+    /// The schema issue (for the retry note), or the learner-facing message.
+    pub message: str,
+}
+
+/// The text to show the learner once no retry is left.
+pub fn JobError.user_message(e: JobError) -> str {
+    match e.kind {
+        .Schema => INVALID_OUTPUT_MESSAGE,
+        .Unusable => e.message.clone(),
+    }
+}
+
+/// The same request once more, telling the model what was wrong with its previous answer.
+pub fn retry_request(request: mint.agent.JobRequest, error: JobError) -> mint.agent.JobRequest {
+    let prompt = "${request.prompt}\n\nYour previous answer did not match the required JSON schema (${error.message}). Return only valid JSON that matches the schema exactly."
+    mint.agent.JobRequest { prompt, ..request.clone() }
+}
+
+/// A streamed reply, trimmed. Blank fails `Unusable` with `EMPTY_ANSWER_MESSAGE`.
+pub fn decode_text(text: str) -> str fails { JobError } {
+    let t = text.trim()
+    if t.is_empty() {
+        fail JobError { kind: .Unusable, message: EMPTY_ANSWER_MESSAGE }
+    }
+    t
+}
+
+/// `text` decoded as `T`, or a `Schema` error naming the first problem.
+priv fn parse<T: std.Json>(text: str) -> T fails { JobError } {
+    try {
+        std.json.decode<T>(text.trim())?
+    } catch {
+        e => fail JobError { kind: .Schema, message: e.format() },
+    }
+}
+
+priv fn unusable(message: str) -> JobError {
+    JobError { kind: .Unusable, message: message.clone() }
+}
+
+// Strict JSON Schema text, as the Messages API's structured output needs it: every object closed,
+// every property required, and a value that may be absent typed as a union with "null".
+
+priv fn string_type() -> str {
+    r#"{"type":"string"}"#
+}
+
+priv fn bool_type() -> str {
+    r#"{"type":"boolean"}"#
+}
+
+priv fn integer_type() -> str {
+    r#"{"type":"integer"}"#
+}
+
+priv fn array_of(items: str) -> str {
+    "{\"type\":\"array\",\"items\":${items}}"
+}
+
+priv fn enum_of(values: Vec<str>) -> str {
+    let quoted_values: Vec<str> = []
+    for v in values {
+        quoted_values.push(std.json.encode(v.clone()))
+    }
+    "{\"type\":\"string\",\"enum\":[${std.text.join(quoted_values, ",")}]}"
+}
+
+/// A closed object whose every field is required.
+priv fn object_of(fields: Vec<(str, str)>) -> str {
+    object_typed("\"object\"", fields)
+}
+
+/// A closed object that may also be `null`.
+priv fn nullable_object_of(fields: Vec<(str, str)>) -> str {
+    object_typed("[\"object\",\"null\"]", fields)
+}
+
+priv fn object_typed(type_text: str, fields: Vec<(str, str)>) -> str {
+    let properties: Vec<str> = []
+    let required: Vec<str> = []
+    for (name, schema) in fields {
+        let key = std.json.encode(name.clone())
+        properties.push("${key}:${schema}")
+        required.push(key)
+    }
+    "{\"type\":${type_text},\"properties\":{${std.text.join(properties, ",")}},\"required\":[${std.text.join(required, ",")}],\"additionalProperties\":false}"
+}
+
+/// The stable instructions of a job, cached as the prompt prefix, followed by its source text block if any.
+priv fn system_blocks(instructions: str, access: SourceAccess) -> Vec<mint.agent.SystemBlock> {
+    let blocks = [mint.agent.SystemBlock { text: instructions.clone(), cache: true }]
+    if access.block is .Some(text) {
+        blocks.push(mint.agent.SystemBlock { text: text.clone(), cache: true })
+    }
+    blocks
+}

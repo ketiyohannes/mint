@@ -1,0 +1,85 @@
+namespace mint.jobs
+
+priv fn intake_result() -> mint.model.Diagnostic {
+    mint.model.Diagnostic {
+        questions: [],
+        answers: [],
+        result: .Some(mint.model.DiagnosticResult { summary: "Knows the basics.", starting_level: "Some basics", records: [] }),
+    }
+}
+
+test "a first plan asks for a project-anchored map with exact section cites" {
+    let ctx = ClassContext { curriculum: .None, ..vectors_class() }
+    let req = build_plan_curriculum(ctx, .Some(intake_result()), FIRST_PLAN_REASON)
+    assert req.purpose == "plan-curriculum" && req.effort == .High && req.tools.is_empty()
+    let system = req.system[0].text.clone()
+    assert system.contains("## Intake and mission") && system.contains("## Curriculum\n\n") && system.contains("## Sources and resources")
+    assert system.contains("Your job now: design (or revise) the curriculum map for this class.\n- Anchor it in a small, meaningful project")
+    assert system.contains("set project to null.\n- Milestones (2 to 5) each produce a deliverable.")
+    assert system.contains(r###"sources[].section must be a section label exactly as written in the "## [label]" headings of that source's text. Read the source text to choose good sections."###)
+    assert system.ends_with("branch into prerequisites where they show gaps.")
+    assert !system.contains("REVISION") && !system.contains("content.md") && !system.contains("Read the files")
+    assert req.prompt.contains("\n\nDiagnostic summary: Knows the basics. (starting level: Some basics)\n")
+    assert req.prompt.ends_with("\n\nReason for this plan: Create the first plan from the intake.\nWrite the curriculum now.")
+    assert !req.prompt.contains("Current curriculum")
+}
+
+test "a revision shows the current outline and the removed lessons" {
+    let req = build_plan_curriculum(vectors_class(), .None, CHAT_PLAN_REASON)
+    assert req.system[0].text.ends_with("- This is a REVISION: keep topic ids and titles that still make sense, so progress carries over. Change only what the evidence calls for.")
+    assert req.prompt.contains("## Curriculum\n- Milestone: Arrows\n")
+    assert req.prompt.contains(r#"Current curriculum (v2) for reference:
+[{"title":"Arrows","topics":[{"id":"vectors","title":"Vectors","prerequisites":[]},{"id":"dot","title":"Dot product","prerequisites":["vectors"]}]}]"#)
+    assert req.prompt.contains("The learner removed these lessons from the plan. Leave them out, unless the reason below asks for one of them:\n- Cross product\n")
+    assert !req.prompt.contains("Diagnostic summary")
+}
+
+test "the curriculum schema is strict and its project may be null" {
+    let schema = curriculum_schema()
+    assert (try std.json.Value.parse(schema)).is_ok()
+    assert schema.contains(r#""project":{"type":["object","null"],"properties":{"title":{"type":"string"},"deliverable":{"type":"string"}},"required":["title","deliverable"],"additionalProperties":false}"#)
+}
+
+test "a plan decodes into milestones of model topics with empty notes dropped" {
+    let text = r#"{"summary":"s","project":null,"assumptions":["a"],"cadence":"c","milestones":[{"title":"M","deliverable":"d","topics":[{"id":"t1","title":"T","objective":"o","prerequisites":[],"sources":[{"sourceId":"src_1","section":"p. 1","note":""},{"sourceId":"src_1","section":"p. 2","note":"Skim"}],"practice":"p","gate":"g"}]}]}"#
+    let plan = decode_plan_curriculum(text)?
+    assert plan.project == .None && plan.assumptions == ["a"]
+    let t = plan.milestones[0].topics[0].clone()
+    assert t.sources[0].note == .None && t.sources[1].note == .Some("Skim")
+    let missing = try decode_plan_curriculum(r#"{"summary":"s","assumptions":[],"cadence":"c","milestones":[{"title":"M","topics":[]}]}"#)
+    assert missing is .Err(e) && e.kind == .Schema
+}
+
+test "the demo plan cites real sections, skips front matter and locators, and chains prerequisites" {
+    let ctx = ClassContext { curriculum: .None, ..vectors_class() }
+    let plan = decode_plan_curriculum(build_plan_curriculum(ctx, .None, FIRST_PLAN_REASON).demo)?
+    assert plan.milestones.len() == 1 && plan.milestones[0].title == "Foundations of vectors"
+    let topics = plan.milestones[0].topics.clone()
+    assert topics.len() == 3
+    assert topics[0].id == "vectors" && topics[0].prerequisites.is_empty()
+    assert topics[1].id == "dot-product" && topics[1].prerequisites == ["vectors"]
+    assert topics[2].title == "vectors: part 3" && topics[2].id == "vectors-part-3" && topics[2].prerequisites == ["dot-product"]
+    for t in topics {
+        assert t.sources[0].source_id == "src_0123456789ab"
+        assert find_label(vectors_doc(), t.sources[0].section) == .Some(t.sources[0].section.clone())
+    }
+    assert plan.project is .Some(p) && p.title == "Teach vectors back"
+    assert plan.cadence == "Sessions spread across 3 hours."
+}
+
+test "the demo revision leaves out removed lessons" {
+    let plan = vectors_plan()
+    plan.removed = ["Dot product"]
+    let ctx = ClassContext { curriculum: .Some(plan), ..vectors_class() }
+    let draft = decode_plan_curriculum(build_plan_curriculum(ctx, .None, REVISE_PLAN_REASON).demo)?
+    let titles: Vec<str> = []
+    for t in draft.milestones[0].topics {
+        titles.push(t.title.clone())
+    }
+    assert titles == ["Vectors", "vectors: part 2"]
+}
+
+test "an empty class still gets a demo plan that decodes" {
+    let plan = decode_plan_curriculum(build_plan_curriculum(empty_class(), .None, FIRST_PLAN_REASON).demo)?
+    assert plan.milestones.len() == 1 && plan.milestones[0].topics[0].sources[0].source_id == "none"
+}

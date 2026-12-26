@@ -1,0 +1,92 @@
+namespace mint.jobs
+
+priv fn message(id: str, role: mint.model.Role, text: str) -> mint.model.ThreadMessage {
+    mint.model.ThreadMessage { id: id.clone(), role, text: text.clone(), at: "2026-01-02T10:00:00.000Z", rung: .None, error: .None, widget: .None }
+}
+
+priv fn chat(anchor: mint.model.Anchor, messages: Vec<mint.model.ThreadMessage>) -> mint.model.Thread {
+    mint.model.Thread {
+        id: "thr_1",
+        class_id: "class_1",
+        anchor: anchor.clone(),
+        title: "Chat",
+        messages: messages.clone(),
+        rung: mint.model.RUNG_EXPLANATION,
+        pinned: false,
+        session_id: .None,
+        item_id: .None,
+        created_at: "a",
+        updated_at: "a",
+    }
+}
+
+priv fn source_anchor() -> mint.model.Anchor {
+    mint.model.Anchor.Source {
+        source_id: "src_0123456789ab",
+        section_label: "Vectors",
+        ranges: [],
+        quote: "A vector has a length and a direction, which is all it takes to describe a move",
+    }
+}
+
+test "a main-chat reply streams a full explanation and offers only quizzes" {
+    let thread = chat(mint.model.Anchor.General { context: .None }, [message("m1", .User, "What is a vector?")])
+    let req = build_tutor_reply(vectors_class(), ReplyInput { thread, anchor_context: "", lesson: .None })
+    assert req.purpose == "tutor-rung-4" && req.stream && req.effort == .Medium && req.schema == .None
+    assert req.max_tokens == STREAM_MAX_TOKENS
+    let system = req.system[0].text.clone()
+    assert system.contains("## Explaining and the help ladder") && system.contains("## Wisdom")
+    assert system.contains("\n\nYou are the tutor in the class's main chat. The learner's materials are open in a viewer beside the chat.\nYou have tools you can OFFER as buttons (the learner clicks to run them); offer at most one per reply, and only when it would genuinely help practice:\n- [[offer:quiz|<focus>]] a short multiple-choice quiz on <focus> EXPLAIN LIKE A TEACHER.")
+    assert system.ends_with("End with one short question that checks understanding.\nIf the materials do not cover the question, say so in one sentence, then teach it anyway from general knowledge, labeled \"outside your materials\".")
+    for gone in ["[[offer:code", "[[offer:diagram", "HELP RUNG 1", "Coach", "file tools", "Read the files", "[[highlight:"] {
+        assert !system.contains(gone)
+    }
+    assert req.prompt.contains("\n\nGeneral question about the class.\n\nConversation so far:\nLearner: What is a vector?\n\nReply to the learner's last message now, following the help rung exactly.")
+}
+
+test "a reply about a highlighted passage quotes it with its surroundings" {
+    let thread = chat(source_anchor(), [message("m1", .User, "Why?"), mint.model.ThreadMessage { rung: .Some(4), ..message("m2", .Tutor, "Because.") }, message("m3", .User, "Say more")])
+    let req = build_tutor_reply(vectors_class(), ReplyInput { thread, anchor_context: "A vector has a length.  ^s1b1", lesson: .None })
+    assert req.system[0].text.contains("You are answering in a small Ask popover next to what the learner is reading. EXPLAIN LIKE A TEACHER.")
+    assert req.prompt.contains("The learner highlighted this passage in source src_0123456789ab, section [Vectors]:\n\"A vector has a length and a direction, which is all it takes to describe a move\"\n\nSurrounding text:\nA vector has a length.  ^s1b1")
+    assert req.prompt.contains("Learner: Why?\n\nTutor (rung 4): Because.\n\nLearner: Say more")
+}
+
+test "a reply with a lesson open sees the study box and its rules" {
+    let lesson = OpenLesson { session: lesson_session(), topic: .Some(topic("vectors", "Vectors", [], "Vectors")), steps: [], draft: .None }
+    let thread = chat(mint.model.Anchor.General { context: .None }, [message("m1", .User, "Is my answer right?")])
+    let req = build_tutor_reply(vectors_class(), ReplyInput { thread, anchor_context: "", lesson: .Some(lesson) })
+    assert req.system[0].text.ends_with("\nThe learner may point at anything in the study box (\"this question\", \"my answer\", \"the feedback\"); you can see it, so answer about it directly. For a check they have not passed yet, coach them toward their own answer instead of writing it for them (the help rung still decides how much you say), and judge a draft honestly against the question and their readings.")
+    assert req.prompt.contains("Independence level: 1 of 3 (higher = needs less help).\n\n## The study box (the class's open lesson")
+}
+
+test "the demo reply is the full explanation, citing the highlight and the study box step" {
+    let lesson = OpenLesson {
+        session: lesson_session(),
+        topic: .None,
+        steps: [],
+        draft: .Some(StudyDraft { kind: .Apply, text: "  one two three four five six seven eight nine ten" }),
+    }
+    let thread = chat(source_anchor(), [message("m1", .User, "Why does it need a direction?")])
+    let req = build_tutor_reply(vectors_class(), ReplyInput { thread, anchor_context: "", lesson: .Some(lesson) })
+    let reply = decode_text(req.demo)?
+    assert reply.starts_with("In your study box you are on the **Explain** step. Your answer so far starts \"one two three four five six seven eight\"; keep going and tie it back to the reading.\n\nHere is the full explanation. The passage [[cite:src_0123456789ab|Vectors|A vector has a length and]] says:")
+    assert reply.contains("You asked: \"Why does it need a direction?\".")
+    assert reply.ends_with("**Check:** can you restate it in one sentence of your own?")
+    let general = build_tutor_reply(vectors_class(), ReplyInput { thread: chat(mint.model.Anchor.General { context: .None }, [message("m1", .User, "Hi")]), anchor_context: "", lesson: .None })
+    assert decode_text(general.demo)?.starts_with("Here is the full explanation.  In plain terms")
+}
+
+test "a blank reply is unusable" {
+    let err = try decode_text("  \n ")
+    assert err is .Err(e) && e.kind == .Unusable && e.message == EMPTY_ANSWER_MESSAGE
+}
+
+test "explain asks for a topic in a general chat that points at its readings" {
+    assert explain_request("Dot product") == "Explain: Dot product"
+    let context = explain_context(vectors_class(), topic("dot", "Dot product", [], "Dot product"))
+    assert context == "The learner asked to have \"Dot product\" explained. Its objective: Use Dot product on a small case. It is developed in: Vectors for graphics [Dot product] (sourceId src_0123456789ab). Start from those passages."
+    let thread = chat(mint.model.Anchor.General { context: .Some(context) }, [message("m1", .User, "Explain: Dot product")])
+    let req = build_tutor_reply(vectors_class(), ReplyInput { thread, anchor_context: "", lesson: .None })
+    assert req.prompt.contains("\n\nContext: The learner asked to have \"Dot product\" explained.")
+}

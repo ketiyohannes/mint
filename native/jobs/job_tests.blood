@@ -1,0 +1,125 @@
+namespace mint.jobs
+
+priv fn all_schemas() -> Vec<str> {
+    let schemas = [intake_questions_schema(), curriculum_schema(), brief_schema(), check_prompt_schema(), verdict_schema(), wrap_schema(), quiz_schema()]
+    for tool in source_tools() {
+        schemas.push(tool.input_schema.clone())
+    }
+    schemas
+}
+
+priv fn is_object_type(v: std.json.Value) -> bool {
+    let .Some(t) = v.get_view("type") else {
+        return false
+    }
+    if t.as_str() == .Some("object") {
+        return true
+    }
+    for i in 0..t.len() {
+        if t.at_view(i) is .Some(item) && item.as_str() == .Some("object") {
+            return true
+        }
+    }
+    false
+}
+
+/// Every object in `v` is closed and requires exactly its properties, as strict mode needs.
+priv fn check_strict(v: std.json.Value) -> bool {
+    match v {
+        .Object { keys, values } => {
+            if is_object_type(v) {
+                let .Some(props) = v.get_view("properties") else {
+                    return false
+                }
+                let .Some(required) = v.get_view("required") else {
+                    return false
+                }
+                if v.get_view("additionalProperties") != .Some(std.json.Value.Bool { value: false }) {
+                    return false
+                }
+                let .Object { keys: prop_keys, .. } = props else {
+                    return false
+                }
+                if required.len() != prop_keys.len() {
+                    return false
+                }
+                for i in 0..prop_keys.len() {
+                    if !(required.at_view(i) is .Some(r) && r.as_str() == .Some(prop_keys[i].clone())) {
+                        return false
+                    }
+                }
+            }
+            for i in 0..keys.len() {
+                if !check_strict(values[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                if !check_strict(items[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+test "every schema is strict JSON with no nullable keyword" {
+    for schema in all_schemas() {
+        let value = std.json.Value.parse(schema)?
+        assert check_strict(value)
+        assert !schema.contains("nullable") && !schema.contains("\"optional\"")
+    }
+}
+
+test "the strictness check catches an open object" {
+    let open = std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["a"]}"#)?
+    assert !check_strict(open)
+    let partial = std.json.Value.parse(r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["a"],"additionalProperties":false}"#)?
+    assert !check_strict(partial)
+}
+
+test "every structured request carries its schema and a demo that decodes" {
+    let ctx = vectors_class()
+    let t = topic("vectors", "Vectors", [], "Vectors")
+    let requests = [
+        build_intake_questions(ctx, "hi"),
+        build_plan_curriculum(vectors_class(), .None, REVISE_PLAN_REASON),
+        build_lesson_brief(vectors_class(), t, .Learn),
+        build_check_prompt(vectors_class(), t, .Distinguish),
+        build_judge_answer(vectors_class(), t, lesson_session(), .Explain, "x"),
+        build_lesson_wrap(vectors_class(), t, lesson_session()),
+        build_quiz(vectors_class(), "f"),
+    ]
+    for req in requests {
+        assert req.schema is .Some(s) && (try std.json.Value.parse(s)).is_ok()
+        assert !req.demo.is_empty() && !req.stream
+        assert req.system[0].cache && req.max_tokens == 16000
+    }
+    let _ = decode_intake_questions(requests[0].demo)?
+    let _ = decode_plan_curriculum(requests[1].demo)?
+    let _ = decode_lesson_brief(requests[2].demo, vectors_class(), t)?
+    let _ = decode_check_prompt(requests[3].demo)?
+    let _ = decode_judge_answer(requests[4].demo)?
+    let _ = decode_lesson_wrap(requests[5].demo, "vectors", [])?
+    let _ = decode_quiz(requests[6].demo, "f")?
+}
+
+test "a retry repeats the request with the schema problem appended" {
+    let req = build_quiz(vectors_class(), "f")
+    let err = try decode_quiz(r#"{"title":"t"}"#, "f")
+    let .Err(e) = err else {
+        assert false
+        return
+    }
+    assert e.kind == .Schema && e.user_message() == INVALID_OUTPUT_MESSAGE
+    let again = retry_request(req, e)
+    assert again.prompt.starts_with(req.prompt)
+    assert again.prompt.ends_with("). Return only valid JSON that matches the schema exactly.")
+    assert again.prompt.contains("\n\nYour previous answer did not match the required JSON schema (") && again.prompt.contains("questions")
+    assert again.system == req.system && again.schema == req.schema && again.demo == req.demo
+}

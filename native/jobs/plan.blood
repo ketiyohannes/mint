@@ -1,0 +1,277 @@
+namespace mint.jobs
+
+// J2: the curriculum map, first plan or revision. `jobs/` checks the answer against the schema only;
+// structural repair (ids, prerequisites, cites, removed lessons) is `mint.learning`'s curriculum check,
+// run by the app before the plan becomes a proposal.
+
+/// Reason for the first plan, after the intake.
+pub const FIRST_PLAN_REASON: str = "Create the first plan from the intake."
+/// Reason for a revision the app starts on its own.
+pub const REVISE_PLAN_REASON: str = "Revise the plan based on recent evidence."
+/// Reason for `/plan` in a chat without an argument.
+pub const CHAT_PLAN_REASON: str = "Revise the plan based on my recent evidence and any new materials."
+
+/// The model's plan, decoded: a curriculum without the fields code owns (version, dates, milestone
+/// ids, removed lessons).
+@derive(std.Eq, Show)
+pub struct CurriculumDraft {
+    pub summary: str,
+    pub project: Option<mint.model.Project>,
+    pub assumptions: Vec<str>,
+    pub cadence: str,
+    pub milestones: Vec<MilestoneDraft>,
+}
+
+@derive(std.Eq, Show)
+pub struct MilestoneDraft {
+    pub title: str,
+    pub deliverable: str,
+    /// Source notes the model left empty are `None`.
+    pub topics: Vec<mint.model.Topic>,
+}
+
+@derive(std.Json, std.Eq, Show)
+@std.Json(rename_all: "camelCase")
+priv struct ReadingOut {
+    source_id: str,
+    section: str,
+    note: str,
+}
+
+@derive(std.Json)
+priv struct PlanTopicOut {
+    id: str,
+    title: str,
+    objective: str,
+    prerequisites: Vec<str>,
+    sources: Vec<ReadingOut>,
+    practice: str,
+    gate: str,
+}
+
+@derive(std.Json)
+priv struct PlanMilestoneOut {
+    title: str,
+    deliverable: str,
+    topics: Vec<PlanTopicOut>,
+}
+
+@derive(std.Json)
+priv struct PlanOut {
+    summary: str,
+    project: Option<mint.model.Project>,
+    assumptions: Vec<str>,
+    cadence: str,
+    milestones: Vec<PlanMilestoneOut>,
+}
+
+/// What the model sees of the current plan: milestone titles and topic ids, titles and prerequisites.
+@derive(std.Json)
+priv struct PlanOutlineTopic {
+    id: str,
+    title: str,
+    prerequisites: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct PlanOutlineMilestone {
+    title: str,
+    topics: Vec<PlanOutlineTopic>,
+}
+
+priv fn reading_schema() -> str {
+    object_of([("sourceId", string_type()), ("section", string_type()), ("note", string_type())])
+}
+
+priv fn curriculum_schema() -> str {
+    let topic = object_of([
+        ("id", string_type()),
+        ("title", string_type()),
+        ("objective", string_type()),
+        ("prerequisites", array_of(string_type())),
+        ("sources", array_of(reading_schema())),
+        ("practice", string_type()),
+        ("gate", string_type()),
+    ])
+    let milestone = object_of([("title", string_type()), ("deliverable", string_type()), ("topics", array_of(topic))])
+    object_of([
+        ("summary", string_type()),
+        ("project", nullable_object_of([("title", string_type()), ("deliverable", string_type())])),
+        ("assumptions", array_of(string_type())),
+        ("cadence", string_type()),
+        ("milestones", array_of(milestone)),
+    ])
+}
+
+/// Plans the class, or revises `ctx.curriculum` when there is one. `diagnostic` is the intake's.
+pub fn build_plan_curriculum(ctx: ClassContext, diagnostic: Option<mint.model.Diagnostic>, reason: str) -> mint.agent.JobRequest {
+    let access = read_sources(ctx, [])
+    let choose = by_access(access, "Read the source text to choose good sections.", "Read the sources with your tools to choose good sections.")
+    let revision = if ctx.curriculum.is_some() {
+        "- This is a REVISION: keep topic ids and titles that still make sense, so progress carries over. Change only what the evidence calls for."
+    } else {
+        ""
+    }
+    let instructions = """
+        ${tutor([.Intake, .Curriculum, .Sources])}
+
+        Your job now: design (or revise) the curriculum map for this class.
+        - Anchor it in a small, meaningful project with a concrete deliverable tied to the mission when one fits the learner's time. If the class is pure knowledge (e.g. understanding one paper), use the deliverable "explain it to someone in your own words" and set project to null.
+        - Milestones (2 to 5) each produce a deliverable. Topics (2 to 5 per milestone) are single skills or ideas that fit one study session.
+        - Every topic must cite where to read it: sources[].sourceId must be a real source id, and sources[].section must be a section label exactly as written in the "## [label]" headings of that source's text. ${choose}
+        - prerequisites lists earlier topic ids only (ids are short kebab-case slugs you choose).
+        - practice: one concrete practice task; gate: what the learner must show (explain, apply to a new case, distinguish from nearby ideas).
+        - Respect the mission's out-of-scope list and time constraints. Make assumptions explicit in "assumptions".
+        - Skip or compress what learning records show the learner already knows; branch into prerequisites where they show gaps.
+        ${revision}
+        """
+    let diagnostic_line = if diagnostic is .Some(d) && d.result is .Some(r) {
+        "\nDiagnostic summary: ${r.summary} (starting level: ${r.starting_level})"
+    } else {
+        ""
+    }
+    let current_line = ""
+    let removed_line = ""
+    if ctx.curriculum is .Some(plan) {
+        let outline: Vec<PlanOutlineMilestone> = []
+        for ms in plan.milestones {
+            let topics: Vec<PlanOutlineTopic> = []
+            for t in ms.topics {
+                topics.push(PlanOutlineTopic { id: t.id.clone(), title: t.title.clone(), prerequisites: t.prerequisites.clone() })
+            }
+            outline.push(PlanOutlineMilestone { title: ms.title.clone(), topics })
+        }
+        current_line = "\nCurrent curriculum (v${plan.version}) for reference:\n${std.json.encode(outline)}"
+        if !plan.removed.is_empty() {
+            let items: Vec<str> = []
+            for title in plan.removed {
+                items.push("- ${title}")
+            }
+            removed_line = "\nThe learner removed these lessons from the plan. Leave them out, unless the reason below asks for one of them:\n${std.text.join(items, "\n")}"
+        }
+    }
+    mint.agent.JobRequest {
+        purpose: "plan-curriculum",
+        system: system_blocks(instructions.trim_end(), access),
+        prompt: "${describe_class(ctx, true, true)}\n${diagnostic_line}\n${current_line}\n${removed_line}\n\nReason for this plan: ${reason}\nWrite the curriculum now.",
+        schema: .Some(curriculum_schema()),
+        effort: .High,
+        tools: access.tools.clone(),
+        demo: demo_curriculum(ctx),
+    }
+}
+
+priv fn draft_reading(r: ReadingOut) -> mint.model.SourceRef {
+    mint.model.SourceRef { source_id: r.source_id.clone(), section: r.section.clone(), note: if r.note.trim().is_empty() { .None } else { .Some(r.note.clone()) } }
+}
+
+pub fn decode_plan_curriculum(text: str) -> CurriculumDraft fails { JobError } {
+    let out = parse<PlanOut>(text)?
+    let milestones: Vec<MilestoneDraft> = []
+    for ms in out.milestones {
+        let topics: Vec<mint.model.Topic> = []
+        for t in ms.topics {
+            let sources: Vec<mint.model.SourceRef> = []
+            for r in t.sources {
+                sources.push(draft_reading(r))
+            }
+            topics.push(mint.model.Topic {
+                id: t.id.clone(),
+                title: t.title.clone(),
+                objective: t.objective.clone(),
+                prerequisites: t.prerequisites.clone(),
+                sources,
+                practice: t.practice.clone(),
+                gate: t.gate.clone(),
+            })
+        }
+        milestones.push(MilestoneDraft { title: ms.title.clone(), deliverable: ms.deliverable.clone(), topics })
+    }
+    CurriculumDraft { summary: out.summary, project: out.project, assumptions: out.assumptions, cadence: out.cadence, milestones }
+}
+
+priv struct Pick {
+    source_id: str,
+    label: str,
+}
+
+/// A topic title for a section label: page and time locators become "<topic>: part <n>".
+priv fn pick_title(subject: str, label: str, index: u64) -> str {
+    if is_locator(label) { "${subject}: part ${index + 1}" } else { label.clone() }
+}
+
+/// One topic per meaningful section of the real sources, in reading order, three per milestone, so
+/// every cite resolves.
+priv fn demo_curriculum(ctx: ClassContext) -> str {
+    let subject = or_else(ctx.meta.mission.topic, ctx.meta.title)
+    let picks: Vec<Pick> = []
+    for m in ctx.materials {
+        let all = labels_of(m.doc)
+        let meaningful: Vec<str> = []
+        for l in all {
+            if !l.is_empty() && !is_front_matter(l) {
+                meaningful.push(l.clone())
+            }
+        }
+        let labels = if meaningful.is_empty() { all } else { meaningful }
+        for l in labels.slice(0, std.num.min(6, labels.len())) {
+            picks.push(Pick { source_id: m.doc.meta.id.clone(), label: l.clone() })
+        }
+    }
+    if picks.is_empty() {
+        let first = ctx.materials.get_view(0)
+        let source_id = if first is .Some(m) { m.doc.meta.id.clone() } else { "none" }
+        let label = if first is .Some(m) && m.doc.sections.get_view(0) is .Some(s) { s.label.clone() } else { "" }
+        picks.push(Pick { source_id, label })
+    }
+    // A lesson the learner removed stays out of a revised plan.
+    let removed: Vec<str> = []
+    if ctx.curriculum is .Some(plan) {
+        for title in plan.removed {
+            removed.push(std.text.lower(title))
+        }
+    }
+    let chosen: Vec<Pick> = []
+    for i in 0..std.num.min(6, picks.len()) {
+        if !removed.contains(std.text.lower(pick_title(subject, picks[i].label, i))) {
+            chosen.push(Pick { source_id: picks[i].source_id.clone(), label: picks[i].label.clone() })
+        }
+    }
+    let milestones: Vec<PlanMilestoneOut> = []
+    let start: u64 = 0
+    while start < chosen.len() {
+        let topics: Vec<PlanTopicOut> = []
+        for k in start..std.num.min(start + 3, chosen.len()) {
+            let p = chosen[k].clone()
+            let title = pick_title(subject, p.label, k)
+            let prerequisites: Vec<str> = if k > 0 { [slugify(pick_title(subject, chosen[k - 1].label, k - 1), 40)] } else { [] }
+            topics.push(PlanTopicOut {
+                id: slugify(title, 40),
+                title,
+                objective: "Understand and use the ideas in \"${p.label}\".",
+                prerequisites,
+                sources: [ReadingOut { source_id: p.source_id.clone(), section: p.label.clone(), note: "Read the whole section once, then skim it again for the key claims." }],
+                practice: "Explain it aloud in two minutes, then solve one small example.",
+                gate: "Explain it, apply it to a new case, and say how it differs from a nearby idea.",
+            })
+        }
+        let first = start == 0
+        milestones.push(PlanMilestoneOut {
+            title: if first { "Foundations of ${subject}" } else { "Going further with ${subject}" },
+            deliverable: if first { "Explain the core ideas in your own words to a friend." } else { "Apply the ideas to a small problem of your own." },
+            topics,
+        })
+        start += 3
+    }
+    let out = PlanOut {
+        summary: "A ${milestones.len()}-milestone path through ${subject}, built from your materials in reading order.",
+        project: .Some(mint.model.Project { title: "Teach ${subject} back", deliverable: "A one-page explainer in your own words with one worked example." }),
+        assumptions: [
+            "Sections of your materials are in a sensible teaching order.",
+            "About ${or_else(ctx.meta.intake.session_length, "30 minutes")} per session.",
+        ],
+        cadence: if ctx.meta.intake.time_per_week.is_empty() { "Two or three short sessions per week." } else { "Sessions spread across ${ctx.meta.intake.time_per_week}." },
+        milestones,
+    }
+    std.json.encode(out)
+}
