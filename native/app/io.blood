@@ -5,7 +5,7 @@ namespace mint.app
 // store relies on.
 
 /// Runs `request` and reports what happened. Never fails: a failure is a message for `update`.
-pub fn run_io(dir: mint.store.DataDir, request: IoRequest) -> Msg needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost } {
+pub fn run_io(dir: mint.store.DataDir, request: IoRequest) -> Msg needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader } {
     match request {
         .Boot => boot(dir),
         .SaveSettings(settings) => {
@@ -84,7 +84,9 @@ priv fn save_key(key: str) -> Msg needs { ui.desktop.CredentialHost } {
 }
 
 /// Settings, whether a key is saved, and every class with what its list row needs. Settings and
-/// each class are read on their own: a failed read is reported and costs only itself.
+/// each class are read on their own: a failed read is reported and costs only itself. Every state
+/// file is read here first, so this is where a file the store set aside or trimmed is reported;
+/// later reads of the same class find the copy already made.
 pub fn boot(dir: mint.store.DataDir) -> Msg needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost } {
     let seed = seed_from(std.sys.Random.bytes(8) ?? [])
     let has_key = mint.store.has_api_key()
@@ -99,11 +101,19 @@ pub fn boot(dir: mint.store.DataDir) -> Msg needs { std.sys.Fs, std.sys.Clock, s
         },
     }
     let classes: Vec<ClassListing> = []
-    match try dir.list_classes() {
-        .Ok(metas) => {
-            for meta in metas {
+    match try dir.scan_classes() {
+        .Ok(scan) => {
+            for skipped in scan.skipped {
+                problems.push(skipped_message(skipped))
+            }
+            for meta in scan.classes {
                 match try read_listing(dir, meta) {
-                    .Ok(listing) => classes.push(listing),
+                    .Ok((listing, recovered)) => {
+                        if !recovered.is_empty() {
+                            problems.push(recovered_message(meta.title, recovered))
+                        }
+                        classes.push(listing)
+                    },
                     .Err(e) => problems.push("“${meta.title}” could not be read, so it is hidden (${e.message})."),
                 }
             }
@@ -113,10 +123,30 @@ pub fn boot(dir: mint.store.DataDir) -> Msg needs { std.sys.Fs, std.sys.Clock, s
     .Booted(Boot { settings, settings_read, has_key, classes, seed, problems })
 }
 
-priv fn read_listing(dir: mint.store.DataDir, meta: mint.model.ClassMeta) -> ClassListing needs { std.sys.Fs, std.sys.Clock } fails { StoreFailure } {
+/// What the learner is told about a class folder the store left out. The folder name is all there
+/// is to go by, as its `class.json` is what could not be read.
+priv fn skipped_message(skipped: mint.store.SkippedClass) -> str {
+    let opened = "One class could not be opened: ${skipped.folder}."
+    match skipped.reason {
+        .Unreadable { .. } => opened,
+        .Corrupt { backup } | .WrongId { backup, .. } => "$opened A copy was kept: ${base_name(backup)}.",
+    }
+}
+
+/// What the learner is told about state files of `title` the store set aside or trimmed.
+priv fn recovered_message(title: str, recovered: Vec<mint.store.Recovery>) -> str {
+    let names: Vec<str> = []
+    for r in recovered {
+        names.push(base_name(r.backup))
+    }
+    let kept = if names.len() == 1 { "A copy was kept" } else { "Copies were kept" }
+    "Some saved items in “$title” could not be read. $kept: ${std.text.join(names, ", ")}."
+}
+
+priv fn read_listing(dir: mint.store.DataDir, meta: mint.model.ClassMeta) -> (ClassListing, Vec<mint.store.Recovery>) needs { std.sys.Fs, std.sys.Clock } fails { StoreFailure } {
     try {
-        let state = dir.read_state(meta.id)?
-        ClassListing { meta: meta.clone(), curriculum: state.curriculum.clone(), progress: state.progress.clone() }
+        let read = dir.read_state_reported(meta.id)?
+        (ClassListing { meta: meta.clone(), curriculum: read.state.curriculum.clone(), progress: read.state.progress.clone() }, read.recovered.clone())
     } catch {
         std.sys.IoError { kind, path } => fail StoreFailure { message: "${kind} at ${path}" },
         mint.store.Error.InvalidId { id } => fail StoreFailure { message: "invalid id ${id}" },
@@ -162,16 +192,16 @@ priv fn read_class_files(dir: mint.store.DataDir, class_id: str) -> (Option<mint
 }
 
 /// Imports one file and stores it as a source of the class.
-priv fn import_one(dir: mint.store.DataDir, class_id: str, path: str, source: mint.sources.NewSource) -> Msg needs { std.sys.Fs, std.sys.Random } {
+priv fn import_one(dir: mint.store.DataDir, class_id: str, path: str, source: mint.sources.NewSource) -> Msg needs { std.sys.Fs, std.sys.Random, mint.sources.PdfReader } {
     match try import_and_store(dir, path, source) {
         .Ok(material) => .FileImported { class_id: class_id.clone(), material },
         .Err(e) => .ImportFailed { class_id: class_id.clone(), file: path.clone(), message: e.message },
     }
 }
 
-priv fn import_and_store(dir: mint.store.DataDir, path: str, source: mint.sources.NewSource) -> mint.jobs.Material needs { std.sys.Fs, std.sys.Random } fails { StoreFailure } {
+priv fn import_and_store(dir: mint.store.DataDir, path: str, source: mint.sources.NewSource) -> mint.jobs.Material needs { std.sys.Fs, std.sys.Random, mint.sources.PdfReader } fails { StoreFailure } {
     try {
-        let got = mint.sources.import_file(path, source)?
+        let got = mint.sources.import_file_with_reader(path, source)?
         let content = mint.sources.content_md(got.doc)
         let stored = dir.write_source(got.doc.clone(), content, .Some(mint.store.OriginalFile { bytes: got.original.clone(), ext: got.ext.clone() }))?
         mint.jobs.Material { doc: stored, content }
