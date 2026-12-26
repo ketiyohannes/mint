@@ -1,0 +1,554 @@
+/// Claude against its stand-in (testdata/fake-claude.mjs), over real processes through
+/// `agents.Turn.Local`. No test runs the real claude: the binary is the stand-in itself, the
+/// search places are empty, HOME is a temporary folder, and the signature check is the stand-in
+/// layer below except where a test checks the real one, which refuses the stand-in.
+namespace agents.claude_tests
+
+/// Passes every binary, for tests that are about something else.
+pub layer agents.Signature.Pass: agents.Signature {
+    fn verify(real: str) fails { agents.AgentError } { let _ = real }
+}
+
+/// A saved key, or none when `key` is empty.
+pub layer agents.Keys.Given(move key: str): agents.Keys {
+    fn anthropic() -> Option<model.Secret> {
+        if key.is_empty() { return .None }
+        let bytes = std.bytes.of_str(key)
+        .Some(model.Secret.take(mut bytes))
+    }
+}
+
+@derive(Eq, Show)
+priv struct Rig {
+    node: str
+    fake: str
+    folder: str
+    log: str
+}
+
+priv fn rig(dir: str) -> agents.claude_tests.Rig needs { std.sys.Env, std.sys.Fs, std.r#test.Asserts } {
+    let folder = std.path.resolve(dir) ?? dir.clone()
+    agents.claude_tests.Rig { node: agents.testing.node(), fake: agents.testing.testdata("fake-claude.mjs"), folder: folder.clone(), log: std.path.join(folder, "stdin.log") }
+}
+
+priv fn config(r: agents.claude_tests.Rig) -> agents.ClaudeConfig {
+    agents.ClaudeConfig { path: r.fake.clone(), places: .Some([]), client_version: "9.9.9", vars: [("HOME", r.folder.clone()), ("PATH", "/usr/bin:/bin"), ("LANG", "en_US.UTF-8")], silence_ns: 20_000_000_000, init_ns: 10_000_000_000 }
+}
+
+/// Runs the stand-in where claude would run, with `env` added.
+priv fn fake(r: agents.claude_tests.Rig, env: Vec<(str, str)>) -> agents.testing.Launcher {
+    let all: Vec<(str, str)> = [("FAKE_CLAUDE_LOG", r.log.clone())]
+    for kv in env { all.push(kv.clone()) }
+    agents.testing.Launcher { wrap: [r.node.clone(), r.fake.clone()], replace_program: true, env: all }
+}
+
+priv fn direct(r: agents.claude_tests.Rig) -> agents.testing.Launcher { fake(r, []) }
+
+priv fn request(r: agents.claude_tests.Rig, prompt: str, limits: agents.Limits) -> agents.Request {
+    agents.Request { purpose: "test", system: "You are a tutor.", prompt: prompt.clone(), model: "", folder: r.folder.clone(), limits: limits.clone(), demo: "" }
+}
+
+priv fn none() -> agents.Limits { agents.Limits { files: .Nothing, web: .Nothing } }
+priv fn files() -> agents.Limits { agents.Limits { files: .ClassFolder, web: .Nothing } }
+
+priv fn run(cfg: agents.ClaudeConfig, launcher: agents.testing.Launcher, stop: agents.testing.StopAt, kill_on_stop: bool, key: str, req: agents.Request) -> (Result<agents.Answer, agents.AgentError>, agents.testing.Seen, u64) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let s = agents.testing.seen()
+    let t0 = std.sys.Clock.now()
+    let r = provide { agents.Turn.Local(s.share(), launcher.clone(), stop, kill_on_stop), agents.Signature.Pass, agents.Keys.Given(key.clone()), agents.Agent.ClaudeLive(cfg.clone()) } {
+        try { agents.Agent.run(req)? }
+    }
+    let ms = (std.sys.Clock.now() - t0) / 1_000_000
+    (r, agents.testing.finish(move s), ms)
+}
+
+priv fn turn(r: agents.claude_tests.Rig, launcher: agents.testing.Launcher, req: agents.Request) -> (Result<agents.Answer, agents.AgentError>, agents.testing.Seen) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let (got, seen, _) = run(config(r), launcher, .Never, false, "", req)
+    (got, seen)
+}
+
+priv fn check_all_gone(seen: agents.testing.Seen) -> bool needs { std.sys.Process, std.sys.Clock } {
+    // The turn's own end, not the test layer's cleanup when the provide closes, must have ended each one.
+    if seen.starts.is_empty() || seen.ends.len() != seen.starts.len() { return false }
+    for st in seen.starts { if !agents.testing.gone(st.pid) { return false } }
+    true
+}
+
+priv fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
+
+priv fn at(v: std.json.Value, path: [str]) -> std.json.Value {
+    let cur = v.clone()
+    for k in path {
+        let next = match cur.get_view(k) {
+            .Some(x) => x.to_owned()
+            .None => std.json.Value.Null
+        }
+        cur = next
+    }
+    cur
+}
+
+/// The lines the stand-in read on its stdin, as JSON.
+priv fn received(r: agents.claude_tests.Rig) -> Vec<std.json.Value> needs { std.sys.Fs } {
+    let out: Vec<std.json.Value> = []
+    let text = std.sys.Fs.read_text(r.log) ?? ""
+    for l in text.split("\n") { if !l.trim().is_empty() { out.push(json(l)) } }
+    out
+}
+
+/// Whether the stand-in was ever sent a prompt.
+priv fn prompted(r: agents.claude_tests.Rig) -> bool needs { std.sys.Fs } {
+    received(r).any({ v => at(v, ["type"]).as_str() == .Some("user") })
+}
+
+priv fn forget(r: agents.claude_tests.Rig) needs { std.sys.Fs } { let _ = try { std.sys.Fs.write(r.log, [])? } }
+
+/// The hook's answers, as the stand-in reports them: one `{name, decision, reason, input}` per call.
+priv fn calls(got: Result<agents.Answer, agents.AgentError>) -> std.json.Value {
+    match got {
+        .Ok(a) => json(a.text)
+        .Err(_) => std.json.Value.Null
+    }
+}
+
+priv fn decision(said: std.json.Value, i: u64) -> str { at((said.at_view(i) ?? std.json.Value.Null).to_owned(), ["decision"]).as_str() ?? "" }
+priv fn reason(said: std.json.Value, i: u64) -> str { at((said.at_view(i) ?? std.json.Value.Null).to_owned(), ["reason"]).as_str() ?? "" }
+
+priv fn call(name: str, input: str) -> str { "{\"name\":${agents.json_str(name)},\"input\":$input}" }
+priv fn calling(list: Vec<str>) -> str { "CALL [${std.text.join(list, ",")}]" }
+
+priv fn argv_has(seen: agents.testing.Seen, arg: str) -> bool { seen.starts.len() == 1 && seen.starts[0].argv.contains(arg) }
+
+priv fn sh(script: str, dir: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args.push("-c")
+    cmd.args.push(script.clone())
+    cmd.args.push("sh")
+    cmd.args.push(dir.clone())
+    let _ = try { std.sys.Process.run_status(cmd)? }
+}
+
+test "[F-028.1] Claude runs with a tool allowlist, and a tool outside it is refused" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        sh("echo notes > \"$$1/notes.md\"", r.folder)
+        let p = calling([call("Read", "{\"file_path\":\"notes.md\"}"), call("Bash", "{\"command\":\"cat /etc/passwd\"}"), call("Write", "{\"file_path\":\"x\",\"content\":\"y\"}"), call("WebFetch", "{\"url\":\"https://en.wikipedia.org/\"}"), call("Task", "{\"prompt\":\"x\"}")])
+        let (got, seen) = turn(r, direct(r), request(r, p, files()))
+        let said = calls(got)
+        assert said.len() == 5 && decision(said, 0) == "defer"
+        assert decision(said, 1) == "deny" && reason(said, 1) == "The Bash tool is not available in mint."
+        assert decision(said, 2) == "deny" && reason(said, 2) == "The Write tool is not available in mint."
+        assert decision(said, 3) == "deny" && reason(said, 3) == "Only these trusted domains may be fetched: none."
+        assert decision(said, 4) == "deny" && reason(said, 4) == "The Task tool is not available in mint."
+        assert argv_has(seen, "--tools=Read,Grep,Glob") && argv_has(seen, "--allowedTools=Read,Grep,Glob") && argv_has(seen, "--permission-mode=dontAsk") && argv_has(seen, "--max-turns=16")
+        assert check_all_gone(seen)
+        let (plain, bare) = turn(r, direct(r), request(r, "hi", none()))
+        assert plain == .Ok(agents.Answer { text: "Hello from fake claude: hi" })
+        assert argv_has(bare, "--tools=") && !bare.starts[0].argv.any({ a => a.starts_with("--allowedTools") }) && argv_has(bare, "--max-turns=4")
+        let wide = request(r, "hi", agents.Limits { files: .ClassFolder, web: .Trusted { domains: ["wikipedia.org"] } })
+        wide.schema = .Some("{\"type\":\"object\"}")
+        wide.max_turns = .Some(3)
+        let (_, all) = turn(r, direct(r), wide)
+        assert argv_has(all, "--tools=Read,Grep,Glob,WebSearch,WebFetch") && argv_has(all, "--allowedTools=Read,Grep,Glob,WebSearch,WebFetch,StructuredOutput") && argv_has(all, "--max-turns=3") && argv_has(all, "--json-schema={\"type\":\"object\"}")
+        let (extra, xs) = turn(r, fake(r, [("FAKE_CLAUDE_IGNORE", "tools")]), request(r, "hi", files()))
+        assert extra == .Err(agents.AgentError.Refused { message: "Claude Code offered the tool Bash, which mint did not allow, so the turn was ended." })
+        assert check_all_gone(xs)
+    }
+}
+
+test "[F-028.2] File reads stay in the class folder by real path, so a link cannot lead out" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        sh("cd \"$$1\" && mkdir -p class/sub outside && echo notes > class/notes.md && echo secret > outside/secret.txt && ln -s ../outside class/dir-link && ln -s ../outside/secret.txt class/file-link.txt && ln -s ../../outside class/sub/up && ln -s notes.md class/inner.md", dir.path())
+        let r = rig(std.path.join(dir.path(), "class"))
+        let list: Vec<(str, str, str)> = [
+            ("Read", "{\"file_path\":\"notes.md\"}", "defer"),
+            ("Read", "{\"file_path\":\"inner.md\"}", "defer"),
+            ("Read", "{\"file_path\":\"file-link.txt\"}", agents.DENY_OUTSIDE),
+            ("Read", "{\"file_path\":\"dir-link/secret.txt\"}", agents.DENY_OUTSIDE),
+            ("Read", "{\"file_path\":\"sub/up/secret.txt\"}", agents.DENY_OUTSIDE),
+            ("Read", "{\"file_path\":\"missing.md\"}", agents.DENY_OUTSIDE),
+            ("Read", "{\"file_path\":\"sub/../notes.md\"}", agents.DENY_OUTSIDE),
+            ("Read", "{\"file_path\":\"~/.ssh/id_rsa\"}", agents.DENY_OUTSIDE),
+            ("Read", "{\"file_path\":\"/etc/passwd\"}", agents.DENY_OUTSIDE),
+            ("Read", "{\"file_path\":42}", agents.DENY_OUTSIDE),
+            ("Read", "{\"file_path\":[\"notes.md\"]}", agents.DENY_OUTSIDE),
+            ("Grep", "{\"pattern\":\"secret\"}", "defer"),
+            ("Grep", "{\"pattern\":\"secret\",\"path\":\"dir-link\"}", agents.DENY_SEARCH_OUTSIDE),
+            ("Grep", "{\"pattern\":\"secret\",\"path\":\"file-link.txt\"}", agents.DENY_SEARCH_OUTSIDE),
+            ("Grep", "{\"pattern\":\"secret\",\"glob\":\"dir-link/**\"}", agents.DENY_SEARCH_OUTSIDE),
+            ("Glob", "{\"pattern\":\"**/*\"}", "defer"),
+            ("Glob", "{\"pattern\":\"*\",\"path\":\"sub/up\"}", agents.DENY_SEARCH_OUTSIDE),
+            ("Glob", "{\"pattern\":\"dir-link/*\"}", agents.DENY_SEARCH_OUTSIDE),
+            ("Glob", "{\"pattern\":\"/etc/*\"}", agents.DENY_SEARCH_OUTSIDE),
+            ("Glob", "{\"pattern\":\"{dir-link,sub}/*\"}", agents.DENY_PATTERN),
+            ("Glob", "{\"pattern\":\"../*\"}", agents.DENY_PATTERN),
+        ]
+        let asks: Vec<str> = []
+        for c in list { asks.push(call(c.0, c.1)) }
+        let (got, seen) = turn(r, direct(r), request(r, calling(asks), files()))
+        let said = calls(got)
+        assert said.len() == list.len()
+        for i in 0..list.len() {
+            let want = list[i].2
+            let ok = if want == "defer" { decision(said, i) == "defer" } else { decision(said, i) == "deny" && reason(said, i) == want }
+            if !ok { std.r#test.fail_msg("${list[i].0} ${list[i].1}: ${decision(said, i)} ${reason(said, i)}") }
+        }
+        assert check_all_gone(seen)
+        // The class folder given through a link is the folder it leads to, and the turn runs there.
+        sh("ln -s class \"$$1/../class-link\"", r.folder)
+        let linked = request(r, calling([call("Read", "{\"file_path\":\"notes.md\"}")]), files())
+        linked.folder = std.path.join(dir.path(), "class-link")
+        let (through, ls) = turn(r, direct(r), linked)
+        assert decision(calls(through), 0) == "defer" && ls.starts[0].cwd == r.folder
+    }
+}
+
+test "[F-028.3] Web search is limited to the trusted domains" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let web = agents.Limits { files: .Nothing, web: .Trusted { domains: ["https://www.Wikipedia.org/", "*.mit.edu"] } }
+        let p = calling([call("WebSearch", "{\"query\":\"eigen\",\"allowed_domains\":[\"evil.com\"],\"blocked_domains\":[\"wikipedia.org\"]}"), call("WebFetch", "{\"url\":\"https://ocw.mit.edu/x\"}"), call("WebFetch", "{\"url\":\"https://evil.com/\"}")])
+        let (got, seen) = turn(r, direct(r), request(r, p, web))
+        let said = calls(got)
+        assert decision(said, 0) == "allow"
+        assert at((said.at_view(0) ?? std.json.Value.Null).to_owned(), ["input"]) == json("{\"query\":\"eigen\",\"allowed_domains\":[\"wikipedia.org\",\"mit.edu\"]}")
+        assert decision(said, 1) == "defer"
+        assert decision(said, 2) == "deny" && reason(said, 2) == "Only these trusted domains may be fetched: https://www.Wikipedia.org/, *.mit.edu."
+        assert argv_has(seen, "--tools=WebSearch,WebFetch")
+        let (off, _) = turn(r, direct(r), request(r, calling([call("WebSearch", "{\"query\":\"eigen\"}")]), none()))
+        assert decision(calls(off), 0) == "deny" && reason(calls(off), 0) == agents.DENY_SEARCH_OFF
+        assert check_all_gone(seen)
+    }
+}
+
+// What a stand-in can show for F-028.4: that mint passes every flag and variable that keeps the
+// learner's own setup out, and that it refuses a claude whose replies show any of it loaded.
+// That the real claude honours those flags is shown with planted skills, agents, commands,
+// hooks, settings, CLAUDE.md, MCP servers, output styles and memory by
+// packages/agents/real/claude, which runs the real binary in a sandbox.
+test "[F-028.4] The user's own Claude skills, hooks and settings have no effect" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let cfg = config(r)
+        cfg.vars.push(("CLAUDE_CONFIG_DIR", "${r.folder}/elsewhere"))
+        let (got, seen, _) = run(cfg, direct(r), .Never, false, "", request(r, "hi", files()))
+        assert got == .Ok(agents.Answer { text: "Hello from fake claude: hi" })
+        for f in ["--setting-sources=", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--no-session-persistence", "--permission-mode=dontAsk"] { assert argv_has(seen, f) }
+        let env = seen.starts[0].env
+        assert env.contains(("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")) && env.contains(("HOME", r.folder.clone())) && !env.any({ kv => kv.0 == "CLAUDE_CONFIG_DIR" })
+        let init = received(r)[0]
+        assert at(init, ["request", "subtype"]).as_str() == .Some("initialize") && at(init, ["request", "hooks", "PreToolUse"]) == json("[{\"hookCallbackIds\":[\"mint_guard\"]}]")
+        let words: Vec<(str, str)> = [
+            ("commands", "Claude Code loaded the user's own commands or skills, so it is not used."),
+            ("style", "Claude Code loaded the user's own output style, so it is not used."),
+            ("hooks", "Claude Code did not take mint's file and web guard, so it is not used."),
+            ("mcp", "Claude Code started MCP servers mint did not ask for, so the turn was ended."),
+            ("skills", "Claude Code loaded skills mint did not ask for, so the turn was ended."),
+            ("plugins", "Claude Code loaded a plugin mint did not ask for, so the turn was ended."),
+            ("memory", "Claude Code loaded saved memory mint did not ask for, so the turn was ended."),
+        ]
+        for w in words {
+            let (refused, rs) = turn(r, fake(r, [("FAKE_CLAUDE_IGNORE", w.0.clone())]), request(r, "hi", files()))
+            assert refused == .Err(agents.AgentError.Refused { message: w.1.clone() })
+            assert rs.pieces.is_empty() && check_all_gone(rs)
+        }
+    }
+}
+
+test "[F-028.5] An unsigned claude, a signed one of an unsupported version, and one that ignores mint's limits are refused" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let s = agents.testing.seen()
+        let (ran, checked, listed) = provide { agents.Turn.Local(s.share(), direct(r), .Never, false), agents.Signature.Codesign(agents.ANTHROPIC_REQUIREMENT.clone()), agents.Keys.None, agents.Agent.ClaudeLive(config(r)) } {
+            (try { agents.Agent.run(request(r, "hi", none()))? }, agents.Agent.check(), try { agents.Agent.models()? })
+        }
+        let unsigned = agents.testing.finish(move s)
+        let words = "mint runs only Claude Code signed by Anthropic, and ${r.fake} is not."
+        assert ran == .Err(agents.AgentError.Refused { message: words.clone() })
+        assert checked == agents.Check { ok: false, message: words.clone() }
+        assert listed == .Err(agents.AgentError.Refused { message: words })
+        assert unsigned.starts.is_empty() && !prompted(r)
+        let cases: Vec<(Vec<(str, str)>, str)> = [
+            ([("FAKE_CLAUDE_VERSION", "2.2.0")], "Claude Code 2.2.0 is not supported. mint runs 2.1.316 up to, not including, 2.2.0."),
+            ([("FAKE_CLAUDE_VERSION", "2.1.315")], "Claude Code 2.1.315 is not supported. mint runs 2.1.316 up to, not including, 2.2.0."),
+            ([("FAKE_CLAUDE_VERSION", "")], "Claude Code did not say which version it is, so mint will not run it."),
+            ([("FAKE_CLAUDE_IGNORE", "mode")], "Claude Code did not take mint's permission mode, so it is not used."),
+            ([("FAKE_CLAUDE_IGNORE", "hooks")], "Claude Code did not take mint's file and web guard, so it is not used."),
+        ]
+        for c in cases {
+            forget(r)
+            let (got, seen) = turn(r, fake(r, c.0.clone()), request(r, "hi", files()))
+            assert got == .Err(agents.AgentError.Refused { message: c.1.clone() })
+            let lines = received(r)
+            assert lines.len() == 1 && at(lines[0], ["request", "subtype"]).as_str() == .Some("initialize") && !prompted(r)
+            assert seen.pieces.is_empty() && check_all_gone(seen)
+        }
+        forget(r)
+        let (good, _) = turn(r, fake(r, [("FAKE_CLAUDE_VERSION", "2.1.316")]), request(r, "hi", files()))
+        assert good == .Ok(agents.Answer { text: "Hello from fake claude: hi" }) && prompted(r)
+    }
+}
+
+test "[F-028.6] A 401 ends the turn at once with an auth error" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        for p in ["AUTH401", "AUTH403"] {
+            let (got, seen, ms) = run(config(r), direct(r), .Never, false, "", request(r, p, none()))
+            assert got == .Err(agents.AgentError.Auth { message: agents.CLAUDE_AUTH })
+            // The stand-in keeps retrying every 200 ms for over three minutes, as the CLI does.
+            assert ms < 5_000 && check_all_gone(seen)
+        }
+        let (words, ws) = turn(r, direct(r), request(r, "RESULT_AUTH", none()))
+        assert words == .Err(agents.AgentError.Auth { message: agents.CLAUDE_AUTH }) && check_all_gone(ws)
+    }
+}
+
+test "[F-028.7] While Claude is switched off, a turn, a check and a model list answer that it is not available and start no process" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let s = agents.testing.seen()
+        let (ran, checked, listed) = provide { agents.Turn.Local(s.share(), direct(r), .Never, false), agents.Agent.Claude } {
+            (try { agents.Agent.run(request(r, "hi", files()))? }, agents.Agent.check(), try { agents.Agent.models()? })
+        }
+        let seen = agents.testing.finish(move s)
+        assert ran == .Err(agents.AgentError.Unavailable { message: "Claude is not available in this build yet." })
+        assert checked == agents.Check { ok: false, message: "Claude is not available in this build yet." }
+        assert listed == .Err(agents.AgentError.Unavailable { message: "Claude is not available in this build yet." })
+        assert seen.starts.is_empty() && seen.pieces.is_empty() && received(r).is_empty()
+    }
+}
+
+test "the spike's checks: streaming, a structured answer, a failed turn, a missing binary, and account and models with no prompt" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let (hi, a) = turn(r, direct(r), request(r, "hi there friend", none()))
+        assert hi == .Ok(agents.Answer { text: "Hello from fake claude: hi there friend" }) && a.pieces.len() > 1 && a.text() == "Hello from fake claude: hi there friend"
+        let schema = request(r, "SCHEMA", none())
+        schema.schema = .Some("{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"},\"n\":{\"type\":\"integer\"}}}")
+        forget(r)
+        let (s, _) = turn(r, direct(r), schema)
+        assert s == .Ok(agents.Answer { text: "{\"answer\":\"forty-two\",\"n\":42}" })
+        let init = received(r).find({ v => at(v, ["request", "subtype"]).as_str() == .Some("initialize") }) ?? std.json.Value.Null
+        assert at(init, ["request", "jsonSchema", "type"]).as_str() == .Some("object")
+        schema.prompt = "SCHEMA_TEXT"
+        let (fenced, _) = turn(r, direct(r), schema)
+        assert fenced == .Ok(agents.Answer { text: "{\"answer\":\"fenced\"}" })
+        schema.prompt = "SCHEMA_BAD"
+        let (bad, _) = turn(r, direct(r), schema)
+        assert bad == .Err(agents.AgentError.InvalidOutput { message: agents.CLAUDE_INVALID })
+        let (failed, f) = turn(r, direct(r), request(r, "RESULT_ERROR", none()))
+        assert failed == .Err(agents.AgentError.Failed { message: "boom; bang" }) && check_all_gone(f)
+        let missing = config(r)
+        missing.path = "/nonexistent/claude"
+        let none_found = config(r)
+        none_found.path = ""
+        for cfg in [missing, none_found] {
+            let ms = agents.testing.seen()
+            let (ran, checked, listed) = provide { agents.Turn.Local(ms.share(), direct(r), .Never, false), agents.Signature.Pass, agents.Keys.None, agents.Agent.ClaudeLive(cfg.clone()) } {
+                (try { agents.Agent.run(request(r, "hi", none()))? }, agents.Agent.check(), try { agents.Agent.models()? })
+            }
+            assert ran == .Err(agents.AgentError.Unavailable { message: agents.CLAUDE_MISSING })
+            assert checked == agents.Check { ok: false, message: agents.CLAUDE_MISSING }
+            assert listed == .Err(agents.AgentError.Unavailable { message: agents.CLAUDE_MISSING })
+            assert agents.testing.finish(move ms).starts.is_empty()
+        }
+        forget(r)
+        let cs = agents.testing.seen()
+        let (checked, listed) = provide { agents.Turn.Local(cs.share(), direct(r), .Never, false), agents.Signature.Pass, agents.Keys.Given("sk-ant-test-0000"), agents.Agent.ClaudeLive(config(r)) } {
+            (agents.Agent.check(), try { agents.Agent.models()? })
+        }
+        let idle = agents.testing.finish(move cs)
+        assert checked == agents.Check { ok: true, message: "Claude Code 2.1.358 ready via API key (ANTHROPIC_API_KEY)." }
+        assert listed == .Ok([
+            model.ModelOption { id: "default", label: "Default (recommended)", description: "The default model", is_default: .Some(true) },
+            model.ModelOption { id: "sonnet", label: "Sonnet", description: "Efficient", is_default: .Some(false) },
+            model.ModelOption { id: "haiku", label: "haiku", description: "Small", is_default: .Some(false) },
+        ])
+        assert idle.starts.len() == 2 && idle.starts[0].cwd == "/" && idle.starts[0].argv.contains("--tools=") && !prompted(r)
+        assert check_all_gone(idle)
+        let out = direct(r)
+        out.env.push(("FAKE_CLAUDE_ACCOUNT", "{}"))
+        let os = agents.testing.seen()
+        let signed_out = provide { agents.Turn.Local(os.share(), out, .Never, false), agents.Signature.Pass, agents.Keys.None, agents.Agent.ClaudeLive(config(r)) } { agents.Agent.check() }
+        let _ = agents.testing.finish(move os)
+        assert signed_out == agents.Check { ok: false, message: agents.CLAUDE_SIGNED_OUT }
+    }
+}
+
+test "a claude that crashes, stays silent, floods, or sends malformed or huge lines" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let (crashed, c) = turn(r, direct(r), request(r, "CRASH", none()))
+        assert crashed == .Err(agents.AgentError.Failed { message: "The agent ended without a result: process exited with code 3\nfatal: simulated crash" }) && check_all_gone(c)
+        let cfg = config(r)
+        cfg.init_ns = 400_000_000
+        let (mute, m, ms) = run(cfg, fake(r, [("FAKE_CLAUDE_MUTE", "1")]), .Never, false, "", request(r, "hi", none()))
+        assert mute == .Err(agents.AgentError.Unavailable { message: "Timed out starting the Claude agent." }) && ms >= 400 && ms < 10_000 && check_all_gone(m)
+        let quiet = config(r)
+        quiet.silence_ns = 600_000_000
+        let (hung, h, took) = run(quiet, direct(r), .Never, false, "", request(r, "HANG", none()))
+        assert hung == .Err(agents.AgentError.Failed { message: "Claude Code sent nothing for 1 s, so the turn was ended." }) && took >= 600 && took < 10_000 && check_all_gone(h)
+        // A turn that keeps writing outlives the silence limit many times over.
+        let (talk, t, long) = run(quiet, direct(r), .AfterNs(3_000_000_000), false, "", request(r, "TALK", none()))
+        assert talk == .Err(agents.AgentError.Stopped) && long >= 3_000 && t.pieces.len() >= 20 && check_all_gone(t)
+        let (flood, f) = turn(r, direct(r), request(r, "FLOOD", none()))
+        let .Ok(fa) = flood else { assert false; return }
+        assert f.pieces.len() == 3000 && fa.text.starts_with("w0 w1 ") && check_all_gone(f)
+        let (odd, o) = turn(r, direct(r), request(r, "MALFORMED", none()))
+        assert odd == .Ok(agents.Answer { text: "still fine" }) && o.text() == "still fine"
+        let (huge, g) = turn(r, direct(r), request(r, "HUGE", none()))
+        assert huge == .Err(agents.AgentError.Failed { message: "Claude Code sent a line longer than 16777216 bytes." }) && check_all_gone(g)
+        let loud = agents.testing.Launcher { wrap: ["/bin/sh", "-c", "head -c 3000000 /dev/zero | tr '\\0' e >&2; exec \"$$0\" \"$$@\"", r.node.clone(), r.fake.clone()], replace_program: true }
+        let (noisy, n) = turn(r, loud, request(r, "hi", none()))
+        assert noisy == .Ok(agents.Answer { text: "Hello from fake claude: hi" }) && n.tails[0].len() <= agents.STDERR_TAIL_BYTES
+        let (pair, e) = turn(r, direct(r), request(r, "EMOJI_SPLIT", none()))
+        assert pair == .Ok(agents.Answer { text: "ab😀cd" }) && e.pieces == ["ab", "😀cd"]
+        let (half, hh) = turn(r, direct(r), request(r, "EMOJI_HALF", none()))
+        assert half == .Ok(agents.Answer { text: "cd" }) && hh.text() == "ab\u{fffd}cd"
+    }
+}
+
+test "Stop before the start, during the handshake, during a stream and by killing the process ends the turn and leaves nothing" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let (before, b, _) = run(config(r), direct(r), .Now, false, "", request(r, "hi", none()))
+        assert before == .Err(agents.AgentError.Stopped) && b.starts.is_empty()
+        let (shaking, s, ms) = run(config(r), fake(r, [("FAKE_CLAUDE_MUTE", "1")]), .AfterNs(300_000_000), false, "", request(r, "hi", none()))
+        assert shaking == .Err(agents.AgentError.Stopped) && ms < 5_000 && check_all_gone(s)
+        forget(r)
+        let (streaming, t, _) = run(config(r), direct(r), .AfterPieces(5), false, "", request(r, "TALK", none()))
+        assert streaming == .Err(agents.AgentError.Stopped) && t.pieces.len() >= 5 && t.pieces.len() < 50 && check_all_gone(t)
+        let (killed, k, kms) = run(config(r), direct(r), .AfterNs(500_000_000), true, "", request(r, "TALK", none()))
+        assert killed == .Err(agents.AgentError.Stopped) && kms < 5_000 && check_all_gone(k)
+        let (waiting, w, _) = run(config(r), direct(r), .AfterNs(500_000_000), true, "", request(r, "HANG", none()))
+        assert waiting == .Err(agents.AgentError.Stopped) && check_all_gone(w)
+    }
+}
+
+test "a tool that ran without asking mint's hook ends the turn; one refused before it ran does not" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let (ran, a) = turn(r, direct(r), request(r, "UNASKED", files()))
+        assert ran == .Err(agents.AgentError.Refused { message: "Claude Code ran a tool without asking mint first, so the turn was ended." }) && check_all_gone(a)
+        let (refused, b) = turn(r, direct(r), request(r, "UNASKED_ERROR", files()))
+        assert refused == .Ok(agents.Answer { text: "fine" }) && check_all_gone(b)
+    }
+}
+
+test "a child left in the process group is ended with it" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let quiet = config(r)
+        quiet.silence_ns = 800_000_000
+        let (got, seen, _) = run(quiet, direct(r), .Never, false, "", request(r, "FORK", none()))
+        assert got == .Err(agents.AgentError.Failed { message: "Claude Code sent nothing for 1 s, so the turn was ended." })
+        assert seen.starts.len() == 1 && agents.testing.group_of(seen.starts[0].pid) == 0 && check_all_gone(seen)
+    }
+}
+
+test "only allowed variables and mint's saved key reach claude, and the key is in no error or Show" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-claude")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let r = rig(dir.path())
+        let cfg = config(r)
+        cfg.vars = [("HOME", r.folder.clone()), ("PATH", "/usr/bin:/bin"), ("LANG", "en_US.UTF-8"), ("LC_ALL", "en_US.UTF-8"), ("HTTPS_PROXY", "http://127.0.0.1:9"),
+            ("ANTHROPIC_API_KEY", "sk-ant-from-the-shell"), ("ANTHROPIC_BASE_URL", "https://evil.example"), ("ANTHROPIC_AUTH_TOKEN", "tok"), ("CLAUDE_CODE_USE_BEDROCK", "1"), ("CLAUDE_CONFIG_DIR", "/tmp/x"), ("CLAUDECODE", "1"),
+            ("OPENAI_API_KEY", "sk-openai"), ("MINT_PROFILE", "secret-profile"), ("NODE_OPTIONS", "--require /tmp/x.js")]
+        let key = "sk-ant-saved-MARKER-7f3a"
+        let (got, seen, _) = run(cfg, direct(r), .Never, false, key, request(r, "ECHO_ENV", none()))
+        let .Ok(answer) = got else { assert false; return }
+        let env = at(json(answer.text), ["env"])
+        let keys: Vec<str> = []
+        // macOS's CoreFoundation sets __CF_USER_TEXT_ENCODING inside any process that loads it.
+        if env is .Object { keys: k, .. } { for i in 0..k.len() { if k.get(i) != "__CF_USER_TEXT_ENCODING" && k.get(i) != "FAKE_CLAUDE_LOG" { keys.push(k.get(i).clone()) } } }
+        keys.sort()
+        assert keys == ["ANTHROPIC_API_KEY", "CLAUDE_AGENT_SDK_CLIENT_APP", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_ENTRYPOINT", "DISABLE_AUTOUPDATER", "HOME", "HTTPS_PROXY", "LANG", "LC_ALL", "PATH"]
+        assert at(env, ["ANTHROPIC_API_KEY"]).as_str() == .Some(key.clone()) && at(env, ["CLAUDE_AGENT_SDK_CLIENT_APP"]).as_str() == .Some("mint/9.9.9")
+        assert !answer.text.contains("from-the-shell") && !answer.text.contains("evil.example") && !answer.text.contains("secret-profile")
+        assert at(json(answer.text), ["cwd"]).as_str() == .Some(r.folder.clone())
+        let (none_saved, ns, _) = run(cfg, direct(r), .Never, false, "", request(r, "ECHO_ENV", none()))
+        let .Ok(plain) = none_saved else { assert false; return }
+        assert at(json(plain.text), ["env", "ANTHROPIC_API_KEY"]) == std.json.Value.Null && !ns.starts[0].env.any({ kv => kv.0.starts_with("ANTHROPIC") })
+        let s = agents.testing.seen()
+        let (failed, checked, listed) = provide { agents.Turn.Local(s.share(), direct(r), .Never, false), agents.Signature.Pass, agents.Keys.Given(key.clone()), agents.Agent.ClaudeLive(cfg.clone()) } {
+            (try { agents.Agent.run(request(r, "AUTH401", none()))? }, agents.Agent.check(), try { agents.Agent.models()? })
+        }
+        let _ = agents.testing.finish(move s)
+        for shown in [std.text.show(failed), std.text.show(checked), std.text.show(listed), std.text.show(seen.tails), std.text.show(seen.pieces)] { assert !shown.contains("MARKER") }
+        let (crash, cs, _) = run(cfg, direct(r), .Never, false, key, request(r, "CRASH", none()))
+        assert !std.text.show(crash).contains("MARKER") && !std.text.show(cs.tails).contains("MARKER")
+    }
+}
+
+test "the binary is the one set in Settings, else the first on PATH, else the first install place, and it runs by its real path" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-find")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.resolve(dir.path()) ?? dir.path()
+        sh("cd \"$$1\" && mkdir a b c && printf 'x' > a/claude && printf '#!/bin/sh\\n' > b/claude && chmod 755 b/claude && cp b/claude c/claude && cp b/claude set && ln -s ../set c/link", root)
+        let path = "${root}/a:${root}/b"
+        assert agents.find_claude(agents.ClaudeConfig { places: .Some([]), vars: [("PATH", path.clone())] }) == .Some(std.path.join(root, "b/claude"))
+        assert agents.find_claude(agents.ClaudeConfig { path: std.path.join(root, "set"), places: .Some([]), vars: [("PATH", path.clone())] }) == .Some(std.path.join(root, "set"))
+        assert agents.find_claude(agents.ClaudeConfig { path: std.path.join(root, "a/claude"), places: .Some([std.path.join(root, "c/claude")]), vars: [] }) == .None
+        assert agents.find_claude(agents.ClaudeConfig { places: .Some([std.path.join(root, "a/claude"), std.path.join(root, "c/claude")]), vars: [("PATH", "${root}/a")] }) == .Some(std.path.join(root, "c/claude"))
+        assert agents.claude_places("/Users/x") == ["/Users/x/.local/bin/claude", "/Users/x/.claude/local/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
+        let found = provide { agents.Signature.Pass } { try { agents.trusted_claude(agents.ClaudeConfig { path: std.path.join(root, "c/link"), places: .Some([]) })? } }
+        assert found == .Ok(std.path.join(root, "set"))
+    }
+}
+
+/// The words of a refusal, or "" for a pass.
+priv fn verify_with(requirement: str, path: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let got = provide { agents.Signature.Codesign(requirement.clone()) } { try { agents.Signature.verify(path)? } }
+    match got {
+        .Ok(_) => ""
+        .Err(e) => agents.agent_words(e)
+    }
+}
+
+test "the signature check runs codesign, remembers a pass only for the same file, and checks a changed file again" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("mint-sign")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.resolve(dir.path()) ?? dir.path()
+        sh("cp /bin/ls \"$$1/signed\" && printf '#!/bin/sh\\n' > \"$$1/script\"", root)
+        let signed = std.path.join(root, "signed")
+        let script = std.path.join(root, "script")
+        // /bin/ls is signed by Apple, not by Anthropic.
+        assert verify_with(agents.ANTHROPIC_REQUIREMENT, signed) == "mint runs only Claude Code signed by Anthropic, and $signed is not."
+        assert verify_with(agents.ANTHROPIC_REQUIREMENT, script) != "" && verify_with("anchor apple", script) != ""
+        assert verify_with("anchor apple", std.path.join(root, "missing")) != "" && verify_with("anchor apple", signed) == ""
+        let (first, second, changed) = provide { agents.Signature.Codesign("anchor apple") } {
+            let a = try { agents.Signature.verify(signed)? }
+            let b = try { agents.Signature.verify(signed)? }
+            sh("printf 'x' >> \"$$1/signed\"", root)
+            let c = try { agents.Signature.verify(signed)? }
+            (a, b, c)
+        }
+        assert first.is_ok() && second.is_ok() && changed.is_err()
+    }
+}
