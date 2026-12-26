@@ -36,10 +36,58 @@ pub fn clear_zone() needs { fixtures.Zone } {
     fixtures.Zone.tzset()
 }
 
-/// A program that ignores SIGTERM and writes nothing until it is killed. It gives up after five
-/// minutes, so a test that fails before killing it does not leave it behind for long.
+/// A program that ignores SIGTERM, says `ready` once it does, and then writes nothing until it is
+/// killed. Before `ready` it may not have set its handler yet, and SIGTERM would end it. It gives
+/// up after five minutes, so a test that fails before killing it does not leave it behind for long.
 pub fn stubborn_child() -> Vec<str> {
-    ["/usr/bin/perl", "-e", "$$SIG{TERM} = 'IGNORE'; $$| = 1; sleep 300"]
+    ["/usr/bin/perl", "-e", "$$SIG{TERM} = 'IGNORE'; $$| = 1; print qq(ready\n); sleep 300"]
+}
+
+/// A program that says `ready` and then waits until a signal ends it; SIGTERM does, as it ends
+/// most programs.
+pub fn ordinary_child() -> Vec<str> { ["/usr/bin/perl", "-e", "$$| = 1; print qq(ready\n); sleep 300"] }
+
+/// A program that says `ready` and then starts one process after another in its own group, each
+/// sleeping 20 s, killing the oldest beyond 100, for a minute. It and they ignore SIGTERM. A group
+/// signalled once while it starts one can keep that one alive.
+pub fn breeder_child() -> Vec<str> {
+    ["/usr/bin/perl", "-e", "$$SIG{TERM} = 'IGNORE'; $$SIG{CHLD} = 'IGNORE'; $$| = 1; print qq(ready\n); my @k; my $$end = time + 60; while (time < $$end) { my $$p = fork; if (defined $$p && $$p == 0) { exec '/bin/sleep', '20' } push @k, $$p if $$p; kill 9, shift @k if @k > 100 }"]
+}
+
+/// What [[fixtures.stubborn_child]] and [[fixtures.ordinary_child]] write once they are set up,
+/// and what the `child` and `ordinary` steps report then.
+pub const CHILD_READY: str = "ready"
+
+/// How long the `breed` step lets its child start processes before it ends it.
+pub const BREED_NS: u64 = 100_000_000
+
+/// Starts `argv` as the job's child, reports [[fixtures.CHILD_READY]] when the child says it,
+/// and blocks reading its output until it dies.
+priv fn run_child(ctx: services.JobCtx, argv: Vec<str>) needs { std.sys.Process, services.Spawner, services.Signal, std.sys.Clock } fails { services.JobFailed } {
+    let child = ctx.spawn(argv, services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
+    let out = std.bytes.Bytes.new()
+    let ready = false
+    loop {
+        let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        if !ready && (out.to_str() ?? "").contains("$CHILD_READY\n") {
+            ready = true
+            ctx.say(CHILD_READY)
+        }
+    }
+    ctx.end_child(move child)
+}
+
+/// How many MiB [[fixtures.noisy_child]] writes to stderr.
+pub const NOISE_MIB: u64 = 512
+
+/// The last thing [[fixtures.noisy_child]] writes to stderr.
+pub const NOISE_END: str = "<end of the noise>"
+
+/// A program that writes [[fixtures.NOISE_MIB]] MiB to stderr, then [[fixtures.NOISE_END]], then
+/// `done` to stdout, and exits.
+pub fn noisy_child() -> Vec<str> {
+    ["/usr/bin/perl", "-e", "my $$m = 'x' x 1048576; print STDERR $$m for 1 .. $NOISE_MIB; print STDERR '$NOISE_END'; close STDERR; print qq(done\n)"]
 }
 
 /// A program that prints the folder it runs in, then every variable of its environment, sorted.
@@ -51,9 +99,19 @@ pub fn quick_child() -> Vec<str> { ["/usr/bin/perl", "-e", "print qq(done\n)"] }
 /// Answers by running the steps in the prompt, separated by `;`:
 /// - `say:TEXT` reports TEXT;
 /// - `fd:N` blocks in libc `read` on descriptor N until a byte arrives, ignoring cancellation;
-/// - `child` starts `stubborn_child` and blocks reading its output until it dies; `child:MARK`
-///   adds MARK to its arguments, so a `Gate` can pick its spawn out;
+/// - `child` starts `stubborn_child`, reports [[fixtures.CHILD_READY]] once the child ignores
+///   SIGTERM, and blocks reading its output until it dies; `child:MARK` adds MARK to its
+///   arguments, so a `Gate` can pick its spawn out. Until that report, a test cannot tell a
+///   stubborn child from one SIGTERM still ends;
+/// - `ordinary` does the same with `ordinary_child`, which SIGTERM ends;
+/// - `breeder` does the same with `breeder_child`;
+/// - `breed` starts `breeder_child`, waits until it is ready, reports `group:N` with its process
+///   group, lets it start processes for `BREED_NS`, ends it as a job ends a child it no longer
+///   wants, and reports `ended`;
 /// - `quick` starts `quick_child`, reads its output until it exits, and ends it;
+/// - `noisy` starts `noisy_child`, reads its stdout until it exits, reports `tail:LEN:ENDS` with
+///   the length of the stderr it kept and whether that ends with `NOISE_END`, ends it and reports
+///   `read:` with what it read;
 /// - `env:DIR` starts `env_child` in DIR with only `MINT_GIVEN` set, and reports what it printed;
 /// - `flood:N` reports N pieces of text as fast as the queue takes them;
 /// - `wait` waits for cancellation and returns; `stopped` waits for it and goes on;
@@ -61,7 +119,7 @@ pub fn quick_child() -> Vec<str> { ["/usr/bin/perl", "-e", "print qq(done\n)"] }
 ///   internal cause, as an unexpected error would;
 /// - `key` borrows the Anthropic key from the secret store, as a job that calls Claude does,
 ///   and reports `key:yes` or `key:no`, never the key.
-pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Process, fixtures.Raw, services.Spawner, services.Signal, store.SecretStore } {
+pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Process, fixtures.Raw, services.Spawner, services.Signal, store.SecretStore, std.sys.Clock } {
     fn answer(prompt: str, ctx: services.JobCtx) fails { services.JobFailed } {
         for step in prompt.split(";") {
             if step.starts_with("say:") {
@@ -73,13 +131,22 @@ pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Pro
             } else if step == "child" || step.starts_with("child:") {
                 let argv = stubborn_child()
                 if step != "child" { argv.push(step[6..].clone()) }
-                let child = ctx.spawn(argv, services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
+                run_child(ctx, argv)?
+            } else if step == "ordinary" {
+                run_child(ctx, ordinary_child())?
+            } else if step == "breeder" {
+                run_child(ctx, breeder_child())?
+            } else if step == "breed" {
+                let child = ctx.spawn(breeder_child(), services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
                 let out = std.bytes.Bytes.new()
                 loop {
                     let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
-                    if n == 0 { break }
+                    if n == 0 || (out.to_str() ?? "").contains("$CHILD_READY\n") { break }
                 }
+                ctx.say("group:${child.pid()}")
+                let _ = ctx.pause(BREED_NS)
                 ctx.end_child(move child)
+                ctx.say("ended")
             } else if step == "quick" {
                 let child = ctx.spawn(quick_child(), services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
                 let out = std.bytes.Bytes.new()
@@ -88,6 +155,17 @@ pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Pro
                     if n == 0 { break }
                 }
                 ctx.end_child(move child)
+            } else if step == "noisy" {
+                let child = ctx.spawn(noisy_child(), services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
+                let out = std.bytes.Bytes.new()
+                loop {
+                    let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
+                    if n == 0 { break }
+                }
+                let tail = child.stderr_tail()
+                ctx.say("tail:${tail.len()}:${tail.ends_with(NOISE_END)}")
+                ctx.end_child(move child)
+                ctx.say("read:${out.to_str() ?? ""}")
             } else if step.starts_with("env:") {
                 let env = services.ChildEnv.empty()
                 env.set("MINT_GIVEN", "only this")

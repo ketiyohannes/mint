@@ -315,3 +315,45 @@ test "a kind runs in a class while a job of it runs there, and a failure kept as
     d.apply(.Progress { progress: model.Progress { class: c.clone(), job: model.JobId { raw: 2 }, kind: .Import, label: "Reading notes.pdf", state: .PagesReady { source: pdf, pages: 3, of: .None }, notice: false } })
     assert d.running(c, .Import)
 }
+
+priv fn summary(c: model.Id<model.id.Class>, title: str) -> model.ClassSummary {
+    model.ClassSummary { id: c.clone(), title: title.clone(), stage: .Active, mode: .Course, topic: "", created_at: model.Stamp.from_unix_ms(0), updated_at: model.Stamp.from_unix_ms(0), hue: 0.0, topics_total: 0, topics_mastered: 0, reviews_due: 0, next_topic: .None, independence: model.IndependenceState.none() }
+}
+
+test "an import shows how far it got, belongs to no class, and its end refreshes the class list, settings and interface without a restart" {
+    let mine = model.Id.of<model.id.Class>("algebra")
+    let came = model.Id.of<model.id.Class>("geometry")
+    let request = model.RequestId { raw: 41 }
+    let d = model.Desk {}
+    d.apply(.Started { settings: model.SettingsView { data_dir: "/profile" }, classes: [summary(mine, "Algebra")], ui: model.Ui {} })
+    d.apply(.Importing { request, progress: model.ImportProgress { step: .Copying, done: 3, of: 12 } })
+    assert d.import == .Some(model.ImportUnderWay { request, progress: model.ImportProgress { step: .Copying, done: 3, of: 12 } })
+    assert d.progress.is_empty()
+    // Typed while the import runs, after the state thread read the interface state it brings.
+    d.change(.PanelWidth { width: 720 })
+    let imported_settings = model.SettingsView { settings: model.Settings { claude_model: "imported" }, data_dir: "/profile" }
+    let brought: Vec<model.UiChange> = [.ChatDraft { class: came.clone(), thread: .None, text: "from Electron" }, .PanelWidth { width: 500 }]
+    d.apply(.Imported { settings: imported_settings.clone(), classes: [summary(mine, "Algebra"), summary(came, "Geometry")], ui: brought })
+    assert d.settings == imported_settings
+    assert d.classes.len() == 2 && d.classes[1].id == came
+    assert d.ui.drafts.chat_text(came, .None) == "from Electron"
+    assert d.ui.layout.panel_width == 720
+    let report = model.ImportReport { came: ["classes/geometry/class.json"], kept: ["settings.json"], left_out: [model.LeftOut { path: "classes/x/class.json", why: "damaged" }] }
+    d.apply(.Answer { request, outcome: .Done { reply: .Imported(report) } })
+    assert d.import is .None
+    // Once it has ended, changes are not kept for later.
+    d.change(.PanelWidth { width: 800 })
+    d.apply(.Imported { settings: imported_settings, classes: [], ui: [.PanelWidth { width: 500 }] })
+    assert d.ui.layout.panel_width == 500
+}
+
+test "an import that is stopped or fails leaves the desk as it was, and an answer to another request does not end it" {
+    let request = model.RequestId { raw: 5 }
+    let d = model.Desk {}
+    d.apply(.Importing { request, progress: model.ImportProgress { step: .Checking, done: 0, of: 0 } })
+    d.apply(.Answer { request: model.RequestId { raw: 6 }, outcome: .Stopped })
+    assert d.import is .Some(_)
+    d.apply(.Answer { request, outcome: .Failed { failure: .Learner { message: "This folder is not an export from mint." } } })
+    assert d.import is .None && d.classes.is_empty()
+    assert model.Op.Migrate(.Import { folder: "/Users/x/mint-export" }).class() is .None
+}

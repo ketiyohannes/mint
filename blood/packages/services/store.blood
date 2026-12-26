@@ -12,6 +12,14 @@ namespace services
 @derive(Eq, Show)
 pub enum Job {
     Answer { key: services.JobKey, prompt: str }
+    /// Prepares the import of the export in `folder` in `staging` (`Importer.prepare`).
+    Import { key: services.JobKey, folder: str, staging: str }
+}
+
+pub fn Job.key(j: services.Job) -> services.JobKey {
+    match j {
+        .Answer { key, .. } | .Import { key, .. } => key.clone()
+    }
 }
 
 /// What applying one command produced: events for the interface, a job to start, and jobs to
@@ -21,6 +29,14 @@ pub struct Step {
     pub events: Vec<model.Event> = []
     pub start: Option<services.Job> = .None
     pub cancel: Vec<services.JobKey> = []
+}
+
+/// An interface document as it is on disk, and the encoding of what mint read from it.
+@derive(Eq, Show)
+priv struct ReadDoc {
+    doc: model.UiDoc
+    raw: std.json.Value
+    before: std.json.Value
 }
 
 /// A chat reply still wanted, with the text that has arrived so far.
@@ -33,18 +49,31 @@ priv struct Live {
 
 priv fn Live.key(l: services.Live) -> services.JobKey { .Request { class: l.class.clone(), request: l.request } }
 
+/// The import still wanted, and the folder it prepares its copy in.
+@derive(Eq, Show)
+priv struct Import {
+    request: model.RequestId
+    staging: str
+}
+
 @derive(Eq, Show)
 pub struct Store {
     priv root: str
     priv classes: store.ClassStore
     priv loaded: Vec<model.Id<model.id.Class>> = []
     priv live: Vec<services.Live> = []
+    priv import: Option<services.Import> = .None
     priv ui: model.Ui = model.Ui {}
     /// The interface documents changed since the last flush.
     priv dirty: Vec<model.UiDoc> = []
-    /// Documents that could not be read and could not be kept aside either: never written in
-    /// this run, so what is in them is not lost.
+    /// Documents that could not be read and could not be kept aside either, or that a newer mint
+    /// wrote: never written in this run, so what is in them is not lost.
     priv held: Vec<model.UiDoc> = []
+    /// The held documents a newer mint wrote.
+    priv newer: Vec<model.UiDoc> = []
+    /// Each document as read, and what mint made of it, so a save lays back what mint could not
+    /// read (`model.keep_unknown`): entries that did not fit, keys it does not know.
+    priv read: Vec<services.ReadDoc> = []
     /// Held documents changed in this run: they are lost at quit, which reports it. Each is
     /// reported once, not on every flush.
     priv lost: Vec<model.UiDoc> = []
@@ -71,6 +100,7 @@ pub fn Store.is_loaded(st: services.Store, class: model.Id<model.id.Class>) -> b
 pub fn Store.live_keys(st: services.Store) -> Vec<services.JobKey> {
     let out: Vec<services.JobKey> = []
     for l in st.live { out.push(l.key()) }
+    if st.import is .Some(i) { out.push(.App { request: i.request }) }
     out
 }
 
@@ -94,6 +124,8 @@ priv fn take_live(mut st: services.Store, request: model.RequestId) -> Option<se
     .Some(gone)
 }
 
+priv fn importing(st: services.Store, request: model.RequestId) -> bool { st.import is .Some(i) && i.request == request }
+
 priv fn answer(mut step: services.Step, request: model.RequestId, move outcome: model.Outcome) {
     step.events.push(.Answer { request, outcome })
 }
@@ -115,13 +147,20 @@ pub fn Store.apply(mut st: services.Store, move cmd: model.Command, now: model.S
         .Ask { request, op } => {
             // Ids are the interface's to keep unique (`Outbox.ask` does). A second request with
             // the id of one still running gets its own answer and leaves that one alone.
-            if find_live(st, request) < st.live.len() {
+            if find_live(st, request) < st.live.len() || importing(st, request) {
                 answer(mut step, request, .Failed { failure: .Internal { cause: "request ${request.raw} is already running" } })
             } else {
                 ask(mut st, mut step, request, move op, now)
             }
         }
         .Stop { request } => {
+            if importing(st, request) {
+                // Nothing is placed: its copy is still in its own folder, and stays there.
+                st.import = .None
+                step.cancel.push(.App { request })
+                answer(mut step, request, .Stopped)
+                return step
+            }
             // A request that is not live was answered already, or never asked: it gets nothing more.
             let .Some(l) = take_live(mut st, request) else { return step }
             step.cancel.push(l.key())
@@ -218,6 +257,7 @@ priv fn ask(mut st: services.Store, mut step: services.Step, request: model.Requ
     match move op {
         .Settings(o) => settings_op(mut st, mut step, request, move o)
         .Updates(o) => updates_op(mut step, request, o)
+        .Migrate(o) => migrate_op(mut st, mut step, request, move o)
         .Classes(o) => classes_op(mut st, mut step, request, move o, now)
         .Sources(o) => sources_op(mut st, mut step, request, move o)
         .Intake(o) => intake_op(mut st, mut step, request, move o)
@@ -270,7 +310,9 @@ priv fn settings_op(mut st: services.Store, mut step: services.Step, request: mo
                 answer(mut step, request, .Failed { failure: .Learner { message: store.SECRET_REFUSED_TEXT } })
                 return
             }
-            answer_settings(st, mut step, request, false)
+            // Forgotten, whether or not settings.json can be read, and the answer says so.
+            answer(mut step, request, .Done { reply: .Nothing })
+            step.events.push(.Settings { view: shown_settings(st) })
         }
         .TestProvider { .. } => not_built(mut step, request, "settings.testProvider")
         .Models { .. } => not_built(mut step, request, "settings.models")
@@ -283,6 +325,21 @@ priv fn updates_op(mut step: services.Step, request: model.RequestId, o: model.U
         .Check => not_built(mut step, request, "updates.check")
         .Download => not_built(mut step, request, "updates.download")
         .Install => not_built(mut step, request, "updates.install")
+    }
+}
+
+priv fn migrate_op(mut st: services.Store, mut step: services.Step, request: model.RequestId, move o: model.MigrateOp) {
+    match move o {
+        .Import { folder } => {
+            if st.import is .Some(_) {
+                answer(mut step, request, .Refused { refusal: .ImportRunning })
+                return
+            }
+            let staging = std.path.join(std.path.join(st.root, "import"), "${request.raw}")
+            st.import = .Some(services.Import { request, staging: staging.clone() })
+            step.events.push(.Importing { request, progress: model.ImportProgress { step: .Checking, done: 0, of: 0 } })
+            step.start = .Some(.Import { key: .App { request }, folder, staging })
+        }
     }
 }
 
@@ -432,8 +489,9 @@ priv fn diagrams_op(mut st: services.Store, mut step: services.Step, request: mo
 }
 
 /// Saves a secret from the secure field. Not a command, so no message holds the secret: the
-/// root hands it to the runtime, which hands it here. The request is answered like any other,
-/// then every window gets the new settings view. The secret is wiped whether or not it is kept.
+/// root hands it to the runtime, which hands it here. The answer says what happened to the key:
+/// `Done` once the store kept it, even when settings.json cannot be read, and every window then
+/// gets a settings view that says the key is there. The secret is wiped whether or not it is kept.
 pub fn Store.save_secret(st: services.Store, request: model.RequestId, name: model.SecretName, move secret: model.Secret) -> services.Step needs {
     store.Disk, store.SecretStore
 } {
@@ -443,8 +501,24 @@ pub fn Store.save_secret(st: services.Store, request: model.RequestId, name: mod
         answer(mut step, request, .Failed { failure: .Learner { message: store.SECRET_REFUSED_TEXT } })
         return step
     }
-    answer_settings(st, mut step, request, false)
+    answer(mut step, request, .Done { reply: .Nothing })
+    step.events.push(.Settings { view: shown_settings(st) })
     step
+}
+
+/// The settings view as it is, or, when settings.json cannot be read, its defaults with the real
+/// key and folder, as `start` shows them.
+priv fn shown_settings(st: services.Store) -> model.SettingsView needs { store.Disk, store.SecretStore } {
+    settings_view(st) catch {
+        store.Corrupt { .. } | store.DiskError { .. } => model.SettingsView { has_anthropic_key: store.SecretStore.has(.Anthropic), data_dir: st.root.clone() }
+    }
+}
+
+/// The sidebar's list: empty until classes.list is built, which fills it here for `Started` and
+/// an import alike.
+priv fn class_list(st: services.Store) -> Vec<model.ClassSummary> {
+    let _ = st
+    []
 }
 
 /// Answers a request that was live and is stopped, keeping the text it produced: `Stopped` once
@@ -470,9 +544,13 @@ priv fn save_reply(st: services.Store, class: model.Id<model.id.Class>, request:
 /// The one place a job result is checked: it reaches the interface only while its request is
 /// still wanted, so a result for a deleted class or a stopped request is dropped here, before
 /// it can touch disk.
-pub fn Store.accept(mut st: services.Store, move r: services.JobReport, now: model.Stamp) -> Vec<model.Event> needs { store.Disk } {
+pub fn Store.accept(mut st: services.Store, move r: services.JobReport, now: model.Stamp) -> Vec<model.Event> needs { store.Disk, store.SecretStore, services.Importer } {
     let services.JobReport { key, output } = move r
     let out: Vec<model.Event> = []
+    if key is .App { request } {
+        if importing(st, request) { accept_import(mut st, request, move output, mut out) }
+        return out
+    }
     let .Request { request, .. } = key else { return out }
     let i = find_live(st, request)
     if i == st.live.len() { return out }
@@ -498,15 +576,50 @@ pub fn Store.accept(mut st: services.Store, move r: services.JobReport, now: mod
             let _ = take_live(mut st, request)
             out.push(.Answer { request, outcome: .Failed { failure } })
         }
+        .Importing { .. } => {}
     }
     out
 }
 
+/// A report of the running import. Once its copy is prepared it is put in place here, on the
+/// state thread, and what it brought reaches every window before its answer.
+priv fn accept_import(mut st: services.Store, request: model.RequestId, move output: services.JobOutput, mut out: Vec<model.Event>) needs {
+    store.Disk, store.SecretStore, services.Importer
+} {
+    match move output {
+        .Importing { progress } => out.push(.Importing { request, progress })
+        .Text { .. } | .Reset => {}
+        .Failed { failure } => {
+            st.import = .None
+            out.push(.Answer { request, outcome: .Failed { failure } })
+        }
+        .Done => {
+            let .Some(i) = std.mem.replace(mut st.import, .None) else { return }
+            let r = try { services.Importer.place(i.staging, st.root, st.ui)? }
+            let placed = match move r {
+                .Ok(p) => p
+                .Err(e) => {
+                    out.push(.Answer { request, outcome: .Failed { failure: e.failure } })
+                    return
+                }
+            }
+            let services.Placed { report, ui } = move placed
+            for c in ui {
+                st.ui.apply(c)
+                mark_dirty(mut st, c.doc())
+            }
+            out.push(.Imported { settings: shown_settings(st), classes: class_list(st), ui })
+            out.push(.Answer { request, outcome: .Done { reply: .Imported(report) } })
+        }
+    }
+}
+
 /// Reads what the interface shows from the start and answers the one `Started` event. Each
 /// interface document is read tolerantly: a missing one, or a field that does not fit, gives
-/// its defaults. One that cannot be read as JSON is renamed to `<file>.corrupt-<ms>`, as
-/// Electron's `readJson` does, and starts afresh; if even that fails it is held, never written
-/// in this run. Unreadable settings show their defaults here and are reported by the requests
+/// its defaults, and an entry that does not fit is left out and kept on disk. One that cannot be
+/// read as JSON is renamed to `<file>.corrupt-<ms>`, as Electron's `readJson` does, and starts
+/// afresh; if even that fails it is held, never written in this run. One a newer mint wrote
+/// shows its defaults and is held too. Unreadable settings show their defaults here and are reported by the requests
 /// that need them.
 pub fn Store.start(mut st: services.Store, now: model.Stamp) -> services.Step needs { store.Disk, store.SecretStore } {
     for d in model.UI_DOCS {
@@ -518,16 +631,21 @@ pub fn Store.start(mut st: services.Store, now: model.Stamp) -> services.Step ne
         let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
         if move parsed is .Some(v) {
             st.ui.load(d, v)
+            if model.ui_from_newer(v) {
+                st.held.push(d)
+                st.newer.push(d)
+            } else {
+                let before = std.json.Value.parse(st.ui.encode(d)) ?? std.json.Value.Null
+                st.read.push(services.ReadDoc { doc: d, raw: v.clone(), before })
+            }
             continue
         }
         let r = try { store.Disk.rename(path, "$path.corrupt-${now.unix_ms()}")? }
         if r.is_err() { st.held.push(d) }
     }
-    let settings = settings_view(st) catch {
-        store.Corrupt { .. } | store.DiskError { .. } => model.SettingsView { has_anthropic_key: store.SecretStore.has(.Anthropic), data_dir: st.root.clone() }
-    }
+    let settings = shown_settings(st)
     let step = services.Step {}
-    step.events.push(.Started { settings, classes: [], ui: st.ui.clone() })
+    step.events.push(.Started { settings, classes: class_list(st), ui: st.ui.clone() })
     step
 }
 
@@ -542,15 +660,32 @@ pub fn Store.flush(mut st: services.Store) -> Vec<model.Event> needs { store.Dis
         if st.held.contains(d) {
             if !st.lost.contains(d) {
                 st.lost.push(d)
-                out.push(.SaveFailed { key: d.file(), failure: .Internal { cause: "$path could not be read at start, so it is not written in this run" } })
+                let why = if st.newer.contains(d) { "was written by a newer mint" } else { "could not be read at start" }
+                out.push(.SaveFailed { key: d.file(), failure: .Internal { cause: "$path $why, so it is not written in this run" } })
             }
             continue
         }
+        let text = st.ui.encode(d)
+        let after = std.json.Value.parse(text) ?? std.json.Value.Null
+        let kept = after.clone()
+        for r in st.read {
+            if r.doc == d {
+                kept = model.keep_unknown(r.raw, r.before, after)
+                text = kept.encode()
+            }
+        }
         let r = try {
             store.Disk.make_dir(std.path.join(st.root, "interface"))?
-            store.Disk.save(path, std.bytes.of_str(st.ui.encode(d)))?
+            store.Disk.save(path, std.bytes.of_str(text))?
         }
-        if r.is_err() {
+        if r.is_ok() {
+            for x in mut st.read {
+                if x.doc == d {
+                    x.raw = kept.clone()
+                    x.before = after.clone()
+                }
+            }
+        } else {
             out.push(.SaveFailed { key: d.file(), failure: .Internal { cause: "could not write $path" } })
             failed.push(d)
         }
