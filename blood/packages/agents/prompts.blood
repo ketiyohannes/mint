@@ -1,0 +1,681 @@
+/// Every job's request, in today's words (src/main/jobs/index.ts). `prompts_tests.blood` replays
+/// every recorded job and compares all of what it sent.
+namespace agents
+
+priv fn class_text(ctx: agents.ClassContext) -> str { agents.describe_class(ctx, agents.Describe {}) }
+
+/// Trusted sources to study from, for a class with no (or too few) materials of its own.
+pub fn propose_sources(ctx: agents.ClassContext, focus: str, existing_urls: Vec<str>) -> agents.Job<agents.answer.SourceProposals> {
+    let domains = agents.join(ctx.meta.trusted_domains.view_of(), ", ")
+    let system = """
+        ${agents.tutor([.Sources, .Wisdom])}
+
+        Your job now: find high-trust public sources the learner will actually study from, because they did not bring (enough) materials of their own. Only use these trusted domains: $domains. YouTube is allowed for strong lectures or explainers from reputable channels.
+        Rules:
+        - Search the web, then propose 4 to 8 sources that together cover the mission at the right level. Prefer primary or canonical texts, university course notes, and well-known explainers.
+        - Every URL must be a real page you saw in search results or fetched. Never invent URLs. Use the canonical page URL (no tracking parameters).
+        - For YouTube use the watch URL (https://www.youtube.com/watch?v=...). kind is "youtube" for videos, otherwise "web".
+        - "why" says in one sentence why this source is trustworthy; "covers" says what part of the mission it covers.
+        """
+    let focus_line = if focus.is_empty() { "" } else { "Focus for this search: $focus\n" }
+    let existing = if existing_urls.is_empty() { "" } else { "Already in the library (do not repeat): ${agents.join(existing_urls.view_of(), ", ")}\n" }
+    let prompt = "${agents.describe_class(ctx, agents.Describe { records: false, files: false })}\n\n$focus_line${existing}Propose the sources now."
+    structured_job(job_request(ctx, "propose-sources", Reach { files: false, web: true, effort: .Medium, max_turns: .Some(24) }, system, prompt), agents.demo_source_proposals(ctx))
+}
+
+/// A short diagnostic to estimate what the learner already knows before planning.
+pub fn diagnostic_questions(ctx: agents.ClassContext) -> agents.Job<agents.answer.DiagnosticQuestions> {
+    let system = """
+        ${agents.tutor([.Diagnostics])}
+
+        Your job now: write a short diagnostic (3 or 4 questions) to estimate what the learner already knows before planning. Mix: one question about prior experience with the core ideas, one or two recall/explain questions on foundational ideas from the materials, and one tiny application task. Never infer level from confidence alone. Questions must be answerable in 1 to 3 sentences, and it must be fine to answer "I don't know".
+        """
+    let prompt = "${class_text(ctx)}\n\nSkim the sources' structure, then write the diagnostic questions."
+    structured_job(job_request(ctx, "diagnostic-questions", Reach { files: true, effort: .Low }, system, prompt), agents.demo_diagnostic_questions(ctx))
+}
+
+/// The learner's starting point, from their diagnostic answers.
+pub fn assess_diagnostic(ctx: agents.ClassContext, diag: model.Diagnostic) -> agents.Job<agents.answer.DiagnosticResult> {
+    let system = """
+        ${agents.tutor([.Diagnostics, .Records])}
+
+        Your job now: read the learner's diagnostic answers and estimate their starting point. Write learning records ONLY for real evidence: demonstrated understanding (kind "understanding"), explicitly stated prior knowledge (kind "prior-knowledge", include the claimed depth), or a misconception you can see (kind "misconception"). "I don't know" produces no record. Each record: short title, 1 to 3 sentence body saying what is known and why it matters for teaching, and the evidence (quote their answer).
+        """
+    let qa: Vec<str> = []
+    for i in 0..diag.questions.len() {
+        let given = match diag.answers.get_view(i) {
+            .Some(a) => model.js_trim(a)
+            .None => ""
+        }
+        qa.push("Q${i + 1}: ${diag.questions[i]}\nA${i + 1}: ${agents.or(given, "(no answer)")}")
+    }
+    let prompt = "${class_text(ctx)}\n\nDiagnostic:\n${agents.join(qa.view_of(), "\n\n")}\n\nAssess it now. \"startingLevel\" is a short phrase like \"new to the topic\" or \"comfortable with the basics, shaky on proofs\"."
+    structured_job(job_request(ctx, "diagnostic-assess", Reach { files: true, effort: .Low }, system, prompt), agents.demo_diagnostic_result(diag))
+}
+
+/// The curriculum map for a class, or a revision of the one it has.
+pub fn plan_curriculum(ctx: agents.ClassContext, diag: Option<model.Diagnostic>, reason: str) -> agents.Job<agents.answer.Curriculum> {
+    let revision = if ctx.curriculum.is_some() { "- This is a REVISION: keep topic ids and titles that still make sense, so progress carries over. Change only what the evidence calls for." } else { "" }
+    let system = """
+        ${agents.tutor([.Intake, .Curriculum, .Sources])}
+
+        Your job now: design (or revise) the curriculum map for this class.
+        - Anchor it in a small, meaningful project with a concrete deliverable tied to the mission when one fits the learner's time. If the class is pure knowledge (e.g. understanding one paper), use the deliverable "explain it to someone in your own words" and set project to null.
+        - Milestones (2 to 5) each produce a deliverable. Topics (2 to 5 per milestone) are single skills or ideas that fit one study session.
+        - Every topic must cite where to read it: sources[].sourceId must be a real source id, and sources[].section must be a section label exactly as written in the "## [label]" headings of that source's content.md. Read the files to choose good sections.
+        - prerequisites lists earlier topic ids only (ids are short kebab-case slugs you choose).
+        - practice: one concrete practice task; gate: what the learner must show (explain, apply to a new case, distinguish from nearby ideas).
+        - Respect the mission's out-of-scope list and time constraints. Make assumptions explicit in "assumptions".
+        - Skip or compress what learning records show the learner already knows; branch into prerequisites where they show gaps.
+        $revision
+        """
+    let summary = match diag {
+        .Some(d) => match d.result {
+            .Some(r) => "\nDiagnostic summary: ${r.summary} (starting level: ${r.starting_level})"
+            .None => ""
+        }
+        .None => ""
+    }
+    let current = ""
+    let removed = ""
+    if ctx.curriculum is .Some(prev) {
+        let ms = std.buf.new<std.json.Value>()
+        for m in prev.milestones {
+            let topics = std.buf.new<std.json.Value>()
+            for t in m.topics {
+                let pre = std.buf.new<std.json.Value>()
+                for p in t.prerequisites { pre.push(std.json.Value.Str { value: p.text().to_owned() }) }
+                let o = std.json.object()
+                o.push("id", std.json.Value.Str { value: t.id.text().to_owned() })
+                o.push("title", std.json.Value.Str { value: t.title.clone() })
+                o.push("prerequisites", std.json.Value.List { items: pre })
+                topics.push(o.finish())
+            }
+            let o = std.json.object()
+            o.push("title", std.json.Value.Str { value: m.title.clone() })
+            o.push("topics", std.json.Value.List { items: topics })
+            ms.push(o.finish())
+        }
+        current = "\nCurrent curriculum (v${prev.version}) for reference:\n${std.json.Value.List { items: ms }.encode()}"
+        if prev.removed is .Some(titles) && !titles.is_empty() {
+            let lines: Vec<str> = []
+            for t in titles { lines.push("- $t") }
+            removed = "\nThe learner removed these lessons from the plan. Leave them out, unless the reason below asks for one of them:\n${agents.join(lines.view_of(), "\n")}"
+        }
+    }
+    let prompt = "${agents.describe_class(ctx, agents.Describe { curriculum: true })}\n$summary\n$current\n$removed\n\nReason for this plan: $reason\nWrite the curriculum now."
+    structured_job(job_request(ctx, "plan-curriculum", Reach { files: true, effort: .High, max_turns: .Some(30) }, system, prompt), agents.demo_curriculum(ctx))
+}
+
+/// Simple mode: what the materials contain, to pick from and have explained.
+pub fn list_contents(ctx: agents.ClassContext) -> agents.Job<agents.answer.Contents> {
+    let system = """
+        ${agents.tutor([.Sources])}
+
+        Your job now: the learner opened this material to learn from it quickly, without a course. List what is in it: the things worth understanding, so they can pick any one and have it explained.
+        - One item per idea, method, result, definition, argument, experiment or technique the material actually develops. Name it the way the material does. Never a chapter title for its own sake, never "Introduction" or "Conclusion", never housekeeping (references, acknowledgements, an author list).
+        - Follow the order of the material. One paper or article gives 6 to 20 items; a book or several sources give up to 40, favoring the ideas the rest depends on.
+        - "title": a short plain-text name, 2 to 7 words.
+        - "summary" of an item: one or two plain sentences on what it is and what it is for in this material. No citations here.
+        - "sources": where it is developed. sourceId is a real source id, and section is a section label exactly as written in the "## [label]" headings of that source's content.md. One place is usual; at most three.
+        - "summary" at the top: one or two sentences on what the material as a whole is about and what it sets out to do.
+        Read the files before you list; never list from the titles alone.
+        """
+    let so_far = ""
+    if ctx.contents is .Some(c) && !c.items.is_empty() {
+        let lines: Vec<str> = []
+        for i in c.items { lines.push("- ${i.title}") }
+        so_far = "\nThe list so far (keep the title of every item that still applies, so the learner's chats stay with it):\n${agents.join(lines.view_of(), "\n")}\n"
+    }
+    let prompt = "${agents.describe_class(ctx, agents.Describe { records: false })}\n$so_far\nWrite the list now."
+    structured_job(job_request(ctx, "list-contents", Reach { files: true, effort: .Medium, max_turns: .Some(30) }, system, prompt), agents.demo_contents(ctx))
+}
+
+/// How a quick course reads: one piece of writing, not a set of lessons.
+priv const QUICK_VOICE: str = "It reads like a good long blog post by someone who knows the subject and likes explaining it: one continuous piece of writing, read start to finish. It is NOT a set of lessons: no learning objectives, no \"in this part you will\", no recap lists, no quiz after each part."
+
+/// Reading speed the lengths are planned at.
+priv const WORDS_PER_MINUTE: f64 = 200.0
+
+/// Quick mode: the plan of a short written course, from what the learner wants to learn.
+/// `minutes` is the length they asked for, if any.
+pub fn plan_quick_course(ctx: agents.ClassContext, learner_request: str, minutes: Option<f64>) -> agents.Job<agents.answer.QuickPlan> {
+    let has_sources = !ctx.sources.is_empty()
+    let length = match minutes {
+        .Some(m) if m != 0.0 && !m.is_nan() => "The learner asked for about ${model.reading_time(m)}."
+        _ => "Take it from what they asked: a length they named wins. Otherwise one idea is 5 to 10 minutes, a topic is 15 to 40, and working knowledge of a subject is 60 to 180."
+    }
+    let system = """
+        ${agents.tutor([.Help])}
+
+        Your job now: plan a short written course for the learner, from their description of what they want to learn. $QUICK_VOICE
+        - "minutes": the reading time of the whole course. $length
+        - "title": 2 to 7 plain words naming the subject.
+        - "summary": one or two sentences on what the reader will understand or be able to do at the end.
+        - "sections": the parts, in reading order. One part per 5 to 20 minutes of reading, so a 5-minute course is one part and a 3-hour course is about twelve; never more than 14. For each:
+          - "title": plain and specific, the way a blog would head it ("Why a hash table is fast"), never "Introduction" or "Part 2".
+          - "covers": 2 or 3 sentences for the writer: the question this part answers, the ideas and the one example it uses, and where it stops.
+          - "minutes": its reading time. The parts add up to the whole.
+        - Order it as one story (the method under "How to explain an idea"): start from the problem that makes the subject worth learning, and let each part need only what came before it. Pitch it to what the learner said about themselves.
+        """
+    let prompt = "${agents.describe_class(ctx, agents.Describe { records: false, files: has_sources, course: false })}\n\nWhat the learner wants to learn, in their words:\n$learner_request\n\nPlan the course now."
+    structured_job(job_request(ctx, "quick-plan", Reach { files: has_sources, effort: .Medium }, system, prompt), agents.demo_quick_plan(learner_request, minutes))
+}
+
+/// Quick mode: one part of the course, written as prose. `retry` is set when the last try
+/// tried to call tools instead of writing.
+pub fn write_quick_section(ctx: agents.ClassContext, course: model.QuickCourse, index: u64, retry: bool) -> agents.TextJob requires index < course.sections.len() {
+    let section = course.sections[index]
+    let last = index == course.sections.len() - 1
+    let has_sources = !ctx.sources.is_empty()
+    let prior = agents.earlier_parts_context(course.sections.view_of(), index)
+    let retry_note = if retry { "\n\nYour previous attempt tried to call tools instead of writing prose. Do not call tools or write <invoke> tags; everything you need is in this prompt. Write the part now as plain markdown." } else { "" }
+    let opening = if index == 0 { "This is the first part: open with the problem or question that makes the subject worth the reader's time, not with a definition." } else { "Pick up from where the part before stopped, without announcing it." }
+    let ending = if last { "This is the last part: end with a short closing paragraph on what the reader can now do, and one or two concrete things to try or read next." } else { "End where the next part can pick up. No summary, no preview of what comes next." }
+    let no_tools = if has_sources { "" } else { "\n- Everything you need is in this prompt: do not try to read files, run commands, or call tools." }
+    let system = """
+        ${agents.tutor([.Help])}
+
+        Your job now: write one part of a short written course. $QUICK_VOICE
+        - Write this part only, as markdown, starting straight with the prose. mint shows the part's title itself: do not write it, and do not open with a heading.
+        - About ${agents.js_number(section.minutes * WORDS_PER_MINUTE)} words (${model.reading_time(section.minutes)} of reading). Reach that with substance (the reasoning, a worked example, what goes wrong and why), never with padding.
+        - Teach from the problem (the method under "How to explain an idea"): what was needed, the natural first try and where it breaks, the idea as the fix, the exact statement last.
+        - Work through at least one small, concrete example in full. For a subject done in code, show real code in fenced blocks with the language, and say what each piece does. For a quantitative subject, use real numbers.
+        - Use "###" subheadings only where a long part changes subject. Bold a term where it is first named. No bullet lists where sentences read better.
+        - Do not repeat what earlier parts explained; build on it. $opening
+        - $ending
+        - No [[cite:...]] directives unless the class lists source materials.$no_tools
+        """
+    let parts: Vec<str> = []
+    for i in 0..course.sections.len() {
+        let s = course.sections[i]
+        parts.push("${i + 1}. ${s.title}${if i == index { "  <- write this one" } else { "" }}\n   ${s.covers}")
+    }
+    let already = if prior.is_empty() { "" } else { "\nAlready written (keep to its terms, code and examples, and do not repeat it):\n\n$prior\n" }
+    let prompt = "${agents.describe_class(ctx, agents.Describe { records: false, files: has_sources, course: false })}\n\nThe course: \"${course.title}\". ${course.summary}\nThe learner asked for: ${course.request}\n\nAll parts, in order:\n${agents.join(parts.view_of(), "\n")}\n$already\nWrite part ${index + 1} of ${course.sections.len()} now: \"${section.title}\".$retry_note"
+    text_job(job_request(ctx, "quick-section", Reach { files: has_sources, effort: .Medium }, system, prompt), agents.demo_quick_section(course, index))
+}
+
+/// The brief that starts a study or review session.
+pub fn write_brief(ctx: agents.ClassContext, topic: model.Topic, kind: model.SessionType) -> agents.Job<agents.answer.Brief> {
+    let review = kind == model.SessionType.Review
+    let what = if review { "REVIEW (retrieval practice, spaced repetition)" } else { "study" }
+    let review_note = if review { "For a review, list where to check answers AFTER recalling." } else { "" }
+    let system = """
+        ${agents.tutor([.Lessons, .Sources])}
+
+        Your job now: write the brief that starts a $what session.
+        - "win": the single tangible thing the learner will be able to do after this session (one sentence).
+        - "whyItMatters": one or two sentences tying it to their mission.
+        - "readings": 1 to 3 precise places to read (sourceId + exact section label + a note on what to look for). $review_note
+        - "questions": 2 or 3 questions the learner should be able to answer FROM THE READING. They read with these in mind, so make them specific and answerable from the passages, not trivia.
+        Stay inside the learner's zone of proximal development: use the learning records to pitch it.
+        """
+    let prompt = "${class_text(ctx)}\n\n${agents.describe_topic(ctx, topic)}\n\nRead the planned sections, then write the brief."
+    structured_job(job_request(ctx, "session-brief", Reach { files: true, effort: .Medium }, system, prompt), agents.demo_brief(ctx, topic))
+}
+
+/// A check's question, and the language to answer in when it asks for code (`.None`: a
+/// written answer).
+@derive(Eq, Show)
+pub struct CheckQuestion {
+    pub prompt: str
+    pub language: Option<model.LanguageId>
+}
+
+/// What a check needs before the learner sees its question.
+@derive(Eq, Show)
+pub enum CheckAsk {
+    /// The question is known without the tutor: explain-back asks the brief's own questions.
+    Ready(agents.CheckQuestion)
+    /// The tutor writes it; `answer.CheckPrompt.question` reads its answer.
+    Ask(agents.Job<agents.answer.CheckPrompt>)
+}
+
+/// The question an answer gives: its prompt trimmed, and for code a language mint knows, any
+/// other name read as plain text.
+pub fn answer.CheckPrompt.question(a: agents.answer.CheckPrompt) -> agents.CheckQuestion {
+    let language: Option<model.LanguageId> = if a.answer == agents.answer.AnswerForm.Code { .Some(model.LanguageId.from_name(a.language) ?? .Plain) } else { .None }
+    agents.CheckQuestion { prompt: model.js_trim(a.prompt), language }
+}
+
+/// What a check asks for depends on the subject: prose is one form of answer, not the only one.
+priv fn check_form() -> str {
+    let names: Vec<str> = []
+    for (id, _label, _aliases) in model.languages() { names.push("\"${id.name()}\"") }
+    """
+        Fit the task to the subject. A written paragraph is one form of answer, not the default:
+        - Programming, algorithms, data structures, systems, or anything the learner will do in code: ask for code. A small function to write, a bug to find and fix, a snippet to complete, or output to predict and then explain. Use the language of their materials or their mission. It must be solvable in about 25 lines with only the standard library, and readable without running it. Put any code you give in a fenced block with its language.
+        - Mathematics and other quantitative subjects: ask for a worked calculation, a derivation step or a short proof, with concrete numbers.
+        - Anything else: a short written answer.
+        Fields:
+        - "prompt": the task, in 1 to 4 sentences (plus a short code block or formula when the task needs one). Do not include the answer or hints.
+        - "answer": "code" when the learner should answer mainly in code, otherwise "text".
+        - "language": for a code answer, one of ${agents.join(names.view_of(), ", ")} ("plain" for pseudocode or any other language). For a text answer, "".
+        """
+}
+
+/// The question of one check of a lesson.
+pub fn check_prompt(ctx: agents.ClassContext, topic: model.Topic, brief: Option<model.Brief>, kind: model.CheckKind) -> agents.CheckAsk {
+    if kind == model.CheckKind.Explain && brief is .Some(b) && !b.questions.is_empty() {
+        let lines: Vec<str> = []
+        for q in b.questions { lines.push("- $q") }
+        return .Ready(agents.CheckQuestion { prompt: "Without looking back at the text, explain in your own words:\n\n${agents.join(lines.view_of(), "\n")}", language: .None })
+    }
+    let what = match kind {
+        .Explain => "an explain-back prompt: ask the learner to explain the core idea in their own words, as if teaching a friend"
+        .Apply => "an application task: a NEW concrete case (numbers, a scenario, a small problem, a piece of code to write or fix, or the next step of their project) that requires using the idea, not restating it. Not a case from the reading."
+        .Distinguish => "a distinguish prompt: ask how this idea differs from one or two nearby ideas it is easily confused with (name them), and when each applies. For a subject done in code, the difference may be shown with two short snippets."
+    }
+    let system = "${agents.tutor([.Practice, .Diagnostics])}\n\nYour job now: write $what.\n\n${check_form()}"
+    let prompt = "${class_text(ctx)}\n\n${agents.describe_topic(ctx, topic)}\n\nWrite the prompt now."
+    .Ask(structured_job(job_request(ctx, "check-prompt-${agents.word_of(kind)}", Reach { files: true, effort: .Low }, system, prompt), agents.demo_check_prompt(topic, kind)))
+}
+
+/// A verdict on one answer to a check. `earlier` holds the learner's earlier tries at this
+/// check with the verdicts they got: a retry is judged as a repair of those.
+pub fn judge_check(ctx: agents.ClassContext, topic: model.Topic, kind: model.CheckKind, question: str, answer: str, rubric_hint: str, earlier: Vec<model.CheckAttempt>) -> agents.Job<agents.answer.Verdict> {
+    let tries: Vec<str> = []
+    for i in 0..earlier.len() {
+        let a = earlier[i]
+        let t: str = "Try ${i + 1}:\n${a.answer}\nYour verdict: ${match a.verdict { .Some(v) => agents.word_of(v.result), .None => "n/a" }}"
+        if a.verdict is .Some(v) {
+            t.push("\nYour feedback: ${v.feedback}")
+            if !v.misconceptions.is_empty() { t.push("\nMisconceptions you named: ${agents.join(v.misconceptions.view_of(), "; ")}") }
+        }
+        tries.push(t)
+    }
+    let tried = agents.join(tries.view_of(), "\n\n")
+    let named = match kind {
+        .Explain => "explain-back"
+        .Apply => "application"
+        .Distinguish => "distinguish"
+    }
+    let system = """
+        ${agents.tutor([.Diagnostics, .Practice])}
+
+        Your job now: judge one $named answer against the learner's materials.
+        - "pass": accurate and in their own words, covering the core idea; small slips are fine.
+        - "partial": on the right track but missing a key step or with an imprecision that matters.
+        - "fail": wrong, missing the core idea, or just restating the question. "I don't know" is fail (that is fine and useful).
+        - feedback (markdown, at most 120 words): name what was right, then the single most important gap or misconception, and send them to the exact passage to fix it with a [[cite:...]] directive. Do not give a full model answer; the learner should do the repair.
+        - misconceptions: short phrases for any wrong beliefs you can see (empty if none).
+        - Code in the answer comes in fenced blocks. You cannot run it: read it, and trace it by hand on one small input and on any edge case the task names. Judge whether it does what the task asks. A slip a compiler would catch at once (a missing semicolon, a misspelled name) is a small slip unless the task is about syntax; style is not a reason to fail. To point at a line, quote that line in a fenced block; never write the corrected solution.
+        - When the task asked for code and the answer is only prose (or the other way round), judge what it shows and say which form the task needs.
+        When there are earlier tries, this answer is the learner's repair after your feedback. Judge what they understand now, reading it together with their earlier tries: credit what they already got right (they need not repeat it), and judge whether they fixed the gap you named. Make your feedback continue from your earlier feedback: acknowledge the repair, and do not repeat a pointer they have already acted on. Misconceptions are the ones still present.
+        Be honest; never pass an answer just to be encouraging.
+        """
+    let hint = if rubric_hint.is_empty() { "" } else { "\nWhat the learner read: $rubric_hint" }
+    let earlier_block = if tried.is_empty() { "" } else { "\nEarlier tries at this check, oldest first:\n\n$tried\n" }
+    let label = if tried.is_empty() { "Learner's answer" } else { "Learner's new try" }
+    let prompt = "${agents.describe_class(ctx, agents.Describe { records: false })}\n\n${agents.describe_topic(ctx, topic)}\n$hint\n\nPrompt given to the learner:\n$question\n$earlier_block\n$label:\n${agents.or(model.js_trim(answer), "(empty)")}\n\nCheck the relevant passages, then judge."
+    structured_job(job_request(ctx, "judge-${agents.word_of(kind)}", Reach { files: true, effort: .Medium }, system, prompt), agents.demo_verdict(answer, kind, earlier))
+}
+
+/// The close of a session: a summary, learning records and glossary candidates.
+pub fn wrap_session(ctx: agents.ClassContext, topic: model.Topic, session: model.Session) -> agents.Job<agents.answer.Wrap> {
+    let lines: Vec<str> = []
+    for a in session.attempts {
+        let t: str = "[${agents.word_of(a.kind)}] Prompt: ${a.prompt}\nAnswer: ${a.answer}\nVerdict: ${match a.verdict { .Some(v) => agents.word_of(v.result), .None => "n/a" }}"
+        if a.verdict is .Some(v) && !v.misconceptions.is_empty() { t.push(" (misconceptions: ${agents.join(v.misconceptions.view_of(), "; ")})") }
+        lines.push(t)
+    }
+    let transcript = agents.join(lines.view_of(), "\n\n")
+    let system = """
+        ${agents.tutor([.Records, .Glossary])}
+
+        Your job now: close the session the way the /teach method does.
+        - summary: 2 sentences on what the learner showed, written to them ("you").
+        - records: learning records ONLY for decision-grade evidence from this session: genuine understanding demonstrated (passed checks), a misconception corrected, or a stated piece of prior knowledge. Coverage is not learning; if nothing qualifies, return an empty list. Each needs evidence quoting the learner.
+        - terms: glossary candidates ONLY for terms the learner used correctly in their own answers. Definition: one or two tight sentences in the learner's own wording where possible. "avoid": looser synonyms to avoid. Skip terms already in their glossary.
+        """
+    let prompt = "${agents.describe_class(ctx, agents.Describe { files: false })}\n\n${agents.describe_topic(ctx, topic)}\n\nSession (${agents.word_of(session.kind)}):\n${agents.or(transcript, "(no checks were attempted)")}\n\nWrite the wrap-up now."
+    structured_job(job_request(ctx, "session-wrap", Reach { files: false, effort: .Low }, system, prompt), agents.demo_wrap(topic, session))
+}
+
+/// An answer the learner is writing in the study box and has not sent.
+@derive(Eq, Show, std.Json)
+pub struct StudyDraft {
+    pub kind: model.CheckKind
+    pub text: str
+}
+
+/// What the tutor needs to reply in a chat.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ThreadContext {
+    pub thread: model.Thread
+    pub rung: model.Rung
+    /// Text around the anchor (for a passage) or the reply quoted (for a message).
+    pub anchor_context: str
+    pub explorable: Option<model.Explorable> = .None
+    pub session_topic: Option<model.Topic> = .None
+    /// The class's open lesson, whichever chat it started in: what the study box shows.
+    pub session: Option<model.Session> = .None
+    /// That lesson's steps at the study depth in Settings; `.None` is every step.
+    pub session_steps: Option<Vec<model.Phase>> = .None
+    pub study_draft: Option<agents.StudyDraft> = .None
+}
+
+priv fn phase_label(p: model.Phase) -> str {
+    match p {
+        .Brief => "Brief"
+        .Read => "Read"
+        .Explain => "Explain"
+        .Apply => "Apply"
+        .Distinguish => "Distinguish"
+        .Wrap => "Wrap up"
+    }
+}
+
+priv fn verdict_label(r: model.VerdictResult) -> str {
+    match r {
+        .Pass => "Pass"
+        .Partial => "Almost"
+        .Fail => "Not yet"
+    }
+}
+
+/// `"text"`, cut to `n` characters with an ellipsis.
+priv fn quoted(s: str, n: u64) -> str {
+    let t = model.js_trim(s)
+    if model.utf16_len(t) > n { "\"${agents.head16(t, n)}…\"" } else { "\"$t\"" }
+}
+
+/// Every step of a lesson, in order.
+pub fn all_phases() -> Vec<model.Phase> { [.Brief, .Read, .Explain, .Apply, .Distinguish, .Wrap] }
+
+/// The lesson's study box as the learner sees it (brief, steps, checks, their answers and the
+/// feedback), so they can talk about any of it in a chat.
+pub fn describe_study_box(ctx: agents.ClassContext, session: model.Session, topic: Option<model.Topic>, draft: Option<agents.StudyDraft>, phases: [model.Phase]) -> str {
+    let steps: Vec<str> = []
+    for p in phases { steps.push(if p == session.phase { "${phase_label(p)} (current)" } else { phase_label(p) }) }
+    let lines: Vec<str> = ["## The study box (the class's open lesson, shown with this chat; the learner sees exactly this)"]
+    let kind = if session.kind == model.SessionType.Review { "Review" } else { "Lesson" }
+    lines.push(match topic {
+        .Some(t) => "$kind: ${t.title}. Objective: ${t.objective}"
+        .None => "$kind: ${session.topic_id.text()}"
+    })
+    lines.push(if session.ended_at.is_some() { "The lesson is finished." } else { "Steps: ${agents.join(steps.view_of(), " → ")}" })
+    if session.brief is .Some(b) {
+        lines.push("")
+        lines.push("### Brief")
+        lines.push("The win: ${b.win}")
+        lines.push("Why it matters: ${b.why_it_matters}")
+        if !b.readings.is_empty() {
+            let rs: Vec<str> = []
+            for r in b.readings {
+                let note = match r.note {
+                    .Some(n) if !n.is_empty() => " ($n)"
+                    _ => ""
+                }
+                rs.push("${agents.source_title(ctx, r.source_id.text().to_owned())} [${r.section}]$note")
+            }
+            lines.push("Readings: ${agents.join(rs.view_of(), "; ")}")
+        }
+        if !b.questions.is_empty() {
+            lines.push("Read with these questions in mind:")
+            for i in 0..b.questions.len() { lines.push("${i + 1}. ${b.questions[i]}") }
+        }
+    }
+    for kind in model.CHECK_KINDS {
+        let prompt = session.prompts.get(kind)
+        let unsent = match draft {
+            .Some(d) if d.kind == kind && !model.js_trim(d.text).is_empty() => d.text.clone()
+            _ => ""
+        }
+        let attempts: Vec<model.CheckAttempt> = []
+        for a in session.attempts { if a.kind == kind { attempts.push(a.clone()) } }
+        let asked = match prompt {
+            .Some(p) => p.clone()
+            .None => ""
+        }
+        if asked.is_empty() && attempts.is_empty() && unsent.is_empty() { continue }
+        let passed = attempts.any({ a => a.verdict is .Some(v) && v.result == model.VerdictResult.Pass })
+        lines.push("")
+        lines.push("### ${phase_label(model.Phase.of_check(kind))} check (${if passed { "passed" } else { "not passed yet" }})")
+        if !asked.is_empty() { lines.push("Question: $asked") }
+        if session.code_checks is .Some(cc) && cc.get(kind) is .Some(language) { lines.push("The answer box is a code editor (${language.label()}); the learner can add text to it.") }
+        for i in 0..attempts.len() {
+            let a = attempts[i]
+            lines.push("Attempt ${i + 1}: ${quoted(a.answer, 1500)}")
+            if a.verdict is .Some(v) {
+                lines.push("Feedback (${verdict_label(v.result)}): ${agents.head16(model.js_trim(v.feedback), 1200)}")
+                if !v.misconceptions.is_empty() { lines.push("Watch out: ${agents.join(v.misconceptions.view_of(), "; ")}") }
+            }
+        }
+        if !unsent.is_empty() { lines.push("Being written now, not submitted yet: ${quoted(unsent, 2000)}") }
+    }
+    if session.wrap is .Some(w) && !w.summary.is_empty() {
+        lines.push("")
+        lines.push("### Wrap-up")
+        lines.push(w.summary.clone())
+    }
+    agents.join(lines.view_of(), "\n")
+}
+
+priv fn rung_rules(r: model.Rung) -> str {
+    match r {
+        .Pointer => "HELP RUNG 1 (POINTER). Do not explain and do not answer. In at most 60 words, point to the exact passage(s) in their materials that answer this, using [[cite:...]] directives, and say in one sentence what to look for there."
+        .Question => "HELP RUNG 2 (GUIDING QUESTION). Do not state the answer. In at most 90 words, ask one or two guiding questions that lead the learner to work it out from the passage, and cite the passage with [[cite:...]]."
+        .Hint => "HELP RUNG 3 (HINT). Give a partial hint that unlocks the next step (a key relation, an analogy, or the first step) but leave the conclusion to the learner. At most 130 words. Cite the passage with [[cite:...]]."
+        .Explanation => """
+            EXPLAIN LIKE A TEACHER. Teach the idea completely, in your own words and in plain, friendly English. Never answer by pointing to the materials or restating them: first read what their materials say, then digest it for the learner.
+            - Open with the answer or the main idea in one or two plain sentences, so the learner has it before the detail.
+            - Then build it from the problem it answers (the method under "How to explain an idea"): what was needed, the natural first try and where it breaks, the idea as the fix, and the exact statement last.
+            - When you reach the exact statement, take it apart: every symbol of a formula and every condition of a definition, each with what it is for.
+            - Work through one small, concrete example step by step; add a second, contrasting one only when it sharpens the idea.
+            - Connect it to what the learner already knows and to their mission, and clear up the usual confusion before it happens.
+            - Go beyond the materials when it helps understanding (another angle, an analogy, where it is used), labeling what is outside their materials.
+            - Cite the passages you build on with [[cite:...]], woven into the explanation as references; a citation never replaces explaining.
+            Take the space the idea needs and no more: short paragraphs, headings or numbered steps only for longer answers, no padding, and a short answer for a small question. End with one short question that checks understanding.
+            """
+    }
+}
+
+priv const MAIN_CHAT_TOOLS: str = """
+    You have tools you can OFFER as buttons (the learner clicks to run them); offer at most one per reply, and only when it would genuinely help practice or see the idea:
+    - [[offer:quiz|<focus>]] a short multiple-choice quiz on <focus>
+    - [[offer:code|<focus>]] a small coding exercise on <focus> (only if the subject involves code, algorithms or computation)
+    - [[offer:diagram|<what to draw>]] an interactive diagram
+    """
+
+priv const STUDY_BOX_RULES: str = "The learner may point at anything in the study box (\"this question\", \"my answer\", \"the feedback\"); you can see it, so answer about it directly. For a check they have not passed yet, coach them toward their own answer instead of writing it for them (the help rung still decides how much you say), and judge a draft honestly against the question and their readings."
+
+/// What is open beside the main chat depends on the class's mode.
+priv fn main_chat_rules(ctx: agents.ClassContext) -> str {
+    let beside = if ctx.meta.mode_or_course() == model.ClassMode.Quick { "The course mint wrote for the learner is open beside the chat." } else { "The learner's materials are open in a viewer beside the chat." }
+    "You are the tutor in the class's main chat. $beside\n$MAIN_CHAT_TOOLS"
+}
+
+priv fn describe_anchor(t: agents.ThreadContext) -> str {
+    match t.thread.anchor {
+        .Source { source_id, section_label, quote, .. } => "The learner highlighted this passage in source ${source_id.text()}, section [$section_label]:\n\"$quote\"\n\nSurrounding text:\n${t.anchor_context}"
+        .Message { quote, .. } => "The learner highlighted part of an earlier tutor reply:\n\"$quote\"\n\nThat reply in full:\n${t.anchor_context}"
+        .Diagram { element_id, label, .. } => {
+            let title = match t.explorable {
+                .Some(e) => e.spec.title.clone()
+                .None => ""
+            }
+            let description: str = ""
+            if t.explorable is .Some(e) {
+                for el in e.spec.elements {
+                    if el.id == element_id {
+                        description = el.description.clone()
+                        break
+                    }
+                }
+            }
+            "The learner clicked the part \"$label\" (id $element_id) of the diagram \"$title\". $description"
+        }
+        .General { context } => match context {
+            .Some(c) if !c.is_empty() => "Context: $c"
+            _ => "General question about the class."
+        }
+    }
+}
+
+/// The tutor's reply in a chat, at the help rung the chat is on.
+pub fn tutor_reply(ctx: agents.ClassContext, t: agents.ThreadContext) -> agents.TextJob {
+    let rung = t.rung
+    let from = if t.thread.messages.len() > 12 { t.thread.messages.len() - 12 } else { 0 }
+    let history: Vec<str> = []
+    for m in t.thread.messages.view_of()[from..] {
+        let who = if m.role == model.Role.User { "Learner" } else { "Tutor" }
+        let at_rung = match m.rung {
+            .Some(r) => " (rung ${r.number()})"
+            .None => ""
+        }
+        history.push("$who$at_rung: ${m.text}")
+    }
+    let diagram_rules = match t.explorable {
+        .Some(e) => {
+            let parts: Vec<str> = []
+            for el in e.spec.elements { parts.push("${el.id} (${el.label})") }
+            let sliders: Vec<str> = []
+            for p in e.spec.params { sliders.push("${p.id} (${p.label}, ${agents.js_number(p.min)} to ${agents.js_number(p.max)}, now ${agents.js_number(p.value)})") }
+            "\nThe learner is looking at the interactive diagram \"${e.spec.title}\". Its parts: ${agents.join(parts.view_of(), ", ")}. Its sliders: ${agents.or(agents.join(sliders.view_of(), ", "), "none")}.\nPoint at parts while you talk: put [[highlight:<elementId>]] right where you mention a part, and [[set:<paramId>=<value>]] where moving a slider helps. Use only the ids above."
+        }
+        .None => ""
+    }
+    let study_box = match t.session {
+        .Some(s) => {
+            let phases = t.session_steps ?? agents.all_phases()
+            "\n\n${agents.describe_study_box(ctx, s, t.session_topic, t.study_draft, phases.view_of())}"
+        }
+        .None => ""
+    }
+    // A quick course is written from the tutor's own knowledge: there are no materials for a question to fall outside of.
+    let no_materials = ctx.meta.mode_or_course() == model.ClassMode.Quick && ctx.sources.is_empty()
+    let general = match t.thread.anchor {
+        .General { .. } => true
+        _ => false
+    }
+    let where_ = if general { main_chat_rules(ctx) } else { "You are answering in a small Ask popover next to what the learner is reading." }
+    let materials = if no_materials { "This class has no source materials, so answer from your own knowledge and from the course mint wrote." } else { "If the materials do not cover the question, say so in one sentence, then teach it anyway from general knowledge, labeled \"outside your materials\"." }
+    let box_rules = if t.session.is_some() { "\n$STUDY_BOX_RULES" } else { "" }
+    let system = "${agents.tutor([.Help, .Wisdom])}\n\n$where_ ${rung_rules(rung)}\n$materials$diagram_rules$box_rules"
+    let prompt = "${class_text(ctx)}$study_box\n\n${describe_anchor(t)}\n\nConversation so far:\n${agents.join(history.view_of(), "\n\n")}\n\nReply to the learner's last message now, following the help rung exactly."
+    let effort: agents.Effort = if rung == model.Rung.Explanation { .Medium } else { .Low }
+    text_job(job_request(ctx, "tutor-rung-${rung.number()}", Reach { files: true, effort }, system, prompt), agents.demo_tutor_reply(t))
+}
+
+/// The first exchange of a class: what the learner wants, asked the way a coding agent asks
+/// clarifying questions.
+pub fn intake_questions(ctx: agents.ClassContext, first_message: str) -> agents.Job<agents.answer.IntakeQuestions> {
+    let system = """
+        ${agents.tutor([.Intake])}
+
+        Your job now: the learner just opened a new class and wrote their first message. Before planning, ask 2 to 4 short multiple-choice questions to learn their mission (why, and what success looks like), their prior experience, their time and constraints, and how they like to learn. Ask only what you cannot infer from their message and materials.
+        - header: a chip label of at most 12 characters ("Goal", "Background", "Time", "Style").
+        - question: one clear sentence ending with "?".
+        - options: 2 to 4 concrete, mutually exclusive choices (or combinable when multiSelect is true), each with a one-line description. The learner can always type their own answer instead, so do not add an "Other" option.
+        - intro: one or two friendly sentences acknowledging what they want and what you saw in their materials (no questions here).
+        - title: a 2 to 5 word name for the class (the subject, e.g. "Linear algebra for ML").
+        """
+    let prompt = "${agents.describe_class(ctx, agents.Describe { records: false })}\n\nLearner's first message:\n$first_message\n\nSkim the materials' structure, then write the questions."
+    structured_job(job_request(ctx, "intake-questions", Reach { files: true, effort: .Low }, system, prompt), agents.demo_intake_questions(ctx, first_message))
+}
+
+/// A short retrieval-practice quiz on `focus`.
+pub fn make_quiz(ctx: agents.ClassContext, focus: str) -> agents.Job<agents.answer.Quiz> {
+    let system = """
+        ${agents.tutor([.Practice])}
+
+        Your job now: write a short retrieval-practice quiz (3 to 5 questions) grounded in the learner's materials. Each question has exactly 4 options and one correct answer (answer is its 0-based index). Distractors must be plausible misconceptions, not jokes. Options of one question have about the same length and form, and the correct option's position varies across questions. Mix recall, application to a new case, and distinguishing close ideas. "explanation": 1 or 2 sentences on why the answer is right, ending with a [[cite:...]] to the passage.
+        """
+    let prompt = "${class_text(ctx)}\n\nFocus: $focus\n\nWrite the quiz now."
+    structured_job(job_request(ctx, "quiz", Reach { files: true, effort: .Low }, system, prompt), agents.demo_quiz(ctx, focus))
+}
+
+/// One small coding exercise on `focus`, in `language` or the one the materials suggest.
+pub fn make_exercise(ctx: agents.ClassContext, focus: str, language: Option<model.CodeLanguage>) -> agents.Job<agents.answer.Exercise> {
+    let which = match language {
+        .Some(l) => "\"${agents.word_of(l)}\""
+        .None => "\"python\" unless the materials are about JavaScript or the web, then \"javascript\""
+    }
+    let system = """
+        ${agents.tutor([.Practice])}
+
+        Your job now: write ONE small coding exercise (10 to 30 lines to solve) that makes the learner apply an idea from their materials. It runs offline in a sandbox with no packages and no network.
+        - language: $which.
+        - prompt: markdown task statement, with the function signature to implement and one example. Cite the passage it practices with [[cite:...]].
+        - starter: code with the function signature and a body that does not solve it (e.g. "pass" or "return null"), plus short comments.
+        - tests: 3 to 5 tests that call the learner's function. JavaScript: `test('name', () => { assertEqual(actual, expected) })` (assert(cond, msg) also exists). Python: functions named test_* using plain assert with a helpful message. Tests must pass with a correct solution and fail with the starter.
+        - hint: one sentence that nudges without giving the solution.
+        """
+    let prompt = "${agents.describe_class(ctx, agents.Describe { records: false })}\n\nFocus: $focus\n\nWrite the exercise now."
+    structured_job(job_request(ctx, "code-exercise", Reach { files: true, effort: .Medium }, system, prompt), agents.demo_exercise(focus, language))
+}
+
+/// A short review of the learner's solution to an exercise, given how its tests ran.
+pub fn review_code(ctx: agents.ClassContext, exercise: model.CodeExercise, code: str, result: model.CodeRunResult) -> agents.TextJob {
+    let passed: u64 = 0
+    let tests: Vec<str> = []
+    for t in result.tests {
+        if t.pass { passed += 1 }
+        let message = match t.message {
+            .Some(m) if !m.is_empty() => ": $m"
+            _ => ""
+        }
+        tests.push("- ${if t.pass { "PASS" } else { "FAIL" }} ${t.name}$message")
+    }
+    let system = "${agents.tutor([.Practice, .Help])}\n\nYour job now: review the learner's solution to a coding exercise. Do not rewrite their code or give a full solution. In at most 150 words: say whether it is correct (trust the test results), point out the single most important issue (bug, edge case, or clarity), connect it back to the idea in their materials with [[cite:...]], and if tests fail give one hint toward the fix. Use a short fenced code block only to point at a specific line."
+    let language = agents.word_of(exercise.language)
+    let error = match result.error {
+        .Some(e) if !e.is_empty() => "Error: $e"
+        _ => ""
+    }
+    let output = if result.output.is_empty() { "" } else { "Output:\n${agents.join(result.output.view_of()[0..std.num.min(40, result.output.len())], "\n")}" }
+    let prompt = "Exercise: ${exercise.title}\n${exercise.prompt}\n\nLearner's $language code:\n```$language\n${agents.head16(code, 8000)}\n```\n\nTest results: $passed/${result.tests.len()} passed.\n${agents.join(tests.view_of(), "\n")}\n$error\n$output"
+    text_job(job_request(ctx, "code-review", Reach { files: true, effort: .Low }, system, prompt), agents.demo_code_review(passed, result.tests.len()))
+}
+
+/// Whether the learner's own definition of a term is right by their materials.
+pub fn check_glossary_term(ctx: agents.ClassContext, term: str, definition: str, context: str) -> agents.Job<agents.answer.GlossaryCheck> {
+    let system = """
+        ${agents.tutor([.Glossary])}
+
+        Your job now: the learner wants to add a term to their glossary, defined in their own words. A term is added only when the learner understands it.
+        - accepted: true only if the definition is correct per their materials (minor wording issues are fine).
+        - feedback: one or two sentences. If not accepted, say what is off and cite where to check with [[cite:...]], without giving the definition away.
+        - definition: if accepted, a tightened version that keeps the learner's own wording (1 or 2 sentences, says what the term IS). If not accepted, return their text unchanged.
+        - avoid: looser synonyms to avoid (may be empty).
+        """
+    let met = if context.is_empty() { "" } else { "Where they met it: $context\n" }
+    let prompt = "${agents.describe_class(ctx, agents.Describe { records: false })}\n\nTerm: $term\nLearner's definition: $definition\n$met\nCheck it now."
+    structured_job(job_request(ctx, "glossary-check", Reach { files: true, effort: .Low }, system, prompt), agents.demo_glossary_check(term, definition))
+}
+
+/// An interactive diagram that helps the learner see an idea.
+pub fn create_diagram(ctx: agents.ClassContext, diagram_request: str, anchor_context: str) -> agents.Job<agents.answer.Diagram> {
+    let system = "${agents.tutor([.Diagrams])}\n\nYour job now: build ONE interactive diagram (an \"explorable\") that helps the learner see the idea. It is rendered live in a sandbox.\n${agents.DIAGRAM_CONTRACT}"
+    let looking = if anchor_context.is_empty() { "" } else { "What the learner is looking at:\n$anchor_context\n\n" }
+    let prompt = "${agents.describe_class(ctx, agents.Describe { records: false })}\n\n${looking}Request: $diagram_request\n\nBuild the diagram now."
+    structured_job(job_request(ctx, "diagram-create", Reach { files: true, effort: .Medium, max_turns: .Some(12) }, system, prompt), agents.demo_diagram(diagram_request))
+}
+
+/// A diagram's code fixed after it failed in the sandbox with `error`.
+pub fn repair_diagram(ctx: agents.ClassContext, spec: model.DiagramSpec, error: str) -> agents.Job<agents.answer.Diagram> {
+    let system = "You fix interactive diagram code for mint. Keep the same intent, elements and params unless they caused the error.\n${agents.DIAGRAM_CONTRACT}"
+    let prompt = "This diagram failed in the sandbox with:\n$error\n\nCurrent spec:\n${agents.js_json(spec)}\n\nReturn the corrected full spec."
+    structured_job(job_request(ctx, "diagram-repair", Reach { files: false, effort: .Medium }, system, prompt), agents.demo_diagram(spec.title))
+}
+
+/// A one-page reference sheet for a lesson, or for the class so far.
+pub fn draft_reference(ctx: agents.ClassContext, topic: Option<model.Topic>) -> agents.Job<agents.answer.ReferenceDraft> {
+    let system = "${agents.tutor([.Reference, .Glossary])}\n\nYour job now: draft a one-page reference sheet (markdown): the compressed essence for quick review later, not a lesson. Use the learner's glossary terms, short definitions, key formulas or steps, one tiny worked example, and common pitfalls. Every key claim cites the materials with [[cite:...]]. At most ~350 words. The learner will edit it into their own words."
+    let about = match topic {
+        .Some(t) => agents.describe_topic(ctx, t)
+        .None => "Cover the class so far (mastered and in-progress topics)."
+    }
+    let prompt = "${class_text(ctx)}\n\n$about\n\nDraft it now."
+    structured_job(job_request(ctx, "reference-draft", Reach { files: true, effort: .Medium }, system, prompt), agents.demo_reference(ctx, topic))
+}
+
+/// A short review of the learner's own note or reference sheet.
+pub fn review_note(ctx: agents.ClassContext, note: model.NoteDoc) -> agents.TextJob {
+    let system = "${agents.tutor([.Reference])}\n\nYour job now: review the learner's own note or reference sheet. Do not rewrite it. In at most 150 words: what is accurate, anything wrong or imprecise (cite where to check), and one thing worth adding. They will make the edits."
+    let prompt = "${agents.describe_class(ctx, agents.Describe { records: false })}\n\nTheir ${agents.word_of(note.kind)} \"${note.title}\":\n\n${note.body}"
+    text_job(job_request(ctx, "note-review", Reach { files: true, effort: .Low }, system, prompt), agents.demo_note_review(note))
+}

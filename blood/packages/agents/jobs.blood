@@ -1,0 +1,124 @@
+/// Every job mint asks a tutor to do. A job is built from the class and the records it is about,
+/// purely, as a request that can be read and tested without a tutor; `Job.run` and
+/// `TextJob.run` then ask the tutor, as Electron's `runStructured` and `runText` do.
+///
+/// Each request carries the job's Demo answer, computed from the same inputs (jobs_demo.blood),
+/// so every job also runs offline. What the tutor answers is checked against the job's shape
+/// here; the checks that need the class's records (sources and sections that exist, earlier
+/// prerequisites, an answer inside its options, sensible slider ranges) belong to the caller.
+namespace agents
+
+/// A job that wants a structured answer `A`.
+@derive(Eq, Show)
+pub struct Job<A> { pub request: agents.Request }
+
+/// A job that wants prose. Its answer streams to the learner as it comes.
+@derive(Eq, Show)
+pub struct TextJob { pub request: agents.Request }
+
+/// What a job leaves the tutor free to do.
+@derive(Copy, Eq, Show)
+priv struct Reach {
+    priv files: bool
+    priv web: bool = false
+    priv effort: agents.Effort
+    priv max_turns: Option<u64> = .None
+}
+
+priv fn job_request(ctx: agents.ClassContext, purpose: str, reach: Reach, system: str, prompt: str) -> agents.Request {
+    agents.Request {
+        purpose: purpose.clone()
+        system: system.clone()
+        prompt: prompt.clone()
+        model: ""
+        folder: ctx.dir.clone()
+        effort: .Some(reach.effort)
+        max_turns: reach.max_turns
+        schema: .None
+        limits: agents.Limits {
+            files: if reach.files { .ClassFolder } else { .Nothing }
+            web: if reach.web { .Trusted { domains: ctx.meta.trusted_domains.clone() } } else { .Nothing }
+        }
+        demo: ""
+    }
+}
+
+priv fn structured_job<A: agents.Structured + std.Json>(move r: agents.Request, demo: A) -> agents.Job<A> {
+    r.schema = .Some(agents.Structured.shape<A>().schema())
+    r.demo = std.json.encode(demo)
+    agents.Job<A> { request: r }
+}
+
+priv fn text_job(move r: agents.Request, demo: str) -> agents.TextJob {
+    r.demo = demo.clone()
+    agents.TextJob { request: r }
+}
+
+/// What the learner sees when the tutor's answer still does not fit after a second try.
+pub const UNUSABLE: str = "The tutor returned an answer mint could not use. Please try again."
+/// What the learner sees when the tutor writes nothing.
+pub const EMPTY: str = "The tutor returned an empty answer. Please try again."
+
+/// Asks the tutor, nothing said to the learner on the way, and checks the answer against `A`'s
+/// shape. An answer that does not fit is asked for once more with the same words plus what was
+/// wrong, as zod words it; a second miss fails `InvalidOutput`. Stop during either try fails
+/// `Stopped`.
+pub fn Job.run<A: agents.Structured + std.Json>(job: agents.Job<A>) -> A needs { agents.Agent, agents.Turn } fails { agents.AgentError } {
+    let shape = agents.Structured.shape<A>()
+    let req = job.request.clone()
+    for _ in 0..2 {
+        let answer = agents.Agent.run(req)?
+        match shape.check(agents.read_json(std.bytes.of_str(answer.text).view_of())) {
+            .Ok(v) => {
+                let decoded = try { std.json.decode<A>(v.encode())? }
+                match move decoded {
+                    .Ok(a) => return a
+                    .Err(_) => fail agents.AgentError.InvalidOutput { message: UNUSABLE.clone() }
+                }
+            }
+            .Err(issues) => {
+                if agents.Turn.stopped() { fail agents.AgentError.Stopped }
+                let words: Vec<str> = []
+                for i in 0..std.num.min(issues.len(), 6) { words.push(issues[i].text()) }
+                req.prompt = "${job.request.prompt}\n\nYour previous answer did not match the required JSON schema (${agents.join(words.view_of(), "; ")}). Return only valid JSON that matches the schema exactly."
+            }
+        }
+    }
+    fail agents.AgentError.InvalidOutput { message: UNUSABLE.clone() }
+}
+
+/// Asks the tutor, streaming its words to the learner, and gives the answer trimmed. An empty
+/// answer fails `InvalidOutput`.
+pub fn TextJob.run(job: agents.TextJob) -> str needs { agents.Agent } fails { agents.AgentError } {
+    let answer = agents.Agent.run(job.request)?
+    let text = model.js_trim(answer.text)
+    if text.is_empty() { fail agents.AgentError.InvalidOutput { message: EMPTY.clone() } }
+    text
+}
+
+/// `JSON.stringify(x)`: compact, numbers as JavaScript writes them.
+pub fn js_json<T: std.Json>(x: T) -> str {
+    let v = std.json.Value.parse(std.json.encode(x)) ?? std.json.Value.Null
+    js_numbers(v).encode()
+}
+
+priv fn js_numbers(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Number { value } => .Number { value: std.json.Number { text: agents.js_number(agents.number_of(value.text)) } }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(js_numbers(items[i])) }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let ks: Vec<str> = []
+            let vs: Vec<std.json.Value> = []
+            for i in 0..keys.len() {
+                ks.push(keys[i].clone())
+                vs.push(js_numbers(values[i]))
+            }
+            model.object_of(move ks, move vs)
+        }
+        _ => v.clone()
+    }
+}
