@@ -219,6 +219,39 @@ pub fn quit_mid_spawn(rt: mint.Runtime, mut link: mint.Link, root: str, spawns: 
     OK
 }
 
+/// How long `probe quit DIR breeding` lets its child start processes before it quits.
+pub const BREED_BEFORE_QUIT_NS: u64 = 300_000_000
+
+/// Quits while a job's child, which ignores SIGTERM, keeps starting processes in its group: one
+/// SIGKILL to the group can miss the one being started. Prints the group, so scripts/quit checks
+/// from outside that nothing outlives the exit.
+pub fn quit_breeding(rt: mint.Runtime, mut link: mint.Link, root: str) -> u8 needs {
+    mint.Pipe, services.Signal, std.sys.Clock, std.sys.Stdio, std.sys.Fs, std.sys.Process, std.tasks.Tasks
+} {
+    let seen: Vec<model.Event> = []
+    if !make_class(root, "algebra") { say("quit: could not create the class"); return FAILED }
+    let _ = link.send(rt, load_algebra())
+    if !wait_for(mut link, rt, mut seen, 5_000_000_000, { s => s.any({ e => is_loaded(e) }) }) {
+        say("quit: the class did not load"); return FAILED
+    }
+    let _ = link.send(rt, ask(1, "breeder"))
+    let ready = wait_for(mut link, rt, mut seen, 10_000_000_000) { s =>
+        s.any({ e => e is .Stream { request, piece: .Delta(t) } && request.raw == 1 && t == fixtures.CHILD_READY })
+    }
+    if !ready { say("quit: the child did not start"); return FAILED }
+    let _ = std.tasks.sleep(std.time.nanos(BREED_BEFORE_QUIT_NS)) catch { std.tasks.Cancelled {} => return FAILED }
+    let groups: str = ""
+    for g in rt.child_groups() { groups.push(" $g") }
+    say("quit: breeding=1 registered=${rt.child_count()}")
+    say("child_groups:$groups")
+    say("quitting")
+    let out = model.Outbox.new()
+    let report = link.quit(rt, mut out, std.sys.Clock.now() + mint.QUIT_DEADLINE_NS, mut seen)
+    say("quit: elapsed_ms=${report.elapsed_ns / 1_000_000} handed_over=${report.handed_over} confirmed=${report.confirmed} saved=${report.saved} children_ended=${report.children_ended}")
+    std.sys.Process.exit(if report.complete() { OK } else { mint.QUIT_INCOMPLETE })
+    OK
+}
+
 /// Trials per pool size in `probe pool DIR`.
 pub const POOL_TRIALS: u64 = 5
 
@@ -402,7 +435,7 @@ pub fn secret(rt: mint.Runtime, mut link: mint.Link, root: str, marker: str) -> 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks, mint.Pipe, services.Signal, fixtures.Raw, store.SecretStore.Memory } {
         let a = std.os.args()
-        if a.len() < 3 { say("usage: probe roundtrip DIR N | probe quit DIR slow|stuck|spawning | probe pool DIR - | probe secret DIR MARKER"); return USAGE }
+        if a.len() < 3 { say("usage: probe roundtrip DIR N | probe quit DIR slow|stuck|spawning|breeding | probe pool DIR - | probe secret DIR MARKER"); return USAGE }
         let root = a[1].clone()
         if a[0] == "roundtrip" {
             let n = std.num.parse_u64(a[2]) ?? 0
@@ -453,6 +486,15 @@ pub fn main() -> u8 {
                 rt.close()
             }
             spawns.close()
+            return code
+        }
+        if a[0] == "quit" && a[2] == "breeding" {
+            let code = FAILED
+            provide { store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider } {
+                let rt = mint.Runtime.open()
+                rt.serve(root) { mut link => { code = quit_breeding(rt, mut link, root) } }
+                rt.close()
+            }
             return code
         }
         USAGE

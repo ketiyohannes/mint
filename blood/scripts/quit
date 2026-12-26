@@ -10,11 +10,12 @@ set -eu
 
 usage() {
     cat <<'TXT'
-usage: blood/scripts/quit [--runs K] [--stuck-runs K] [--spawn-runs K] [--limit-ms MS] [--no-build]
+usage: blood/scripts/quit [--runs K] [--stuck-runs K] [--spawn-runs K] [--breed-runs K] [--limit-ms MS] [--no-build]
 
   --runs K        quits with a slow save (default: 5)
   --stuck-runs K  quits with a save that never finishes (default: 2)
   --spawn-runs K  quits while a child is started and not yet registered (default: 2)
+  --breed-runs K  quits while a child that ignores SIGTERM keeps starting others (default: 10)
   --limit-ms MS   the most a quit may take, from the request to the exit (default: 3000)
   --no-build      reuse blood/out/mint-probe
 
@@ -25,6 +26,7 @@ TXT
 runs=5
 stuck=2
 spawn=2
+breed=10
 limit=3000
 build=1
 while [ $# -gt 0 ]; do
@@ -33,12 +35,13 @@ while [ $# -gt 0 ]; do
         --runs) [ $# -ge 2 ] || { usage >&2; exit 2; }; runs=$2; shift 2 ;;
         --stuck-runs) [ $# -ge 2 ] || { usage >&2; exit 2; }; stuck=$2; shift 2 ;;
         --spawn-runs) [ $# -ge 2 ] || { usage >&2; exit 2; }; spawn=$2; shift 2 ;;
+        --breed-runs) [ $# -ge 2 ] || { usage >&2; exit 2; }; breed=$2; shift 2 ;;
         --limit-ms) [ $# -ge 2 ] || { usage >&2; exit 2; }; limit=$2; shift 2 ;;
         --no-build) build=0; shift ;;
         *) echo "quit: unknown argument '$1'" >&2; usage >&2; exit 2 ;;
     esac
 done
-for n in "$runs" "$stuck" "$spawn" "$limit"; do
+for n in "$runs" "$stuck" "$spawn" "$breed" "$limit"; do
     case "$n" in '' | *[!0-9]* | 0?*) echo "quit: numbers must be non-negative integers" >&2; exit 2 ;; esac
 done
 
@@ -84,6 +87,8 @@ run_one() {
         my @left = @groups;
         my $until = time + 0.5;
         while (@left && time < $until) { @left = grep { kill(0, -$_) } @left; select(undef, undef, undef, 0.01) if @left }
+        # What outlived the exit fails the run; kill it so it does not outlive the script too.
+        for my $g (@left) { kill("KILL", -$g) for 1 .. 100 }
         # The drafts of the chats "draft" and "notes" of class algebra, as the state thread saved them.
         my $drafts = {};
         if (open(my $f, "<:raw", "$dir/interface/drafts.json")) {
@@ -100,7 +105,7 @@ run_one() {
         printf "%s: wall_ms=%d exit=%d children=%d children_left=%d%s\n", $label, $wall, $code, scalar @groups, scalar @left, $text;
         my $ok = $wall < $limit && @groups > 0 && !@left;
         if ($mode eq "slow") { $ok &&= $code == 0 && $text eq " draft=final notes=final" }
-        elsif ($mode eq "spawning") { $ok &&= $code == 0 }
+        elsif ($mode eq "spawning" || $mode eq "breeding") { $ok &&= $code == 0 }
         else { $ok &&= $code == 3 && defined $report && $report =~ /confirmed=false saved=false/ && $text ne " draft=final notes=final" }
         exit($ok ? 0 : 1);
     ' out/mint-probe "$1" "$2" "$limit" "$3"
@@ -128,5 +133,12 @@ while [ "$i" -le "$spawn" ]; do
     rm -rf "$dir"
     i=$((i + 1))
 done
+i=1
+while [ "$i" -le "$breed" ]; do
+    dir=$(mktemp -d "${TMPDIR:-/tmp}/mint-quit.XXXXXX")
+    run_one "$dir" breeding "run $i (child starting others)" || failed=1
+    rm -rf "$dir"
+    i=$((i + 1))
+done
 if [ "$failed" -ne 0 ]; then echo "quit: a run failed" >&2; exit 1; fi
-echo "ok: $runs quit(s) with a slow save, $stuck with a stuck save and $spawn with a child not yet registered, each under ${limit} ms"
+echo "ok: $runs quit(s) with a slow save, $stuck with a stuck save, $spawn with a child not yet registered and $breed with a child starting others, each under ${limit} ms"

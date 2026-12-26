@@ -47,9 +47,19 @@ pub fn stubborn_child() -> Vec<str> {
 /// most programs.
 pub fn ordinary_child() -> Vec<str> { ["/usr/bin/perl", "-e", "$$| = 1; print qq(ready\n); sleep 300"] }
 
+/// A program that says `ready` and then starts one process after another in its own group, each
+/// sleeping 20 s, killing the oldest beyond 100, for a minute. It and they ignore SIGTERM. A group
+/// signalled once while it starts one can keep that one alive.
+pub fn breeder_child() -> Vec<str> {
+    ["/usr/bin/perl", "-e", "$$SIG{TERM} = 'IGNORE'; $$SIG{CHLD} = 'IGNORE'; $$| = 1; print qq(ready\n); my @k; my $$end = time + 60; while (time < $$end) { my $$p = fork; if (defined $$p && $$p == 0) { exec '/bin/sleep', '20' } push @k, $$p if $$p; kill 9, shift @k if @k > 100 }"]
+}
+
 /// What [[fixtures.stubborn_child]] and [[fixtures.ordinary_child]] write once they are set up,
 /// and what the `child` and `ordinary` steps report then.
 pub const CHILD_READY: str = "ready"
+
+/// How long the `breed` step lets its child start processes before it ends it.
+pub const BREED_NS: u64 = 100_000_000
 
 /// Starts `argv` as the job's child, reports [[fixtures.CHILD_READY]] when the child says it,
 /// and blocks reading its output until it dies.
@@ -82,6 +92,10 @@ pub fn quick_child() -> Vec<str> { ["/usr/bin/perl", "-e", "print qq(done\n)"] }
 ///   arguments, so a `Gate` can pick its spawn out. Until that report, a test cannot tell a
 ///   stubborn child from one SIGTERM still ends;
 /// - `ordinary` does the same with `ordinary_child`, which SIGTERM ends;
+/// - `breeder` does the same with `breeder_child`;
+/// - `breed` starts `breeder_child`, waits until it is ready, reports `group:N` with its process
+///   group, lets it start processes for `BREED_NS`, ends it as a job ends a child it no longer
+///   wants, and reports `ended`;
 /// - `quick` starts `quick_child`, reads its output until it exits, and ends it;
 /// - `env:DIR` starts `env_child` in DIR with only `MINT_GIVEN` set, and reports what it printed;
 /// - `flood:N` reports N pieces of text as fast as the queue takes them;
@@ -105,6 +119,19 @@ pub layer ScriptProvider: services.Provider needs { std.tasks.Tasks, std.sys.Pro
                 run_child(ctx, argv)?
             } else if step == "ordinary" {
                 run_child(ctx, ordinary_child())?
+            } else if step == "breeder" {
+                run_child(ctx, breeder_child())?
+            } else if step == "breed" {
+                let child = ctx.spawn(breeder_child(), services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
+                let out = std.bytes.Bytes.new()
+                loop {
+                    let n = child.read_stdout_some(mut out) catch { std.sys.IoError { .. } => 0 }
+                    if n == 0 || (out.to_str() ?? "").contains("$CHILD_READY\n") { break }
+                }
+                ctx.say("group:${child.pid()}")
+                let _ = ctx.pause(BREED_NS)
+                ctx.end_child(move child)
+                ctx.say("ended")
             } else if step == "quick" {
                 let child = ctx.spawn(quick_child(), services.ChildEnv.empty(), "/") catch { std.sys.IoError { .. } | services.SpawnRefused {} => fail services.JobFailed { failure: .Internal { cause: "could not start the child" } } }
                 let out = std.bytes.Bytes.new()
