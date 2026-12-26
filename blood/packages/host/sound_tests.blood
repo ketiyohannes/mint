@@ -1,0 +1,127 @@
+namespace host.sound_tests
+
+// No test here plays the chime: blood test runs with no guard, and these speakers are the
+// learner's. Only the samples, and AppKit reading them, are tested.
+
+priv const FULL: f64 = 32767.0
+
+priv fn at(t: f64) -> u64 { std.f64.round(t * host.CHIME_RATE.to_f64()).to_u64() }
+
+/// The amplitude of frequency `f` over samples [a, b), by the Goertzel filter, in full scale.
+/// A Hann window keeps the other note, 220 Hz away, from leaking into the answer.
+priv fn amplitude(s: Vec<i16>, f: f64, a: u64, b: u64) -> f64 {
+    let w = 2.0 * std.f64.PI * f / host.CHIME_RATE.to_f64()
+    let k = 2.0 * std.f64.cos(w)
+    let span = (b - a - 1).to_f64()
+    let p1: f64 = 0.0
+    let p2: f64 = 0.0
+    for i in a..b {
+        let hann = 0.5 - 0.5 * std.f64.cos(2.0 * std.f64.PI * (i - a).to_f64() / span)
+        let p0 = hann * s[i].to_f64() / FULL + k * p1 - p2
+        p2 = p1
+        p1 = p0
+    }
+    let power = p1 * p1 + p2 * p2 - k * p1 * p2
+    // A Hann window passes half of a steady tone.
+    4.0 * std.f64.sqrt(std.f64.max(power, 0.0)) / (b - a).to_f64()
+}
+
+/// The frequency over [a, b) from the times it rises through zero, found between samples.
+priv fn pitch(s: Vec<i16>, a: u64, b: u64) -> f64 {
+    let first: f64 = -1.0
+    let last: f64 = 0.0
+    let rises: u64 = 0
+    for i in a..b - 1 {
+        let x = s[i].to_f64()
+        let y = s[i + 1].to_f64()
+        if x < 0.0 && y >= 0.0 {
+            let t = i.to_f64() + (0.0 - x) / (y - x)
+            if first < 0.0 { first = t }
+            last = t
+            rises += 1
+        }
+    }
+    if rises < 2 { return 0.0 }
+    (rises - 1).to_f64() * host.CHIME_RATE.to_f64() / (last - first)
+}
+
+/// The `n`-byte little-endian number at `i` of `w`.
+priv fn le(w: Vec<u8>, i: u64, n: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..n { v = v | (w[i + k].to_u64() << (8 * k)) }
+    v
+}
+
+priv fn peak(s: Vec<i16>, a: u64, b: u64) -> (u64, f64) {
+    let at_most: u64 = a
+    let most: f64 = 0.0
+    for i in a..b {
+        let v = std.f64.abs(s[i].to_f64()) / FULL
+        if v > most {
+            most = v
+            at_most = i
+        }
+    }
+    (at_most, most)
+}
+
+test "the chime is 660 Hz, then 880 Hz from 0.18 s" {
+    let s = host.chime_samples()
+    assert s.len() == at(host.CHIME_SECONDS)
+    let first = pitch(s, at(0.03), at(0.17))
+    assert std.f64.abs(first - 660.0) < 0.5
+    assert amplitude(s, 660.0, at(0.03), at(0.17)) > 100.0 * amplitude(s, 880.0, at(0.03), at(0.17))
+    assert amplitude(s, 880.0, at(0.25), at(0.45)) > 4.0 * amplitude(s, 660.0, at(0.25), at(0.45))
+    assert std.f64.abs(pitch(s, at(0.25), at(0.45)) - 880.0) < 0.5
+}
+
+test "the second note starts at 0.18 s and each note fades out by 0.7 s after it starts" {
+    let s = host.chime_samples()
+    // Before 0.18 s there is no 880 Hz at all; 0.02 s later it is at full strength.
+    assert amplitude(s, 880.0, at(0.15), at(0.18)) < 0.0005
+    assert amplitude(s, 880.0, at(0.195), at(0.215)) > 0.12
+    // Each note rises from 0.0001 to its peak in 0.02 s.
+    let (first_peak, _) = peak(s, 0, at(0.17))
+    assert first_peak >= at(0.017) && first_peak <= at(0.023)
+    assert peak(s, 0, at(0.001)).1 < 0.0002
+    // On the way down a note follows focusTimer.ts's exponential ramp from 0.16 at 0.02 s to
+    // 0.0001 at 0.7 s: about 0.039 at 0.15 s, and 0.00087 at 0.5 s.
+    assert std.f64.abs(amplitude(s, 660.0, at(0.14), at(0.16)) / 0.0391 - 1.0) < 0.05
+    assert std.f64.abs(amplitude(s, 880.0, at(0.67), at(0.69)) / 0.000872 - 1.0) < 0.1
+    // From 0.7 s after it starts, a note holds at 0.0001 until its oscillator stops.
+    assert peak(s, at(0.885), s.len()).1 < 0.00025
+}
+
+test "the chime peaks at the bell's 0.16 and never clips" {
+    let s = host.chime_samples()
+    let (_, first) = peak(s, 0, at(0.17))
+    assert std.f64.abs(first - 0.16) < 0.005
+    let (_, all) = peak(s, 0, s.len())
+    assert all < 0.25
+    for x in s { assert x > -32767 && x < 32767 }
+}
+
+test "the WAV is mono 16-bit at 44.1 kHz around exactly those samples, and AppKit reads it" {
+    let s = host.chime_samples()
+    let w = host.chime_wav()
+    assert w.len() == 44 + 2 * s.len()
+    assert std.text.from_utf8_lossy(w.view_of()[0..4]) == "RIFF" && std.text.from_utf8_lossy(w.view_of()[8..16]) == "WAVEfmt "
+    assert le(w, 4, 4) == w.len() - 8 && le(w, 16, 4) == 16 && le(w, 20, 2) == 1 && le(w, 22, 2) == 1
+    assert le(w, 24, 4) == host.CHIME_RATE && le(w, 28, 4) == 2 * host.CHIME_RATE && le(w, 32, 2) == 2 && le(w, 34, 2) == 16
+    assert std.text.from_utf8_lossy(w.view_of()[36..40]) == "data" && le(w, 40, 4) == 2 * s.len()
+    for i in [0u64, 1, 900, s.len() - 1] { assert le(w, 44 + 2 * i, 2) == (s[i].to_i64() & 0xFFFF).to_u64() }
+    provide { host.SoundSys } {
+        let sound = host.SoundSys.new(w.view_of())
+        assert sound != 0
+        assert std.f64.abs(host.SoundSys.duration(sound) - host.CHIME_SECONDS) < 0.002
+        host.SoundSys.free(sound)
+        assert host.SoundSys.new(std.bytes.of_str("not a sound").view_of()) == 0
+    }
+}
+
+test "the live layer makes its sound when first asked, and has chimed nothing yet" {
+    provide { host.SoundSys, host.Sound.Live } {
+        assert host.Sound.available()
+        assert host.Sound.chimes() == 0
+    }
+}
