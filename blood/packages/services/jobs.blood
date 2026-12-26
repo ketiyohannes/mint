@@ -107,8 +107,8 @@ priv struct ChildEntry {
     pgid: u32
 }
 
-/// Every child process jobs have started and not yet reaped, so Stop and quit can signal them
-/// even while the job that started one is blocked. Spawns go through it in two steps under its
+/// Every child process jobs have started and not yet ended, so Stop and quit can signal them
+/// even while the job that started one is blocked. A child leaves before it is reaped. Spawns go through it in two steps under its
 /// lock, never held across the spawn itself: `admit` before, `register` after.
 pub struct Children {
     priv entries: Vec<services.ChildEntry> = []
@@ -139,7 +139,7 @@ priv fn Children.admit(mut c: services.Children, cancelled: bool) -> bool {
 
 /// Finishes an admitted spawn. If the registry closed or the job was cancelled meanwhile, the
 /// child's group is first killed here, under the lock, before the spawn stops counting, and is
-/// not registered; `spawn` then ends the group.
+/// not registered; `spawn` then ends the group and reaps the child.
 priv fn Children.register(mut c: services.Children, job: u64, move key: services.JobKey, pgid: u32, cancelled: bool) -> bool needs { services.Signal } {
     c.starting -= 1
     if c.closed || cancelled {
@@ -281,9 +281,9 @@ pub fn JobCtx.pause(c: services.JobCtx, ns: u64) -> bool needs { std.tasks.Tasks
 }
 
 /// A child process a job started, in a process group of its own. The group stays registered,
-/// so Stop and quit can signal it while the job is blocked on it, until `JobCtx.end_child` has
-/// reaped it and nothing in its group is alive. That is the only way to end one, so nothing
-/// signals a group after its id is free for the system to reuse.
+/// so Stop and quit can signal it while the job is blocked on it, until `JobCtx.end_child` finds
+/// nothing in its group alive; only then does it reap the child. That is the only way to end
+/// one, so nothing signals a registered group after its number is free for the system to reuse.
 pub linear struct Child {
     priv io: std.sys.IoChild
     priv pgid: u32
@@ -364,7 +364,8 @@ pub fn Child.stderr_tail(c: services.Child) -> str {
 /// Starts a child process in its own process group and registers it, in folder `cwd` with
 /// exactly the environment `env` and nothing inherited from mint, so Stop and quit can
 /// signal it while this job is blocked reading from it. Refused once the job is cancelled or quit
-/// has begun; a child that finishes starting after either is killed and reaped here.
+/// has begun; a child that finishes starting after either has its group killed, then is reaped,
+/// here.
 ///
 /// Stop cancels the job before it reads the registry, and both steps here read the cancel under
 /// the registry's lock, so either Stop finds the child registered or this step finds the job
@@ -383,8 +384,8 @@ pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>, env: services.ChildEnv, 
     let pgid = io.pid()
     let kept = std.sync.Shared.with_mutex(c.children) { mut reg => reg.register(c.id, c.key.clone(), pgid, c.cancel.is_cancelled()) }
     if !kept {
-        std.sys.IoChild.abort(move io)
         let _ = kill_groups([pgid], END_GROUP_NS)
+        std.sys.IoChild.abort(move io)
         fail services.SpawnRefused {}
     }
     services.Child { io, pgid, err: std.bytes.Bytes.zeroed(STDERR_TAIL), scratch: std.bytes.Bytes.new() }
@@ -394,15 +395,15 @@ pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>, env: services.ChildEnv, 
 @derive(Copy, Eq, Show)
 pub struct SpawnRefused {}
 
-/// Ends a child, whether it exited or not: kills its group and reaps it, kills the group until
-/// nothing in it is alive, then unregisters it. Reaping frees the child's pid, but the group's
-/// number stays taken while any member lives, so while the group is registered its number names
-/// no other process. Takes at most [[END_GROUP_NS]] more than the reap.
+/// Ends a child, whether it exited or not: kills its group until nothing in it is alive, then
+/// unregisters it, then reaps the child. Until it is reaped, the child's pid, and so its group's
+/// number, cannot be given to another process, so a registered group's number names no other
+/// process. Takes at most [[END_GROUP_NS]].
 pub fn JobCtx.end_child(c: services.JobCtx, move child: services.Child) needs { std.sys.Process, services.Signal, std.sys.Clock } {
     let services.Child { io, pgid, .. } = move child
-    std.sys.IoChild.abort(move io)
     let _ = kill_groups([pgid], END_GROUP_NS)
     std.sync.Shared.with_mutex(c.children) { mut reg => reg.remove(pgid) }
+    std.sys.IoChild.abort(move io)
 }
 
 /// Ends the job: kills any child it left running, unregisters its children and frees its
