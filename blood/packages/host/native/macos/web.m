@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <limits.h>
+#include <signal.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
 #import <AppKit/AppKit.h>
@@ -33,11 +34,13 @@ enum { KIND_BROWSER = 0, KIND_VIDEO = 1, KIND_EDITOR = 2, KIND_IMPORTER = 3, KIN
 enum { STORE_LASTING = 0, STORE_TEMPORARY = 1, STORE_PER_DOCUMENT = 2, STORE_NOTHING = 3 };
 enum { REACH_OPEN_WEB = 0, REACH_PLAYER = 1, REACH_NOTHING = 2 };
 enum { BRIDGE_ISOLATED_READS = 0, BRIDGE_SEEK_ONLY = 1, BRIDGE_BUNDLED = 2, BRIDGE_BYTES_IN = 3, BRIDGE_CHECKED = 4 };
-enum { FLAG_WEBRTC_OFF = 1, FLAG_WORKS_HIDDEN = 2 };
+enum { FLAG_WEBRTC_OFF = 1, FLAG_WORKS_HIDDEN = 2, FLAG_FULL_SCREEN = 4, FLAG_WRITES_CLIPBOARD = 8 };
 enum { EV_MESSAGE = 1, EV_LOADED = 2, EV_ENDED = 3, EV_NAVIGATED = 4, EV_PAGE_READ = 5 };
 enum { PLACE_VISIBLE = 1, PLACE_OVERLAY = 2 };
 // Blood's host event kind for a key, as the window would have sent it.
 enum { UI_EVENT_KEY = 7 };
+// The F12 key's virtual key code (kVK_F12).
+enum { KEY_F12 = 111 };
 
 // Enough for any kind's largest message (an exercise result, 32 MiB) twice over, and for a
 // burst of small ones; past either bound page messages are dropped and counted.
@@ -162,6 +165,15 @@ static NSData *utf8(NSString *s) { return [s ?: @"" dataUsingEncoding:NSUTF8Stri
 @property (nonatomic, strong) id bridgeHandler;
 @property (nonatomic, strong) NSMutableArray<NSString *> *pending;
 @property (nonatomic) uint64_t host, page, run, seen;
+// The page the host loaded, and whether that load has not committed yet: an app view's main
+// frame goes nowhere else.
+@property (nonatomic, strong) NSURL *home;
+@property (nonatomic) bool homeLoading;
+// The hang check: when the unanswered ping was sent (0 for none), which ping it was, and whether
+// the view's process was ended for not answering.
+@property (nonatomic) double pingSent;
+@property (nonatomic) uint64_t pingSeq;
+@property (nonatomic) bool ended;
 // The placement last applied, so a frame that changes nothing moves nothing.
 @property (nonatomic) bool placed;
 - (const float *)numbers;
@@ -209,13 +221,36 @@ static bool forward_chord(MintWebView *wv, NSEvent *e) {
     return false;
 }
 
+// ---- the Web Inspector ----
+
+// A source build is one not inside an .app; only there does F12 open the Web Inspector.
+static bool source_build(void) { return ![NSBundle.mainBundle.bundlePath hasSuffix:@".app"]; }
+
+// The inspector is WebKit's private _WKInspector. A WebKit without it, or without one of the three
+// calls used here, opens no inspector, and F12 reaches the page like any other key.
+static bool toggle_inspector(WKWebView *wv) {
+    if (!source_build()) return false;
+    SEL get = NSSelectorFromString(@"_inspector");
+    if (![wv respondsToSelector:get]) return false;
+    id i = ((id (*)(id, SEL))objc_msgSend)(wv, get);
+    SEL visible = NSSelectorFromString(@"isVisible"), show = NSSelectorFromString(@"show"), close = NSSelectorFromString(@"close");
+    if (![i respondsToSelector:visible] || ![i respondsToSelector:show] || ![i respondsToSelector:close]) return false;
+    bool open = ((BOOL (*)(id, SEL))objc_msgSend)(i, visible);
+    ((void (*)(id, SEL))objc_msgSend)(i, open ? close : show);
+    return true;
+}
+
+static bool is_f12(NSEvent *e) { return e.type == NSEventTypeKeyDown && e.keyCode == KEY_F12 && (e.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask & ~NSEventModifierFlagFunction) == 0; }
+
 @implementation MintWebView
 - (BOOL)performKeyEquivalent:(NSEvent *)e {
     if (forward_chord(self, e)) return YES;
+    if (is_f12(e) && self.window.firstResponder == self && toggle_inspector(self)) return YES;
     return [super performKeyEquivalent:e];
 }
 - (void)keyDown:(NSEvent *)e {
     if (forward_chord(self, e)) return;
+    if (is_f12(e) && toggle_inspector(self)) return;
     [super keyDown:e];
 }
 @end
@@ -261,7 +296,7 @@ static NSDictionary<NSString *, NSString *> *content_types(void) {
 - (NSString *)fileFor:(NSURL *)url {
     if (![url.scheme isEqualToString:self.scheme] || ![url.host isEqualToString:@"app"]) return nil;
     NSString *path = url.path;
-    if (!path || [path containsString:@"\\"] || [path containsString:@"\0"]) return nil;
+    if (!path || [path containsString:@"\\"] || [path rangeOfString:[NSString stringWithFormat:@"%C", (unichar)0]].location != NSNotFound) return nil;
     NSMutableArray *segments = [NSMutableArray array];
     for (NSString *s in [path componentsSeparatedByString:@"/"]) if (s.length) [segments addObject:s];
     if (!segments.count) [segments addObject:@"index.html"];
@@ -345,6 +380,91 @@ static void deliver(MintWeb *v, NSString *text) {
     [v.wv callAsyncJavaScript:DELIVER arguments:@{ @"text": text } inFrame:nil inContentWorld:v.world completionHandler:nil];
 }
 
+// ---- the video player ----
+
+// Electron's player address and the Referer it sends, without which YouTube refuses to play.
+static NSString *const PLAYER_ORIGIN = @"https://www.youtube-nocookie.com";
+static NSString *const PLAYER_QUERY = @"?enablejsapi=1&rel=0&modestbranding=1";
+static NSString *const PLAYER_REFERER = @"https://mint.local/";
+
+// Whether this is the test host, which has a symbol the shipped app does not.
+static bool test_host(void) { return dlsym(RTLD_MAIN_ONLY, "mint_testhost_web_root") != NULL; }
+
+// The player's origin: YouTube's, or a local stand-in the test host names through
+// mint_testhost_player_origin, so no test reaches the internet. The test host without a stand-in
+// gets none, and its Video views load nothing.
+static NSString *player_origin(void) {
+    if (!test_host()) return PLAYER_ORIGIN;
+    const char *(*given)(void) = (const char *(*)(void))dlsym(RTLD_MAIN_ONLY, "mint_testhost_player_origin");
+    const char *o = given ? given() : NULL;
+    return o && o[0] ? @(o) : nil;
+}
+
+static bool video_id(NSString *s) {
+    if (s.length != 11) return false;
+    NSCharacterSet *ok = [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"];
+    return [s rangeOfCharacterFromSet:ok.invertedSet].location == NSNotFound;
+}
+
+static NSString *pattern_of(NSString *s) { return [NSRegularExpression escapedPatternForString:s]; }
+
+// What the player may load besides its own page: YouTube's player code and images, its video
+// streams and fonts, and the script it checks the viewer with. Everything else is blocked, in
+// every frame, redirects included. With a stand-in, only the stand-in's origin.
+static NSArray<NSString *> *player_allows(NSString *origin) {
+    if (![origin isEqualToString:PLAYER_ORIGIN]) return @[ [@"^" stringByAppendingString:[pattern_of(origin) stringByAppendingString:@"[/?#]"]] ];
+    return @[ @"^https://([^/?#]+\\.)?youtube-nocookie\\.com[/?#]", @"^https://([^/?#]+\\.)?youtube\\.com[/?#]", @"^https://([^/?#]+\\.)?ytimg\\.com[/?#]",
+              @"^https://([^/?#]+\\.)?ggpht\\.com[/?#]", @"^https://([^/?#]+\\.)?googlevideo\\.com[/?#]", @"^https://fonts\\.gstatic\\.com[/?#]",
+              @"^https://jnn-pa\\.googleapis\\.com[/?#]", @"^https://www\\.google\\.com/js/" ];
+}
+
+// The frames the player's page may hold: its own origin's, or YouTube's.
+static bool player_frame(NSURL *url, NSString *origin) {
+    NSString *u = url.absoluteString;
+    if (![origin isEqualToString:PLAYER_ORIGIN]) return [u hasPrefix:[origin stringByAppendingString:@"/"]];
+    NSString *h = url.host.lowercaseString;
+    bool yt = [h isEqualToString:@"youtube-nocookie.com"] || [h hasSuffix:@".youtube-nocookie.com"] || [h isEqualToString:@"youtube.com"] || [h hasSuffix:@".youtube.com"];
+    return [url.scheme.lowercaseString isEqualToString:@"https"] && yt;
+}
+
+// The content rules every Video view loads with, compiled once; views opened before they are
+// ready wait for them.
+static WKContentRuleList *g_player_rules;
+static bool g_player_compiling = false;
+static NSMutableArray<NSNumber *> *g_player_waiting;
+
+static void load_player(MintWeb *v);
+static void watch_hangs(void);
+
+static void compile_player_rules(NSString *origin) {
+    if (g_player_rules || g_player_compiling) return;
+    g_player_compiling = true;
+    NSMutableArray *rules = [NSMutableArray arrayWithObject:@{ @"trigger": @{ @"url-filter": @".*" }, @"action": @{ @"type": @"block" } }];
+    for (NSString *p in [player_allows(origin) arrayByAddingObjectsFromArray:@[ @"^data:", @"^blob:" ]])
+        [rules addObject:@{ @"trigger": @{ @"url-filter": p }, @"action": @{ @"type": @"ignore-previous-rules" } }];
+    NSString *json = [[NSString alloc] initWithData:[NSJSONSerialization dataWithJSONObject:rules options:0 error:nil] encoding:NSUTF8StringEncoding];
+    [[WKContentRuleListStore defaultStore] compileContentRuleListForIdentifier:@"mint-player" encodedContentRuleList:json completionHandler:^(WKContentRuleList *list, NSError *err) {
+        g_player_compiling = false;
+        if (!list) fprintf(stderr, "mint: the video player's rules did not compile (%s), so videos will not load\n", err.localizedDescription.UTF8String ?: "");
+        g_player_rules = list;
+        NSArray *waiting = g_player_waiting;
+        g_player_waiting = nil;
+        for (NSNumber *n in waiting) {
+            MintWeb *w = g_views[n];
+            if (w) load_player(w);
+        }
+    }];
+}
+
+static void load_player(MintWeb *v) {
+    if (!g_player_rules || !v.home) return;
+    [v.wv.configuration.userContentController addContentRuleList:g_player_rules];
+    NSMutableURLRequest *r = [NSMutableURLRequest requestWithURL:v.home];
+    [r setValue:PLAYER_REFERER forHTTPHeaderField:@"Referer"];
+    v.homeLoading = true;
+    [v.wv loadRequest:r];
+}
+
 // ---- navigation ----
 
 static void navigated(MintWeb *v) {
@@ -360,15 +480,62 @@ static void navigated(MintWeb *v) {
     queue_event(e);
 }
 
-static bool allowed(MintWeb *v, NSURL *url) {
+static bool web_address(NSURL *url) {
     NSString *s = url.scheme.lowercaseString;
-    if ([url.absoluteString isEqualToString:@"about:blank"]) return true;
-    switch (v.reach) {
-    case REACH_NOTHING: return [s isEqualToString:scheme_of(v)];
-    case REACH_OPEN_WEB: return [s isEqualToString:@"http"] || [s isEqualToString:@"https"];
-    case REACH_PLAYER: return [s isEqualToString:@"https"] && [url.host.lowercaseString isEqualToString:@"www.youtube-nocookie.com"];
+    return [s isEqualToString:@"http"] || [s isEqualToString:@"https"];
+}
+
+static bool blank(NSURL *url) {
+    NSString *u = url.absoluteString;
+    return [u isEqualToString:@"about:blank"] || [u isEqualToString:@"about:srcdoc"];
+}
+
+static NSString *without_fragment(NSURL *url) {
+    NSURLComponents *c = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    c.fragment = nil;
+    return c.string ?: @"";
+}
+
+// The Browser tab's pages: http and https only, in every frame. mint's own schemes have no
+// handler there, so its pages cannot load in it even by address.
+static bool browser_may_load(NSURL *url) { return web_address(url) || blank(url); }
+
+// A frame inside an app view: its own kind's pages, a blank frame, or for the player YouTube's.
+static bool frame_may_load(MintWeb *v, NSURL *url) {
+    if (blank(url)) return true;
+    if (v.reach == REACH_PLAYER) { NSString *o = player_origin(); return o && player_frame(url, o); }
+    return [url.scheme.lowercaseString isEqualToString:scheme_of(v)] && [url.host isEqualToString:@"app"];
+}
+
+// An app view's main frame shows the page the host loaded and nothing else: while that load is
+// on its way it may follow the player's redirects, and afterwards it may only move within the page
+// it shows (a fragment, or a reload of the same address).
+static bool main_may_load(MintWeb *v, NSURL *url) {
+    if (v.homeLoading) {
+        if (v.reach == REACH_PLAYER) { NSString *o = player_origin(); return o && player_frame(url, o); }
+        return v.home && [without_fragment(url) isEqualToString:without_fragment(v.home)];
     }
-    return false;
+    NSURL *now = v.wv.URL;
+    return now && [without_fragment(url) isEqualToString:without_fragment(now)];
+}
+
+// Whether the learner did this: WebKit's private _isUserInitiated says so for a link or a
+// window.open. A WebKit without it trusts nothing an exercise or a diagram did, and for mint's own
+// pages and the player relies on WebKit's pop-up blocker, which lets window.open through only
+// while the learner acts, and on the link having been clicked.
+static bool learner_did(MintWeb *v, WKNavigationAction *a) {
+    SEL s = NSSelectorFromString(@"_isUserInitiated");
+    if ([a respondsToSelector:s]) return ((BOOL (*)(id, SEL))objc_msgSend)(a, s);
+    if (v.bridge == BRIDGE_CHECKED) return false;
+    return a.navigationType == WKNavigationTypeLinkActivated || a.targetFrame == nil;
+}
+
+// A link the learner followed, or a window the learner opened, in an app view: an http or https
+// address opens in the system browser, and nothing else opens anywhere.
+static void open_outside(MintWeb *v, WKNavigationAction *a) {
+    NSURL *url = a.request.URL;
+    if (!url || !web_address(url) || !learner_did(v, a)) return;
+    [[NSWorkspace sharedWorkspace] openURL:url];
 }
 
 @interface MintDelegate : NSObject <WKNavigationDelegate, WKUIDelegate>
@@ -377,8 +544,31 @@ static bool allowed(MintWeb *v, NSURL *url) {
 @implementation MintDelegate
 - (void)webView:(WKWebView *)wv decidePolicyForNavigationAction:(WKNavigationAction *)a decisionHandler:(void (^)(WKNavigationActionPolicy))h {
     (void)wv;
-    MintWeb *v = view_of(self.view);
-    h(v && allowed(v, a.request.URL) ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+    @autoreleasepool {
+        MintWeb *v = view_of(self.view);
+        NSURL *url = a.request.URL;
+        bool ok = false;
+        if (@available(macOS 11.3, *)) {
+            if (a.shouldPerformDownload) { h(WKNavigationActionPolicyCancel); return; }
+        }
+        if (v && url) {
+            bool main = a.targetFrame == nil || a.targetFrame.isMainFrame;
+            if (v.reach == REACH_OPEN_WEB) ok = browser_may_load(url);
+            else if (main) {
+                ok = main_may_load(v, url);
+                if (!ok && a.navigationType == WKNavigationTypeLinkActivated) open_outside(v, a);
+            } else ok = frame_may_load(v, url);
+        }
+        h(ok ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+    }
+}
+// Nothing is downloaded: what a view cannot show, or what is sent as an attachment, never loads.
+- (void)webView:(WKWebView *)wv decidePolicyForNavigationResponse:(WKNavigationResponse *)r decisionHandler:(void (^)(WKNavigationResponsePolicy))h {
+    (void)wv;
+    NSString *disposition = nil;
+    if ([r.response isKindOfClass:[NSHTTPURLResponse class]]) disposition = [((NSHTTPURLResponse *)r.response) valueForHTTPHeaderField:@"Content-Disposition"];
+    bool attachment = [disposition.lowercaseString hasPrefix:@"attachment"];
+    h(r.canShowMIMEType && !attachment ? WKNavigationResponsePolicyAllow : WKNavigationResponsePolicyCancel);
 }
 - (void)webView:(WKWebView *)wv didCommitNavigation:(WKNavigation *)n {
     (void)wv; (void)n;
@@ -387,11 +577,15 @@ static bool allowed(MintWeb *v, NSURL *url) {
         if (!v) return;
         v.page++;
         v.loaded = false;
+        v.homeLoading = false;
+        v.ended = false;
+        v.pingSent = 0;
         v.clipper.mintPage = v.page;
         MintEvent *e = event_of(EV_LOADED, v.ident);
         e.page = v.page;
         queue_event(e);
         navigated(v);
+        watch_hangs();
     }
 }
 - (void)webView:(WKWebView *)wv didFinishNavigation:(WKNavigation *)n {
@@ -412,16 +606,101 @@ static bool allowed(MintWeb *v, NSURL *url) {
     MintWeb *v = view_of(self.view);
     if (v) navigated(v);
 }
+- (void)webView:(WKWebView *)wv didFailProvisionalNavigation:(WKNavigation *)n withError:(NSError *)err {
+    (void)wv; (void)n; (void)err;
+    MintWeb *v = view_of(self.view);
+    if (!v) return;
+    v.homeLoading = false;
+    navigated(v);
+}
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)wv {
     (void)wv;
     MintWeb *v = view_of(self.view);
     if (!v) return;
     v.loaded = false;
+    v.ended = true;
+    v.pingSent = 0;
     queue_event(event_of(EV_ENDED, v.ident));
+    watch_hangs();
 }
+// A new window never opens. In the Browser tab an http or https page loads in the same view; in
+// an app view it opens in the system browser, when the learner opened it.
 - (WKWebView *)webView:(WKWebView *)wv createWebViewWithConfiguration:(WKWebViewConfiguration *)c forNavigationAction:(WKNavigationAction *)a windowFeatures:(WKWindowFeatures *)f {
-    (void)wv; (void)c; (void)a; (void)f;
-    return nil;
+    (void)c; (void)f;
+    @autoreleasepool {
+        MintWeb *v = view_of(self.view);
+        NSURL *url = a.request.URL;
+        if (!v || !url) return nil;
+        if (v.reach == REACH_OPEN_WEB) {
+            if (web_address(url)) [wv loadRequest:[NSURLRequest requestWithURL:url]];
+        } else {
+            open_outside(v, a);
+        }
+        return nil;
+    }
+}
+
+// ---- what a page may ask for: nothing ----
+//
+// Alerts, confirms and prompts answer at once, as if dismissed, so a page never waits on a dialog
+// nobody sees. File pickers choose nothing. Every permission is denied: camera and microphone
+// through the public delegate call, and the others through WebKit's private ones below. A WebKit
+// that never calls a private one denies on its own (notifications, storage access, screen capture,
+// pointer lock) or never answers the page (geolocation), and nothing is granted either way.
+- (void)webView:(WKWebView *)wv runJavaScriptAlertPanelWithMessage:(NSString *)m initiatedByFrame:(WKFrameInfo *)f completionHandler:(void (^)(void))done {
+    (void)wv; (void)m; (void)f;
+    done();
+}
+- (void)webView:(WKWebView *)wv runJavaScriptConfirmPanelWithMessage:(NSString *)m initiatedByFrame:(WKFrameInfo *)f completionHandler:(void (^)(BOOL))done {
+    (void)wv; (void)m; (void)f;
+    done(NO);
+}
+- (void)webView:(WKWebView *)wv runJavaScriptTextInputPanelWithPrompt:(NSString *)p defaultText:(NSString *)t initiatedByFrame:(WKFrameInfo *)f completionHandler:(void (^)(NSString *))done {
+    (void)wv; (void)p; (void)t; (void)f;
+    done(nil);
+}
+- (void)webView:(WKWebView *)wv runOpenPanelWithParameters:(WKOpenPanelParameters *)p initiatedByFrame:(WKFrameInfo *)f completionHandler:(void (^)(NSArray<NSURL *> *))done {
+    (void)wv; (void)p; (void)f;
+    done(nil);
+}
+- (void)webView:(WKWebView *)wv requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)o initiatedByFrame:(WKFrameInfo *)f type:(WKMediaCaptureType)t decisionHandler:(void (^)(WKPermissionDecision))h API_AVAILABLE(macos(12.0)) {
+    (void)wv; (void)o; (void)f; (void)t;
+    h(WKPermissionDecisionDeny);
+}
+- (void)_webView:(WKWebView *)wv requestGeolocationPermissionForOrigin:(WKSecurityOrigin *)o initiatedByFrame:(WKFrameInfo *)f decisionHandler:(void (^)(WKPermissionDecision))h API_AVAILABLE(macos(12.0)) {
+    (void)wv; (void)o; (void)f;
+    h(WKPermissionDecisionDeny);
+}
+- (void)_webView:(WKWebView *)wv requestGeolocationPermissionForFrame:(WKFrameInfo *)f decisionHandler:(void (^)(BOOL))h {
+    (void)wv; (void)f;
+    h(NO);
+}
+- (void)_webView:(WKWebView *)wv requestNotificationPermissionForSecurityOrigin:(WKSecurityOrigin *)o decisionHandler:(void (^)(BOOL))h {
+    (void)wv; (void)o;
+    h(NO);
+}
+- (void)_webView:(WKWebView *)wv requestStorageAccessPanelForDomain:(NSString *)d underCurrentDomain:(NSString *)c completionHandler:(void (^)(BOOL))h {
+    (void)wv; (void)d; (void)c;
+    h(NO);
+}
+// WebKit's _WKDisplayCapturePermissionDecision: 0 denies.
+- (void)_webView:(WKWebView *)wv requestDisplayCapturePermissionForOrigin:(WKSecurityOrigin *)o initiatedByFrame:(WKFrameInfo *)f withSystemAudio:(BOOL)a decisionHandler:(void (^)(NSInteger))h {
+    (void)wv; (void)o; (void)f; (void)a;
+    h(0);
+}
+- (void)_webView:(WKWebView *)wv requestDeviceOrientationAndMotionPermissionForOrigin:(WKSecurityOrigin *)o initiatedByFrame:(WKFrameInfo *)f decisionHandler:(void (^)(WKPermissionDecision))h API_AVAILABLE(macos(12.0)) {
+    (void)wv; (void)o; (void)f;
+    h(WKPermissionDecisionDeny);
+}
+// Reading the clipboard from a page: WebKit asks before it pastes. Its _WKDOMPasteAccessResponse
+// 0 denies; without this call WebKit would show its own paste menu instead.
+- (void)_webView:(WKWebView *)wv requestDOMPasteAccessForCategory:(NSInteger)cat elementRect:(CGRect)r originIdentifier:(NSString *)o completionHandler:(void (^)(NSInteger))h {
+    (void)wv; (void)cat; (void)r; (void)o;
+    h(0);
+}
+- (void)_webView:(WKWebView *)wv requestDOMPasteAccessWithElementRect:(CGRect)r originIdentifier:(NSString *)o completionHandler:(void (^)(NSInteger))h {
+    (void)wv; (void)r; (void)o;
+    h(0);
 }
 @end
 
@@ -500,11 +779,130 @@ static void rule_hidden(WKWebViewConfiguration *c, uint32_t flags) {
     set_switch(c.preferences, @"_setHiddenPageDOMTimerThrottlingAutoIncreases:", NO);
 }
 
+// Clipboard: writing it is a permission Electron grants only to the main frame of mint's own
+// pages, never to the video or a diagram, which were frames there, nor to the Browser tab. A kind
+// without it loses the asynchronous clipboard API in every frame (WebKit's private feature switch;
+// without it the script below still runs) and document.execCommand's copy and cut; a kind with it
+// keeps both in its main frame only. No page may read the clipboard: WebKit pastes only after
+// asking the delegate, which denies.
+static NSString *const NO_CLIPBOARD =
+    @"(() => {\n"
+     "  try { Object.defineProperty(Navigator.prototype, 'clipboard', { get: () => undefined, configurable: false }) } catch {}\n"
+     "  const exec = Document.prototype.execCommand\n"
+     "  const refused = new Set(['copy', 'cut', 'paste'])\n"
+     "  Object.defineProperty(Document.prototype, 'execCommand', { configurable: false, writable: false,\n"
+     "    value: function (name, ...rest) { return refused.has(String(name).toLowerCase()) ? false : exec.call(this, name, ...rest) } })\n"
+     "})()\n";
+
+static void set_feature(WKPreferences *p, NSString *key, BOOL on) {
+    SEL list = NSSelectorFromString(@"_features"), set = NSSelectorFromString(@"_setEnabled:forFeature:");
+    if (![WKPreferences respondsToSelector:list] || ![p respondsToSelector:set]) return;
+    for (id f in ((NSArray *(*)(id, SEL))objc_msgSend)([WKPreferences class], list)) {
+        if (![f respondsToSelector:NSSelectorFromString(@"key")] || ![[f valueForKey:@"key"] isEqual:key]) continue;
+        ((void (*)(id, SEL, BOOL, id))objc_msgSend)(p, set, on, f);
+    }
+}
+
+static void rule_clipboard(WKWebViewConfiguration *c, uint32_t flags) {
+    set_switch(c.preferences, @"_setDOMPasteAllowed:", NO);
+    set_switch(c.preferences, @"_setJavaScriptCanAccessClipboard:", NO);
+    bool writes = (flags & FLAG_WRITES_CLIPBOARD) != 0;
+    if (!writes) set_feature(c.preferences, @"AsyncClipboardAPIEnabled", NO);
+    NSString *src = writes ? [@"if (window !== window.top) " stringByAppendingString:NO_CLIPBOARD] : NO_CLIPBOARD;
+    [c.userContentController addUserScript:[[WKUserScript alloc] initWithSource:src injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO inContentWorld:WKContentWorld.pageWorld]];
+}
+
+// Full screen: Electron grants it so the video player can fill the screen; here only the Video
+// view may ask for it.
+static void rule_full_screen(WKWebViewConfiguration *c, uint32_t flags) {
+    if (@available(macOS 12.3, *)) c.preferences.elementFullscreenEnabled = (flags & FLAG_FULL_SCREEN) != 0;
+}
+
+// The Web Inspector needs WebKit's developer extras, switched on in source builds only.
+static void rule_inspector(WKWebViewConfiguration *c) {
+    if (source_build()) set_switch(c.preferences, @"_setDeveloperExtrasEnabled:", YES);
+}
+
+// The first page: a kind of mint's own loads its index page; the player loads with its video
+// (mint_host_web_play); the Browser tab loads what it is sent to.
 static void rule_page(MintWeb *v) {
     if (v.reach != REACH_NOTHING) return;
-    NSURL *url = [NSURL URLWithString:[scheme_of(v) stringByAppendingString:@"://app/index.html"]];
-    [v.wv loadRequest:[NSURLRequest requestWithURL:url]];
+    v.home = [NSURL URLWithString:[scheme_of(v) stringByAppendingString:@"://app/index.html"]];
+    v.homeLoading = true;
+    [v.wv loadRequest:[NSURLRequest requestWithURL:v.home]];
 }
+
+// ---- the hang check ----
+//
+// Every view with a page is pinged every PING_S seconds while any view has one, and the timer is
+// off otherwise. A ping waits behind whatever the page is running, so a page that has not
+// answered for HANG_MS is stuck in one task: its own WebContent process is ended by pid, and
+// WebKit reports that as Ended, so the app opens the view again. A page that is only slow answers
+// between its tasks. A hidden page still answers, since a script from the app is not one of the
+// page's timers that WebKit slows. The clock is CLOCK_UPTIME_RAW, which stops while the Mac
+// sleeps, so a sleep never counts as waiting. 10 s is long past any one task of mint's own pages
+// (the slowest, a large import, works in many short tasks) and well under the time a learner
+// would wait before giving up on a frozen diagram. The timer runs on the main queue, which AppKit
+// serves inside the window loop's poll without ending it, so it never wakes the app.
+static const double PING_S = 2.0;
+static const double HANG_MS = 10000.0;
+static dispatch_source_t g_ping_timer;
+
+static bool pinged(MintWeb *v) { return v.page > 0 && !v.ended && v.wv; }
+
+// Ends a view's own process: WebKit's private _webProcessIdentifier names it, and it is ended
+// only when no other view shares it. Without that name, or when it is shared, the view is
+// reported Ended as it is, and the app's reopening destroys it, which ends its process.
+static void end_view(MintWeb *v) {
+    v.ended = true;
+    v.pingSent = 0;
+    SEL s = NSSelectorFromString(@"_webProcessIdentifier");
+    pid_t pid = [v.wv respondsToSelector:s] ? ((pid_t (*)(id, SEL))objc_msgSend)(v.wv, s) : 0;
+    bool shared = false;
+    for (MintWeb *o in g_views.allValues)
+        if (o != v && o.wv && [o.wv respondsToSelector:s] && ((pid_t (*)(id, SEL))objc_msgSend)(o.wv, s) == pid) shared = true;
+    if (pid > 1 && pid != getpid() && !shared && kill(pid, SIGKILL) == 0) return;
+    v.loaded = false;
+    queue_event(event_of(EV_ENDED, v.ident));
+}
+
+static void ping_all(void) {
+    @autoreleasepool {
+        double now = uptime_ms();
+        for (MintWeb *v in g_views.allValues) {
+            if (!pinged(v)) continue;
+            if (v.pingSent > 0) {
+                if (now - v.pingSent >= HANG_MS) end_view(v);
+                continue;
+            }
+            uint64_t ident = v.ident, seq = ++v.pingSeq;
+            v.pingSent = now;
+            [v.wv evaluateJavaScript:@"0" inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value, NSError *err) {
+                (void)value; (void)err;
+                MintWeb *w = view_of(ident);
+                if (w && w.pingSeq == seq) w.pingSent = 0;
+            }];
+        }
+        watch_hangs();
+    }
+}
+
+static void watch_hangs(void) {
+    bool any = false;
+    for (MintWeb *v in g_views.allValues) any = any || pinged(v);
+    if (any && !g_ping_timer) {
+        g_ping_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(g_ping_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(PING_S * NSEC_PER_SEC)), (uint64_t)(PING_S * NSEC_PER_SEC), (uint64_t)(0.5 * NSEC_PER_SEC));
+        dispatch_source_set_event_handler(g_ping_timer, ^{ ping_all(); });
+        dispatch_resume(g_ping_timer);
+    } else if (!any && g_ping_timer) {
+        dispatch_source_cancel(g_ping_timer);
+        g_ping_timer = nil;
+    }
+}
+
+// Whether the hang timer runs, for the test host to check that it stops.
+uint32_t mint_host_web_watching(void) { return g_ping_timer ? 1 : 0; }
 
 // ---- opening and destroying ----
 
@@ -549,6 +947,9 @@ uint64_t mint_host_web_open(uint32_t kind, const uint8_t *name, size_t name_len,
         rule_reach(c, v);
         rule_bridge(c, v);
         rule_hidden(c, flags);
+        rule_clipboard(c, flags);
+        rule_full_screen(c, flags);
+        rule_inspector(c);
         c.preferences.javaScriptCanOpenWindowsAutomatically = NO;
         c.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeAll;
         MintWebView *wv = [[MintWebView alloc] initWithFrame:NSZeroRect configuration:c];
@@ -596,6 +997,24 @@ void mint_host_web_destroy(uint64_t ident) {
         v.rounder = nil;
         v.clipper = nil;
         v.pending = nil;
+        watch_hangs();
+    }
+}
+
+// The player for one video, in a Video view: the id must be exactly 11 characters of A to Z,
+// a to z, 0 to 9, _ and -, whatever the caller checked.
+void mint_host_web_play(uint64_t ident, const uint8_t *video, size_t len) {
+    @autoreleasepool {
+        MintWeb *v = view_of(ident);
+        NSString *id = mint_host_string(video, len);
+        if (!v || v.reach != REACH_PLAYER || v.home || !video_id(id)) return;
+        NSString *origin = player_origin();
+        if (!origin) { fprintf(stderr, "mint: the test host named no stand-in for the video player, so the video does not load\n"); return; }
+        v.home = [NSURL URLWithString:[NSString stringWithFormat:@"%@/embed/%@%@", origin, id, PLAYER_QUERY]];
+        if (g_player_rules) { load_player(v); return; }
+        if (!g_player_waiting) g_player_waiting = [NSMutableArray array];
+        [g_player_waiting addObject:@(ident)];
+        compile_player_rules(origin);
     }
 }
 
@@ -620,7 +1039,7 @@ void mint_host_web_navigate(uint64_t ident, const uint8_t *url, size_t len) {
     @autoreleasepool {
         MintWeb *v = view_of(ident);
         NSURL *u = [NSURL URLWithString:mint_host_string(url, len)];
-        if (!v || !u || v.reach == REACH_NOTHING || !allowed(v, u)) return;
+        if (!v || !u || v.reach != REACH_OPEN_WEB || !browser_may_load(u)) return;
         [v.wv loadRequest:[NSURLRequest requestWithURL:u]];
     }
 }

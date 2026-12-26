@@ -32,3 +32,15 @@ int32_t mint_testhost_pages(void) {
     snprintf(page, sizeof page, "%s/editor/index.html", root);
     return access(page, R_OK) == 0 ? 1 : 0;
 }
+
+static char g_player[512];
+
+// The video player's stand-in origin, as the stage was started with. The host's Video views look
+// this symbol up the same way, so only the test host can point them away from YouTube.
+void mint_testhost_set_player(const uint8_t *origin, size_t len) {
+    if (len >= sizeof g_player) len = 0;
+    memcpy(g_player, origin, len);
+    g_player[len] = 0;
+}
+
+__attribute__((used, visibility("default"))) const char *mint_testhost_player_origin(void) { return g_player[0] ? g_player : NULL; }

@@ -627,6 +627,39 @@ static NSView *web_in(NSView *v) {
 
 static uint64_t prop(NSView *v, NSString *key) { return [[v valueForKey:key] unsignedLongLongValue]; }
 
+// Every host web view ever made, so a view that is in no window (an exercise, an importer, a
+// slot not drawn) can still be reached. The host's MintWebView gets an init of its own that
+// records it and then runs WKWebView's, whoever else has wrapped that.
+static NSHashTable *g_host_webs;
+
+static id host_web_init(id self, SEL cmd, NSRect frame, id config) {
+    Class mine = NSClassFromString(@"MintWebView");
+    struct objc_super sup = { self, class_getSuperclass(mine) };
+    id v = ((id (*)(struct objc_super *, SEL, NSRect, id))objc_msgSendSuper)(&sup, cmd, frame, config);
+    if (v) [g_host_webs addObject:v];
+    return v;
+}
+
+static void record_host_webs(void) {
+    g_host_webs = [NSHashTable weakObjectsHashTable];
+    Class mine = NSClassFromString(@"MintWebView");
+    SEL s = @selector(initWithFrame:configuration:);
+    Method m = mine ? class_getInstanceMethod(mine, s) : NULL;
+    if (m) class_addMethod(mine, s, (IMP)host_web_init, method_getTypeEncoding(m));
+}
+
+// The host's web view `which`, in a window or not: the one inside the slot view naming it.
+static NSView *host_web(uint64_t which) {
+    for (NSView *c in slot_views()) if (prop(c, @"mintView") == which && web_in(c)) return web_in(c);
+    Class slot = NSClassFromString(@"MintSlotView");
+    for (NSView *w in g_host_webs) {
+        NSView *c = w.superview;
+        while (c && !(slot && [c isKindOfClass:slot])) c = c.superview;
+        if (c && prop(c, @"mintView") == which) return w;
+    }
+    return nil;
+}
+
 // A view's frame in Blood's logical points from the top left of its window's Blood view.
 static NSDictionary *logical_frame(NSView *v) {
     NSWindow *w = v.window;
@@ -709,8 +742,9 @@ static void cmd_js(id rid, NSDictionary *d) {
     Class wk = NSClassFromString(@"WKWebView");
     NSMutableArray *views = [NSMutableArray array];
     if (d[@"web"]) {
-        for (NSView *c in slot_views()) if (prop(c, @"mintView") == (uint64_t)which && web_in(c)) [views addObject:web_in(c)];
-        if (!views.count) { refuse(rid, [NSString stringWithFormat:@"the host has no view %llu in a window", (unsigned long long)which]); return; }
+        NSView *w = host_web((uint64_t)which);
+        if (w) [views addObject:w];
+        if (!views.count) { refuse(rid, [NSString stringWithFormat:@"the host has no view %llu", (unsigned long long)which]); return; }
     } else if (wk) {
         for (NSWindow *w in NSApp.windows) if (w.contentView) collect_web_views(w.contentView.superview ?: w.contentView, wk, views);
     }
@@ -837,6 +871,7 @@ int32_t mint_testhost_driver_start(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         mint_testhost_measure_start();
+        record_host_webs();
         g_next_orig = swap([NSApplication class], @selector(nextEventMatchingMask:untilDate:inMode:dequeue:), (IMP)next_event);
         g_app_send_orig = swap([NSApplication class], @selector(sendEvent:), (IMP)app_send);
         g_window_send_orig = swap([NSWindow class], @selector(sendEvent:), (IMP)window_send);
