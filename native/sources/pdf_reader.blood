@@ -17,6 +17,8 @@ pub enum PdfReadError {
     NotPdf,
     /// The PDF needs a password to open.
     Locked,
+    /// The PDF holds more text than mint imports.
+    TooLarge,
 }
 
 /// A second PDF reader for files mint's own parser refuses, mostly ones whose fonts are
@@ -35,15 +37,48 @@ pub layer PdfReader.Builtin: PdfReader {
 priv const PDFKIT_OK: i32 = 0i32
 priv const PDFKIT_LOCKED: i32 = -2i32
 priv const PDFKIT_BUFFER_TOO_SMALL: i32 = -3i32
+priv const PDFKIT_TOO_LARGE: i32 = -4i32
 
-/// The most text mint takes from one PDF, so a hostile size answer cannot exhaust memory.
+/// The most text mint takes from one PDF, separators included. The shim stops extracting
+/// past it, so a compact PDF that expands to huge text cannot exhaust memory.
 priv const MAX_PDF_TEXT_BYTES: u64 = 256 * 1024 * 1024
 
 /// macOS PDFKit, through `sources/darwin/pdfkit_darwin.m`. Shareable: each call opens its own
-/// `PDFDocument` and keeps no state, so the IO worker may call it off the main thread.
+/// `PDFDocument`, and text held between `read` and `take` sits under a handle only its caller
+/// knows, so the IO worker may call it off the main thread.
 @target(os: "macos")
 pub shareable extern service PdfKitSys {
-    priv fn read(data: [u8], mut out: [u8], mut out_len: u64) -> i32 = "mint_pdfkit_read"
+    priv fn read(data: [u8], max_bytes: u64, mut out: [u8], mut out_len: u64, mut handle: u64) -> i32 = "mint_pdfkit_read"
+    priv fn take(handle: u64, mut out: [u8], mut out_len: u64) -> i32 = "mint_pdfkit_take"
+}
+
+/// The text PDFKit finds in `data`, at most `max_bytes` of it. The first buffer holds
+/// `first_cap` bytes; text that does not fit is extracted once and handed over by `take`.
+priv fn read_with_pdfkit(data: [u8], first_cap: u64, max_bytes: u64) -> PdfText needs { PdfKitSys } fails { PdfReadError } {
+    if data.is_empty() { fail .NotPdf }
+    provide { std.mem.Arena } {
+        let cap: u64 = std.num.min(first_cap, max_bytes)
+        let needed: u64 = 0u64
+        let handle: u64 = 0u64
+        let buf: [u8] = std.slice.new<u8>(cap, 0u8)
+        let rc: i32 = PdfKitSys.read(data, max_bytes, mut buf, mut needed, mut handle)
+        if rc == PDFKIT_BUFFER_TOO_SMALL {
+            // The shim enforced `max_bytes`; checking again keeps a wrong size answer from
+            // allocating more than the budget.
+            if needed > max_bytes {
+                let dropped: u64 = 0u64
+                let _ = PdfKitSys.take(handle, mut buf, mut dropped)
+                fail .TooLarge
+            }
+            cap = needed
+            buf = std.slice.new<u8>(cap, 0u8)
+            rc = PdfKitSys.take(handle, mut buf, mut needed)
+        }
+        if rc == PDFKIT_LOCKED { fail .Locked }
+        if rc == PDFKIT_TOO_LARGE { fail .TooLarge }
+        if rc != PDFKIT_OK || needed > cap { fail .NotPdf }
+        decode_pdfkit_text(buf[0u64..needed])
+    }
 }
 
 /// The fields the shim writes: title, NUL, author, NUL, then pages each ending in a form feed.
@@ -71,26 +106,19 @@ priv fn non_blank(s: str) -> Option<str> {
     if trim_space(s).is_empty() { .None } else { .Some(s.clone()) }
 }
 
+/// `Native` with a smaller text budget, so tests can reach the limit with a small PDF.
+pub layer PdfReader.NativeWithin(max_bytes: u64): PdfReader needs { PdfKitSys } {
+    fn read(data: [u8]) -> PdfText fails { PdfReadError } {
+        if !(std.os.target() is .MacOs) { fail .Unavailable }
+        read_with_pdfkit(data, data.len() + 64 * 1024, max_bytes)?
+    }
+}
+
 /// macOS PDFKit, which reads the fonts Preview reads. Off Darwin it is `Builtin`.
 pub layer PdfReader.Native: PdfReader needs { PdfKitSys } {
     fn read(data: [u8]) -> PdfText fails { PdfReadError } {
         if !(std.os.target() is .MacOs) { fail .Unavailable }
-        if data.is_empty() { fail .NotPdf }
-        provide { std.mem.Arena } {
-            // Text is usually smaller than the file; when it is not, the shim says how much
-            // room it needs and the second call fits.
-            let cap: u64 = data.len() + 64 * 1024
-            let needed: u64 = 0u64
-            let buf: [u8] = std.slice.new<u8>(cap, 0u8)
-            let rc: i32 = PdfKitSys.read(data, mut buf, mut needed)
-            if rc == PDFKIT_BUFFER_TOO_SMALL && needed > cap && needed <= MAX_PDF_TEXT_BYTES {
-                cap = needed
-                buf = std.slice.new<u8>(cap, 0u8)
-                rc = PdfKitSys.read(data, mut buf, mut needed)
-            }
-            if rc == PDFKIT_LOCKED { fail .Locked }
-            if rc != PDFKIT_OK || needed > cap { fail .NotPdf }
-            decode_pdfkit_text(buf[0u64..needed])
-        }
+        // Text is usually smaller than the file, so one buffer that size is usually enough.
+        read_with_pdfkit(data, data.len() + 64 * 1024, MAX_PDF_TEXT_BYTES)?
     }
 }

@@ -114,3 +114,35 @@ test "the PDFKit output splits into title, author and pages" {
     let blank = decode_pdfkit_text(std.bytes.of_str(" \u{0}\u{0}"))
     assert blank == PdfText { pages: [] }
 }
+
+test "a PDF whose text outgrows the first buffer is read in full through PDFKit" {
+    provide { std.sys.SystemFs, PdfKitSys } {
+        let data = std.sys.Fs.read(EMBEDDED_PDF)?
+        // A buffer far smaller than the text makes the shim hand the text over in a second step.
+        let text = read_with_pdfkit(data, 8u64, MAX_PDF_TEXT_BYTES)?
+        assert text.pages.len() == 2
+        assert trim_space(text.pages[1]).starts_with("A rotation in the plane has no real eigenvectors.")
+    }
+}
+
+test "PDFKit stops at the text budget and says the PDF is too large" {
+    provide { std.sys.SystemFs, PdfKitSys } {
+        let data = std.sys.Fs.read(EMBEDDED_PDF)?
+        let got = try read_with_pdfkit(data, 8u64, 64u64)
+        assert got == .Err(PdfReadError.TooLarge)
+        // Separators count against the budget too: two pages need more than two bytes of them.
+        let tiny = try read_with_pdfkit(build_pdf([[""], [""], [""]], ""), 1024u64, 3u64)
+        assert tiny == .Err(PdfReadError.TooLarge)
+    }
+}
+
+test "a PDF over the text budget is refused with its own message" {
+    provide { std.sys.SystemFs, PdfKitSys, PdfReader.NativeWithin(64u64) } {
+        let data = std.sys.Fs.read(EMBEDDED_PDF)?
+        let message = try { parse_pdf_with_reader(data, "embedded.pdf")?; "" } catch { ImportError { message } => message }
+        assert message == TOO_MUCH_TEXT_MESSAGE
+        assert message == "This PDF has more text than mint can import."
+    }
+    assert message_with(.Err(PdfReadError.TooLarge), std.bytes.of_str("%PDF-1.7 broken")) == TOO_MUCH_TEXT_MESSAGE
+    assert message_with(.Err(PdfReadError.TooLarge), build_pdf([[]], "")) == TOO_MUCH_TEXT_MESSAGE
+}
