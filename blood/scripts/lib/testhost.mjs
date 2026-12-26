@@ -43,9 +43,12 @@ async function within(promise, ms, late) {
 }
 
 export class App {
-  constructor({ bin = TESTHOST, args = ['app'], env = {}, home, readyMs = 30000, driver = true } = {}) {
+  // prepare(home), when given, runs on the fresh home before the test host starts, to lay files
+  // the app should find there.
+  constructor({ bin = TESTHOST, args = ['app'], env = {}, home, readyMs = 30000, driver = true, prepare } = {}) {
     this.home = home ?? freshHome()
     this.ownHome = !home
+    prepare?.(this.home)
     this.stderr = ''
     this.stdout = ''
     this.next = 1
