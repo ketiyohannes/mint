@@ -224,18 +224,22 @@ priv fn open(mut s: editor.State, place: host.EditorPlace, key: editor.DocKey) {
     if doc_index(s, key) is .Some(i) { s.outgoing.push((place.clone(), .Open { doc: s.docs[i].clone() })) }
 }
 
-/// Shows \`key\` in \`place\`. Where it is shown elsewhere, that view is closed first and this one
-/// opens once the closing view's snapshot is back, so the caret and undo come along.
+/// Shows \`key\` in \`place\`. Where it is shown elsewhere, that view is closed first. While any
+/// view is closing it, this one opens only once that view's snapshot is back, so the caret, the
+/// undo and any change it sent on the way come along.
 priv fn show(mut s: editor.State, place: host.EditorPlace, key: editor.DocKey) {
     if shown_at(s, place) is .Some(other) {
-        if other == key { return open(mut s, place, key) }
+        if other == key {
+            if !s.waiting.contains((place.clone(), key.clone())) { open(mut s, place, key) }
+            return
+        }
         hide(mut s, place)
     }
     let elsewhere: Option<host.EditorPlace> = .None
     for (p, k) in s.shown { if k == key { elsewhere = .Some(p.clone()) } }
     s.shown.push((place.clone(), key.clone()))
-    if elsewhere is .Some(from) {
-        hide(mut s, from)
+    if elsewhere is .Some(from) { hide(mut s, from) }
+    if s.closing.any({ e => e.1 == key }) {
         s.waiting.push((place.clone(), key.clone()))
     } else {
         open(mut s, place, key)
@@ -266,7 +270,9 @@ priv fn arrived(mut s: editor.State, place: host.EditorPlace, body: str, mut out
             return true
         }
         .Changed { doc, .. } => {
-            if shown_at(s, place) != .Some(doc.clone()) { return false }
+            // A view told to close may still send what was typed before it read that.
+            let closing = s.closing.contains((place.clone(), doc.clone()))
+            if !closing && shown_at(s, place) != .Some(doc.clone()) { return false }
             let .Some(i) = doc_index(s, doc) else { return false }
             (doc.clone(), i)
         }
@@ -288,10 +294,11 @@ priv fn arrived(mut s: editor.State, place: host.EditorPlace, body: str, mut out
             }
         }
         .Kept { anchor, head, history, .. } => {
+            // Past the end only when a change of the view's never arrived. Dropping the snapshot
+            // would lose the undo history and leave the next view waiting for good.
             let length = model.utf16_len(s.docs[i].snapshot.text)
-            if anchor > length || head > length { return false }
-            s.docs[i].snapshot.anchor = anchor
-            s.docs[i].snapshot.head = head
+            s.docs[i].snapshot.anchor = std.num.min(anchor, length)
+            s.docs[i].snapshot.head = std.num.min(head, length)
             s.docs[i].snapshot.history = history.clone()
             kept(mut s, place, key)
         }

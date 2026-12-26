@@ -1,0 +1,119 @@
+namespace mint.runtime_tests
+
+// Stop and deleting a class end a job's children as Electron's Codex client does: SIGTERM at
+// once, then SIGKILL `TERM_GRACE_NS` later for any still there. Each test measures, from the Stop
+// or the delete, how long the child's process group lived. A slow machine can only make a group
+// live longer, so the tests bound a life from below and wait for the end with a generous cap.
+
+/// Starts a job whose child is `child` (a fixtures step), waits until the child is set up, then
+/// stops the job, or deletes its class when `remove`. Answers how long the child's group stayed
+/// alive afterwards, or `limit_ns` if it still was then.
+priv fn child_life(mut link: mint.Link, rt: mint.Runtime, root: str, child: str, remove: bool, limit_ns: u64) -> u64 needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, services.Signal
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    let k = key("algebra", 1)
+    let _ = link.send(rt, ask(k, child))
+    assert await_event(mut link, rt, mut seen, delta(k, fixtures.CHILD_READY), 10_000_000_000)
+    let groups = rt.child_groups()
+    assert groups.len() == 1
+    let start = now()
+    if remove { let _ = delete(mut link, rt, "algebra") } else { let _ = link.send(rt, stop(k)) }
+    while groups.any({ g => services.group_alive(g) }) && now() - start < limit_ns {
+        let _ = link.wait(rt, 5i32)
+        step(mut link, rt, mut seen)
+    }
+    let life = std.num.min(now() - start, limit_ns)
+    // Only a failing run gets here with the child alive; leave nothing behind.
+    if groups.any({ g => services.group_alive(g) }) { services.signal_groups(groups, services.SIGKILL) }
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    life
+}
+
+priv fn life_of(child: str, remove: bool, grace_ns: u64, limit_ns: u64) -> u64 needs {
+    std.tasks.Tasks, mint.Pipe, store.SecretStore, services.Signal, store.Disk, services.Provider, std.sys.Clock, std.sys.Fs, std.sys.Env
+} fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("mint-term")?
+    let rt = mint.Runtime.open_with(grace_ns)
+    let life: u64 = 0
+    rt.serve(dir.path()) { mut link => life = child_life(mut link, rt, dir.path(), child, remove, limit_ns) }
+    rt.close()
+    dir.close()?
+    life
+}
+
+/// How long a test waits for a group that should end before calling it alive. Only a failing
+/// run waits this long.
+priv const GIVE_UP_NS: u64 = 30_000_000_000
+
+/// A grace no test outlives: a child that ends under it ended by SIGTERM alone.
+priv const NO_KILL_NS: u64 = 3_600_000_000_000
+
+test "Stop ends an ordinary child with SIGTERM alone, well before any SIGKILL" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let life = life_of("ordinary", false, NO_KILL_NS, GIVE_UP_NS)?
+        std.r#test.assert_msg(life < GIVE_UP_NS, "the child lived ${life / 1_000_000} ms after Stop")
+    }
+}
+
+test "Stop ends a child that ignores SIGTERM once the grace period is over" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let life = life_of("child", false, mint.TERM_GRACE_NS, mint.TERM_GRACE_NS + GIVE_UP_NS)?
+        std.r#test.assert_msg(life >= mint.TERM_GRACE_NS / 2 && life < mint.TERM_GRACE_NS + GIVE_UP_NS, "the child lived ${life / 1_000_000} ms after Stop")
+    }
+}
+
+test "deleting a class ends its job's ordinary child with SIGTERM alone, well before any SIGKILL" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let life = life_of("ordinary", true, NO_KILL_NS, GIVE_UP_NS)?
+        std.r#test.assert_msg(life < GIVE_UP_NS, "the child lived ${life / 1_000_000} ms after the delete")
+    }
+}
+
+test "deleting a class ends its job's child that ignores SIGTERM once the grace period is over" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let life = life_of("child", true, mint.TERM_GRACE_NS, mint.TERM_GRACE_NS + GIVE_UP_NS)?
+        std.r#test.assert_msg(life >= mint.TERM_GRACE_NS / 2 && life < mint.TERM_GRACE_NS + GIVE_UP_NS, "the child lived ${life / 1_000_000} ms after the delete")
+    }
+}
+
+priv fn quit_in_grace(mut link: mint.Link, rt: mint.Runtime, root: str) needs {
+    mint.Pipe, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, services.Signal, std.r#test.Asserts
+} {
+    let seen: Vec<model.Event> = []
+    make_class(root, "algebra")
+    assert load(mut link, rt, mut seen, "algebra")
+    let k = key("algebra", 1)
+    let _ = link.send(rt, ask(k, "child"))
+    assert await_event(mut link, rt, mut seen, delta(k, fixtures.CHILD_READY), 10_000_000_000)
+    let groups = rt.child_groups()
+    let _ = link.send(rt, stop(k))
+    assert await_stopped(mut link, rt, mut seen, k, 5_000_000_000)
+    let slept = try { std.tasks.sleep(std.time.millis(300))? }
+    assert slept.is_ok()
+    let out = model.Outbox.new()
+    let report = link.quit(rt, mut out, now() + mint.QUIT_DEADLINE_NS, mut seen)
+    let until = now() + GIVE_UP_NS
+    while groups.any({ g => services.group_alive(g) }) && now() < until {
+        let _ = std.tasks.sleep(std.time.millis(2)) catch { std.tasks.Cancelled {} => break }
+    }
+    let alive = groups.any({ g => services.group_alive(g) })
+    if alive { services.signal_groups(groups, services.SIGKILL) }
+    let _ = settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    // `children_ended` holds only if the group was empty by the deadline, on quit's own clock.
+    std.r#test.assert_msg(report.complete() && !alive, "report=$report alive=$alive")
+}
+
+test "quit inside a Stop's grace period still ends every child by its deadline" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-term-quit")?
+        // The Stop's own SIGKILL never comes during the test, so only quit's can end the child.
+        let rt = mint.Runtime.open_with(NO_KILL_NS)
+        rt.serve(dir.path()) { mut link => quit_in_grace(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}
+
