@@ -1,0 +1,409 @@
+namespace mint.agent
+
+/// The Messages API version every request pins.
+pub const ANTHROPIC_VERSION: str = "2026-10-21"
+/// The model the Live runtime uses when Settings names none.
+pub const DEFAULT_MODEL: str = "claude-opus-5-6"
+/// Model turns one job may take, tool rounds included; the Agent SDK's cap for jobs with tools.
+priv const MAX_TOOL_TURNS: u64 = 16
+
+pub const AUTH_MESSAGE: str = "Claude could not authenticate. Add an Anthropic API key in Settings."
+pub const INVALID_OUTPUT_MESSAGE: str = "The tutor could not produce a valid answer. Please try again."
+priv const UNAVAILABLE_MESSAGE: str = "Claude is busy or unavailable right now. Please try again in a moment."
+priv const OFFLINE_MESSAGE: str = "Could not reach Claude. Check your internet connection and try again."
+priv const TIMEOUT_MESSAGE: str = "Claude took too long to answer. Please try again."
+priv const INTERRUPTED_MESSAGE: str = "The connection to Claude was interrupted. Please try again."
+priv const UNREADABLE_MESSAGE: str = "Claude sent an answer mint could not read. Please try again."
+priv const REFUSAL_MESSAGE: str = "Claude declined to answer this request."
+priv const TOO_MANY_TURNS_MESSAGE: str = "The tutor used too many tool calls. Please try again."
+priv const STOPPED_MESSAGE: str = "Stopped."
+/// The API's own error messages are shown to the learner up to this many bytes.
+priv const MAX_ERROR_BYTES: u64 = 400
+
+@derive(std.Json)
+priv struct WireCache {
+    @std.Json(rename: "type") kind: str = "ephemeral",
+}
+
+@derive(std.Json)
+priv struct WireSystem {
+    @std.Json(rename: "type") kind: str = "text",
+    text: str,
+    @std.Json(omit_empty: true) cache_control: Option<WireCache> = .None,
+}
+
+/// One message of the conversation. `content` is JSON text (a string or an array of blocks), so
+/// an assistant turn goes back exactly as the API sent it, thinking signatures included.
+@derive(std.Json)
+priv struct WireMessage {
+    role: str,
+    @std.Json(raw: true) content: str,
+}
+
+@derive(std.Json)
+priv struct WireTool {
+    name: str,
+    description: str,
+    @std.Json(raw: true) input_schema: str,
+}
+
+@derive(std.Json)
+priv struct WireFormat {
+    @std.Json(rename: "type") kind: str = "json_schema",
+    @std.Json(raw: true) schema: str,
+}
+
+@derive(std.Json)
+priv struct WireOutputConfig {
+    effort: str,
+    @std.Json(omit_empty: true) format: Option<WireFormat> = .None,
+}
+
+@derive(std.Json)
+priv struct WireRequest {
+    model: str,
+    max_tokens: u64,
+    system: Vec<WireSystem>,
+    messages: Vec<WireMessage>,
+    @std.Json(omit_empty: true) tools: Vec<WireTool> = [],
+    output_config: WireOutputConfig,
+    @std.Json(omit_empty: true) stream: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct WireToolResult {
+    @std.Json(rename: "type") kind: str = "tool_result",
+    tool_use_id: str,
+    content: str,
+    @std.Json(omit_empty: true) is_error: Option<bool> = .None,
+}
+
+@derive(std.Json)
+priv struct WireText {
+    @std.Json(rename: "type") kind: str = "text",
+    text: str,
+}
+
+@derive(std.Json)
+priv struct WireThinking {
+    @std.Json(rename: "type") kind: str = "thinking",
+    thinking: str,
+    signature: str,
+}
+
+@derive(std.Json)
+priv struct WireToolUse {
+    @std.Json(rename: "type") kind: str = "tool_use",
+    id: str,
+    name: str,
+    @std.Json(raw: true) input: str,
+}
+
+/// The answer to one tool call, ready to go back to the model.
+priv struct ToolResult {
+    id: str,
+    output: ToolOutput,
+}
+
+/// One model turn, read from a whole response or from its event stream.
+priv struct Turn {
+    /// The text of the turn's text blocks, in order.
+    text: str,
+    calls: Vec<ToolCall>,
+    /// The turn's content blocks as a JSON array, sent back if the tool loop continues.
+    content: str,
+    /// The API's `stop_reason`.
+    stop: str,
+}
+
+priv fn effort_name(effort: Effort) -> str {
+    match effort {
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+    }
+}
+
+/// The conversation a job starts with: its prompt as the one user message.
+priv fn start_conversation(prompt: str) -> Vec<WireMessage> {
+    [WireMessage { role: "user", content: std.json.encode(prompt) }]
+}
+
+/// Adds an assistant turn that asked for tools, and the answers to all its calls as one user
+/// message, which is how the Messages API expects a tool round.
+priv fn add_tool_round(mut messages: Vec<WireMessage>, content: str, results: Vec<ToolResult>) {
+    let wire: Vec<WireToolResult> = []
+    for r in results {
+        wire.push(WireToolResult {
+            tool_use_id: r.id.clone(),
+            content: r.output.content.clone(),
+            is_error: if r.output.is_error { .Some(true) } else { .None },
+        })
+    }
+    messages.push(WireMessage { role: "assistant", content: content.clone() })
+    messages.push(WireMessage { role: "user", content: std.json.encode(wire) })
+}
+
+/// The JSON body of one Messages API request. Effort is always sent: the API's default is
+/// medium, and thinking stays on for the 5.6 models, so no `thinking` field is sent.
+priv fn request_body(model: str, request: JobRequest, messages: Vec<WireMessage>) -> str {
+    let system: Vec<WireSystem> = []
+    for block in request.system {
+        system.push(WireSystem {
+            text: block.text.clone(),
+            cache_control: if block.cache { .Some(WireCache {}) } else { .None },
+        })
+    }
+    let tools: Vec<WireTool> = []
+    for tool in request.tools {
+        tools.push(WireTool { name: tool.name.clone(), description: tool.description.clone(), input_schema: tool.input_schema.clone() })
+    }
+    let format: Option<WireFormat> = match request.schema {
+        .Some(schema) => .Some(WireFormat { schema: schema.clone() }),
+        .None => .None,
+    }
+    std.json.encode(WireRequest {
+        model: model.clone(),
+        max_tokens: request.max_tokens,
+        system,
+        messages: messages.clone(),
+        tools,
+        output_config: WireOutputConfig { effort: effort_name(request.effort), format },
+        stream: if request.stream { .Some(true) } else { .None },
+    })
+}
+
+priv fn unreadable() -> AgentError {
+    AgentError { kind: .Failed, message: UNREADABLE_MESSAGE }
+}
+
+priv fn aborted() -> AgentError {
+    AgentError { kind: .Aborted, message: STOPPED_MESSAGE }
+}
+
+priv fn auth_error() -> AgentError {
+    AgentError { kind: .Auth, message: AUTH_MESSAGE }
+}
+
+priv fn invalid_output() -> AgentError {
+    AgentError { kind: .InvalidOutput, message: INVALID_OUTPUT_MESSAGE }
+}
+
+priv fn stop_if_cancelled(cancel: std.tasks.CancelSource) fails { AgentError } {
+    if cancel.is_cancelled() {
+        fail aborted()
+    }
+}
+
+/// Reads a whole (non-streaming) Messages API response.
+priv fn parse_message(body: [u8]) -> Turn fails { AgentError } {
+    try {
+        let root = std.json.Cursor.new(body)
+        let stop = root.str_or("stop_reason", "")?
+        let blocks = root.field("content")?
+        let content = std.text.from_utf8_slice(blocks.raw()?)?
+        let text = ""
+        let calls: Vec<ToolCall> = []
+        loop {
+            let .Some(block) = blocks.next_elem()? else { break }
+            let kind = block.str_or("type", "")?
+            if kind == "text" {
+                text.push(block.str_or("text", "")?)
+            } else if kind == "tool_use" {
+                calls.push(ToolCall {
+                    id: block.field("id")?.as_str()?,
+                    name: block.field("name")?.as_str()?,
+                    input: std.text.from_utf8_slice(block.field("input")?.raw()?)?,
+                })
+            }
+        }
+        Turn { text, calls, content, stop }
+    } catch {
+        std.json.Bad { .. } => fail unreadable(),
+        std.Malformed { .. } => fail unreadable(),
+    }
+}
+
+/// One content block being assembled from stream events.
+priv struct StreamBlock {
+    index: u64,
+    kind: str,
+    /// The block as `content_block_start` sent it. Kinds mint does not rebuild go back as this.
+    start: str,
+    /// Text, or thinking, so far.
+    text: str = "",
+    signature: str = "",
+    id: str = "",
+    name: str = "",
+    /// Tool input JSON so far, from `input_json_delta` pieces.
+    input: str = "",
+}
+
+/// Reads one Messages API event stream into a `Turn`. Feed it the body in chunks of any size
+/// with `stream_feed`, then call `stream_finish`.
+priv struct StreamTurn {
+    parser: http.SseParser = http.SseParser.new(),
+    blocks: Vec<StreamBlock> = [],
+    stop: str = "",
+    ended: bool = false,
+}
+
+/// Reads one chunk of an event stream into `turn`, passing each piece of answer text to `on_text`.
+/// Thinking and tool input are kept for the tool loop but never shown. Fails `Aborted` between
+/// events once `cancel` is cancelled.
+priv fn stream_feed(mut turn: StreamTurn, chunk: [u8], cancel: std.tasks.CancelSource, on_text: (str) -> ()) fails { AgentError } {
+    let at: u64 = 0
+    loop {
+        stop_if_cancelled(cancel)?
+        let next = try { turn.parser.step(chunk, mut at)? } catch { http.BadReply { .. } => fail unreadable() }
+        let .Some(event) = next else { break }
+        stream_event(mut turn, event, on_text)?
+    }
+}
+
+priv fn block_position(turn: StreamTurn, index: u64) -> Option<u64> {
+    for i in 0..turn.blocks.len() {
+        if turn.blocks[i].index == index {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn stream_event(mut turn: StreamTurn, event: http.SseEvent, on_text: (str) -> ()) fails { AgentError } {
+    if event.data.is_empty() {
+        return
+    }
+    let bytes = std.bytes.of_str(event.data)
+    try {
+        let data = std.json.Cursor.new(bytes)
+        let kind = data.str_or("type", "")?
+        if kind == "content_block_start" {
+            let block = data.field("content_block")?
+            turn.blocks.push(StreamBlock {
+                index: data.field("index")?.as_u64()?,
+                kind: block.str_or("type", "")?,
+                start: std.text.from_utf8_slice(block.raw()?)?,
+                text: block.str_or("text", "")?,
+                id: block.str_or("id", "")?,
+                name: block.str_or("name", "")?,
+            })
+        } else if kind == "content_block_delta" {
+            let .Some(i) = block_position(turn, data.field("index")?.as_u64()?) else { fail unreadable() }
+            let delta = data.field("delta")?
+            let delta_kind = delta.str_or("type", "")?
+            if delta_kind == "text_delta" {
+                let piece = delta.field("text")?.as_str()?
+                turn.blocks[i].text.push(piece)
+                on_text(piece)
+            } else if delta_kind == "thinking_delta" {
+                turn.blocks[i].text.push(delta.field("thinking")?.as_str()?)
+            } else if delta_kind == "signature_delta" {
+                turn.blocks[i].signature.push(delta.field("signature")?.as_str()?)
+            } else if delta_kind == "input_json_delta" {
+                turn.blocks[i].input.push(delta.field("partial_json")?.as_str()?)
+            }
+        } else if kind == "message_delta" {
+            if data.field("delta")?.opt_str("stop_reason")? is .Some(stop) {
+                turn.stop = stop
+            }
+        } else if kind == "message_stop" {
+            turn.ended = true
+        } else if kind == "error" {
+            fail api_error(0, bytes)
+        }
+    } catch {
+        std.json.Bad { .. } => fail unreadable(),
+        std.Malformed { .. } => fail unreadable(),
+        _ => ?
+    }
+}
+
+/// The turn a finished event stream described. A stream that ends before `message_stop` was cut
+/// off in transit.
+priv fn stream_finish(move turn: StreamTurn) -> Turn fails { AgentError } {
+    if !turn.ended {
+        fail AgentError { kind: .Unavailable, message: INTERRUPTED_MESSAGE }
+    }
+    let text = ""
+    let calls: Vec<ToolCall> = []
+    let blocks: Vec<str> = []
+    for block in turn.blocks {
+        if block.kind == "text" {
+            text.push(block.text)
+            blocks.push(std.json.encode(WireText { text: block.text.clone() }))
+        } else if block.kind == "thinking" {
+            blocks.push(std.json.encode(WireThinking { thinking: block.text.clone(), signature: block.signature.clone() }))
+        } else if block.kind == "tool_use" {
+            let input = if block.input.trim().is_empty() { "{}" } else { block.input.clone() }
+            if !is_json(input) {
+                fail unreadable()
+            }
+            calls.push(ToolCall { id: block.id.clone(), name: block.name.clone(), input: input.clone() })
+            blocks.push(std.json.encode(WireToolUse { id: block.id.clone(), name: block.name.clone(), input }))
+        } else {
+            blocks.push(block.start.clone())
+        }
+    }
+    Turn { text, calls, content: "[${std.text.join(blocks, ",")}]", stop: turn.stop.clone() }
+}
+
+/// Whether `text` is exactly one JSON value.
+priv fn is_json(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    try {
+        let c = std.json.Cursor.new(bytes)
+        c.skip_value()?
+        c.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// `text` cut to at most `max` bytes on a character boundary.
+priv fn clip(text: str, max: u64) -> str {
+    if text.len() <= max {
+        return text.clone()
+    }
+    text[0..text.floor_char_boundary(max)].clone()
+}
+
+/// The learner-facing error for a failed Messages API reply: `status` (0 for an error event in a
+/// stream) and the error body the API sent.
+priv fn api_error(status: u16, body: [u8]) -> AgentError {
+    let (kind, message) = try {
+        let error = std.json.Cursor.new(body).field("error")?
+        (error.str_or("type", "")?, error.str_or("message", "")?)
+    } catch {
+        std.json.Bad { .. } => ("", ""),
+    }
+    let refused = status == 401 || status == 403 || kind == "authentication_error" || kind == "permission_error"
+    if refused || std.text.lower(message).contains("credit balance") {
+        return auth_error()
+    }
+    if status == 429 || status >= 500 || kind == "overloaded_error" || kind == "rate_limit_error" || kind == "api_error" {
+        return AgentError { kind: .Unavailable, message: UNAVAILABLE_MESSAGE }
+    }
+    if message.trim().is_empty() {
+        let shown = if status == 0 { "Claude returned an error." } else { "Claude returned an error (status $status)." }
+        return AgentError { kind: .Failed, message: shown }
+    }
+    AgentError { kind: .Failed, message: clip(message, MAX_ERROR_BYTES) }
+}
+
+/// The learner-facing error for a request that got no reply. A request the caller cancelled is
+/// `Aborted` whatever the transport reported.
+priv fn transport_error(error: http.ClientError, cancelled: bool) -> AgentError {
+    if cancelled {
+        return aborted()
+    }
+    match error {
+        http.ClientError.Response { status, body, .. } => api_error(status, body),
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Cancelled => aborted(),
+            http.RequestError.Timeout { .. } => AgentError { kind: .Unavailable, message: TIMEOUT_MESSAGE },
+            http.RequestError.BodyRead { .. } => AgentError { kind: .Unavailable, message: INTERRUPTED_MESSAGE },
+            _ => AgentError { kind: .Unavailable, message: OFFLINE_MESSAGE },
+        },
+    }
+}

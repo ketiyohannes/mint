@@ -1,0 +1,69 @@
+namespace mint.agent
+
+priv fn demo_job(demo: str, stream: bool) -> JobRequest {
+    JobRequest { purpose: "tutor-reply", system: [], prompt: "Explain cells.", stream, demo: demo.clone() }
+}
+
+priv fn demo_run_job(request: JobRequest) -> (JobResult, Vec<StreamEvent>) needs { Runtime } fails { AgentError } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let events: Vec<StreamEvent> = []
+    let result = Runtime.run(request, cancel, { move e => events.push(move e) }) { call => ToolOutput.unknown(call) }?
+    (result, events)
+}
+
+test "demo streaming sends the scripted answer in word groups" {
+    provide { Runtime.Demo } {
+        let answer = "A cell is the  smallest unit\nof life that can copy itself."
+        let (result, events) = demo_run_job(demo_job(answer, true))?
+        assert result == JobResult { text: answer, stop: .EndTurn }
+        assert events == [
+            StreamEvent.Delta("A cell is "),
+            StreamEvent.Delta("the  smallest unit\n"),
+            StreamEvent.Delta("of life that "),
+            StreamEvent.Delta("can copy itself."),
+        ]
+    }
+}
+
+test "demo answers a structured job with its JSON and streams nothing unasked" {
+    provide { Runtime.Demo } {
+        let (result, events) = demo_run_job(demo_job(r#"{"topics":[]}"#, false))?
+        assert result.text == r#"{"topics":[]}"#
+        assert events.len() == 0
+    }
+}
+
+test "demo says so when a job has no scripted answer" {
+    provide { Runtime.Demo } {
+        let (result, _) = demo_run_job(demo_job("", true))?
+        assert result.text == "Demo mode has no scripted answer for this request."
+    }
+}
+
+test "demo stops when cancelled, even mid-stream" {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { Runtime.Demo } {
+        let events: Vec<StreamEvent> = []
+        let failed = try Runtime.run(demo_job("one two three four five six seven", true), cancel, { move e =>
+            events.push(move e)
+            cancel.cancel()
+        }) { call => ToolOutput.unknown(call) }
+        assert failed is .Err(e) && e == AgentError { kind: .Aborted, message: "Stopped." }
+        assert events == [StreamEvent.Delta("one two three ")]
+    }
+}
+
+test "demo check says it is offline and scripted" {
+    provide { Runtime.Demo } {
+        assert Runtime.check() == ProviderCheck { ok: true, message: "Demo mode is offline and scripted. Answers are not from a model." }
+    }
+}
+
+test "demo pieces join back to the text, leading space included" {
+    for text in ["", "  lead", "one", "a b c d e f g", "\n\ntwo  words\n", "é è ê ë ï"] {
+        assert std.text.join(demo_pieces(text), "") == text
+    }
+    assert demo_pieces("  a b c d") == ["  a b c ", "d"]
+}
