@@ -21,12 +21,7 @@ Needs the repository's npm packages (npm ci --ignore-scripts). Exit: 0 done or n
 1 a difference or a failed run, 2 usage.
 `
 
-export const FILES = [
-  'tests/fixtures/e2e/eigen.pdf',
-  'blood/packages/host/fixtures/owner-only.pdf',
-  'blood/packages/host/fixtures/locked.pdf',
-  'blood/packages/host/fixtures/scan.pdf'
-]
+export const FILES = ['tests/fixtures/e2e/eigen.pdf', 'blood/packages/host/fixtures/owner-only.pdf', 'blood/packages/host/fixtures/locked.pdf', 'blood/packages/host/fixtures/scan.pdf']
 
 const SAVED = path.join(REPO, 'blood/golden/pdf/answers.json')
 
