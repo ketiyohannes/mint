@@ -1,0 +1,222 @@
+namespace mint.agent
+
+priv const MESSAGES_URL: str = "https://api.anthropic.com/v1/messages"
+priv const MODELS_URL: str = "https://api.anthropic.com/v1/models/"
+/// Bytes asked of each streamed body read. Small enough that text reaches the UI as it arrives.
+priv const STREAM_READ_BYTES: u64 = 4096
+/// The most of an error body kept for its message.
+priv const ERROR_BODY_BYTES: u64 = 65536
+
+/// A whole answer arrives only once the model has finished, so the response head can take as
+/// long as generation does; a stream sends its head at once and then an event every few seconds.
+priv const JOB_TIMEOUT: http.ClientTimeout = http.ClientTimeout {
+    connect_ms: 15_000,
+    headers_ms: 600_000,
+    total_ms: 1_800_000,
+    idle_ms: 120_000,
+}
+priv const CHECK_TIMEOUT: http.ClientTimeout = http.ClientTimeout {
+    connect_ms: 10_000,
+    headers_ms: 20_000,
+    total_ms: 30_000,
+    idle_ms: 20_000,
+}
+
+/// What the Live runtime needs to reach Claude. Not `Show`: it holds the API key.
+@derive(std.Eq)
+pub struct LiveConfig {
+    pub api_key: str,
+    /// A Claude model id. Blank means `DEFAULT_MODEL`.
+    pub model: str = DEFAULT_MODEL,
+}
+
+/// Runs jobs on the Anthropic Messages API. Needs `http.Client`: `http.Client.Host` in the app,
+/// whose live client streams response bodies, and `http.Client.Stub` in tests.
+pub layer Runtime.Live(config: LiveConfig): Runtime needs { http.Client } {
+    fn run(
+        request: JobRequest,
+        cancel: std.tasks.CancelSource,
+        on_event: (move StreamEvent) -> (),
+        on_tool: (ToolCall) -> ToolOutput,
+    ) -> JobResult fails { AgentError } {
+        run_live(config, request, cancel, on_event, on_tool)?
+    }
+
+    fn check() -> ProviderCheck {
+        live_check(config)
+    }
+}
+
+/// Checks `key` against the Anthropic API with the default model and returns what Settings would
+/// show. An empty key is answered without a request. Used by the app's `--probe-api` flag.
+pub fn probe(key: str) -> str needs { http.Client } {
+    live_check(LiveConfig { api_key: key.clone() }).message
+}
+
+priv fn model_id(config: LiveConfig) -> str {
+    let model = config.model.trim()
+    if model.is_empty() { DEFAULT_MODEL } else { model.clone() }
+}
+
+priv fn has_key(config: LiveConfig) -> bool {
+    !config.api_key.trim().is_empty()
+}
+
+priv fn signed(config: LiveConfig, move req: http.ClientRequest) -> http.ClientRequest fails { AgentError } {
+    try {
+        req.with_header("x-api-key", config.api_key.trim())?.with_header("anthropic-version", ANTHROPIC_VERSION)?
+    } catch {
+        _ => fail auth_error(),
+    }
+}
+
+priv fn messages_request(config: LiveConfig, body: str) -> http.ClientRequest fails { AgentError } {
+    let req = http.ClientRequest.post(MESSAGES_URL).with_json_body(body).with_timeout(JOB_TIMEOUT)
+    let req = signed(config, move req)?
+    try {
+        req.with_header("content-type", "application/json")?
+    } catch {
+        _ => fail unreadable(),
+    }
+}
+
+/// Runs one job to its final answer: one request per model turn, answering tool calls between
+/// turns until the model ends its turn or the turn cap is reached.
+priv fn run_live(
+    config: LiveConfig,
+    request: JobRequest,
+    cancel: std.tasks.CancelSource,
+    on_event: (move StreamEvent) -> (),
+    on_tool: (ToolCall) -> ToolOutput,
+) -> JobResult needs { http.Client } fails { AgentError } {
+    if !has_key(config) {
+        fail auth_error()
+    }
+    let model = model_id(config)
+    let messages = start_conversation(request.prompt)
+    let turns: u64 = 0
+    loop {
+        stop_if_cancelled(cancel)?
+        turns += 1
+        let body = request_body(model, request, messages)
+        let turn = if request.stream {
+            stream_turn(config, body, cancel) { piece => on_event(.Delta(piece.clone())) }?
+        } else {
+            whole_turn(config, body, cancel)?
+        }
+        if turn.stop == "tool_use" {
+            if turn.calls.is_empty() {
+                fail unreadable()
+            }
+            if turns >= MAX_TOOL_TURNS {
+                fail AgentError { kind: .Failed, message: TOO_MANY_TURNS_MESSAGE }
+            }
+            let results: Vec<ToolResult> = []
+            for call in turn.calls {
+                stop_if_cancelled(cancel)?
+                results.push(ToolResult { id: call.id.clone(), output: on_tool(call) })
+            }
+            add_tool_round(mut messages, turn.content, results)
+            // The result is the last turn's text, so the UI drops what an earlier turn streamed.
+            if request.stream && !turn.text.is_empty() {
+                on_event(.Reset)
+            }
+            continue
+        }
+        return finish_turn(request, move turn)?
+    }
+}
+
+/// The job's result from a turn the model ended.
+priv fn finish_turn(request: JobRequest, move turn: Turn) -> JobResult fails { AgentError } {
+    let structured = request.schema.is_some()
+    let stop = turn.stop.clone()
+    if stop == "end_turn" || stop == "stop_sequence" {
+        if structured && !is_json(turn.text.trim()) {
+            fail invalid_output()
+        }
+        return JobResult { text: turn.text, stop: .EndTurn }
+    }
+    if stop == "max_tokens" || stop == "model_context_window_exceeded" {
+        if structured {
+            fail invalid_output()
+        }
+        return JobResult { text: turn.text, stop: .MaxTokens }
+    }
+    if stop == "schema_enforcement_failed" {
+        fail invalid_output()
+    }
+    if stop == "refusal" {
+        fail AgentError { kind: .Failed, message: REFUSAL_MESSAGE }
+    }
+    fail AgentError { kind: .Failed, message: "Claude stopped for a reason mint does not handle ($stop)." }
+}
+
+/// One turn as a single buffered request.
+priv fn whole_turn(config: LiveConfig, body: str, cancel: std.tasks.CancelSource) -> Turn needs { http.Client } fails { AgentError } {
+    let req = messages_request(config, body)?
+    let reply = try { http.Client.execute(req)? } catch { e => fail transport_error(e, cancel.is_cancelled()) }
+    stop_if_cancelled(cancel)?
+    if reply.status < 200 || reply.status > 299 {
+        fail api_error(reply.status, reply.body)
+    }
+    parse_message(reply.body)?
+}
+
+/// One turn as an event stream, read as it arrives. The body is closed on every path.
+priv fn stream_turn(config: LiveConfig, body: str, cancel: std.tasks.CancelSource, on_text: (str) -> ()) -> Turn needs { http.Client } fails { AgentError } {
+    let req = messages_request(config, body)?
+    let opened = try { http.Client.open(req)? } catch { e => fail transport_error(e, cancel.is_cancelled()) }
+    defer http.OpenedResponse.close_quiet(move opened)
+    if !opened.is_ok() {
+        let error_body = read_error_body(mut opened.body, cancel)?
+        fail api_error(opened.status, error_body)
+    }
+    let turn = StreamTurn {}
+    loop {
+        stop_if_cancelled(cancel)?
+        let chunk = try { http.Client.read_body(mut opened.body, STREAM_READ_BYTES)? } catch { e => fail transport_error(e, cancel.is_cancelled()) }
+        stream_feed(mut turn, chunk.data, cancel, on_text)?
+        if chunk.done {
+            break
+        }
+    }
+    stream_finish(move turn)?
+}
+
+priv fn read_error_body(mut handle: http.BodyHandle, cancel: std.tasks.CancelSource) -> Vec<u8> needs { http.Client } fails { AgentError } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let chunk = try { http.Client.read_body(mut handle, STREAM_READ_BYTES)? } catch { e => fail transport_error(e, cancel.is_cancelled()) }
+        out.push_bytes(chunk.data)
+        if chunk.done || out.len() >= ERROR_BODY_BYTES {
+            break
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// What Settings' Test button shows: the key and model are checked by reading the model, which
+/// costs no tokens.
+priv fn live_check(config: LiveConfig) -> ProviderCheck needs { http.Client } {
+    if !has_key(config) {
+        return ProviderCheck { ok: false, message: AUTH_MESSAGE }
+    }
+    let model = model_id(config)
+    let url = MODELS_URL.clone()
+    std.url.encode_component(mut url, model)
+    let outcome = try {
+        let req = signed(config, http.ClientRequest.get(url).with_timeout(CHECK_TIMEOUT))?
+        let reply = try { http.Client.execute(req)? } catch { e => fail transport_error(e, false) }
+        if reply.status == 404 {
+            fail AgentError { kind: .Failed, message: "Claude has no model named $model." }
+        }
+        if reply.status < 200 || reply.status > 299 {
+            fail api_error(reply.status, reply.body)
+        }
+    }
+    match outcome {
+        .Ok(()) => ProviderCheck { ok: true, message: "Claude is ready with $model." },
+        .Err(e) => ProviderCheck { ok: false, message: e.message },
+    }
+}
