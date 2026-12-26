@@ -1,0 +1,255 @@
+namespace mint.app
+
+// Model jobs: queued with what their answer is for, answered by `JobDone`/`JobFailed`. "Code
+// remembers, models judge": an answer changes state only after `mint.jobs` decodes and checks it.
+// An answer that fails its schema gets one retry; a stopped or failed job leaves a note where the
+// learner was waiting.
+
+pub const STOPPED_NOTE: str = "_Stopped._"
+
+/// Everything a job may need to know about a class.
+priv fn context(d: ClassData) -> mint.jobs.ClassContext {
+    mint.jobs.ClassContext {
+        meta: d.meta.clone(),
+        materials: d.materials.clone(),
+        curriculum: d.state.curriculum.clone(),
+        progress: d.progress.clone(),
+        records: d.state.records.clone(),
+        glossary: d.state.glossary.clone(),
+        independence_level: d.independence.level,
+    }
+}
+
+/// The chat a job answers in, when the chat's stop button may stop it. The first plan runs in the
+/// background and is not stopped from the chat, as in the Electron app.
+priv fn stoppable_thread(purpose: JobPurpose) -> Option<str> {
+    match purpose {
+        .Intake { thread_id } => .Some(thread_id.clone()),
+        .Plan { thread_id, first, .. } => if first { .None } else { thread_id.clone() },
+        .Reply { thread_id } => .Some(thread_id.clone()),
+        .Quiz { thread_id, .. } => .Some(thread_id.clone()),
+        .Brief { thread_id, .. } => thread_id.clone(),
+        _ => .None,
+    }
+}
+
+/// The lesson a job prepares, if any.
+priv fn job_session(purpose: JobPurpose) -> Option<str> {
+    match purpose {
+        .CheckPrompt { session_id, .. } => .Some(session_id.clone()),
+        .Judge { session_id, .. } => .Some(session_id.clone()),
+        .Wrap { session_id } => .Some(session_id.clone()),
+        _ => .None,
+    }
+}
+
+priv fn send_job(mut s: State, d: ClassData, id: str, request: mint.agent.JobRequest) {
+    let materials: Vec<mint.jobs.Material> = if request.tools.is_empty() { [] } else { d.materials.clone() }
+    s.outbox.push(.Model(.Job(ModelJob { id: id.clone(), provider: s.settings.provider, model: s.settings.claude_model.clone(), request: request.clone(), materials })))
+    if request.stream {
+        if stoppable_thread_of(s, id) is .Some(thread_id) {
+            s.streams.retain { st => st.thread_id != thread_id }
+            s.streams.push(Stream { thread_id, job_id: id.clone(), text: "" })
+        }
+    }
+}
+
+priv fn stoppable_thread_of(s: State, job_id: str) -> Option<str> {
+    for j in s.jobs {
+        if j.id == job_id {
+            return stoppable_thread(j.purpose)
+        }
+    }
+    .None
+}
+
+/// Queues a model job for class `d`.
+priv fn start_job(mut s: State, d: ClassData, label: str, move purpose: JobPurpose, move request: mint.agent.JobRequest) {
+    let id = s.ids.next_id("job")
+    s.jobs.push(PendingJob { id: id.clone(), class_id: d.meta.id.clone(), label: label.clone(), purpose, request: request.clone(), retried: false })
+    send_job(mut s, d, id, request)
+}
+
+priv fn job_index(s: State, job_id: str) -> Option<u64> {
+    s.jobs.find_index { j => j.id == job_id }
+}
+
+/// Takes a job's record out, with the text it streamed.
+priv fn take_job(mut s: State, job_id: str) -> Option<(PendingJob, str)> {
+    let .Some(i) = job_index(s, job_id) else {
+        return .None
+    }
+    let job = (try s.jobs.remove(i)).ok()?
+    let streamed = ""
+    for st in s.streams {
+        if st.job_id == job_id {
+            streamed = st.text.clone()
+        }
+    }
+    s.streams.retain { st => st.job_id != job_id }
+    .Some((job, streamed))
+}
+
+priv fn job_done(mut s: State, job_id: str, text: str) {
+    // A job the learner stopped, or whose class is gone, has nothing left to change.
+    let .Some((job, streamed)) = take_job(mut s, job_id) else {
+        return
+    }
+    let .Some(d) = take_class(mut s, job.class_id) else {
+        return
+    }
+    let outcome = try apply_answer(mut s, mut d, job, text)
+    if outcome is .Err(e) {
+        if e.kind == .Schema && !job.retried {
+            retry(mut s, d, job, e)
+        } else {
+            fail_job(mut s, mut d, job, streamed, e.user_message(), false)
+        }
+    }
+    put_class(mut s, move d)
+}
+
+priv fn job_failed(mut s: State, job_id: str, error: mint.agent.AgentError) {
+    let .Some((job, streamed)) = take_job(mut s, job_id) else {
+        return
+    }
+    let .Some(d) = take_class(mut s, job.class_id) else {
+        return
+    }
+    if error.kind == .InvalidOutput && !job.retried && job.request.schema.is_some() {
+        retry(mut s, d, job, mint.jobs.JobError { kind: .Schema, message: error.message.clone() })
+    } else {
+        fail_job(mut s, mut d, job, streamed, error.message, error.kind == .Aborted)
+    }
+    put_class(mut s, move d)
+}
+
+/// The job once more, telling the model what was wrong with its answer.
+priv fn retry(mut s: State, d: ClassData, move job: PendingJob, error: mint.jobs.JobError) {
+    let request = mint.jobs.retry_request(job.request, error)
+    let id = job.id.clone()
+    s.jobs.push(PendingJob { request: request.clone(), retried: true, ..job })
+    send_job(mut s, d, id, request)
+}
+
+/// Stops every job the open chat is waiting for.
+priv fn stop_open_chat(mut s: State) {
+    let .Some(thread_id) = s.open_thread_id.clone() else {
+        return
+    }
+    let ids: Vec<str> = []
+    for j in s.jobs {
+        if holds(stoppable_thread(j.purpose), thread_id) {
+            ids.push(j.id.clone())
+        }
+    }
+    for id in ids {
+        stop_job(mut s, id)
+    }
+}
+
+/// Settles a job as stopped at once; its answer, should it still come, is ignored.
+priv fn stop_job(mut s: State, job_id: str) {
+    s.outbox.push(.Cancel(job_id.clone()))
+    let .Some((job, streamed)) = take_job(mut s, job_id) else {
+        return
+    }
+    let .Some(d) = take_class(mut s, job.class_id) else {
+        return
+    }
+    fail_job(mut s, mut d, job, streamed, "", true)
+    put_class(mut s, move d)
+}
+
+/// Whether the chat is waiting for a job.
+pub fn thread_busy(s: State, thread_id: str) -> bool {
+    s.jobs.any { j => holds(stoppable_thread(j.purpose), thread_id) }
+}
+
+/// Whether a lesson is waiting for a job.
+pub fn session_busy(s: State, session_id: str) -> bool {
+    s.jobs.any { j => holds(job_session(j.purpose), session_id) }
+}
+
+/// What a failed or stopped job leaves behind.
+priv fn fail_job(mut s: State, mut d: ClassData, job: PendingJob, streamed: str, message: str, stopped: bool) {
+    match job.purpose {
+        .Intake { thread_id } => {
+            let text = if stopped { "${STOPPED_NOTE} Send another message when you are ready." } else { "Sorry, I could not get started: $message\n\nSend another message to try again." }
+            tutor_note(mut s, mut d, thread_id, text, !stopped)
+        },
+        .Plan { thread_id, first, .. } => {
+            if stopped {
+                if thread_id is .Some(t) {
+                    tutor_note(mut s, mut d, t, STOPPED_NOTE, false)
+                }
+            } else if first {
+                if announce_thread(d, thread_id) is .Some(t) {
+                    tutor_note(mut s, mut d, t, "Sorry, planning failed: $message\n\nOpen the Lessons tab to try again.", true)
+                } else {
+                    error(mut s, message)
+                }
+            } else if thread_id is .Some(t) {
+                tutor_note(mut s, mut d, t, "Sorry, that did not work: $message", true)
+            } else {
+                error(mut s, message)
+            }
+        },
+        .Reply { thread_id } => {
+            let kept = streamed.trim_end()
+            let text = if !stopped { "Sorry, I could not answer: $message" } else if kept.trim().is_empty() { STOPPED_NOTE } else { "$kept\n\n${STOPPED_NOTE}" }
+            let m = tutor_message(mut s, text, .None)
+            m.rung = .Some(mint.model.RUNG_EXPLANATION)
+            if !stopped {
+                m.error = .Some(true)
+            }
+            append_messages(mut s, mut d, thread_id, [m])
+        },
+        .Quiz { thread_id, .. } => {
+            let text = if stopped { STOPPED_NOTE } else { "Sorry, that did not work: $message" }
+            tutor_note(mut s, mut d, thread_id, text, !stopped)
+        },
+        _ => {
+            if !stopped {
+                error(mut s, message)
+            }
+        },
+    }
+}
+
+/// Uses a decoded, checked answer.
+priv fn apply_answer(mut s: State, mut d: ClassData, job: PendingJob, text: str) fails { mint.jobs.JobError } {
+    match job.purpose {
+        .Intake { thread_id } => intake_answered(mut s, mut d, thread_id, mint.jobs.decode_intake_questions(text)?),
+        .Plan { thread_id, first, reason } => {
+            let draft = mint.jobs.decode_plan_curriculum(text)?
+            plan_answered(mut s, mut d, thread_id, first, reason, move draft)?
+        },
+        .Reply { thread_id } => {
+            let reply = mint.jobs.decode_text(text)?
+            let m = tutor_message(mut s, reply, .None)
+            m.rung = .Some(mint.model.RUNG_EXPLANATION)
+            append_messages(mut s, mut d, thread_id, [m])
+        },
+        .Quiz { thread_id, focus } => {
+            let quiz = mint.jobs.decode_quiz(text, focus)?
+            let widget = mint.model.Widget.Quiz { title: quiz.title.clone(), questions: quiz.questions.clone(), choices: .None }
+            append_messages(mut s, mut d, thread_id, [tutor_message(mut s, "", .Some(widget))])
+        },
+        .Brief { thread_id, topic_id, kind } => brief_answered(mut s, mut d, thread_id, topic_id, kind, text)?,
+        .CheckPrompt { session_id, kind, phase } => {
+            let question = mint.jobs.decode_check_prompt(text)?
+            prompt_answered(mut s, mut d, session_id, kind, phase, question)
+        },
+        .Judge { session_id, kind, answer } => {
+            let verdict = mint.jobs.decode_judge_answer(text)?
+            verdict_answered(mut s, mut d, session_id, kind, answer, verdict)
+        },
+        .Wrap { session_id } => wrap_answered(mut s, mut d, session_id, text)?,
+    }
+}
+
+/// A plain-language problem with an answer that decoded: shown as is, never retried.
+priv fn unusable(message: str) -> mint.jobs.JobError {
+    mint.jobs.JobError { kind: .Unusable, message: message.clone() }
+}

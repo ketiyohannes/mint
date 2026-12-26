@@ -1,0 +1,55 @@
+namespace mint.app
+
+test "a chat title drops a leading quote, keeps one line, and over 70 characters keeps 67 and an ellipsis" {
+    assert chat_title("> a quoted line\n\nWhat is a basis?") == "What is a basis?"
+    assert chat_title("  two\n  lines  ") == "two lines"
+    assert chat_title("") == "New chat"
+    assert chat_title("x".repeat(70)) == "x".repeat(70)
+    assert chat_title("x".repeat(71)) == "${"x".repeat(67)}…"
+}
+
+test "slash commands are read only at the start of a message" {
+    assert slash_command("/quiz") == .Some((mint.model.ChatCommand.Quiz, ""))
+    assert slash_command("/explain  Eigenvalues ") == .Some((mint.model.ChatCommand.Explain, "Eigenvalues"))
+    assert slash_command("/quizzes") == .None
+    assert slash_command("please /quiz me") == .None
+}
+
+test "an empty message or one with no class open is refused with a note" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let d = Driver.open(data(), at(NOW))
+        d.send(.Send("Hello"))
+        assert d.state.toasts.any { t => t.kind == .Error && t.text == NO_CLASS_MESSAGE }
+        d.send(.Send("   "))
+        assert d.state.toasts.any { t => t.kind == .Error && t.text == EMPTY_MESSAGE }
+        assert d.state.outbox.is_empty()
+    }
+}
+
+test "stopping a reply settles it at once and ignores its late answer" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        d.hold_model = true
+        d.send(.Send("What does the eigenvalue measure?"))
+        let thread_id = d.state.open_thread_id.clone() ?? ""
+        let job_id = d.state.jobs[0].id.clone()
+        d.send(.StreamDelta { job_id, text: "It measures" })
+        d.send(.Stop)
+        assert d.state.jobs.is_empty()
+        assert !d.state.open_chat_busy()
+        let stopped = last_message(d)
+        assert stopped.text == "It measures\n\n_Stopped._"
+        let count = (d.state.open_thread() ?? stopped_thread()).messages.len()
+        d.release()
+        assert (d.state.open_thread() ?? stopped_thread()).messages.len() == count
+        assert last_message(d).text == stopped.text
+        assert d.state.stream_text(thread_id) == .None
+    }
+}
+
+priv fn stopped_thread() -> mint.model.Thread {
+    mint.model.Thread { id: "", class_id: "", anchor: .General { context: .None }, title: "", messages: [], rung: 0, pinned: false, session_id: .None, item_id: .None, created_at: "", updated_at: "" }
+}

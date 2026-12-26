@@ -1,0 +1,89 @@
+namespace mint.app
+
+// The workers on real threads: requests leave `State.outbox` through `route`, results come back on
+// one channel, as the main loop runs them.
+
+/// Routes the outbox and applies results until every request has answered. Each file request and
+/// each model job ends in exactly one message that is not stream text.
+priv fn pump(mut s: State, io: std.sync.Channel<IoRequest>, model: std.sync.Channel<ModelRequest>, results: std.sync.Channel<Msg>, board: Shared<Mutex<Set<str>>>) -> u64 {
+    let pending: u64 = 0
+    let streamed: u64 = 0
+    loop {
+        for r in s.outbox {
+            if !(r is .Cancel(_)) {
+                pending += 1
+            }
+        }
+        route(std.mem.replace(mut s.outbox, []), io, model, board)
+        if pending == 0 {
+            return streamed
+        }
+        let .Ok(m) = try results.recv() else {
+            return streamed
+        }
+        if m is .StreamDelta { .. } || m is .StreamReset { .. } {
+            streamed += 1
+        } else {
+            pending -= 1
+        }
+        let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+        update(mut s, move m, mut cmds)
+    }
+}
+
+test "the threaded workers carry file work and a model job through their channels" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.tasks.PoolTasks, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let io: std.sync.Channel<IoRequest> = std.sync.Channel.new(0)
+        let model: std.sync.Channel<ModelRequest> = std.sync.Channel.new(0)
+        let results: std.sync.Channel<Msg> = std.sync.Channel.new(0)
+        let board = new_cancel_board()
+        let dir = data()
+        let s = State.new(at(NOW))
+        let streamed: u64 = 0
+        let questions = false
+        scope {
+            let file_worker = fork { io_worker(dir, io, results) }
+            let model_worker_task = fork { model_worker(model, results, board) }
+            streamed += pump(mut s, io, model, results, board)
+            assert s.booted
+            let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+            update(mut s, .SetProvider(.Demo), mut cmds)
+            update(mut s, .NewCourseFromFolder(FOLDER), mut cmds)
+            streamed += pump(mut s, io, model, results, board)
+            update(mut s, .Send("I want to understand eigenvectors."), mut cmds)
+            streamed += pump(mut s, io, model, results, board)
+            questions = s.open_thread().map({ move t => t.messages.len() == 2 && t.messages[1].widget is .Some(mint.model.Widget.Questions { .. }) }) ?? false
+            // Answering in words writes the plan; a question after it gets a streamed reply.
+            update(mut s, .Send("I know matrices and want it for graphics."), mut cmds)
+            streamed += pump(mut s, io, model, results, board)
+            update(mut s, .Send("What does the eigenvalue measure?"), mut cmds)
+            streamed += pump(mut s, io, model, results, board)
+            std.sync.Channel.close(io)
+            std.sync.Channel.close(model)
+            std.tasks.Task.join_ok(move file_worker)
+            std.tasks.Task.join_ok(move model_worker_task)
+        }
+        std.sync.Channel.release(move io)
+        std.sync.Channel.release(move model)
+        std.sync.Channel.release(move results)
+        close_cancel_board(move board)
+
+        assert s.jobs.is_empty()
+        assert s.streams.is_empty()
+        assert s.classes.len() == 1
+        assert s.classes[0].title == "Linear Algebra"
+        assert questions
+        assert s.classes[0].topics_total > 0
+        assert streamed > 0
+        let .Some(thread) = s.open_thread() else {
+            assert false
+            return
+        }
+        let reply = thread.messages[thread.messages.len() - 1].clone()
+        assert reply.role == .Tutor
+        assert !reply.text.is_empty()
+        assert reply.error.is_none()
+    }
+}

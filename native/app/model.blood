@@ -1,0 +1,98 @@
+namespace mint.app
+
+// The model executor: runs one `ModelRequest` on the provider Settings chose, reports streamed text
+// as it arrives, and ends every job with exactly one `JobDone` or `JobFailed`.
+
+/// The cancel board: the ids of jobs the learner stopped. Shared by the main loop, which adds to
+/// it, and the model workers, which stop a job they find on it and take its id off once the job
+/// has ended. A bare `Shared`, because a worker's `fork` can borrow one but not a struct around it.
+pub fn new_cancel_board() -> Shared<Mutex<Set<str>>> {
+    Shared.new_mutex(Set.new())
+}
+
+pub fn close_cancel_board(move board: Shared<Mutex<Set<str>>>) {
+    Shared.release_mutex(move board)
+}
+
+priv fn cancel_job(board: Shared<Mutex<Set<str>>>, job_id: str) {
+    Shared.with_mutex(board) { mut set =>
+        let _ = set.insert(job_id.clone())
+    }
+}
+
+priv fn is_cancelled(board: Shared<Mutex<Set<str>>>, job_id: str) -> bool {
+    Shared.with_mutex(board) { mut set => set.contains(job_id) }
+}
+
+priv fn forget_job(board: Shared<Mutex<Set<str>>>, job_id: str) {
+    Shared.with_mutex(board) { mut set =>
+        let _ = set.remove(job_id)
+    }
+}
+
+/// Runs `request`, sending stream text to `emit` as it arrives and the outcome last. `stopped`
+/// says whether the learner stopped a job; it is asked before the job and at every piece of text.
+pub fn run_model(request: ModelRequest, stopped: str -> bool, emit: (move Msg) -> ()) needs { http.Client, ui.desktop.CredentialHost } {
+    match request {
+        .Job(job) => emit(run_job(job, stopped, emit)),
+        .Check { provider, model } => emit(.ProviderChecked(check_provider(provider, model))),
+    }
+}
+
+/// What the Live runtime needs. A missing key leaves it blank, which every job reports as an auth failure.
+priv fn live_config(model: str) -> mint.agent.LiveConfig needs { ui.desktop.CredentialHost } {
+    let id = model.trim()
+    mint.agent.LiveConfig { api_key: mint.store.read_api_key() ?? "", model: if id.is_empty() { mint.agent.DEFAULT_MODEL } else { id.clone() } }
+}
+
+priv fn check_provider(provider: mint.model.Provider, model: str) -> mint.agent.ProviderCheck needs { http.Client, ui.desktop.CredentialHost } {
+    match provider {
+        .Demo => provide { mint.agent.Runtime.Demo } { mint.agent.Runtime.check() },
+        .Claude => {
+            let config = live_config(model)
+            provide { mint.agent.Runtime.Live(config) } { mint.agent.Runtime.check() }
+        },
+    }
+}
+
+priv fn run_job(job: ModelJob, stopped: str -> bool, emit: (move Msg) -> ()) -> Msg needs { http.Client, ui.desktop.CredentialHost } {
+    match job.provider {
+        .Demo => provide { mint.agent.Runtime.Demo } { run_on_runtime(job, stopped, emit) },
+        .Claude => {
+            let config = live_config(job.model)
+            provide { mint.agent.Runtime.Live(config) } { run_on_runtime(job, stopped, emit) }
+        },
+    }
+}
+
+priv fn run_on_runtime(job: ModelJob, stopped: str -> bool, emit: (move Msg) -> ()) -> Msg needs { mint.agent.Runtime } {
+    let cancel = std.tasks.CancelSource.new()
+    if stopped(job.id) {
+        cancel.cancel()
+    }
+    let result = try mint.agent.Runtime.run(job.request, cancel, { move event =>
+        // Asked as text arrives, so a stopped stream ends at its next piece.
+        if stopped(job.id) {
+            cancel.cancel()
+        }
+        match move event {
+            .Delta(text) => emit(.StreamDelta { job_id: job.id.clone(), text }),
+            .Reset => emit(.StreamReset { job_id: job.id.clone() }),
+            _ => {},
+        }
+    }, { call =>
+        if job.request.tools.is_empty() { mint.agent.ToolOutput.unknown(call) } else { mint.jobs.answer_tool(call, job.materials.clone()) }
+    })
+    std.tasks.CancelSource.close(move cancel)
+    match move result {
+        .Ok(r) => {
+            // A structured answer cut off at the token limit is not valid JSON.
+            if r.stop == .MaxTokens && job.request.schema.is_some() {
+                .JobFailed { job_id: job.id.clone(), error: mint.agent.AgentError { kind: .InvalidOutput, message: mint.jobs.INVALID_OUTPUT_MESSAGE } }
+            } else {
+                .JobDone { job_id: job.id.clone(), text: r.text }
+            }
+        },
+        .Err(e) => .JobFailed { job_id: job.id.clone(), error: e },
+    }
+}

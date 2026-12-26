@@ -1,0 +1,186 @@
+namespace mint.app
+
+/// The tabs of the panel beside the chat.
+@derive(std.Eq, Copy, Show)
+pub enum PanelTab {
+    Sources,
+    Lessons,
+}
+
+@derive(std.Eq, Copy, Show)
+pub enum ToastKind {
+    Info,
+    Error,
+}
+
+/// A short note over the window: a confirmation, or a failure no chat can show.
+@derive(std.Eq, Show)
+pub struct Toast {
+    pub id: u64,
+    pub kind: ToastKind,
+    pub text: str,
+}
+
+@derive(std.Eq, Show)
+pub struct TopicRef {
+    pub id: str,
+    pub title: str,
+}
+
+/// One row of the class list.
+@derive(std.Eq, Show)
+pub struct ClassSummary {
+    pub id: str,
+    pub title: str,
+    pub stage: mint.model.ClassStage,
+    pub topic: str,
+    pub updated_at: str,
+    pub hue: u32,
+    pub topics_total: u64,
+    pub topics_mastered: u64,
+    pub reviews_due: u64,
+    pub next_topic: Option<TopicRef>,
+}
+
+/// Files of a folder import, while it runs.
+@derive(std.Eq, Copy, Show)
+pub struct ImportProgress {
+    pub done: u64,
+    pub total: u64,
+}
+
+/// A class while it is loaded: its files as stored, its materials, and what the learning rules
+/// derive from them (kept current by `update`).
+pub struct ClassData {
+    pub meta: mint.model.ClassMeta,
+    pub state: mint.store.ClassState,
+    pub materials: Vec<mint.jobs.Material>,
+    /// Progress for the topics of the current plan, recomputed.
+    pub progress: Map<str, mint.model.TopicProgress>,
+    pub next_topic_id: Option<str>,
+    /// Topic ids whose review is due, most overdue first.
+    pub reviews_due: Vec<str>,
+    pub independence: mint.model.IndependenceState,
+    /// Set while the folder picked at creation is importing.
+    pub import: Option<ImportProgress>,
+    /// Steps that wait for the import to finish: the intake is about the materials.
+    pub waiting: Vec<Msg>,
+}
+
+/// Text streaming into a chat.
+@derive(std.Eq, Show)
+pub struct Stream {
+    pub thread_id: str,
+    pub job_id: str,
+    pub text: str,
+}
+
+/// What `update` does with a model job's answer. Each carries what the answer needs besides itself.
+@derive(std.Eq, Show)
+pub enum JobPurpose {
+    Intake { thread_id: str },
+    /// `thread_id` is the chat that announces the plan; `None` announces it in the intake chat.
+    Plan { thread_id: Option<str>, first: bool, reason: str },
+    Reply { thread_id: str },
+    Quiz { thread_id: str, focus: str },
+    Brief { thread_id: Option<str>, topic_id: str, kind: mint.model.SessionType },
+    CheckPrompt { session_id: str, kind: mint.model.CheckKind, phase: mint.model.Phase },
+    Judge { session_id: str, kind: mint.model.CheckKind, answer: str },
+    Wrap { session_id: str },
+}
+
+/// A model job that has not answered yet.
+@derive(std.Eq, Show)
+pub struct PendingJob {
+    pub id: str,
+    pub class_id: str,
+    /// What the activity line says while it runs ("Planning your curriculum").
+    pub label: str,
+    pub purpose: JobPurpose,
+    /// Kept for the one retry a schema failure gets.
+    pub request: mint.agent.JobRequest,
+    pub retried: bool,
+}
+
+/// Where the Sources tab is.
+@derive(std.Eq, Show)
+pub struct SourceView {
+    pub source_id: str,
+    pub section: Option<str>,
+}
+
+/// Screen state that must survive from frame to frame. No pixels: sizes and scroll belong to the UI.
+@derive(std.Eq, Show)
+pub struct ViewState {
+    pub panel_tab: PanelTab,
+    /// Composer drafts by chat id; `NEW_CHAT_DRAFT` is the empty chat's.
+    pub drafts: Map<str, str>,
+    /// Study-dock answers by `check_draft_key`.
+    pub check_drafts: Map<str, str>,
+    pub source: Option<SourceView>,
+    /// Whether the open lesson shows in the study dock.
+    pub dock_open: bool,
+}
+
+/// The key of the empty chat's composer draft.
+pub const NEW_CHAT_DRAFT: str = ""
+
+priv fn check_draft_key(session_id: str, kind: mint.model.CheckKind) -> str {
+    "${session_id}:${mint.learning.phase_label(mint.learning.check_phase(kind))}"
+}
+
+/// The whole app. The main loop owns one, sets `now` before each message, and hands `outbox` to the
+/// workers after each `update`.
+pub struct State {
+    /// The time `update` reads; it has no clock of its own.
+    pub now: std.time.Timestamp,
+    pub ids: IdGen,
+    pub booted: bool,
+    pub settings: mint.model.Settings,
+    pub has_key: bool,
+    /// The answer to the last Settings test.
+    pub provider_check: Option<mint.agent.ProviderCheck>,
+    pub checking_provider: bool,
+    /// Every class, most recently updated first.
+    pub classes: Vec<ClassSummary>,
+    pub loaded: Vec<ClassData>,
+    pub open_class_id: Option<str>,
+    /// The open chat; `None` shows the empty chat.
+    pub open_thread_id: Option<str>,
+    pub streams: Vec<Stream>,
+    pub jobs: Vec<PendingJob>,
+    pub toasts: Vec<Toast>,
+    pub view: ViewState,
+    /// Work for the workers, drained by the main loop after each `update`.
+    pub outbox: Vec<Request>,
+    priv next_toast: u64,
+    /// Messages `update` handles after the current one.
+    priv inbox: Vec<Msg>,
+    /// Classes whose derived fields and summary need recomputing.
+    priv dirty: Vec<str>,
+}
+
+/// A fresh app at `now`, asking the IO worker to boot it.
+pub fn State.new(now: std.time.Timestamp) -> State {
+    State {
+        now,
+        ids: IdGen { state: 0 },
+        booted: false,
+        settings: mint.model.Settings.defaults(),
+        has_key: false,
+        provider_check: .None,
+        checking_provider: false,
+        classes: [],
+        loaded: [],
+        open_class_id: .None,
+        open_thread_id: .None,
+        streams: [],
+        jobs: [],
+        toasts: [],
+        view: ViewState { panel_tab: .Sources, drafts: Map.new(), check_drafts: Map.new(), source: .None, dock_open: false },
+        outbox: [.Io(.Boot)],
+        next_toast: 1,
+        inbox: [],
+        dirty: [],
+    }
+}

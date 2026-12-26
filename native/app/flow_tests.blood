@@ -1,0 +1,344 @@
+namespace mint.app
+
+// The course path of `tests/e2e/flow.spec.ts`, run headless through `Driver` on the Demo runtime:
+// a class from a folder, the intake, the plan, a chat, a quiz, a whole lesson, and a reload.
+
+priv const NOW: str = "2026-12-26T09:00:00.000Z"
+priv const FOLDER: str = "/materials/Linear Algebra"
+
+priv fn at(iso: str) -> std.time.Timestamp {
+    std.time.parse_rfc3339(iso) ?? std.time.Timestamp { ns: 0 }
+}
+
+priv fn data() -> mint.store.DataDir {
+    mint.store.DataDir { root: "/data" }
+}
+
+/// The fixture Markdown and PDF, read from the repository before the in-memory disk takes over.
+priv struct Fixtures {
+    md: Vec<u8>,
+    pdf: Vec<u8>,
+}
+
+priv fn fixtures() -> Fixtures needs { std.sys.Fs } fails { std.sys.IoError } {
+    Fixtures { md: std.sys.Fs.read("sources/testdata/eigen.md")?, pdf: std.sys.Fs.read("sources/testdata/eigen.pdf")? }
+}
+
+priv fn put_folder(files: Fixtures) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(FOLDER)?
+    std.sys.Fs.write("$FOLDER/eigen.md", files.md)?
+    std.sys.Fs.write("$FOLDER/eigen.pdf", files.pdf)?
+}
+
+priv fn class_of(d: Driver) -> ClassData {
+    let i = d.state.open_class_index() ?? 0
+    d.state.loaded[i].clone()
+}
+
+/// The open chat's last message; a blank one when no chat is open.
+priv fn last_message(d: Driver) -> mint.model.ThreadMessage {
+    if d.state.open_thread() is .Some(thread) && !thread.messages.is_empty() {
+        return thread.messages[thread.messages.len() - 1].clone()
+    }
+    mint.model.ThreadMessage { id: "", role: .User, text: "", at: "", rung: .None, error: .None, widget: .None }
+}
+
+/// The first option of every question on a questions card.
+priv fn first_options(questions: Vec<mint.model.ChoiceQuestion>) -> Map<str, Vec<str>> {
+    let picked: Map<str, Vec<str>> = Map.new()
+    for q in questions {
+        let labels: Vec<str> = [q.options[0].label.clone()]
+        let _ = picked.insert(q.id.clone(), labels)
+    }
+    picked
+}
+
+priv fn long_answer() -> str {
+    "An eigenvector of a matrix keeps its direction when the matrix acts on it, so the matrix only stretches or shrinks it, and the eigenvalue is the factor of that stretch along the line."
+}
+
+/// A Demo class named after the fixture folder, through the intake and the first plan.
+priv fn planned_class(mut d: Driver) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
+    d.send(.SetProvider(.Demo))
+    d.send(.NewCourseFromFolder(FOLDER))
+    d.send(.Send("I want to understand eigenvectors for my graphics course."))
+    let card = last_message(d)
+    let .Some(mint.model.Widget.Questions { questions, .. }) = card.widget else {
+        assert false
+        return
+    }
+    let thread_id = d.state.open_thread_id.clone() ?? ""
+    d.send(.AnswerWidget { thread_id, message_id: card.id.clone(), answer: .Questions { answers: first_options(questions), note: .None } })
+}
+
+priv fn topic_count(c: ClassData) -> u64 {
+    mint.learning.all_topics(c.state.curriculum).len()
+}
+
+/// Starts the next topic's lesson in the open chat.
+priv fn start_next(mut d: Driver) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
+    let topic_id = class_of(d).next_topic_id ?? ""
+    d.send(.StartTopic(topic_id.clone()))
+    topic_id
+}
+
+/// Where the open lesson is; empty when none is open.
+priv fn step(d: Driver) -> str {
+    if d.state.open_lesson() is .Some(session) { lesson_where(session, d.state.settings.study_depth) } else { "" }
+}
+
+test "a course class runs from a folder of materials to a finished lesson, and reloads the same" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        assert d.state.booted
+        assert d.state.classes.is_empty()
+
+        // Settings: the Demo provider.
+        d.send(.SetProvider(.Demo))
+        assert d.state.settings.provider == .Demo
+
+        // A course class from the folder, named after it, with both files imported.
+        d.send(.NewCourseFromFolder(FOLDER))
+        assert d.state.classes.len() == 1
+        assert d.state.classes[0].title == "Linear Algebra"
+        let class_id = d.state.classes[0].id.clone()
+        assert d.state.open_class_id == .Some(class_id.clone())
+        let c = class_of(d)
+        assert c.import.is_none()
+        assert c.state.sources.len() == 2
+        assert c.materials.len() == 2
+        assert c.state.sources.any { s => s.kind == .Pdf }
+        assert c.state.sources.any { s => s.kind == .Markdown }
+
+        // The first message asks the intake questions.
+        d.send(.Send("I want to understand eigenvectors for my graphics course."))
+        let card = last_message(d)
+        assert card.role == .Tutor
+        let .Some(mint.model.Widget.Questions { questions, .. }) = card.widget else {
+            assert false
+            return
+        }
+        assert !questions.is_empty()
+
+        // Answering them writes the plan.
+        let thread_id = d.state.open_thread_id.clone() ?? ""
+        d.send(.AnswerWidget { thread_id: thread_id.clone(), message_id: card.id.clone(), answer: .Questions { answers: first_options(questions), note: .None } })
+        let c = class_of(d)
+        assert c.meta.stage == .Active
+        let lessons = topic_count(c)
+        assert lessons > 0
+        let plan = last_message(d)
+        assert plan.widget == .Some(mint.model.Widget.Plan { version: 1 })
+        assert plan.text.contains("$lessons lesson")
+        assert d.state.classes[0].topics_total == lessons
+        assert c.next_topic_id.is_some()
+
+        // A question gets a streamed reply that lands as a tutor message.
+        d.hold_model = true
+        d.send(.Send("What does the eigenvalue measure?"))
+        assert d.state.open_chat_busy()
+        let job_id = d.state.jobs[0].id.clone()
+        d.send(.StreamDelta { job_id: job_id.clone(), text: "It measures " })
+        d.send(.StreamDelta { job_id: job_id.clone(), text: "the stretch." })
+        assert d.state.stream_text(thread_id) == .Some("It measures the stretch.")
+        d.release()
+        assert !d.state.open_chat_busy()
+        assert d.state.stream_text(thread_id) == .None
+        let reply = last_message(d)
+        assert reply.role == .Tutor
+        assert !reply.text.is_empty()
+        assert reply.error.is_none()
+
+        // `/quiz` writes a quiz; answering it gives a score.
+        d.send(.Send("/quiz"))
+        let quiz = last_message(d)
+        let .Some(widget) = quiz.widget.clone() else {
+            assert false
+            return
+        }
+        let .Quiz { questions: quiz_questions, .. } = widget.clone() else {
+            assert false
+            return
+        }
+        assert !quiz_questions.is_empty()
+        let choices: Vec<u64> = []
+        for q in quiz_questions {
+            choices.push(q.answer)
+        }
+        d.send(.AnswerWidget { thread_id: thread_id.clone(), message_id: quiz.id.clone(), answer: .Quiz { choices } })
+        let answered = last_message(d)
+        assert quiz_score(answered.widget ?? widget) == .Some((quiz_questions.len(), quiz_questions.len()))
+
+        // The next topic's lesson: brief, reading, then a check per step.
+        let topic_id = start_next(mut d)
+        let .Some(session) = d.state.open_lesson() else {
+            assert false
+            return
+        }
+        assert session.topic_id == topic_id
+        assert session.brief.is_some()
+        assert d.state.view.dock_open
+        assert step(d) == "Brief · 1 of 6"
+        assert topic_action(class_of(d), topic_id) == .Some("Resume")
+        d.send(.LessonStep(.Read))
+        assert step(d) == "Read · 2 of 6"
+        d.send(.LessonNext)
+        assert step(d) == "Explain · 3 of 6"
+        d.send(.SetCheckDraft { kind: .Explain, text: "draft" })
+        assert d.state.check_draft(.Explain) == "draft"
+        d.send(.SubmitCheck { kind: .Explain, answer: long_answer() })
+        let .Some(session) = d.state.open_lesson() else {
+            assert false
+            return
+        }
+        assert session.attempts.len() == 1
+        assert session.attempts[0].verdict.clone().map({ move v => v.result }) == .Some(.Pass)
+        assert d.state.check_draft(.Explain) == ""
+        d.send(.LessonNext)
+        assert step(d) == "Apply · 4 of 6"
+        assert d.state.open_lesson().map({ move x => x.prompts.apply.is_some() }) == .Some(true)
+        d.send(.SubmitCheck { kind: .Apply, answer: long_answer() })
+        d.send(.LessonNext)
+        assert step(d) == "Distinguish · 5 of 6"
+        d.send(.SubmitCheck { kind: .Distinguish, answer: long_answer() })
+        d.send(.LessonNext)
+        assert step(d) == "Wrap up · 6 of 6"
+        let .Some(wrap) = d.state.open_lesson().and_then({ move x => x.wrap }) else {
+            assert false
+            return
+        }
+        let records: Vec<u64> = []
+        for i in 0..wrap.records.len() {
+            records.push(i)
+        }
+        let terms: Vec<u64> = []
+        for i in 0..wrap.terms.len() {
+            terms.push(i)
+        }
+        d.send(.FinishLesson { records, terms })
+        // The finished lesson stays in the dock, complete, until it is closed.
+        assert step(d) == "Complete"
+        assert d.state.toasts.any { t => t.text == "Session saved." }
+        d.send(.CloseLesson)
+        assert d.state.open_lesson().is_none()
+
+        // The topic is mastered, due for review tomorrow, and counts toward its part of the plan.
+        let c = class_of(d)
+        let .Some(ended) = c.state.sessions.find({ x => x.topic_id == topic_id }) else {
+            assert false
+            return
+        }
+        assert lesson_where(ended, d.state.settings.study_depth) == "Complete"
+        let progress = c.progress.get_cloned(topic_id) ?? mint.learning.empty_progress(topic_id)
+        assert progress.status == .Mastered
+        assert review_label(c, topic_id, d.state.now) == "due tomorrow"
+        assert review_label(c, topic_id, at("2026-12-24T09:00:00.000Z")) == "due in 3 days"
+        assert topic_action(c, topic_id) == .Some("Review")
+        let .Some(curriculum) = c.state.curriculum.clone() else {
+            assert false
+            return
+        }
+        let .Some(part) = curriculum.milestones.find({ m => m.topics.any({ t => t.id == topic_id }) }) else {
+            assert false
+            return
+        }
+        assert milestone_progress(c, part) == (1, part.topics.len())
+        assert d.state.classes[0].topics_mastered == 1
+        assert c.state.records.len() >= wrap.records.len()
+
+        // A fresh app on the same disk reads the same class back.
+        let before = class_of(d)
+        let reloaded = Driver.open(data(), at(NOW))
+        assert reloaded.state.classes.len() == 1
+        assert reloaded.state.classes[0] == d.state.classes[0]
+        reloaded.send(.OpenClass(class_id.clone()))
+        let after = class_of(reloaded)
+        assert after.meta == before.meta
+        assert after.state == before.state
+        assert after.progress == before.progress
+        assert after.materials.len() == before.materials.len()
+    }
+}
+
+test "changing the study depth mid-lesson changes its step count" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let _ = start_next(mut d)
+        assert step(d) == "Brief · 1 of 6"
+        d.send(.SetStudyDepth(.Quick))
+        assert step(d) == "Brief · 1 of 4"
+        d.send(.SetStudyDepth(.Standard))
+        assert step(d) == "Brief · 1 of 5"
+        d.send(.SetStudyDepth(.Thorough))
+        assert step(d) == "Brief · 1 of 6"
+    }
+}
+
+test "a chat can be deleted and a lesson removed from the plan" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        d.send(.NewChat)
+        d.send(.Send("What is a characteristic equation?"))
+        let chats = class_of(d).state.threads.len()
+        let chat_id = d.state.open_thread_id.clone() ?? ""
+        d.send(.DeleteChat(chat_id.clone()))
+        assert class_of(d).state.threads.len() == chats - 1
+        assert d.state.open_thread_id != .Some(chat_id)
+
+        let lessons = topic_count(class_of(d))
+        let topic_id = class_of(d).next_topic_id ?? ""
+        d.send(.RemoveTopic(topic_id.clone()))
+        let c = class_of(d)
+        assert topic_count(c) == lessons - 1
+        assert mint.learning.find_topic(c.state.curriculum, topic_id).is_none()
+        assert d.state.classes[0].topics_total == lessons - 1
+    }
+}
+
+test "a deleted class stays deleted when its running work finishes" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let class_id = d.state.open_class_id.clone() ?? ""
+        let folder = data().class_path(class_id)?
+        assert std.sys.Fs.exists(folder)?
+        d.hold_model = true
+        d.send(.Send("Why do eigenvectors matter?"))
+        d.send(.DeleteClass(class_id.clone()))
+        assert !std.sys.Fs.exists(folder)?
+        d.release()
+        assert !std.sys.Fs.exists(folder)?
+        assert d.state.classes.is_empty()
+        assert d.state.loaded.is_empty()
+        assert d.state.jobs.is_empty()
+        assert !d.state.toasts.any({ t => t.kind == .Error })
+    }
+}
+
+test "Claude without a key answers the first job with the auth message" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        assert d.state.settings.provider == .Claude
+        assert !d.state.has_key
+        d.send(.NewCourseFromFolder(FOLDER))
+        d.send(.Send("I want to understand eigenvectors."))
+        let message = last_message(d)
+        assert message.role == .Tutor
+        assert message.error == .Some(true)
+        assert message.text.contains(mint.agent.AUTH_MESSAGE)
+        assert d.state.jobs.is_empty()
+        assert class_of(d).meta.stage == .Intake
+    }
+}

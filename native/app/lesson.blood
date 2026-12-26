@@ -1,0 +1,479 @@
+namespace mint.app
+
+// Lessons (`SessionService` in the Electron app): brief, reading, the checks the study depth asks
+// for, wrap. `mint.learning` decides what each step may do; this file runs the jobs and the writes.
+
+pub const NO_PLAN_MESSAGE: str = "There is no plan yet. Answer the intake questions first."
+pub const NO_LESSON_MESSAGE: str = "There is no open lesson."
+pub const TOPIC_GONE_MESSAGE: str = "That topic is not in the curriculum anymore."
+pub const SESSION_GONE_MESSAGE: str = "That session no longer exists."
+
+priv fn session_index(d: ClassData, id: str) -> Option<u64> {
+    d.state.sessions.find_index { x => x.id == id }
+}
+
+/// The index of the class's open lesson.
+priv fn open_session(d: ClassData) -> Option<u64> {
+    let .Some(id) = d.meta.open_lesson_id.clone() else {
+        return .None
+    }
+    session_index(d, id)
+}
+
+/// Whether a session has ended.
+priv fn has_ended(session: mint.model.Session) -> bool {
+    session.ended_at is .Some(at) && !at.is_empty()
+}
+
+/// The open lesson as every chat's tutor sees it, with the answer being written in the dock.
+priv fn lesson_input(s: State, d: ClassData) -> Option<mint.jobs.OpenLesson> {
+    let .Some(i) = open_session(d) else {
+        return .None
+    }
+    let session = d.state.sessions[i].clone()
+    let draft: Option<mint.jobs.StudyDraft> = .None
+    if !has_ended(session) && mint.learning.phase_check(session.phase) is .Some(kind) {
+        if s.view.check_drafts.get_cloned(check_draft_key(session.id, kind)) is .Some(text) && !text.trim().is_empty() {
+            draft = .Some(mint.jobs.StudyDraft { kind, text: mint.learning.clip(text, MAX_MESSAGE) })
+        }
+    }
+    let topic = mint.learning.find_topic(d.state.curriculum, session.topic_id)
+    let steps = mint.learning.session_phases(session, s.settings.study_depth)
+    .Some(mint.jobs.OpenLesson { session, topic, steps, draft })
+}
+
+/// Sets or clears the open lesson. Not a content change, so the class keeps its place in the list.
+priv fn set_open_lesson(mut s: State, mut d: ClassData, session_id: Option<str>) {
+    if d.meta.open_lesson_id == session_id {
+        return
+    }
+    d.meta.open_lesson_id = session_id.clone()
+    save_meta(mut s, d)
+}
+
+/// The topic's progress, recomputed for the whole plan, written.
+priv fn set_progress(mut s: State, mut d: ClassData, move p: mint.model.TopicProgress) {
+    d.state.progress.insert(p.topic_id.clone(), p)
+    d.state.progress = mint.learning.refresh_progress(d.state.curriculum, std.mem.replace(mut d.state.progress, Map.new()))
+    save_state(mut s, d, .Progress)
+}
+
+/// Records the independence score now, for its trend.
+priv fn snapshot_independence(mut s: State, mut d: ClassData) {
+    let state = mint.learning.compute_independence(d.state.help_events, d.state.sessions, d.state.independence_history.clone())
+    d.state.independence_history = mint.learning.append_history(std.mem.replace(mut d.state.independence_history, []), state.score, s.now)
+    save_state(mut s, d, .IndependenceHistory)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Starting
+// ---------------------------------------------------------------------------------------------
+
+priv fn start_topic(mut s: State, topic_id: str) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    if mint.learning.find_topic(d.state.curriculum, topic_id).is_none() {
+        error(mut s, TOPIC_GONE_MESSAGE)
+    } else {
+        start_lesson(mut s, mut d, s.open_thread_id.clone(), topic_id)
+    }
+    put_class(mut s, move d)
+}
+
+/// Starts (or picks up) a lesson in the chat that is showing; a bare `/lesson` takes the next one.
+priv fn start_lesson(mut s: State, mut d: ClassData, thread_id: Option<str>, arg: str) {
+    if d.state.curriculum.is_none() {
+        error(mut s, NO_PLAN_MESSAGE)
+        return
+    }
+    let found = if arg.is_empty() {
+        let next = d.reviews_due.get_cloned(0) ?? (d.next_topic_id.clone() ?? "")
+        mint.learning.find_topic(d.state.curriculum, next)
+    } else {
+        find_topic_by_name(d, arg)
+    }
+    let .Some(topic) = found else {
+        error(mut s, if arg.is_empty() { "Every lesson is done. Review one from the Lessons tab, or extend the plan." } else { "No lesson matches \"$arg\"." })
+        return
+    }
+    let kind = mint.learning.lesson_type(d.progress, topic.id)
+    if mint.learning.open_session_index(d.state.sessions, topic.id, kind) is .Some(i) && d.state.sessions[i].brief.is_some() {
+        // A lesson already under way picks up where it was.
+        let session_id = d.state.sessions[i].id.clone()
+        set_open_lesson(mut s, mut d, .Some(session_id.clone()))
+        announce_lesson(mut s, mut d, thread_id, topic, kind, session_id)
+        return
+    }
+    if s.jobs.any({ j => j.class_id == d.meta.id && j.purpose is .Brief { .. } }) {
+        error(mut s, "A lesson is already being prepared.")
+        return
+    }
+    let label = if kind == .Review { "Preparing your review" } else { "Writing your session brief" }
+    let request = mint.jobs.build_lesson_brief(context(d), topic, kind)
+    start_job(mut s, d, label, .Brief { thread_id: thread_id.clone(), topic_id: topic.id.clone(), kind }, move request)
+}
+
+priv fn brief_answered(mut s: State, mut d: ClassData, thread_id: Option<str>, topic_id: str, kind: mint.model.SessionType, text: str) fails { mint.jobs.JobError } {
+    let .Some(topic) = mint.learning.find_topic(d.state.curriculum, topic_id) else {
+        fail unusable(TOPIC_GONE_MESSAGE)
+    }
+    let brief = mint.jobs.decode_lesson_brief(text, context(d), topic)?
+    let open = mint.learning.open_session_index(d.state.sessions, topic_id, kind)
+    let session = if open is .Some(i) { d.state.sessions[i].clone() } else { mint.learning.new_session(s.ids.next_id("ses"), d.meta.id, topic_id, kind, s.now) }
+    session.brief = .Some(brief.clone())
+    let session_id = session.id.clone()
+    let depth = s.settings.study_depth
+    set_progress(mut s, mut d, mint.learning.start_progress(d.state.progress.lookup(topic_id), session, depth, s.now))
+    if open is .Some(i) {
+        let _ = std.mem.replace(mut d.state.sessions[i], move session)
+    } else {
+        d.state.sessions.push(session)
+    }
+    save_state(mut s, d, .Sessions)
+    set_open_lesson(mut s, mut d, .Some(session_id.clone()))
+    announce_lesson(mut s, mut d, thread_id, topic, kind, session_id)
+    // The first reading opens in the panel beside the lesson.
+    if brief.readings.get_cloned(0) is .Some(r) {
+        s.view.source = .Some(SourceView { source_id: r.source_id.clone(), section: .Some(r.section.clone()) })
+        s.view.panel_tab = .Sources
+    }
+}
+
+/// The lesson's message in the chat that is showing (or a chat of its own), and the dock opens.
+priv fn announce_lesson(mut s: State, mut d: ClassData, thread_id: Option<str>, topic: mint.model.Topic, kind: mint.model.SessionType, session_id: str) {
+    let word = if kind == .Review { "Review" } else { "Lesson" }
+    let text = "**$word: ${topic.title}.** ${topic.objective}\n\nAsk me anything about it here."
+    let widget = mint.model.Widget.Lesson { session_id: session_id.clone() }
+    let m = tutor_message(mut s, text, .Some(widget))
+    if thread_id is .Some(t) && thread_index(d, t) is .Some(i) {
+        d.state.threads[i].session_id = .Some(session_id.clone())
+        append_messages(mut s, mut d, t, [m])
+        s.open_thread_id = .Some(t.clone())
+    } else {
+        let id = create_chat(mut s, mut d, "$word: ${topic.title}", [m], .Some(session_id.clone()), .None)
+        s.open_thread_id = .Some(id)
+    }
+    s.view.dock_open = true
+}
+
+priv fn resume_lesson(mut s: State, session_id: str) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    if session_index(d, session_id).is_none() {
+        error(mut s, SESSION_GONE_MESSAGE)
+    } else {
+        set_open_lesson(mut s, mut d, .Some(session_id.clone()))
+        s.view.dock_open = true
+    }
+    put_class(mut s, move d)
+}
+
+/// The dock closes; the lesson stays in progress, to resume from the Lessons tab.
+priv fn close_lesson(mut s: State) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    set_open_lesson(mut s, mut d, .None)
+    s.view.dock_open = false
+    put_class(mut s, move d)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Steps
+// ---------------------------------------------------------------------------------------------
+
+priv fn lesson_step(mut s: State, phase: mint.model.Phase) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    if open_session(d) is .Some(i) {
+        set_phase(mut s, mut d, i, phase)
+    } else {
+        error(mut s, NO_LESSON_MESSAGE)
+    }
+    put_class(mut s, move d)
+}
+
+priv fn lesson_next(mut s: State) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    if open_session(d) is .Some(i) {
+        let session = d.state.sessions[i].clone()
+        let phases = mint.learning.session_phases(session, s.settings.study_depth)
+        let at = phases.find_index { p => p == session.phase }
+        let next = if at is .Some(k) { phases.get_cloned(k + 1) } else { phases.get_cloned(0) }
+        if next is .Some(p) {
+            set_phase(mut s, mut d, i, p)
+        } else {
+            error(mut s, "This lesson has no step after this one.")
+        }
+    } else {
+        error(mut s, NO_LESSON_MESSAGE)
+    }
+    put_class(mut s, move d)
+}
+
+/// Moves a lesson to `phase`, writing the check's prompt or the wrap first when the step needs one.
+priv fn set_phase(mut s: State, mut d: ClassData, i: u64, phase: mint.model.Phase) {
+    let session = d.state.sessions[i].clone()
+    if session_busy(s, session.id) {
+        return
+    }
+    let depth = s.settings.study_depth
+    let allowed = try mint.learning.check_step(session, phase, depth)
+    if allowed is .Err(e) {
+        error(mut s, e.message())
+        return
+    }
+    if mint.learning.missing_prompt(session, phase) is .Some(kind) {
+        // Explaining back uses the brief's own questions: no model call.
+        if mint.jobs.check_question_from_brief(kind, session.brief) is .Some(q) {
+            let _ = std.mem.replace(mut d.state.sessions[i], mint.learning.set_prompt(session.clone(), kind, q.prompt, q.language))
+        } else {
+            let .Some(topic) = mint.learning.find_topic(d.state.curriculum, session.topic_id) else {
+                error(mut s, TOPIC_GONE_MESSAGE)
+                return
+            }
+            let request = mint.jobs.build_check_prompt(context(d), topic, kind)
+            start_job(mut s, d, "Preparing a check", .CheckPrompt { session_id: session.id.clone(), kind, phase }, move request)
+            return
+        }
+    }
+    if mint.learning.needs_wrap(d.state.sessions[i], phase) {
+        let .Some(topic) = mint.learning.find_topic(d.state.curriculum, session.topic_id) else {
+            error(mut s, TOPIC_GONE_MESSAGE)
+            return
+        }
+        let request = mint.jobs.build_lesson_wrap(context(d), topic, d.state.sessions[i])
+        start_job(mut s, d, "Wrapping up", .Wrap { session_id: session.id.clone() }, move request)
+        return
+    }
+    enter(mut s, mut d, i, phase)
+}
+
+/// The lesson on `phase`; the topic asks for the checks the lesson has now, at the current depth.
+priv fn enter(mut s: State, mut d: ClassData, i: u64, phase: mint.model.Phase) {
+    let depth = s.settings.study_depth
+    let moved = try mint.learning.enter_phase(d.state.sessions[i].clone(), phase, depth)
+    match move moved {
+        .Ok(session) => {
+            let p = mint.learning.required_progress(d.state.progress.lookup(session.topic_id), session, depth, s.now)
+            let _ = std.mem.replace(mut d.state.sessions[i], move session)
+            save_state(mut s, d, .Sessions)
+            set_progress(mut s, mut d, move p)
+        },
+        .Err(e) => {
+            // The prompt or wrap that was written is kept for when the step is allowed again.
+            save_state(mut s, d, .Sessions)
+            error(mut s, e.message())
+        },
+    }
+}
+
+priv fn prompt_answered(mut s: State, mut d: ClassData, session_id: str, kind: mint.model.CheckKind, phase: mint.model.Phase, question: mint.jobs.CheckQuestion) {
+    let .Some(i) = session_index(d, session_id) else {
+        return
+    }
+    let _ = std.mem.replace(mut d.state.sessions[i], mint.learning.set_prompt(d.state.sessions[i].clone(), kind, question.prompt, question.language))
+    enter(mut s, mut d, i, phase)
+}
+
+priv fn wrap_answered(mut s: State, mut d: ClassData, session_id: str, text: str) fails { mint.jobs.JobError } {
+    let .Some(i) = session_index(d, session_id) else {
+        return
+    }
+    let wrap = mint.jobs.decode_lesson_wrap(text, d.state.sessions[i].topic_id, d.state.glossary)?
+    d.state.sessions[i].wrap = .Some(wrap)
+    enter(mut s, mut d, i, .Wrap)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Checks
+// ---------------------------------------------------------------------------------------------
+
+priv fn set_check_draft(mut s: State, kind: mint.model.CheckKind, text: str) {
+    let .Some(class_id) = s.open_class_id.clone() else {
+        return
+    }
+    let .Some(ci) = class_index(s, class_id) else {
+        return
+    }
+    let .Some(i) = open_session(s.loaded[ci]) else {
+        return
+    }
+    let key = check_draft_key(s.loaded[ci].state.sessions[i].id, kind)
+    s.view.check_drafts.insert(key, text.clone())
+}
+
+priv fn submit_check(mut s: State, kind: mint.model.CheckKind, answer: str) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    submit_in_class(mut s, mut d, kind, answer)
+    put_class(mut s, move d)
+}
+
+priv fn submit_in_class(mut s: State, mut d: ClassData, kind: mint.model.CheckKind, answer: str) {
+    let .Some(i) = open_session(d) else {
+        error(mut s, NO_LESSON_MESSAGE)
+        return
+    }
+    let session = d.state.sessions[i].clone()
+    if session_busy(s, session.id) {
+        return
+    }
+    let checked = try mint.learning.checked_answer(session, kind, answer)
+    let text = match checked {
+        .Ok(t) => t.clone(),
+        .Err(e) => {
+            error(mut s, e.message())
+            return
+        },
+    }
+    let .Some(topic) = mint.learning.find_topic(d.state.curriculum, session.topic_id) else {
+        error(mut s, TOPIC_GONE_MESSAGE)
+        return
+    }
+    let request = mint.jobs.build_judge_answer(context(d), topic, session, kind, text)
+    start_job(mut s, d, "Checking your answer", .Judge { session_id: session.id.clone(), kind, answer: text }, move request)
+}
+
+priv fn verdict_answered(mut s: State, mut d: ClassData, session_id: str, kind: mint.model.CheckKind, answer: str, move verdict: mint.model.Verdict) {
+    let .Some(i) = session_index(d, session_id) else {
+        return
+    }
+    let passed = verdict.result == .Pass
+    let result = verdict.result
+    let prompt = mint.learning.check_prompt(d.state.sessions[i].prompts, kind) ?? ""
+    d.state.sessions[i].attempts.push(mint.model.CheckAttempt { id: s.ids.next_id("att"), kind, prompt, answer: answer.clone(), at: mint.model.iso(s.now), verdict: .Some(verdict) })
+    let session = d.state.sessions[i].clone()
+    save_state(mut s, d, .Sessions)
+    set_progress(mut s, mut d, mint.learning.progress_after_check(d.state.progress.lookup(session.topic_id), session, kind, result, s.settings.study_depth, s.now))
+    snapshot_independence(mut s, mut d)
+    // A pass empties the answer box; anything else keeps the answer there to improve.
+    if passed {
+        if s.view.check_drafts.remove(check_draft_key(session_id, kind)) is .Some(_) {}
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Finishing
+// ---------------------------------------------------------------------------------------------
+
+priv fn finish_lesson(mut s: State, records: Vec<u64>, terms: Vec<u64>) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    if open_session(d) is .Some(i) {
+        finish_session(mut s, mut d, i, records, terms)
+    } else {
+        error(mut s, NO_LESSON_MESSAGE)
+    }
+    put_class(mut s, move d)
+}
+
+/// Closes the lesson, keeping only the records and terms the learner accepted.
+priv fn finish_session(mut s: State, mut d: ClassData, i: u64, records: Vec<u64>, terms: Vec<u64>) {
+    let session = d.state.sessions[i].clone()
+    if has_ended(session) || session_busy(s, session.id) {
+        return
+    }
+    if session.wrap is .Some(wrap) {
+        let picked = mint.learning.pick_accepted(wrap.records, records)
+        let ids: Vec<str> = []
+        for _ in picked {
+            ids.push(s.ids.next_id("lr"))
+        }
+        let added = mint.learning.new_records(d.state.records, picked, ids, .Some(session.id.clone()), .Some(session.topic_id.clone()), s.now)
+        for r in move added {
+            d.state.records.push(r)
+        }
+        let chosen = mint.learning.pick_accepted(wrap.terms, terms)
+        let term_ids: Vec<str> = []
+        for _ in chosen {
+            term_ids.push(s.ids.next_id("term"))
+        }
+        d.state.glossary = mint.learning.merge_terms(std.mem.replace(mut d.state.glossary, []), chosen, term_ids, s.now)
+        save_state(mut s, d, .Records)
+        save_state(mut s, d, .Glossary)
+    }
+    let depth = s.settings.study_depth
+    let after = mint.learning.progress_after_finish(d.state.progress.lookup(session.topic_id), session, depth, s.now)
+    let finished = mint.learning.finish_session(move session, s.now)
+    let _ = std.mem.replace(mut d.state.sessions[i], move finished)
+    save_state(mut s, d, .Sessions)
+    if after is .Some(p) {
+        set_progress(mut s, mut d, p.clone())
+    }
+    snapshot_independence(mut s, mut d)
+    touch(mut d, s.now)
+    save_meta(mut s, d)
+    info(mut s, SESSION_SAVED_MESSAGE)
+}
+
+/// Ends the open lesson now: one with answers is kept (its passed checks stay passed), one without is dropped.
+priv fn end_lesson_early(mut s: State) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    if open_session(d) is .Some(i) {
+        let session = d.state.sessions[i].clone()
+        if !session_busy(s, session.id) {
+            match mint.learning.abandon_session(move session, s.now) {
+                .Some(kept) => {
+                    let _ = std.mem.replace(mut d.state.sessions[i], kept.clone())
+                },
+                .None => {
+                    if (try d.state.sessions.remove(i)) is .Ok(_) {}
+                },
+            }
+            save_state(mut s, d, .Sessions)
+            set_open_lesson(mut s, mut d, .None)
+            s.view.dock_open = false
+        }
+    } else {
+        error(mut s, NO_LESSON_MESSAGE)
+    }
+    put_class(mut s, move d)
+}
+
+/// Takes a lesson out of the plan with what belongs to it alone (its progress and lesson runs);
+/// records, terms and chats stay.
+priv fn remove_topic(mut s: State, topic_id: str) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    remove_in_class(mut s, mut d, topic_id)
+    put_class(mut s, move d)
+}
+
+priv fn remove_in_class(mut s: State, mut d: ClassData, topic_id: str) {
+    let next: Option<mint.model.Curriculum> = if d.state.curriculum is .Some(c) { mint.learning.without_topic(c, topic_id, s.now) } else { .None }
+    let .Some(curriculum) = next else {
+        error(mut s, "That lesson is not in the plan anymore.")
+        return
+    }
+    d.state.curriculum = .Some(curriculum)
+    let removed: Vec<str> = []
+    for x in d.state.sessions {
+        if x.topic_id == topic_id {
+            removed.push(x.id.clone())
+        }
+    }
+    d.state.sessions.retain { x => x.topic_id != topic_id }
+    // Planned again later, the lesson starts from nothing.
+    if d.state.progress.shift_remove(topic_id) is .Some(_) {}
+    d.state.progress = mint.learning.refresh_progress(d.state.curriculum, std.mem.replace(mut d.state.progress, Map.new()))
+    if d.meta.open_lesson_id is .Some(open) && removed.contains(open) {
+        d.meta.open_lesson_id = .None
+        s.view.dock_open = false
+    }
+    touch(mut d, s.now)
+    save_state(mut s, d, .Curriculum)
+    save_state(mut s, d, .Sessions)
+    save_state(mut s, d, .Progress)
+    save_meta(mut s, d)
+}

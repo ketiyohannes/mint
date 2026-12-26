@@ -1,0 +1,157 @@
+namespace mint.app
+
+// The IO executor: runs one `IoRequest` against the data folder and answers the `Msg` that reports
+// it. Only the IO worker calls it, one request at a time in order, so it is the single writer the
+// store relies on.
+
+/// Runs `request` and reports what happened. Never fails: a failure is a message for `update`.
+pub fn run_io(dir: mint.store.DataDir, request: IoRequest) -> Msg needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost } {
+    match request {
+        .Boot => boot(dir),
+        .SaveSettings(settings) => {
+            try {
+                .SettingsSaved(dir.write_settings(settings.clone())?)
+            } catch {
+                std.sys.IoError { kind, path } => .SaveFailed { class_id: .None, message: unexpected("could not save settings (${kind} at ${path})") },
+            }
+        },
+        .SaveKey(key) => save_key(key),
+        .LoadClass(class_id) => load_class(dir, class_id),
+        .CreateClass(meta) => written(.Some(meta.id.clone()), try write(dir, request)),
+        .WriteClass(meta) => written(.Some(meta.id.clone()), try write(dir, request)),
+        .DeleteClass(class_id) => written(.Some(class_id.clone()), try write(dir, request)),
+        .WriteState { class_id, .. } => written(.Some(class_id.clone()), try write(dir, request)),
+        .ExpandFolder { class_id, paths } => {
+            let expanded = mint.sources.expand_paths(paths)
+            .FolderExpanded { class_id: class_id.clone(), files: expanded.files, truncated: expanded.truncated }
+        },
+        .ImportFile { class_id, path, source } => import_one(dir, class_id, path, source),
+    }
+}
+
+/// The message for a write's outcome.
+priv fn written(class_id: Option<str>, move outcome: Result<(), StoreFailure>) -> Msg {
+    match move outcome {
+        .Ok(_) => .Saved,
+        .Err(e) => .SaveFailed { class_id: class_id.clone(), message: e.message.clone() },
+    }
+}
+
+/// A store failure as one value, so a write's `try` can carry either kind.
+@derive(std.Eq, Show)
+pub struct StoreFailure {
+    pub message: str,
+}
+
+/// Runs one of the class writes.
+priv fn write(dir: mint.store.DataDir, request: IoRequest) needs { std.sys.Fs, std.sys.Random } fails { StoreFailure } {
+    try {
+        match request {
+            .CreateClass(meta) => dir.create_class(meta.clone())?,
+            .WriteClass(meta) => dir.write_class(meta.clone())?,
+            .DeleteClass(class_id) => dir.delete_class(class_id)?,
+            .WriteState { class_id, file } => dir.write_state_file(class_id, file.clone())?,
+            _ => {},
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail StoreFailure { message: unexpected("${kind} at ${path}") },
+        mint.store.Error.ClassGone { .. } => fail StoreFailure { message: CLASS_GONE_MESSAGE },
+        mint.store.Error.InvalidId { id } => fail StoreFailure { message: unexpected("invalid id ${id}") },
+        mint.store.Error.NoHome => fail StoreFailure { message: unexpected("there is no home folder to keep data in") },
+    }
+}
+
+priv fn save_key(key: str) -> Msg needs { ui.desktop.CredentialHost } {
+    try {
+        mint.store.save_api_key(key)?
+        .KeySaved { has_key: mint.store.has_api_key() }
+    } catch {
+        ui.desktop.CredentialError.Unsupported => .SaveFailed { class_id: .None, message: "Secure storage is not available on this system, so keys cannot be saved." },
+        ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.InvalidKey | ui.desktop.CredentialError.InvalidSecret | ui.desktop.CredentialError.AccessDenied | ui.desktop.CredentialError.Failed => .SaveFailed { class_id: .None, message: "The key could not be saved in the Keychain." },
+    }
+}
+
+/// Settings, whether a key is saved, and every class with what its list row needs.
+pub fn boot(dir: mint.store.DataDir) -> Msg needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost } {
+    let seed = seed_from(std.sys.Random.bytes(8) ?? [])
+    let has_key = mint.store.has_api_key()
+    match try read_all(dir) {
+        .Ok((settings, classes)) => .Booted(Boot { settings, has_key, classes, seed, error: .None }),
+        .Err(e) => .Booted(Boot { settings: mint.model.Settings.defaults(), has_key, classes: [], seed, error: .Some(e.message) }),
+    }
+}
+
+priv fn read_all(dir: mint.store.DataDir) -> (mint.model.Settings, Vec<ClassListing>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreFailure } {
+    try {
+        let settings = dir.read_settings()?
+        let classes: Vec<ClassListing> = []
+        for meta in dir.list_classes()? {
+            let state = dir.read_state(meta.id)?
+            classes.push(ClassListing { meta: meta.clone(), curriculum: state.curriculum.clone(), progress: state.progress.clone() })
+        }
+        (settings, classes)
+    } catch {
+        std.sys.IoError { kind, path } => fail StoreFailure { message: unexpected("could not read the data folder (${kind} at ${path})") },
+        mint.store.Error.InvalidId { id } => fail StoreFailure { message: unexpected("invalid id ${id}") },
+        mint.store.Error.ClassGone { .. } | mint.store.Error.NoHome => fail StoreFailure { message: unexpected("could not read the data folder") },
+    }
+}
+
+/// The first eight bytes as a number, so ids differ from run to run.
+priv fn seed_from(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min(bytes.len(), 8) {
+        n = (n << 8) | bytes[i].to_u64()
+    }
+    n
+}
+
+/// A class's files and the text of each of its sources.
+priv fn load_class(dir: mint.store.DataDir, class_id: str) -> Msg needs { std.sys.Fs, std.sys.Clock } {
+    match try read_class_files(dir, class_id) {
+        .Ok((meta, state, materials)) => .ClassLoaded { class_id: class_id.clone(), meta, state, materials },
+        .Err(e) => .LoadFailed { class_id: class_id.clone(), message: e.message },
+    }
+}
+
+priv fn read_class_files(dir: mint.store.DataDir, class_id: str) -> (Option<mint.model.ClassMeta>, mint.store.ClassState, Vec<mint.jobs.Material>) needs { std.sys.Fs, std.sys.Clock } fails { StoreFailure } {
+    try {
+        let meta = dir.read_class(class_id)?
+        let state = dir.read_state(class_id)?
+        let materials: Vec<mint.jobs.Material> = []
+        for source in state.sources {
+            // A source whose files are gone is left out; its entry stays for the learner to see.
+            if dir.read_source(class_id, source.id)? is .Some(doc) {
+                let content = dir.read_source_content(class_id, source.id)? ?? mint.sources.content_md(doc)
+                materials.push(mint.jobs.Material { doc, content })
+            }
+        }
+        (meta, state, materials)
+    } catch {
+        std.sys.IoError { kind, path } => fail StoreFailure { message: unexpected("could not read the class (${kind} at ${path})") },
+        mint.store.Error.ClassGone { .. } | mint.store.Error.NoHome => fail StoreFailure { message: CLASS_GONE_MESSAGE },
+        mint.store.Error.InvalidId { .. } => fail StoreFailure { message: CLASS_GONE_MESSAGE },
+    }
+}
+
+/// Imports one file and stores it as a source of the class.
+priv fn import_one(dir: mint.store.DataDir, class_id: str, path: str, source: mint.sources.NewSource) -> Msg needs { std.sys.Fs, std.sys.Random } {
+    match try import_and_store(dir, path, source) {
+        .Ok(material) => .FileImported { class_id: class_id.clone(), material },
+        .Err(e) => .ImportFailed { class_id: class_id.clone(), file: path.clone(), message: e.message },
+    }
+}
+
+priv fn import_and_store(dir: mint.store.DataDir, path: str, source: mint.sources.NewSource) -> mint.jobs.Material needs { std.sys.Fs, std.sys.Random } fails { StoreFailure } {
+    try {
+        let got = mint.sources.import_file(path, source)?
+        let content = mint.sources.content_md(got.doc)
+        let stored = dir.write_source(got.doc.clone(), content, .Some(mint.store.OriginalFile { bytes: got.original.clone(), ext: got.ext.clone() }))?
+        mint.jobs.Material { doc: stored, content }
+    } catch {
+        mint.sources.ImportError { message } => fail StoreFailure { message: message.clone() },
+        std.sys.IoError { kind, path: at } => fail StoreFailure { message: unexpected("${kind} at ${at}") },
+        mint.store.Error.ClassGone { .. } | mint.store.Error.NoHome => fail StoreFailure { message: CLASS_GONE_MESSAGE },
+        mint.store.Error.InvalidId { id } => fail StoreFailure { message: unexpected("invalid id ${id}") },
+    }
+}

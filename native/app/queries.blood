@@ -1,0 +1,164 @@
+namespace mint.app
+
+// What the UI reads from `State` beyond its fields: the open class and chat, labels derived from
+// the learning rules, and what is running. Nothing here changes state.
+
+/// The index of the open class in `s.loaded`; `None` while it loads or when none is open.
+pub fn State.open_class_index(s: State) -> Option<u64> {
+    let .Some(id) = s.open_class_id.clone() else {
+        return .None
+    }
+    class_index(s, id)
+}
+
+/// The open chat, if it still exists.
+pub fn State.open_thread(s: State) -> Option<mint.model.Thread> {
+    let .Some(ci) = s.open_class_index() else {
+        return .None
+    }
+    let .Some(id) = s.open_thread_id.clone() else {
+        return .None
+    }
+    let .Some(ti) = thread_index(s.loaded[ci], id) else {
+        return .None
+    }
+    .Some(s.loaded[ci].state.threads[ti].clone())
+}
+
+/// The open class's open lesson.
+pub fn State.open_lesson(s: State) -> Option<mint.model.Session> {
+    let .Some(ci) = s.open_class_index() else {
+        return .None
+    }
+    let .Some(i) = open_session(s.loaded[ci]) else {
+        return .None
+    }
+    .Some(s.loaded[ci].state.sessions[i].clone())
+}
+
+/// The text streaming into a chat so far, while it streams.
+pub fn State.stream_text(s: State, thread_id: str) -> Option<str> {
+    for st in s.streams {
+        if st.thread_id == thread_id {
+            return .Some(st.text.clone())
+        }
+    }
+    .None
+}
+
+/// What is running for a class, for its activity line ("Planning your curriculum").
+pub fn State.activity(s: State, class_id: str) -> Vec<str> {
+    let labels: Vec<str> = []
+    for j in s.jobs {
+        if j.class_id == class_id && !j.label.is_empty() && !labels.contains(j.label) {
+            labels.push(j.label.clone())
+        }
+    }
+    labels
+}
+
+/// Whether the open chat waits for the tutor, which turns its send button into a stop button.
+pub fn State.open_chat_busy(s: State) -> bool {
+    if s.open_thread_id.clone() is .Some(id) { thread_busy(s, id) } else { false }
+}
+
+/// The open chat's unsent text.
+pub fn State.draft(s: State) -> str {
+    s.view.drafts.get_cloned(draft_key(s)) ?? ""
+}
+
+/// The open lesson's unsent answer for a check.
+pub fn State.check_draft(s: State, kind: mint.model.CheckKind) -> str {
+    let .Some(session) = s.open_lesson() else {
+        return ""
+    }
+    s.view.check_drafts.get_cloned(check_draft_key(session.id, kind)) ?? ""
+}
+
+/// What the study dock says while the lesson waits for the tutor.
+pub fn State.lesson_loading(s: State, session_id: str) -> Option<str> {
+    for j in s.jobs {
+        match j.purpose {
+            .CheckPrompt { session_id: id, .. } if id == session_id => return .Some("Preparing the check…"),
+            .Judge { session_id: id, .. } if id == session_id => return .Some("Checking your answer…"),
+            .Wrap { session_id: id } if id == session_id => return .Some("Wrapping up…"),
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// Whether a lesson brief is being written for the open class.
+pub fn State.brief_loading(s: State) -> bool {
+    let .Some(id) = s.open_class_id.clone() else {
+        return false
+    }
+    s.jobs.any { j => j.class_id == id && j.purpose is .Brief { .. } }
+}
+
+/// Where a lesson is: "Brief · 1 of 6", or "Complete" once it has ended.
+pub fn lesson_where(session: mint.model.Session, depth: mint.model.StudyDepth) -> str {
+    if has_ended(session) {
+        return "Complete"
+    }
+    let phases = mint.learning.session_phases(session, depth)
+    let at = phases.find_index { p => p == session.phase } ?? 0
+    "${mint.learning.phase_label(session.phase)} · ${at + 1} of ${phases.len()}"
+}
+
+/// A quiz's score once it is answered: (right, questions).
+pub fn quiz_score(widget: mint.model.Widget) -> Option<(u64, u64)> {
+    let .Quiz { questions, choices, .. } = widget else {
+        return .None
+    }
+    let .Some(picked) = choices else {
+        return .None
+    }
+    let right: u64 = 0
+    for i in 0..questions.len() {
+        if picked.get_cloned(i) == .Some(questions[i].answer) {
+            right += 1
+        }
+    }
+    .Some((right, questions.len()))
+}
+
+/// The button on a topic row: Start, Continue, Resume or Review; `None` while it is locked.
+pub fn topic_action(d: ClassData, topic_id: str) -> Option<str> {
+    let status = if d.progress.get_view(topic_id) is .Some(p) { p.status } else { mint.model.TopicStatus.Locked }
+    match status {
+        .Locked => .None,
+        .Mastered => .Some("Review"),
+        _ => {
+            if d.state.sessions.any({ x => x.topic_id == topic_id && !has_ended(x) }) {
+                .Some("Resume")
+            } else if status == .InProgress {
+                .Some("Continue")
+            } else {
+                .Some("Start")
+            }
+        },
+    }
+}
+
+/// When a mastered topic is due for review ("due in 3 days"); empty when it is not mastered.
+pub fn review_label(d: ClassData, topic_id: str, now: std.time.Timestamp) -> str {
+    let .Some(p) = d.progress.get_view(topic_id) else {
+        return ""
+    }
+    if p.status != .Mastered {
+        return ""
+    }
+    mint.learning.due_label(p.next_review_at, now)
+}
+
+/// Topics mastered in a part of the plan, and topics in it: the "1/3" beside its title.
+pub fn milestone_progress(d: ClassData, milestone: mint.model.Milestone) -> (u64, u64) {
+    let mastered: u64 = 0
+    for t in milestone.topics {
+        if d.progress.get_view(t.id) is .Some(p) && p.status == .Mastered {
+            mastered += 1
+        }
+    }
+    (mastered, milestone.topics.len())
+}
