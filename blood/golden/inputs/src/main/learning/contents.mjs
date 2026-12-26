@@ -48,6 +48,7 @@ export default {
       sources,
       previous
     ],
-    [{ summary: '', items: [item('Self-attention'), item('Self attention'), item('Self  attention'), item('self-attention-2')] }, [], null]
+    [{ summary: '', items: [item('Self-attention'), item('Self attention'), item('Self  attention'), item('self-attention-2')] }, [], null],
+    [{ summary: '', items: [item('Refs', ['Abstract', 'p. 2', 'Attention', 'Results', 'Abstract'].map((section) => ({ sourceId: 's1', section })))] }, [src('s1', 'Paper', ['Abstract', 'p. 2', 'Attention', 'Results'])], null]
   ]
 }
