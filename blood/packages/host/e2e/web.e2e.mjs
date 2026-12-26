@@ -36,12 +36,26 @@ async function page(app, view) {
   return JSON.parse(
     await app.page(
       view,
-      'JSON.stringify({ marker: window.__marker, got: window.__got, w: innerWidth, h: innerHeight, seen: window.__seen, ' +
+      'JSON.stringify({ marker: window.__marker, got: window.__got, w: innerWidth, h: innerHeight, sizes: window.__sizes, seen: window.__seen, ' +
         "active: document.activeElement ? document.activeElement.id : '', value: document.getElementById('inp').value, " +
         'shown: document.visibilityState, handler: typeof (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.mint) })'
     )
   )
 }
+
+// View `view`'s page once it reads `w` by `h`, or as it is at the deadline: WebKit tells a page its
+// new size a moment after its frame changes.
+async function sized(app, view, w, h, ms = 5000) {
+  const end = Date.now() + ms
+  for (;;) {
+    const p = await page(app, view)
+    if ((p.w === w && p.h === h) || Date.now() > end) return p
+    await delay(50)
+  }
+}
+
+// Whether no size the page was ever laid out at, from its first script on, is larger than `w` by `h`.
+const neverLarger = (p, w, h) => p.sizes.every((s) => s.split('x').every((n, i) => Number(n) <= [w, h][i]))
 
 const counted = (app, label, n) => app.waitFor(label + ' ' + n, () => app.find(label + ' ' + n))
 
@@ -78,8 +92,9 @@ test('a web view sits exactly on its slot, rounded, and its page has that size i
   const order = orderOf(await app.slots(), a.window)
   t.ok(order.indexOf('UiMetalView') < a.index, "place.single: the view is above Blood's view: " + order.join(' '))
   t.equal(a.web.x, (await app.find('Name')).frame.x, "place.single.x_is_padding: the view's left edge is the window's padding, as the field's is")
-  const p = await page(app, 1)
+  const p = await sized(app, 1, 400, 300)
   t.equal([p.w, p.h], [400, 300], 'place.single.js: the page is 400 by 300')
+  t.ok(neverLarger(p, 400, 300), 'place.single.first_size: the page was never laid out larger than its slot: ' + p.sizes.join(' '))
   t.equal([a.radius, a.masked, a.clips], [12, false, true], "place.radii: the view has the slot's 12 point corners")
   t.equal(p.shown, 'hidden', 'page.hidden_state: the page knows its window is not shown')
 })
@@ -89,8 +104,8 @@ test('a view follows its slot through a resize, a split, a clip, an absence and 
   const first = await placed(app, 1, 'shown')
   const { marker } = await page(app, 1)
   const at = await body(app)
-  const same = async (what, view = 1) => {
-    const p = await page(app, view)
+  const same = async (what, size, view = 1) => {
+    const p = size ? await sized(app, view, ...size) : await page(app, view)
     const s = await slotOf(app, view)
     t.ok(p.marker === marker && s.loads === 1, what + ': the page is the one first loaded (' + s.loads + ' load)')
     return p
@@ -99,7 +114,7 @@ test('a view follows its slot through a resize, a split, a clip, an absence and 
   await app.click('Resize')
   const resized = await placed(app, 1, 'resized', (s) => s.web.w === 500)
   t.ok(near(resized.web, { x: at.x, y: at.y, w: 500, h: 200 }), 'place.resize: the view is ' + show(resized.web))
-  const r = await same('place.resize.js_no_reload')
+  const r = await same('place.resize.js_no_reload', [500, 200])
   t.equal([r.w, r.h], [500, 200], 'place.resize.js_no_reload: the page is 500 by 200')
 
   await app.click('Split')
@@ -109,15 +124,16 @@ test('a view follows its slot through a resize, a split, a clip, an absence and 
   t.ok(near(a.web, { x: at.x, y: at.y, w: half, h: 300 }) && near(b.web, { x: at.x + half + 10, y: at.y, w: half, h: 300 }), 'place.split: the two views are ' + show(a.web) + ' and ' + show(b.web))
   t.ok(near(a.frame, a.web) && (await bloodHas(app, a.web)), 'place.split.slot1_frames: the first view is on its slot')
   t.ok(near(b.frame, b.web) && (await bloodHas(app, b.web)), 'place.split.slot2_frames: the second view is on its slot')
-  const pa = await same('place.split.js')
-  const pb = await page(app, 2)
+  const pa = await same('place.split.js', [half, 300])
+  const pb = await sized(app, 2, half, 300)
   t.equal([pa.w, pa.h, pb.w, pb.h], [half, 300, half, 300], "place.split.js: each page has its slot's size")
+  t.ok(neverLarger(pb, half, 300), 'place.split.first_size: the second page was never laid out larger than its slot: ' + pb.sizes.join(' '))
 
   await app.click('Clip')
   const c = await placed(app, 1, 'clipped', (s) => s.frame.w === 200)
   t.ok(near(c.frame, { x: at.x, y: at.y, w: 200, h: 150 }) && near(c.web, { x: at.x, y: at.y, w: 400, h: 300 }), 'place.clip: the view shows ' + show(c.frame) + ' of ' + show(c.web))
   t.equal([c.clips, c.radius], [true, 12], 'place.clip: what is outside the clip is cut, and the corners stay')
-  const pc = await same('place.clip.js_keeps_size')
+  const pc = await same('place.clip.js_keeps_size', [400, 300])
   t.equal([pc.w, pc.h], [400, 300], 'place.clip.js_keeps_size: the clipped page keeps its 400 by 300')
 
   await app.click('Absent')

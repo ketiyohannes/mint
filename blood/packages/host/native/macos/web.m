@@ -551,12 +551,11 @@ uint64_t mint_host_web_open(uint32_t kind, const uint8_t *name, size_t name_len,
         rule_hidden(c, flags);
         c.preferences.javaScriptCanOpenWindowsAutomatically = NO;
         c.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeAll;
-        MintWebView *wv = [[MintWebView alloc] initWithFrame:NSMakeRect(0, 0, 100, 100) configuration:c];
+        MintWebView *wv = [[MintWebView alloc] initWithFrame:NSZeroRect configuration:c];
         MintDelegate *d = [MintDelegate new];
         d.view = v.ident;
         wv.navigationDelegate = d;
         wv.UIDelegate = d;
-        wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         MintSlotView *clipper = [[MintSlotView alloc] initWithFrame:NSZeroRect];
         clipper.wantsLayer = YES;
         clipper.layer.masksToBounds = YES;
