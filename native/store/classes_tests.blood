@@ -127,7 +127,7 @@ test "each state file is written to state/<key>.json and read back" {
         assert state.sources[0].id == "src_1"
         assert state.progress.get("vectors")?.status == .Available
         assert state.diagnostic is .Some(d) && d.answers == ["Work"]
-        assert dir.read_state_file("class_1", .Sources)? is StateFile.Sources(sources) && sources.len() == 1
+        assert dir.read_state_file_reported("class_1", .Sources)?.0 is StateFile.Sources(sources) && sources.len() == 1
         assert StateFile.Threads([]).key() == StateKey.Threads
         assert StateKey.CurriculumProposals.file_stem() == "curriculumProposals"
         assert StateKey.HelpEvents.file_stem() == "helpEvents"
@@ -157,7 +157,6 @@ test "a bad class or source id is refused before any path is built" {
         assert try { dir.delete_class("")?; false } catch { Error.InvalidId { .. } => true, e => fail e }
         dir.create_class(sample_meta("class_1", "2026-01-01T00:00:00.000Z"))?
         assert try { let _ = dir.read_source("class_1", "../../settings")?; false } catch { Error.InvalidId { .. } => true, e => fail e }
-        assert try { dir.remove_source("class_1", "a/b")?; false } catch { Error.InvalidId { .. } => true, e => fail e }
         assert try { dir.create_class(sample_meta("a b", "2026-01-01T00:00:00.000Z"))?; false } catch { Error.InvalidId { .. } => true, e => fail e }
     }
 }
@@ -177,7 +176,10 @@ test "list state files skip records of dropped kinds instead of setting the whol
         let state = dir.read_state("class_1")?
         assert [t.id.clone() for t in state.threads] == ["thr_ok"]
         assert [s.id.clone() for s in state.sources] == ["src_pdf"]
-        assert names_in("/data/classes/class_1/state")? == ["sources.json", "threads.json"]
+        // What was skipped is kept beside each file, so a later save cannot lose it.
+        let kept = names_in("/data/classes/class_1/state")?
+        assert kept.len() == 4 && kept[0] == "sources.json" && kept[1].starts_with("sources.json.skipped-")
+        assert kept[2] == "threads.json" && kept[3].starts_with("threads.json.skipped-")
     }
 }
 
@@ -193,7 +195,7 @@ test "a corrupt state file is set aside and reads as its default" {
     }
 }
 
-test "a source is stored as doc.json, content.md and its original, and can be removed" {
+test "a source is stored as doc.json, content.md and its original" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
         let dir = DataDir { root: "/data" }
         dir.create_class(sample_meta("class_1", "2026-01-01T00:00:00.000Z"))?
@@ -210,9 +212,97 @@ test "a source is stored as doc.json, content.md and its original, and can be re
         assert plain.meta.original_file == .Some("sources/src_2/original.bin")
         let bare = dir.write_source(sample_doc("class_1", "src_3"), "", .None)?
         assert bare.meta.original_file == .None
+    }
+}
 
-        dir.remove_source("class_1", "src_1")?
-        assert dir.read_source("class_1", "src_1")? == .None
-        assert names_in("/data/classes/class_1/sources")? == ["src_2", "src_3"]
+test "a thread that no longer decodes survives the next save of the other threads" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let dir = DataDir { root: "/data" }
+        dir.create_class(sample_meta("class_1", "2026-01-01T00:00:00.000Z"))?
+        let head = r#""classId":"class_1","anchor":{"kind":"general"},"title":"Chat","rung":2,"pinned":false,"createdAt":"2026-01-02T10:00:00.000Z","updatedAt":"2026-01-02T10:00:00.000Z""#
+        let good = r#"{"id":"msg_1","role":"tutor","text":"Hello.","at":"2026-01-02T10:00:00.000Z"}"#
+        let damaged = r#"{"id":"msg_2","role":"tuto","text":"Keep me.","at":"2026-01-02T10:00:00.000Z"}"#
+        let threads = "[{\"id\":\"thr_damaged\",$head,\"messages\":[$damaged]},{\"id\":\"thr_ok\",$head,\"messages\":[$good]}]"
+        put_file("/data/classes/class_1/state/threads.json", std.bytes.of_str(threads))?
+        let read = dir.read_state_reported("class_1")?
+        assert [t.id.clone() for t in read.state.threads] == ["thr_ok"]
+        assert read.recovered.len() == 1
+        let recovery = read.recovered[0].clone()
+        assert recovery.path == "/data/classes/class_1/state/threads.json" && recovery.skipped == 1
+        // The learner sends in the other thread: the list is saved without the damaged one.
+        dir.write_state_file("class_1", StateFile.Threads(read.state.threads.clone()))?
+        assert !std.sys.Fs.read_text("/data/classes/class_1/state/threads.json")?.contains("thr_damaged")
+        // The damaged thread's bytes are still on disk, exactly as they were.
+        assert std.sys.Fs.read_text(recovery.backup)? == threads
+    }
+}
+
+test "a class.json that names another class is set aside and reported, and the rest are listed" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let dir = DataDir { root: "/data" }
+        dir.create_class(sample_meta("class_a", "2026-01-01T00:00:00.000Z"))?
+        put_file("/data/classes/class_b/class.json", std.bytes.of_str(std.json.encode(sample_meta("class_a", "2026-02-01T00:00:00.000Z"))))?
+        put_file("/data/classes/class_torn/class.json", b"{\"id\":")?
+        let scan = dir.scan_classes()?
+        assert [meta.id.clone() for meta in scan.classes] == ["class_a"]
+        assert scan.skipped == [
+            SkippedClass { folder: "class_b", reason: .WrongId { id: "class_a", backup: "/data/classes/class_b/class.json.corrupt-0" } },
+            SkippedClass { folder: "class_torn", reason: .Corrupt { backup: "/data/classes/class_torn/class.json.corrupt-0" } },
+        ]
+        assert names_in("/data/classes/class_b")? == ["class.json.corrupt-0"]
+        // Opening the folder by name never answers the other class.
+        put_file("/data/classes/class_c/class.json", std.bytes.of_str(std.json.encode(sample_meta("class_a", "2026-02-01T00:00:00.000Z"))))?
+        assert dir.read_class("class_c")? == .None
+        assert dir.read_class("class_a")? is .Some(meta) && meta.id == "class_a"
+    }
+}
+
+test "creating a class never replaces a folder that is already there" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let dir = DataDir { root: "/data" }
+        dir.create_class(sample_meta("class_1", "2026-01-01T00:00:00.000Z"))?
+        let before = std.sys.Fs.read_text("/data/classes/class_1/class.json")?
+        let clash = sample_meta("class_1", "2026-05-01T00:00:00.000Z")
+        clash.title = "Other"
+        assert try { dir.create_class(clash)?; false } catch { std.sys.IoError { kind, .. } => kind == .Exists, e => fail e }
+        assert std.sys.Fs.read_text("/data/classes/class_1/class.json")? == before
+        // A folder left without its class.json is not taken over either.
+        std.sys.Fs.make_dir_all("/data/classes/class_2/state")?
+        assert try { dir.create_class(sample_meta("class_2", "2026-01-01T00:00:00.000Z"))?; false } catch { std.sys.IoError { kind, .. } => kind == .Exists, e => fail e }
+        assert !std.sys.Fs.exists("/data/classes/class_2/class.json")?
+    }
+}
+
+/// Takes every permission off `path`, as `chmod 000` does.
+priv fn lock_out(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    let changed = try std.sys.set_file_mode(fd, 0)
+    std.sys.Fs.close(move fd)?
+    if changed is .Err(e) {
+        fail e
+    }
+}
+
+test "a file the app may not read is reported, never defaulted and saved over" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let td = std.r#test.TempDir.with_prefix("mint_store_denied")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = DataDir { root: td.join("data")? }
+        dir.create_class(sample_meta("class_ok", "2026-01-01T00:00:00.000Z"))?
+        dir.create_class(sample_meta("class_locked", "2026-02-01T00:00:00.000Z"))?
+        let locked_meta = std.path.join(dir.class_path("class_locked")?, "class.json")
+        lock_out(locked_meta)?
+        // One unreadable class leaves the others listed and is reported, not moved.
+        let scan = dir.scan_classes()?
+        assert [meta.id.clone() for meta in scan.classes] == ["class_ok"]
+        assert scan.skipped == [SkippedClass { folder: "class_locked", reason: .Unreadable { kind: .Denied } }]
+        assert dir.list_classes()?.len() == 1
+        assert names_in(dir.class_path("class_locked")?)? == ["class.json"]
+        // An unreadable state file fails the read instead of reading as empty.
+        dir.write_state_file("class_ok", StateFile.Threads([]))?
+        let threads = std.path.join(std.path.join(dir.class_path("class_ok")?, "state"), "threads.json")
+        lock_out(threads)?
+        assert try { let _ = dir.read_state("class_ok")?; false } catch { std.sys.IoError { kind, .. } => kind == .Denied, e => fail e }
+        assert names_in(std.path.parent(threads)?)? == ["threads.json"]
     }
 }

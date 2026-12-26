@@ -4,8 +4,9 @@ namespace mint.store
 // write, and it runs one job at a time in order. That is what the Electron app's per-class mutex
 // and settings queue guaranteed, so nothing here locks; a second writer would need one.
 
-/// Overrides the data folder, as `MINT_DATA_DIR` does for the Electron app (tests, e2e runs).
-pub const DATA_DIR_ENV: str = "MINT_DATA_DIR"
+/// Overrides the data folder (tests, e2e runs). Not the Electron app's `MINT_DATA_DIR`: a variable
+/// set for that app would point the port at that app's folder.
+pub const DATA_DIR_ENV: str = "MINT_NATIVE_DATA_DIR"
 
 /// The default data folder under `$HOME`. Deliberately not the Electron app's
 /// `Application Support/mint`: the port drops kinds that app keeps, and rewriting a shared file
@@ -14,7 +15,7 @@ pub const DEFAULT_DATA_DIR: str = "Library/Application Support/mint-native/data"
 
 @derive(std.Eq, Show)
 pub enum Error {
-    /// Neither `MINT_DATA_DIR` nor `HOME` is set, so there is nowhere to keep data.
+    /// Neither `MINT_NATIVE_DATA_DIR` nor `HOME` is set, so there is nowhere to keep data.
     NoHome,
     /// A class or source id that is not word characters and dashes, which could name a path
     /// outside its folder.
@@ -23,15 +24,33 @@ pub enum Error {
     ClassGone { class_id: str },
 }
 
+/// What the app says when `DataDir.locate` fails `ForeignProfile`.
+pub const FOREIGN_PROFILE_MESSAGE: str = "This folder belongs to the desktop mint app. Choose another data folder."
+
+/// The data folder holds the Electron app's data. The port would rewrite its settings in the
+/// port's smaller form and drop its keys, so it refuses the folder instead.
+@derive(std.Eq, Show)
+pub struct ForeignProfile {
+    pub root: str,
+}
+
 /// The folder that holds `settings.json` and `classes/`.
 @derive(std.Eq, Show)
 pub struct DataDir {
     pub root: str,
 }
 
-pub fn DataDir.locate() -> DataDir needs { std.sys.Env } fails { Error } {
+/// The data folder: `MINT_NATIVE_DATA_DIR` when set, else `DEFAULT_DATA_DIR` under `$HOME`.
+/// Refuses `ForeignProfile` for a folder the Electron app wrote.
+pub fn DataDir.locate() -> DataDir needs { std.sys.Env, std.sys.Fs } fails { Error, ForeignProfile, std.sys.IoError } {
+    let dir = DataDir { root: locate_root()? }
+    dir.ensure_own()?
+    dir
+}
+
+priv fn locate_root() -> str needs { std.sys.Env } fails { Error } {
     if std.sys.Env.var(DATA_DIR_ENV) is .Some(root) && !root.is_empty() {
-        return DataDir { root }
+        return root
     }
     let .Some(home) = std.sys.Env.var("HOME") else {
         fail .NoHome
@@ -39,7 +58,23 @@ pub fn DataDir.locate() -> DataDir needs { std.sys.Env } fails { Error } {
     if home.is_empty() {
         fail .NoHome
     }
-    DataDir { root: std.path.join(home, DEFAULT_DATA_DIR) }
+    std.path.join(home, DEFAULT_DATA_DIR)
+}
+
+/// Fails `ForeignProfile` when the folder holds the Electron app's `secrets.json` or its
+/// settings. A missing folder, or settings that are not JSON, are the port's to handle.
+pub fn DataDir.ensure_own(dir: DataDir) needs { std.sys.Fs } fails { ForeignProfile, std.sys.IoError } {
+    if std.sys.Fs.exists(std.path.join(dir.root, "secrets.json"))? {
+        fail ForeignProfile { root: dir.root.clone() }
+    }
+    let settings = try { std.sys.Fs.read_text(dir.settings_path())? } catch {
+        std.sys.IoError { kind, .. } if kind == .NotFound => return,
+        std.Malformed { .. } => return,
+        e => fail e,
+    }
+    if is_electron_settings(settings) {
+        fail ForeignProfile { root: dir.root.clone() }
+    }
 }
 
 pub fn DataDir.settings_path(dir: DataDir) -> str {
