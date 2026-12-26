@@ -22,6 +22,9 @@ pub enum Step {
     /// The machine has its answer; the process can go.
     Finish
     Fail(agents.AgentError)
+    /// Look these absolute paths up on disk and hand their real paths to `Machine.resolved`
+    /// before the next line: the only way a machine reaches the file system.
+    Resolve(Vec<str>)
 }
 
 /// A harness's protocol as a state machine over the lines it reads.
@@ -34,6 +37,11 @@ pub trait Machine {
     fn due(m: Self) -> u64;
     /// The steps once `due` has passed. A machine may wait again or fail.
     fn expired(mut m: Self, now: agents.Now) -> Vec<agents.Step>;
+    /// The real paths of the last `Step.Resolve`'s paths, in order, `.None` for one that does
+    /// not exist or cannot be read.
+    fn resolved(mut m: Self, real: Vec<Option<str>>, now: agents.Now) -> Vec<agents.Step>;
+    /// Bytes came from the process, a whole line or not.
+    fn heard(mut m: Self, now: agents.Now);
     /// Why the turn failed when the process ended before the machine finished; `why` says how it
     /// ended and what it last wrote to stderr.
     fn ended(m: Self, why: str) -> agents.AgentError;
@@ -108,9 +116,19 @@ priv enum After {
     Gone
 }
 
+/// The real path of each of `paths`, following every link; `.None` for one that does not exist.
+pub fn real_paths(paths: [str]) -> Vec<Option<str>> needs { std.sys.Fs } {
+    let out: Vec<Option<str>> = []
+    for p in paths {
+        let r = try { std.path.resolve(p)? }
+        out.push(r.ok())
+    }
+    out
+}
+
 /// Carries out steps in order. A failed write ends the loop the way closed output does: the
 /// process is gone, and its exit and stderr say why.
-priv fn perform(p: agents.ProcId, move steps: Vec<agents.Step>) -> agents.After needs { agents.Turn } {
+priv fn perform<M: agents.Machine>(mut m: M, p: agents.ProcId, move steps: Vec<agents.Step>) -> agents.After needs { agents.Turn, std.sys.Clock, std.sys.Fs } {
     for step in move steps {
         match move step {
             .Send(line) => {
@@ -124,6 +142,10 @@ priv fn perform(p: agents.ProcId, move steps: Vec<agents.Step>) -> agents.After 
             .Reset => agents.Turn.reset()
             .Finish => return agents.After.Done
             .Fail(e) => return agents.After.Failed(e)
+            .Resolve(paths) => {
+                let after = perform(mut m, p, m.resolved(real_paths(paths), now()))
+                if after != agents.After.More { return after }
+            }
         }
     }
     agents.After.More
@@ -133,7 +155,7 @@ priv fn perform(p: agents.ProcId, move steps: Vec<agents.Step>) -> agents.After 
 /// caller can read its answer. Fails with the machine's error, with `Stopped` once the turn is
 /// stopped, with the machine's `expired` error when its deadline passes, and with its `ended`
 /// error when the process ends first. The process is ended on every way out.
-pub fn drive<M: agents.Machine>(move m: M, launch: agents.Launch) -> M needs { agents.Turn, std.sys.Clock } fails { agents.AgentError } {
+pub fn drive<M: agents.Machine>(move m: M, launch: agents.Launch) -> M needs { agents.Turn, std.sys.Clock, std.sys.Fs } fails { agents.AgentError } {
     if agents.Turn.stopped() { fail agents.AgentError.Stopped }
     let started = try { agents.Turn.start(launch.argv, launch.env, launch.cwd)? }
     let p = match move started {
@@ -146,7 +168,7 @@ pub fn drive<M: agents.Machine>(move m: M, launch: agents.Launch) -> M needs { a
     }
     let peer = agents.Peer.new(launch.line_limit)
     let buf = std.bytes.Bytes.with_capacity(65_536)
-    let state = perform(p, m.begin(now()))
+    let state = perform(mut m, p, m.begin(now()))
     loop {
         match state {
             .Done => {
@@ -167,7 +189,7 @@ pub fn drive<M: agents.Machine>(move m: M, launch: agents.Launch) -> M needs { a
         let t = now()
         let due = m.due()
         if t.mono_ns >= due {
-            state = perform(p, m.expired(t))
+            state = perform(mut m, p, m.expired(t))
             if state == agents.After.More && m.due() <= t.mono_ns {
                 let _ = agents.Turn.end(p, 0)
                 fail agents.AgentError.Failed { message: "${launch.name} kept no deadline." }
@@ -187,6 +209,7 @@ pub fn drive<M: agents.Machine>(move m: M, launch: agents.Launch) -> M needs { a
         match read {
             .Silent => {}
             .Arrived(_) => {
+                m.heard(now())
                 peer.feed(buf.view_of())
                 state = lines(mut m, mut peer, p, launch)
             }
@@ -204,7 +227,7 @@ pub fn drive<M: agents.Machine>(move m: M, launch: agents.Launch) -> M needs { a
     fail m.ended(ended_why(how, agents.Turn.stderr(p)))
 }
 
-priv fn lines<M: agents.Machine>(mut m: M, mut peer: agents.Peer, p: agents.ProcId, launch: agents.Launch) -> agents.After needs { agents.Turn, std.sys.Clock } {
+priv fn lines<M: agents.Machine>(mut m: M, mut peer: agents.Peer, p: agents.ProcId, launch: agents.Launch) -> agents.After needs { agents.Turn, std.sys.Clock, std.sys.Fs } {
     while peer.next() is .Some(f) {
         let after = line(mut m, move f, p, launch)
         if after != agents.After.More { return after }
@@ -212,9 +235,9 @@ priv fn lines<M: agents.Machine>(mut m: M, mut peer: agents.Peer, p: agents.Proc
     agents.After.More
 }
 
-priv fn line<M: agents.Machine>(mut m: M, move f: agents.Frame, p: agents.ProcId, launch: agents.Launch) -> agents.After needs { agents.Turn, std.sys.Clock } {
+priv fn line<M: agents.Machine>(mut m: M, move f: agents.Frame, p: agents.ProcId, launch: agents.Launch) -> agents.After needs { agents.Turn, std.sys.Clock, std.sys.Fs } {
     match move f {
-        .Line { value, raw } => perform(p, m.take(value, raw, now()))
+        .Line { value, raw } => perform(mut m, p, m.take(value, raw, now()))
         .TooLong => agents.After.Failed(agents.AgentError.Failed { message: "${launch.name} sent a line longer than ${launch.line_limit} bytes." })
     }
 }

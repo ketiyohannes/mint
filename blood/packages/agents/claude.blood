@@ -1,0 +1,788 @@
+/// Claude: the user's own `claude` command, one process per turn, spoken to in its stream-json
+/// control protocol on stdin and stdout. mint starts it only after it found the binary, took its
+/// real path and checked Anthropic's signature (`agents.Signature`). It then sends `initialize`,
+/// which registers mint's PreToolUse hook and the system prompt, and sends the prompt only once
+/// the reply shows a supported version, mint's permission mode, mint's hook and none of the
+/// user's own commands or output style. Every tool asks the hook, which `agents.Guard` answers;
+/// a tool that ran without asking ends the turn. `Claude` is the protocol as a pure machine;
+/// `Agent.ClaudeLive` finds and checks the binary, builds its environment and hands the machine to
+/// `agents.drive`. The app gets `Agent.Claude`, which is switched off and starts nothing.
+///
+/// What keeps the user's own setup out, found with the real 2.1.316 and 2.1.358 and planted files
+/// (packages/agents/real/claude): `--setting-sources=` (no user, project or local settings, so no
+/// hooks, permissions, model, plugins or MCP servers from them), `--safe-mode` (no CLAUDE.md,
+/// skills, custom agents and commands, output styles or auto-memory), `--strict-mcp-config` (no
+/// MCP server but built-in ones), `--disable-slash-commands`, and CLAUDE_CODE_DISABLE_AUTO_MEMORY.
+/// HOME and CLAUDE_CONFIG_DIR are left alone so the learner's login keeps working. A managed
+/// (company) settings file still applies, as `--safe-mode` says.
+namespace agents
+
+pub const CLAUDE_NAME: str = "Claude Code"
+pub const CLAUDE_OFF: str = "Claude is not available in this build yet."
+pub const CLAUDE_MISSING: str = "Claude Code not found. Install it (https://claude.com/claude-code) or set its path in settings."
+pub const CLAUDE_AUTH: str = "Claude could not authenticate. Add an Anthropic API key in Settings, or run `claude` in a terminal and log in."
+pub const CLAUDE_UNAVAILABLE: str = "The Claude agent could not be started on this machine."
+pub const CLAUDE_INVALID: str = "The tutor could not produce a valid answer. Please try again."
+pub const CLAUDE_SIGNED_OUT: str = "Claude is installed but not signed in. Add an Anthropic API key, or run `claude` in a terminal and log in."
+
+/// The most text one turn may stream, and the most tool calls it may make.
+pub const CLAUDE_TEXT_LIMIT: u64 = 16_777_216
+pub const CLAUDE_TOOL_CALLS: u64 = 4096
+
+/// How mint runs Claude.
+@derive(Eq, Show)
+pub struct ClaudeConfig {
+    /// The claude binary set in Settings; empty searches PATH, then `places`.
+    pub path: str = ""
+    /// Searched after PATH, in order; `.None` means `claude_places` under HOME.
+    pub places: Option<Vec<str>> = .None
+    /// mint's version, which Claude is told as its client app.
+    pub client_version: str = "0.0.0"
+    /// mint's own environment, as the app read it when it started. Claude gets only what
+    /// `child_env` lets through, never an ANTHROPIC_ or CLAUDE_ variable from it.
+    pub vars: Vec<(str, str)> = []
+    /// How long Claude may write nothing at all before the turn ends. A turn that keeps writing
+    /// is never cut off.
+    pub silence_ns: u64 = 300_000_000_000
+    /// How long the answer to `initialize` may take.
+    pub init_ns: u64 = 30_000_000_000
+}
+
+/// Where Claude Code is installed when it is not on PATH.
+pub fn claude_places(home: str) -> Vec<str> {
+    [std.path.join(home, ".local/bin/claude"), std.path.join(home, ".claude/local/claude"), "/opt/homebrew/bin/claude", "/usr/local/bin/claude"]
+}
+
+/// The claude binary: the one set in Settings if it is executable, else the first `claude` on
+/// PATH, else the first of `places`.
+pub fn find_claude(config: agents.ClaudeConfig) -> Option<str> needs { std.sys.Fs } {
+    if !config.path.is_empty() { return if agents.executable(config.path) { .Some(config.path.clone()) } else { .None } }
+    for dir in agents.var(config.vars, "PATH").split(":") {
+        if dir.is_empty() { continue }
+        let f = std.path.join(dir, "claude")
+        if agents.executable(f) { return .Some(f) }
+    }
+    let places = config.places.clone() ?? claude_places(agents.var(config.vars, "HOME"))
+    for f in places { if agents.executable(f) { return .Some(f.clone()) } }
+    .None
+}
+
+/// The binary mint may start: found, taken to its real path so the file checked is the file
+/// run, and signed by Anthropic.
+pub fn trusted_claude(config: agents.ClaudeConfig) -> str needs { std.sys.Fs, agents.Signature } fails { agents.AgentError } {
+    let .Some(bin) = find_claude(config) else { fail agents.AgentError.Unavailable { message: CLAUDE_MISSING.clone() } }
+    let real = try { std.path.resolve(bin)? }
+    let .Ok(path) = real else { fail agents.AgentError.Unavailable { message: CLAUDE_MISSING.clone() } }
+    agents.Signature.verify(path)?
+    path
+}
+
+/// The system prompt. Without file tools a rule is added: the tutor prompt mentions reading
+/// files, and with no tools Claude can otherwise write raw tool-call tags as text.
+pub fn claude_system_prompt(req: agents.Request) -> str {
+    if req.limits.files == agents.Files.ClassFolder { return req.system.clone() }
+    let rule = match req.limits.web {
+        .Trusted { .. } => "File and shell tools are disabled on this turn; use only web tools and the information in this conversation. Never try to read local files, run shell commands, or write raw tool-call tags (such as <invoke>)."
+        .Nothing => "You have no file, shell, or web tools on this turn. Never try to read files, run commands, or write raw tool-call tags (such as <invoke>). Answer directly from the information given in this conversation."
+    }
+    "${req.system.trim()}\n\n# Tool policy\n- $rule"
+}
+
+/// The built-in tools a turn gets: nothing else exists for it.
+pub fn claude_tools(limits: agents.Limits) -> Vec<str> {
+    let t: Vec<str> = []
+    if limits.files == agents.Files.ClassFolder { for x in agents.READ_TOOLS { t.push(x.clone()) } }
+    if limits.web is .Trusted { .. } { for x in agents.WEB_TOOLS { t.push(x.clone()) } }
+    t
+}
+
+/// The flags every claude mint starts gets: stream-json both ways, no saved session, mint's
+/// permission mode, and none of the user's own setup.
+priv fn cl_base_argv(bin: str) -> Vec<str> {
+    [bin.clone(), "--output-format", "stream-json", "--verbose", "--input-format", "stream-json"]
+}
+
+priv fn cl_closing_argv(mut a: Vec<str>) {
+    for f in ["--setting-sources=", "--permission-mode=dontAsk", "--include-partial-messages", "--no-session-persistence", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands"] { a.push(f.clone()) }
+}
+
+/// The command line for a turn.
+pub fn claude_argv(bin: str, req: agents.Request) -> Vec<str> {
+    let tools = claude_tools(req.limits)
+    let a = cl_base_argv(bin)
+    let turns = req.max_turns ?? (if tools.is_empty() { 4 } else { 16 })
+    a.push("--max-turns=$turns")
+    if req.schema is .Some(s) { a.push("--json-schema=${s.trim()}") }
+    let allowed: Vec<str> = tools.clone()
+    if req.schema.is_some() { allowed.push(agents.STRUCTURED_TOOL.clone()) }
+    if !allowed.is_empty() { a.push("--allowedTools=${std.text.join(allowed, ",")}") }
+    a.push("--tools=${std.text.join(tools, ",")}")
+    cl_closing_argv(mut a)
+    if !req.model.is_empty() { a.push("--model=${req.model}") }
+    if req.effort is .Some(e) { a.push("--effort=${e.word()}") }
+    a
+}
+
+/// The command line for a check or a model list: no tools, and no prompt is ever sent.
+pub fn claude_idle_argv(bin: str) -> Vec<str> {
+    let a = cl_base_argv(bin)
+    a.push("--tools=")
+    cl_closing_argv(mut a)
+    a
+}
+
+/// The variables Claude gets besides `CHILD_VARS`, none of them from mint's environment.
+/// Auto-memory is off twice, by `--safe-mode` and here, and the binary must not update itself
+/// under a version mint checked.
+pub fn claude_env(bin: str, config: agents.ClaudeConfig, key: Option<(str, str)>) -> Vec<(str, str)> {
+    let env = agents.child_env(bin, [], config.vars)
+    env.push(("CLAUDE_CODE_ENTRYPOINT", "sdk-ts"))
+    env.push(("CLAUDE_AGENT_SDK_CLIENT_APP", if config.client_version.is_empty() { "mint" } else { "mint/${config.client_version}" }))
+    env.push(("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"))
+    env.push(("DISABLE_AUTOUPDATER", "1"))
+    if key is .Some(kv) { env.push(kv.clone()) }
+    env
+}
+
+pub const CLAUDE_INIT_ID: str = "mint_init"
+pub const CLAUDE_HOOK_ID: str = "mint_guard"
+
+/// The `initialize` request: mint's hook on every tool, the system prompt, and the schema.
+pub fn claude_init(system: str, schema: Option<str>) -> str {
+    let s = match schema {
+        .Some(x) => "\"jsonSchema\":${x.trim()},"
+        .None => ""
+    }
+    "{\"request_id\":\"$CLAUDE_INIT_ID\",\"type\":\"control_request\",\"request\":{\"subtype\":\"initialize\",\"hooks\":{\"PreToolUse\":[{\"hookCallbackIds\":[\"$CLAUDE_HOOK_ID\"]}]},$s\"systemPrompt\":[${agents.json_str(system)}]}}"
+}
+
+pub fn claude_prompt(prompt: str) -> str {
+    "{\"type\":\"user\",\"session_id\":\"\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${agents.json_str(prompt)}}]},\"parent_tool_use_id\":null}"
+}
+
+/// A `control_response`; `id` is the request's id as JSON text.
+pub fn claude_reply(id: str, body: str) -> str {
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":$id,\"response\":$body}}"
+}
+
+priv fn claude_reply_error(id: str, message: str) -> str {
+    "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":$id,\"error\":${agents.json_str(message)}}}"
+}
+
+/// Why a failed turn failed, from its words and the end of stderr, as Electron's `classify`
+/// reads them.
+pub fn claude_classify(message: str, detail: str) -> agents.AgentError {
+    let d = cl_lower_ascii("$message $detail")
+    for k in ["api key", "apikey", "/login", "log in", "not logged", "unauthorized", "unauthorised", "401", "authentication", "credit balance"] {
+        if d.contains(k) { return agents.AgentError.Auth { message: CLAUDE_AUTH.clone() } }
+    }
+    for k in ["enoent", "spawn", "not found"] {
+        if d.contains(k) { return agents.AgentError.Unavailable { message: CLAUDE_UNAVAILABLE.clone() } }
+    }
+    if d.contains("structured_output") || d.contains("structured output") { return agents.AgentError.InvalidOutput { message: CLAUDE_INVALID.clone() } }
+    let shown = cl_first_chars(message, 400)
+    agents.AgentError.Failed { message: if shown.is_empty() { "The Claude agent failed." } else { shown } }
+}
+
+priv fn cl_lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn cl_first_chars(text: str, n: u64) -> str {
+    let at: u64 = 0
+    let k: u64 = 0
+    while at < text.len() && k < n {
+        at += std.text.decode_char(text, at).len
+        k += 1
+    }
+    text[0..at].clone()
+}
+
+/// The JSON in a structured answer's text, raw or in a code fence, else between its first `{`
+/// and last `}`, as Electron's `parseJsonLoose` finds it.
+pub fn parse_json_loose(text: str) -> Option<str> {
+    let trimmed: str = text.trim()
+    let body: str = trimmed.clone()
+    if trimmed.len() >= 6 && trimmed.starts_with("```") && trimmed.ends_with("```") {
+        let inner: str = trimmed[3..trimmed.len() - 3].clone()
+        if inner.starts_with("json") { inner = inner[4..].clone() }
+        body = inner.trim()
+    }
+    if (try { std.json.Value.parse(body)? }).is_ok() { return .Some(body) }
+    let start = body.find("{") ?? body.len()
+    let end = cl_last_brace(body)
+    if start < body.len() && end > start {
+        let span: str = body[start..end + 1].clone()
+        if (try { std.json.Value.parse(span)? }).is_ok() { return .Some(span) }
+    }
+    .None
+}
+
+priv fn cl_last_brace(s: str) -> u64 {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '}' { return i }
+    }
+    0
+}
+
+/// What a Claude process is for.
+@derive(Eq, Show)
+priv enum ClaudeGoal {
+    Run(agents.Request)
+    Check
+    Models
+}
+
+/// Where a Claude conversation is.
+@derive(Copy, Eq, Show)
+priv enum ClaudePhase {
+    /// `initialize` sent, its answer not yet in.
+    Init
+    /// The prompt is sent; Claude has not yet said how its session is set up.
+    Session
+    Turn
+    Done
+}
+
+/// One Claude conversation as a pure machine: run a turn, check the login, or list the models.
+pub struct Claude {
+    priv goal: agents.ClaudeGoal
+    priv phase: agents.ClaudePhase = agents.ClaudePhase.Init
+    priv guard: agents.Guard
+    priv init_ns: u64
+    priv silence_ns: u64
+    priv due: u64 = std.u64.MAX
+    priv heard_at: u64 = 0
+    priv version: str = ""
+    priv carry: agents.Carry = agents.Carry {}
+    /// The text block streaming now, so a half character is not carried into another.
+    priv block: str = ""
+    priv streamed: str = ""
+    priv final_text: str = ""
+    /// The tool calls that asked mint's hook.
+    priv asked: Vec<str> = []
+    /// A hook call waiting for its paths to be looked up: its id and the verdict so far.
+    priv pending: Option<(str, agents.Verdict)> = .None
+    priv answer: Option<agents.Answer> = .None
+    priv checked: Option<agents.Check> = .None
+    priv listed: Vec<model.ModelOption> = []
+}
+
+priv fn claude_with(move goal: agents.ClaudeGoal, guard: agents.Guard, config: agents.ClaudeConfig) -> agents.Claude {
+    agents.Claude { goal, guard: guard.clone(), init_ns: config.init_ns, silence_ns: config.silence_ns }
+}
+
+priv fn cl_idle_guard() -> agents.Guard { agents.Guard { root: "/", files: .Nothing, web: .Nothing, schema: false } }
+
+/// A machine that runs `req` as one turn; `root` is its class folder as a real path.
+pub fn Claude.run(req: agents.Request, root: str, config: agents.ClaudeConfig) -> agents.Claude {
+    let web = match req.limits.web {
+        .Trusted { domains } => agents.Web.Trusted { domains: domains.clone() }
+        .Nothing => agents.Web.Nothing
+    }
+    let guard = agents.Guard { root: root.clone(), files: req.limits.files, web, schema: req.schema.is_some() }
+    claude_with(agents.ClaudeGoal.Run(req.clone()), guard, config)
+}
+
+/// A machine that reads who is signed in from the answer to `initialize`.
+pub fn Claude.check(config: agents.ClaudeConfig) -> agents.Claude { claude_with(agents.ClaudeGoal.Check, cl_idle_guard(), config) }
+
+/// A machine that reads the models from the answer to `initialize`.
+pub fn Claude.models(config: agents.ClaudeConfig) -> agents.Claude { claude_with(agents.ClaudeGoal.Models, cl_idle_guard(), config) }
+
+pub fn Claude.answer(c: agents.Claude) -> Option<agents.Answer> { c.answer.clone() }
+pub fn Claude.checked(c: agents.Claude) -> Option<agents.Check> { c.checked.clone() }
+pub fn Claude.listed(c: agents.Claude) -> Vec<model.ModelOption> { c.listed.clone() }
+/// The version Claude reported, once it answered `initialize`.
+pub fn Claude.version(c: agents.Claude) -> str { c.version.clone() }
+
+priv fn claude_str(v: std.json.Value, key: str) -> str {
+    match v.get_view(key) {
+        .Some(x) => x.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn cl_refused(message: str) -> Vec<agents.Step> { [agents.Step.Fail(agents.AgentError.Refused { message: message.clone() })] }
+
+/// Why the answer to `initialize` shows Claude will not run under mint's rules, if it does.
+pub fn claude_init_refusal(reply: std.json.Value) -> Option<str> {
+    let version = claude_str(reply, "claude_code_version")
+    let .Some(v) = agents.Version.parse(version) else { return .Some("Claude Code did not say which version it is, so mint will not run it.") }
+    if !agents.claude_supported(v) { return .Some("Claude Code ${v.text()} is not supported. mint runs ${agents.CLAUDE_OLDEST.text()} up to, not including, ${agents.CLAUDE_TOO_NEW.text()}.") }
+    if claude_str(reply, "current_permission_mode") != "dontAsk" { return .Some("Claude Code did not take mint's permission mode, so it is not used.") }
+    let hooked = match reply.get_view("hooks_applied") {
+        .Some(h) => h.as_bool() ?? false
+        .None => false
+    }
+    if !hooked { return .Some("Claude Code did not take mint's file and web guard, so it is not used.") }
+    if reply.get_view("commands") is .Some(cmds) {
+        for i in 0..cmds.len() {
+            let .Some(c) = cmds.at_view(i) else { continue }
+            let builtin = match c.get_view("builtin") {
+                .Some(b) => b.as_bool() ?? false
+                .None => false
+            }
+            if !builtin { return .Some("Claude Code loaded the user's own commands or skills, so it is not used.") }
+        }
+    }
+    if claude_str(reply, "output_style") != "default" { return .Some("Claude Code loaded the user's own output style, so it is not used.") }
+    .None
+}
+
+priv fn cl_listed_names(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.get_view(key) is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { continue }
+            out.push(x.as_str() ?? (claude_str(x.to_owned(), "name")))
+        }
+    }
+    out
+}
+
+/// Why Claude's own report of its session shows mint's limits do not hold, if it does: a tool
+/// mint did not give, any MCP server, skill or plugin of the user's, or auto-memory.
+pub fn claude_session_refusal(init: std.json.Value, allowed: [str]) -> Option<str> {
+    if claude_str(init, "permissionMode") != "dontAsk" { return .Some("Claude Code did not keep mint's permission mode, so the turn was ended.") }
+    for t in cl_listed_names(init, "tools") { if !allowed.any({ a => a == t }) { return .Some("Claude Code offered the tool $t, which mint did not allow, so the turn was ended.") } }
+    if cl_listed_names(init, "mcp_servers").len() > 0 { return .Some("Claude Code started MCP servers mint did not ask for, so the turn was ended.") }
+    if cl_listed_names(init, "skills").len() > 0 { return .Some("Claude Code loaded skills mint did not ask for, so the turn was ended.") }
+    if init.get_view("plugins") is .Some(ps) {
+        for i in 0..ps.len() {
+            let .Some(p) = ps.at_view(i) else { continue }
+            if claude_str(p.to_owned(), "path") != "builtin" { return .Some("Claude Code loaded a plugin mint did not ask for, so the turn was ended.") }
+        }
+    }
+    if init.get_view("memory_paths") is .Some(m) && !m.is_null() && m.len() > 0 { return .Some("Claude Code loaded saved memory mint did not ask for, so the turn was ended.") }
+    .None
+}
+
+priv fn cl_account_check(c: agents.Claude, reply: std.json.Value) -> agents.Check {
+    let account = match reply.get_view("account") {
+        .Some(a) => a.to_owned()
+        .None => std.json.Value.Null
+    }
+    let email = claude_str(account, "email")
+    let key_source = claude_str(account, "apiKeySource")
+    let plan = claude_str(account, "subscriptionType")
+    if email.is_empty() && key_source.is_empty() && claude_str(account, "tokenSource").is_empty() && claude_str(account, "apiProvider").is_empty() {
+        return agents.Check { ok: false, message: CLAUDE_SIGNED_OUT.clone() }
+    }
+    let who = if email.is_empty() { "" } else { " as $email" }
+    let how = if !key_source.is_empty() { "API key ($key_source)" } else if !plan.is_empty() { "$plan login" } else { "local login" }
+    agents.Check { ok: true, message: "Claude Code ${c.version} ready$who via $how." }
+}
+
+priv fn cl_models_of(reply: std.json.Value) -> Vec<model.ModelOption> {
+    let out: Vec<model.ModelOption> = []
+    if reply.get_view("models") is .Some(ms) {
+        for i in 0..ms.len() {
+            let .Some(m) = ms.at_view(i) else { continue }
+            let entry = m.to_owned()
+            let id = claude_str(entry, "value")
+            if id.is_empty() { continue }
+            let label = claude_str(entry, "displayName")
+            out.push(model.ModelOption { id: id.clone(), label: if label.is_empty() { id.clone() } else { label }, description: claude_str(entry, "description"), is_default: .Some(id == "default") })
+        }
+    }
+    out
+}
+
+priv fn cl_on_init_reply(mut c: agents.Claude, response: std.json.Value, now: agents.Now) -> Vec<agents.Step> {
+    if claude_str(response, "subtype") != "success" {
+        let words = claude_str(response, "error")
+        let e = claude_classify(if words.is_empty() { "Claude Code refused to start the session." } else { words }, "")
+        return cl_init_failed(mut c, move e)
+    }
+    let reply = match response.get_view("response") {
+        .Some(r) => r.to_owned()
+        .None => std.json.Value.Null
+    }
+    c.version = claude_str(reply, "claude_code_version")
+    if claude_init_refusal(reply) is .Some(why) { return cl_init_failed(mut c, agents.AgentError.Refused { message: why }) }
+    match c.goal {
+        .Check => {
+            c.checked = .Some(cl_account_check(c, reply))
+            c.phase = agents.ClaudePhase.Done
+            [agents.Step.Finish]
+        }
+        .Models => {
+            c.listed = cl_models_of(reply)
+            c.phase = agents.ClaudePhase.Done
+            [agents.Step.Finish]
+        }
+        .Run(req) => {
+            c.phase = agents.ClaudePhase.Session
+            c.heard_at = now.mono_ns
+            c.due = now.mono_ns + c.silence_ns
+            [agents.Step.Send(claude_prompt(req.prompt))]
+        }
+    }
+}
+
+/// A check reports a failure instead of failing.
+priv fn cl_init_failed(mut c: agents.Claude, move e: agents.AgentError) -> Vec<agents.Step> {
+    if c.goal is .Check {
+        c.checked = .Some(agents.Check { ok: false, message: agents.agent_words(e) })
+        c.phase = agents.ClaudePhase.Done
+        return [agents.Step.Finish]
+    }
+    [agents.Step.Fail(e)]
+}
+
+priv fn cl_on_hook(mut c: agents.Claude, id: str, request: std.json.Value) -> Vec<agents.Step> {
+    let input = match request.get_view("input") {
+        .Some(i) => i.to_owned()
+        .None => std.json.Value.Null
+    }
+    if claude_str(input, "hook_event_name") != "PreToolUse" { return [agents.Step.Send(claude_reply(id, "{}"))] }
+    let call = claude_str(input, "tool_use_id")
+    if !call.is_empty() && !c.asked.contains(call) {
+        if c.asked.len() >= CLAUDE_TOOL_CALLS { return [agents.Step.Fail(agents.AgentError.Failed { message: "Claude Code made more than $CLAUDE_TOOL_CALLS tool calls in one turn." })] }
+        c.asked.push(call)
+    }
+    let tool = match input.get_view("tool_name") {
+        .Some(t) => t.to_owned()
+        .None => std.json.Value.Null
+    }
+    let args = match input.get_view("tool_input") {
+        .Some(t) => t.to_owned()
+        .None => std.json.Value.Null
+    }
+    let verdict = c.guard.decide(tool, args)
+    if verdict is .Inside { paths, .. } {
+        let look = paths.clone()
+        c.pending = .Some((id.clone(), verdict))
+        return [agents.Step.Resolve(look)]
+    }
+    [agents.Step.Send(claude_reply(id, verdict.hook_output()))]
+}
+
+priv fn cl_on_control(mut c: agents.Claude, line: std.json.Value) -> Vec<agents.Step> {
+    let .Some(rid) = line.get_view("request_id") else { return [] }
+    if !(rid.is_str() || rid.is_number()) { return [] }
+    let id = std.json.encode(rid)
+    let request = match line.get_view("request") {
+        .Some(r) => r.to_owned()
+        .None => std.json.Value.Null
+    }
+    match claude_str(request, "subtype") {
+        "hook_callback" => cl_on_hook(mut c, id, request)
+        "can_use_tool" => [agents.Step.Send(claude_reply(id, "{\"behavior\":\"deny\",\"message\":\"Not allowed in mint.\"}"))]
+        _ => [agents.Step.Send(claude_reply_error(id, "unsupported"))]
+    }
+}
+
+priv fn cl_top_level(line: std.json.Value) -> bool {
+    match line.get_view("parent_tool_use_id") {
+        .Some(p) => p.is_null()
+        .None => false
+    }
+}
+
+/// The raw text of `event.delta.text`, escapes intact, so a split surrogate pair can be joined.
+priv fn cl_raw_text_delta(raw: str) -> Option<str> {
+    let cur = std.json.Cursor.new(raw)
+    let r = try { std.text.from_utf8_lossy(cur.field("event")?.field("delta")?.field("text")?.as_str_raw()?) }
+    match move r {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
+}
+
+priv fn cl_say(mut c: agents.Claude, text: str) -> Vec<agents.Step> {
+    if text.is_empty() { return [] }
+    if c.streamed.len() + text.len() > CLAUDE_TEXT_LIMIT { return [agents.Step.Fail(agents.AgentError.Failed { message: "Claude Code sent more than $CLAUDE_TEXT_LIMIT bytes of text in one turn." })] }
+    c.streamed.push(text)
+    [agents.Step.Say(text.clone())]
+}
+
+priv fn cl_on_stream(mut c: agents.Claude, line: std.json.Value, raw: str) -> Vec<agents.Step> {
+    if !cl_top_level(line) { return [] }
+    let event = match line.get_view("event") {
+        .Some(e) => e.to_owned()
+        .None => return []
+    }
+    match claude_str(event, "type") {
+        "content_block_delta" => {
+            let delta = match event.get_view("delta") {
+                .Some(d) => d.to_owned()
+                .None => return []
+            }
+            if claude_str(delta, "type") != "text_delta" { return [] }
+            let .Some(text) = cl_raw_text_delta(raw) else { return [] }
+            let index = match event.get_view("index") {
+                .Some(i) => std.json.encode(i)
+                .None => ""
+            }
+            let key = "${claude_str(line, "api_message_id")}:$index"
+            let out: Vec<agents.Step> = []
+            if key != c.block {
+                let held = c.carry.flush()
+                out.append_move(cl_say(mut c, held))
+                c.block = key
+            }
+            let piece = c.carry.take(std.bytes.of_str(text).view_of())
+            out.append_move(cl_say(mut c, piece))
+            out
+        }
+        "content_block_stop" | "message_start" | "message_stop" => {
+            let held = c.carry.flush()
+            c.block = ""
+            cl_say(mut c, held)
+        }
+        _ => []
+    }
+}
+
+priv fn cl_on_assistant(mut c: agents.Claude, line: std.json.Value) {
+    if !cl_top_level(line) { return }
+    let .Some(msg) = line.get_view("message") else { return }
+    let .Some(content) = msg.get_view("content") else { return }
+    let text: str = ""
+    for i in 0..content.len() {
+        let .Some(b) = content.at_view(i) else { continue }
+        let block = b.to_owned()
+        if claude_str(block, "type") == "text" { text.push(claude_str(block, "text")) }
+    }
+    if !text.is_empty() { c.final_text = text }
+}
+
+priv fn cl_result_text(content: std.json.Value) -> str {
+    if content.as_str() is .Some(s) { return s }
+    let out: str = ""
+    for i in 0..content.len() {
+        let .Some(b) = content.at_view(i) else { continue }
+        out.push(claude_str(b.to_owned(), "text"))
+    }
+    out
+}
+
+/// A tool result for a call that never asked mint's hook means the tool ran unchecked, unless
+/// the call was refused before it ran (Claude wraps that in `<tool_use_error>`).
+priv fn cl_on_user(c: agents.Claude, line: std.json.Value) -> Vec<agents.Step> {
+    let .Some(msg) = line.get_view("message") else { return [] }
+    let .Some(content) = msg.get_view("content") else { return [] }
+    if !content.is_array() { return [] }
+    for i in 0..content.len() {
+        let .Some(b) = content.at_view(i) else { continue }
+        let block = b.to_owned()
+        if claude_str(block, "type") != "tool_result" { continue }
+        let call = claude_str(block, "tool_use_id")
+        if c.asked.contains(call) { continue }
+        let failed = match block.get_view("is_error") {
+            .Some(e) => e.as_bool() ?? false
+            .None => false
+        }
+        let words = match block.get_view("content") {
+            .Some(x) => cl_result_text(x.to_owned())
+            .None => ""
+        }
+        if failed && words.starts_with("<tool_use_error>") { continue }
+        return cl_refused("Claude Code ran a tool without asking mint first, so the turn was ended.")
+    }
+    []
+}
+
+priv fn cl_on_result(mut c: agents.Claude, line: std.json.Value) -> Vec<agents.Step> {
+    let out: Vec<agents.Step> = []
+    out.append_move(cl_say(mut c, c.carry.flush()))
+    let .Run(req) = c.goal else { return out }
+    let sub = claude_str(line, "subtype")
+    let is_error = match line.get_view("is_error") {
+        .Some(e) => e.as_bool() ?? true
+        .None => false
+    }
+    if sub == "success" && !is_error {
+        let result = claude_str(line, "result")
+        let text = if !result.is_empty() { result } else if !c.final_text.is_empty() { c.final_text.clone() } else { c.streamed.clone() }
+        let answer: str = if req.schema.is_some() {
+            let structured: Option<str> = match line.get_view("structured_output") {
+                .Some(s) => if s.is_null() { .None } else { .Some(std.json.encode(s)) }
+                .None => .None
+            }
+            let found: Option<str> = if structured.is_some() { structured } else { parse_json_loose(text) }
+            match found {
+                .Some(json) => json
+                .None => {
+                    out.push(agents.Step.Fail(agents.AgentError.InvalidOutput { message: CLAUDE_INVALID.clone() }))
+                    return out
+                }
+            }
+        } else { text }
+        c.answer = .Some(agents.Answer { text: answer })
+        c.phase = agents.ClaudePhase.Done
+        out.push(agents.Step.Finish)
+        return out
+    }
+    let words: Vec<str> = []
+    if sub == "success" {
+        words.push(claude_str(line, "result"))
+    } else if line.get_view("errors") is .Some(errs) {
+        for i in 0..errs.len() {
+            let .Some(e) = errs.at_view(i) else { continue }
+            words.push(e.as_str() ?? std.json.encode(e))
+        }
+    }
+    let joined = std.text.join(words, "; ")
+    out.push(agents.Step.Fail(claude_classify(if joined.is_empty() { sub } else { joined }, "")))
+    out
+}
+
+priv fn cl_on_system(mut c: agents.Claude, line: std.json.Value) -> Vec<agents.Step> {
+    match claude_str(line, "subtype") {
+        "init" => {
+            let .Run(req) = c.goal else { return [] }
+            let allowed = claude_tools(req.limits)
+            if req.schema.is_some() { allowed.push(agents.STRUCTURED_TOOL.clone()) }
+            if claude_session_refusal(line, allowed.view_of()) is .Some(why) { return cl_refused(why) }
+            c.phase = agents.ClaudePhase.Turn
+            []
+        }
+        "api_retry" => {
+            let status = match line.get_view("error_status") {
+                .Some(s) => std.json.encode(s)
+                .None => ""
+            }
+            // Claude retries a refused key for three minutes; mint stops at the first answer.
+            if status == "401" || status == "403" { return [agents.Step.Fail(agents.AgentError.Auth { message: CLAUDE_AUTH.clone() })] }
+            []
+        }
+        _ => []
+    }
+}
+
+impl agents.Machine for agents.Claude {
+    fn begin(mut m: Self, now: agents.Now) -> Vec<agents.Step> {
+        m.due = now.mono_ns + m.init_ns
+        let (system, schema): (str, Option<str>) = match m.goal {
+            .Run(req) => (claude_system_prompt(req), req.schema.clone())
+            _ => ("", Option.None)
+        }
+        if schema is .Some(s) && (try { std.json.Value.parse(s)? }).is_err() {
+            return [agents.Step.Fail(agents.AgentError.Failed { message: "The job's schema is not valid JSON." })]
+        }
+        [agents.Step.Send(claude_init(system, schema))]
+    }
+
+    fn take(mut m: Self, line: std.json.Value, raw: str, now: agents.Now) -> Vec<agents.Step> {
+        let kind = claude_str(line, "type")
+        if kind == "control_request" { return cl_on_control(mut m, line) }
+        if kind == "control_response" {
+            if m.phase != agents.ClaudePhase.Init { return [] }
+            let response = match line.get_view("response") {
+                .Some(r) => r.to_owned()
+                .None => return []
+            }
+            if claude_str(response, "request_id") != CLAUDE_INIT_ID { return [] }
+            return cl_on_init_reply(mut m, response, now)
+        }
+        if kind == "system" {
+            let sub = claude_str(line, "subtype")
+            if sub == "init" && m.phase != agents.ClaudePhase.Session && m.phase != agents.ClaudePhase.Turn { return cl_refused("Claude Code reported a session before mint's checks, so it is not used.") }
+            return cl_on_system(mut m, line)
+        }
+        if !(kind == "stream_event" || kind == "assistant" || kind == "user" || kind == "result") { return [] }
+        // Nothing counts before Claude has shown its session runs under mint's limits.
+        if m.phase != agents.ClaudePhase.Turn { return cl_refused("Claude Code answered before it showed its session runs under mint's limits, so it is not used.") }
+        match kind {
+            "stream_event" => cl_on_stream(mut m, line, raw)
+            "assistant" => {
+                cl_on_assistant(mut m, line)
+                []
+            }
+            "user" => cl_on_user(m, line)
+            _ => cl_on_result(mut m, line)
+        }
+    }
+
+    fn due(m: Self) -> u64 { m.due }
+
+    fn expired(mut m: Self, now: agents.Now) -> Vec<agents.Step> {
+        if m.phase == agents.ClaudePhase.Init {
+            let e = match m.goal {
+                .Models => agents.AgentError.Unavailable { message: "Timed out asking Claude for its models." }
+                _ => agents.AgentError.Unavailable { message: "Timed out starting the Claude agent." }
+            }
+            m.due = std.u64.MAX
+            return cl_init_failed(mut m, move e)
+        }
+        if now.mono_ns < m.heard_at + m.silence_ns {
+            m.due = m.heard_at + m.silence_ns
+            return []
+        }
+        [agents.Step.Fail(agents.AgentError.Failed { message: "Claude Code sent nothing for ${agents.turn_budget(m.silence_ns)}, so the turn was ended." })]
+    }
+
+    fn resolved(mut m: Self, real: Vec<Option<str>>, now: agents.Now) -> Vec<agents.Step> {
+        let _ = now
+        let .Some(p) = std.mem.take(mut m.pending) else { return [] }
+        let verdict = m.guard.settle(p.1, real.view_of())
+        [agents.Step.Send(claude_reply(p.0, verdict.hook_output()))]
+    }
+
+    fn heard(mut m: Self, now: agents.Now) {
+        m.heard_at = now.mono_ns
+        if m.phase == agents.ClaudePhase.Session || m.phase == agents.ClaudePhase.Turn { m.due = now.mono_ns + m.silence_ns }
+    }
+
+    fn ended(m: Self, why: str) -> agents.AgentError {
+        claude_classify("The agent ended without a result: $why", why)
+    }
+}
+
+/// Starts a claude process for `goal` and ends it before returning.
+priv fn claude_launch(bin: str, move argv: Vec<str>, cwd: str, config: agents.ClaudeConfig) -> agents.Launch needs { agents.Keys } {
+    agents.Launch { argv, env: claude_env(bin, config, agents.key_env()), cwd: cwd.clone(), name: CLAUDE_NAME.clone() }
+}
+
+/// The real Claude: the learner's own claude, checked and limited as above. Only the package's
+/// own tests use it until the app switches Claude on (choice 3); the app gets `Agent.Claude`.
+pub layer agents.Agent.ClaudeLive(move config: agents.ClaudeConfig): agents.Agent needs { agents.Turn, agents.Signature, agents.Keys, std.sys.Clock, std.sys.Fs } {
+    fn run(req: agents.Request) -> agents.Answer fails { agents.AgentError } {
+        if agents.Turn.stopped() { fail agents.AgentError.Stopped }
+        if !req.folder.starts_with("/") { fail agents.AgentError.Failed { message: "The class folder is not an absolute path: ${req.folder}" } }
+        let found = try { std.path.resolve(req.folder)? }
+        let .Ok(root) = found else { fail agents.AgentError.Failed { message: "The class folder does not exist: ${req.folder}" } }
+        let bin = trusted_claude(config)?
+        let done = agents.drive(agents.Claude.run(req, root, config), claude_launch(bin, move claude_argv(bin, req), root, config))?
+        let .Some(answer) = done.answer() else { fail agents.AgentError.Failed { message: "Claude finished without an answer." } }
+        answer
+    }
+    fn check() -> agents.Check {
+        let found = try { trusted_claude(config)? }
+        let bin = match found {
+            .Ok(b) => b
+            .Err(e) => return agents.Check { ok: false, message: agents.agent_words(e) }
+        }
+        let done = try { agents.drive(agents.Claude.check(config), claude_launch(bin, move claude_idle_argv(bin), "/", config))? }
+        match done {
+            .Ok(m) => m.checked() ?? agents.Check { ok: false, message: "Claude finished without an answer." }
+            .Err(e) => agents.Check { ok: false, message: agents.agent_words(e) }
+        }
+    }
+    fn models() -> Vec<model.ModelOption> fails { agents.AgentError } {
+        let bin = trusted_claude(config)?
+        let done = agents.drive(agents.Claude.models(config), claude_launch(bin, move claude_idle_argv(bin), "/", config))?
+        done.listed()
+    }
+}
+
+/// Claude as the app gets it in this build: switched off. It answers that Claude is not
+/// available and starts nothing.
+pub layer agents.Agent.Claude: agents.Agent {
+    fn run(req: agents.Request) -> agents.Answer fails { agents.AgentError } {
+        let _ = req
+        fail agents.AgentError.Unavailable { message: CLAUDE_OFF.clone() }
+    }
+    fn check() -> agents.Check { agents.Check { ok: false, message: CLAUDE_OFF.clone() } }
+    fn models() -> Vec<model.ModelOption> fails { agents.AgentError } { fail agents.AgentError.Unavailable { message: CLAUDE_OFF.clone() } }
+}

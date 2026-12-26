@@ -1,0 +1,113 @@
+/// Whether mint may run a claude binary: it must carry Anthropic's signature for Claude Code, and
+/// be a version mint knows how to drive. The signature is a service so tests can stand in for it;
+/// the app always uses `Signature.Codesign`. Nothing here can turn the check off.
+namespace agents
+
+/// The code requirement a claude binary must meet: signed by Apple's Developer ID chain for
+/// Anthropic's team, as Claude Code.
+pub const ANTHROPIC_REQUIREMENT: str = "anchor apple generic and identifier \"com.anthropic.claude-code\" and certificate leaf[subject.OU] = \"Q6L2SF6YDW\" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+
+/// The oldest Claude Code mint drives, and the first it does not.
+pub const CLAUDE_OLDEST: agents.Version = agents.Version { major: 2, minor: 1, patch: 316 }
+pub const CLAUDE_TOO_NEW: agents.Version = agents.Version { major: 2, minor: 2, patch: 0 }
+
+/// A release number, `major.minor.patch`.
+@derive(Copy, Eq, Ord, Show)
+pub struct Version {
+    pub major: u64
+    pub minor: u64
+    pub patch: u64
+}
+
+/// `2.1.358`, and nothing else: no prefix, suffix or missing part.
+pub fn Version.parse(text: str) -> Option<agents.Version> {
+    let parts = text.split(".")
+    if parts.len() != 3 { return .None }
+    let nums: Vec<u64> = []
+    for p in parts {
+        if p.is_empty() || p.len() > 9 { return .None }
+        for i in 0..p.len() { if p.byte(i) < '0' || p.byte(i) > '9' { return .None } }
+        nums.push(std.num.parse_u64(p) ?? 0)
+    }
+    .Some(agents.Version { major: nums[0], minor: nums[1], patch: nums[2] })
+}
+
+pub fn Version.text(v: agents.Version) -> str { "${v.major}.${v.minor}.${v.patch}" }
+
+/// Whether mint drives this Claude Code version.
+pub fn claude_supported(v: agents.Version) -> bool { v >= CLAUDE_OLDEST && v < CLAUDE_TOO_NEW }
+
+/// Checks a binary's code signature before mint starts it.
+pub shareable service Signature {
+    /// Fails `Refused` unless the file at `real`, a real path, is signed as Claude Code by
+    /// Anthropic.
+    fn verify(real: str) fails { agents.AgentError };
+}
+
+/// What identifies one version of a file on disk: a write changes its size or times, and
+/// replacing it changes its inode. Its change time cannot be set back by a program.
+@derive(Copy, Eq, Show)
+pub struct Stamp {
+    pub dev: u64
+    pub inode: u64
+    pub inode_hi: u64
+    pub len: u64
+    pub modified: i64
+    pub changed: i64
+}
+
+pub fn Stamp.of(s: std.sys.Stat) -> agents.Stamp {
+    agents.Stamp { dev: s.dev, inode: s.inode, inode_hi: s.inode_hi, len: s.len, modified: s.modified.ns, changed: s.changed.ns }
+}
+
+/// How many passed checks `Signature.Codesign` remembers.
+pub const SIGNED_REMEMBERED: u64 = 8
+
+/// The files that passed, newest last.
+priv struct Passed { files: Vec<(str, agents.Stamp)> = [] }
+
+priv fn stamp(path: str) -> Option<agents.Stamp> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? }
+    match st {
+        .Ok(s) => if s.kind == std.sys.FileKind.File { .Some(agents.Stamp.of(s)) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn remembered(passed: std.sync.Shared<std.sync.Mutex<agents.Passed>>, path: str, s: agents.Stamp) -> bool {
+    std.sync.Shared.with_mutex(passed) { mut p => p.files.any({ f => f.0 == path && f.1 == s }) }
+}
+
+priv fn remember(passed: std.sync.Shared<std.sync.Mutex<agents.Passed>>, path: str, s: agents.Stamp) {
+    std.sync.Shared.with_mutex(passed) { mut p => {
+        p.files.retain({ f => f.0 != path })
+        if p.files.len() >= SIGNED_REMEMBERED { let _ = try { p.files.remove(0)? } }
+        p.files.push((path.clone(), s))
+    } }
+}
+
+priv fn release_passed(move s: std.sync.Shared<std.sync.Mutex<agents.Passed>>) { std.sync.Shared.release_mutex(move s) }
+
+/// `codesign --verify --strict` against `requirement`, which hashes every page of the binary and
+/// takes about 0.8 s for Claude Code's 300 MB. A pass is remembered for the same file, by path
+/// and `Stamp` taken before and after the check, so later turns cost one `stat`. A file changed
+/// in place gets new times, a replaced one a new inode, and either is checked again. What is
+/// remembered lives in this layer only, never on disk.
+pub layer agents.Signature.Codesign(move requirement: str): agents.Signature needs { std.sys.Process, std.sys.Fs } {
+    let passed: std.sync.Shared<std.sync.Mutex<agents.Passed>> = std.sync.Shared.new_mutex(agents.Passed {})
+    defer release_passed(move passed)
+    fn verify(real: str) fails { agents.AgentError } {
+        let refused = agents.AgentError.Refused { message: "mint runs only Claude Code signed by Anthropic, and $real is not." }
+        let .Some(before) = stamp(real) else { fail refused }
+        if remembered(passed, real, before) { return }
+        let cmd = std.sys.command("/usr/bin/codesign")
+        for a in ["--verify", "--strict", "-R=$requirement", real.clone()] { cmd.args.push(a.clone()) }
+        cmd.env = .Some(["PATH=/usr/bin:/bin"])
+        cmd.timeout_ns = 60_000_000_000
+        let out = try { std.sys.Process.run_status(cmd)? }
+        let .Ok(o) = out else { fail refused }
+        if !(o.status is .Code { code: 0 }) { fail refused }
+        if stamp(real) != .Some(before) { fail refused }
+        remember(passed, real, before)
+    }
+}

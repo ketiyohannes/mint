@@ -1,0 +1,238 @@
+/// What a Claude turn may touch. Claude asks mint's PreToolUse hook before every tool, and the
+/// hook answers from here: `Guard.decide` is a pure decision on the tool's name and input, and a
+/// file tool's paths are then checked by real path (`Guard.settle`), so a link inside the class
+/// folder cannot lead out of it. Whatever the guard does not recognise is refused.
+///
+/// What the real tools do, seen in packages/agents/real/claude: Glob and Grep given the class
+/// folder itself do not follow links inside it, so a link that leads out is reached only by
+/// naming it, as a path or as the plain start of a pattern; both are checked by real path here.
+namespace agents
+
+pub const READ_TOOLS: [str; 3] = ["Read", "Grep", "Glob"]
+pub const WEB_TOOLS: [str; 2] = ["WebSearch", "WebFetch"]
+/// Claude's own tool for a structured answer.
+pub const STRUCTURED_TOOL: str = "StructuredOutput"
+
+pub const DENY_FILES_OFF: str = "File access is disabled for this turn."
+pub const DENY_OUTSIDE: str = "Only files inside this class folder can be read."
+pub const DENY_PATTERN: str = "Search patterns must stay inside this class folder."
+pub const DENY_SEARCH_OUTSIDE: str = "Only files inside this class folder can be searched."
+pub const DENY_SEARCH_OFF: str = "Web search is disabled for this turn."
+pub const DENY_NO_SCHEMA: str = "No structured answer is expected for this turn."
+pub const DENY_ODD_INPUT: str = "This tool call is not one mint can check, so it is refused."
+
+/// One turn's limits as the hook applies them.
+@derive(Eq, Show)
+pub struct Guard {
+    /// The class folder, as a real path.
+    pub root: str
+    pub files: agents.Files
+    pub web: agents.Web
+    /// Whether the turn expects a structured answer.
+    pub schema: bool
+}
+
+/// What the hook answers a tool call.
+@derive(Eq, Show)
+pub enum Verdict {
+    Allow
+    Deny(str)
+    /// Allowed with this input instead, as JSON text.
+    AllowWith(str)
+    /// Allowed once every path is, by real path, the class folder or inside it; refused with
+    /// `reason` otherwise, or when a path does not exist.
+    Inside { paths: Vec<str>, reason: str }
+}
+
+/// The hook's answer to Claude, as the `response` of its `control_response`.
+pub fn Verdict.hook_output(v: agents.Verdict) -> str {
+    match v {
+        .Allow | .Inside { .. } => "{}"
+        .Deny(reason) => "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":${agents.json_str(reason)}}}"
+        .AllowWith(input) => "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":$input}}"
+    }
+}
+
+/// The verdict on one tool call, before any path is looked up.
+pub fn Guard.decide(g: agents.Guard, tool: std.json.Value, input: std.json.Value) -> agents.Verdict {
+    let .Some(name) = tool.as_str() else { return .Deny("The tool is not available in mint.") }
+    if !input.is_object() || gd_has_duplicate_keys(input) { return .Deny(DENY_ODD_INPUT.clone()) }
+    match name {
+        "StructuredOutput" => if g.schema { .Allow } else { .Deny(DENY_NO_SCHEMA.clone()) }
+        "Read" | "Grep" | "Glob" => gd_files(g, name, input)
+        "WebFetch" => gd_fetch(g, input)
+        "WebSearch" => gd_search(g, input)
+        _ => .Deny("The $name tool is not available in mint.")
+    }
+}
+
+/// The final verdict once `real` holds, for each of an `Inside` verdict's paths, its real path, or
+/// `.None` when it does not exist.
+pub fn Guard.settle(g: agents.Guard, v: agents.Verdict, real: [Option<str>]) -> agents.Verdict {
+    let .Inside { paths, reason } = v else { return v.clone() }
+    if real.len() != paths.len() { return .Deny(reason.clone()) }
+    for r in real {
+        let .Some(p) = r else { return .Deny(reason.clone()) }
+        if !under(g.root, p) { return .Deny(reason.clone()) }
+    }
+    .Allow
+}
+
+/// True when `p` is `root` or inside it. Both are absolute and normalized.
+pub fn under(root: str, p: str) -> bool {
+    if p == root { return true }
+    if root == "/" { return p.starts_with("/") }
+    p.starts_with(root) && p.byte(root.len()) == '/'
+}
+
+priv fn gd_has_duplicate_keys(v: std.json.Value) -> bool {
+    let .Object { keys, .. } = v else { return false }
+    for i in 0..keys.len() {
+        for j in i + 1..keys.len() { if keys.get(i) == keys.get(j) { return true } }
+    }
+    false
+}
+
+/// A member that must be a non-empty string when present: `.Some(None)` when absent, `.None`
+/// when it is something else.
+priv fn gd_text_member(input: std.json.Value, key: str) -> Option<Option<str>> {
+    match input.get_view(key) {
+        .None => .Some(.None)
+        .Some(v) => match v.as_str() {
+            .Some(s) => if s.is_empty() { .None } else { .Some(.Some(s)) }
+            .None => .None
+        }
+    }
+}
+
+/// Whether a path or pattern names a parent folder or a home folder, which the guard never
+/// allows: `..` folds before or after a link depending on who reads it, and `~` is expanded by
+/// some tools and not by others.
+priv fn gd_odd_path(p: str) -> bool {
+    if p.starts_with("~") || p.contains("\u{0}") { return true }
+    for seg in p.replace("\\", "/").split("/") { if seg == ".." { return true } }
+    false
+}
+
+/// `p` as an absolute, normalized path, relative ones taken from `base`.
+priv fn gd_absolute(base: str, p: str) -> str {
+    if p.starts_with("/") { std.path.normalize(p) } else { std.path.normalize(std.path.join(base, p)) }
+}
+
+/// The plain folder a glob pattern starts in: everything before the folder that holds its first
+/// wildcard, or "" when the first part already has one.
+pub fn glob_base(pattern: str) -> str {
+    let i: u64 = 0
+    while i < pattern.len() {
+        let c = pattern.byte(i)
+        if c == '*' || c == '?' || c == '[' || c == '{' { break }
+        i += 1
+    }
+    if i == pattern.len() { return pattern.clone() }
+    let cut = i
+    while cut > 0 && pattern.byte(cut - 1) != '/' { cut -= 1 }
+    if cut == 0 { return "" }
+    if cut == 1 { return "/" }
+    pattern[0..cut - 1].clone()
+}
+
+/// Whether every `{...}` in a pattern only lists names: no folder separator, no nested brace
+/// and no closing brace missing, so an alternative cannot name another folder.
+pub fn plain_braces(pattern: str) -> bool {
+    let inside = false
+    for i in 0..pattern.len() {
+        let c = pattern.byte(i)
+        if c == '{' {
+            if inside { return false }
+            inside = true
+        } else if c == '}' {
+            if !inside { return false }
+            inside = false
+        } else if inside && (c == '/' || c == '\\' || c == '~') { return false }
+    }
+    !inside
+}
+
+priv fn gd_files(g: agents.Guard, name: str, input: std.json.Value) -> agents.Verdict {
+    if g.files == agents.Files.Nothing { return .Deny(DENY_FILES_OFF.clone()) }
+    let paths: Vec<str> = []
+    let .Some(file) = gd_text_member(input, "file_path") else { return .Deny(DENY_OUTSIDE.clone()) }
+    let .Some(dir) = gd_text_member(input, "path") else { return .Deny(DENY_OUTSIDE.clone()) }
+    if name == "Read" && file.is_none() { return .Deny(DENY_OUTSIDE.clone()) }
+    for p in [file, dir] {
+        let .Some(v) = p else { continue }
+        if gd_odd_path(v) { return .Deny(DENY_OUTSIDE.clone()) }
+        paths.push(gd_absolute(g.root, v))
+    }
+    let base: str = paths.get_cloned(paths.len().saturating_sub(1)) ?? g.root.clone()
+    if paths.is_empty() { paths.push(g.root.clone()) }
+    for key in ["pattern", "glob"] {
+        // Grep's pattern is a regular expression, not a path.
+        if name == "Grep" && key == "pattern" { continue }
+        let .Some(member) = gd_text_member(input, key) else { return .Deny(DENY_PATTERN.clone()) }
+        let .Some(v) = member else {
+            if name == "Glob" && key == "pattern" { return .Deny(DENY_PATTERN.clone()) }
+            continue
+        }
+        if gd_odd_path(v) || !plain_braces(v) { return .Deny(DENY_PATTERN.clone()) }
+        let start = glob_base(v)
+        if v.starts_with("/") {
+            paths.push(std.path.normalize(start))
+        } else if !start.is_empty() {
+            paths.push(gd_absolute(base, start))
+        }
+    }
+    let reason = if name == "Read" { DENY_OUTSIDE.clone() } else { DENY_SEARCH_OUTSIDE.clone() }
+    for p in paths { if !under(g.root, p) { return .Deny(reason) } }
+    .Inside { paths, reason }
+}
+
+priv fn gd_domains_text(w: agents.Web) -> str {
+    match w {
+        .Trusted { domains } => if domains.is_empty() { "none" } else { std.text.join(domains, ", ") }
+        .Nothing => "none"
+    }
+}
+
+priv fn gd_fetch(g: agents.Guard, input: std.json.Value) -> agents.Verdict {
+    let deny = agents.Verdict.Deny("Only these trusted domains may be fetched: ${gd_domains_text(g.web)}.")
+    let .Some(.Some(url)) = gd_text_member(input, "url") else { return deny }
+    let parsed = try { policy.WebAddress.parse(url)? }
+    let .Ok(address) = parsed else { return deny }
+    if !g.web.allows(address) { return deny }
+    .Allow
+}
+
+/// The domains Claude's web search is limited to: each trusted entry as `isDomainAllowed`
+/// reads it, so `https://www.Wikipedia.org/` searches `wikipedia.org`, and youtube.com brings
+/// youtu.be as fetching does.
+pub fn search_domains(w: agents.Web) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Trusted { domains } = w else { return out }
+    for d in domains {
+        let e = policy.trusted_entry(d)
+        if !e.is_empty() && !out.contains(e) { out.push(e.clone()) }
+        if e == "youtube.com" && !out.contains("youtu.be") { out.push("youtu.be") }
+    }
+    out
+}
+
+priv fn gd_search(g: agents.Guard, input: std.json.Value) -> agents.Verdict {
+    let allowed = search_domains(g.web)
+    // An empty list would read as no limit at all.
+    if allowed.is_empty() { return .Deny(DENY_SEARCH_OFF.clone()) }
+    let .Some(.Some(_)) = gd_text_member(input, "query") else { return .Deny(DENY_ODD_INPUT.clone()) }
+    let .Object { keys, values } = input else { return .Deny(DENY_ODD_INPUT.clone()) }
+    let out: str = "{"
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        if k == "allowed_domains" || k == "blocked_domains" { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push("${agents.json_str(k)}:${std.json.encode(values.get(i))}")
+    }
+    let list: Vec<str> = []
+    for d in allowed { list.push(agents.json_str(d)) }
+    if out.len() > 1 { out.push(",") }
+    out.push("\"allowed_domains\":[${std.text.join(list, ",")}]}")
+    .AllowWith(out)
+}
