@@ -185,7 +185,7 @@ pub struct DockPlace {
 
 /// The lesson shown over the chat: folded or not, its height, and where it floats (`place`
 /// is `.None` while it is docked at the top).
-@derive(Copy, Eq, Show, std.Json)
+@derive(Eq, Show, std.Json)
 @std.Json(rename_all: "camelCase")
 pub struct Dock {
     pub folded: bool = false
@@ -193,7 +193,14 @@ pub struct Dock {
     pub place: Option<model.DockPlace> = .None
     /// The docked lesson's width once it has been dragged; it stays centred.
     pub docked_width: Option<u64> = .None
+    /// The width a floating lesson was last dragged to by its side, which it takes again when it
+    /// is lifted off the top; [[FLOAT_WIDTH]] until then. Only `UiChange.FloatWidth` sets it, so
+    /// docking keeps it, as Electron kept `mint.lessonDock.width`.
+    pub float_width: Option<u64> = .None
 }
+
+/// A floating lesson's width until it has been given one.
+pub const FLOAT_WIDTH: u64 = 480
 
 pub const DOCK_MIN_HEIGHT: u64 = 140
 pub const DOCK_MIN_WIDTH: u64 = 400
@@ -238,6 +245,7 @@ pub fn Layout.read(v: std.json.Value) -> model.Layout {
     let height = field<u64>(dock_raw, "height") ?? 0
     let docked = field<u64>(dock_raw, "dockedWidth") ?? 0
     let place = field<model.DockPlace>(dock_raw, "place")
+    let float = field<u64>(dock_raw, "floatWidth") ?? 0
     let width = field<u64>(v, "panelWidth") ?? 0
     model.Layout {
         sidebar: field<bool>(v, "sidebar") ?? d.sidebar
@@ -255,6 +263,7 @@ pub fn Layout.read(v: std.json.Value) -> model.Layout {
             height: if height >= model.DOCK_MIN_HEIGHT { height } else { d.dock.height }
             place: if place is .Some(p) && model.is_finite(p.x) && model.is_finite(p.y) && model.is_finite(p.w) { place } else { .None }
             docked_width: if docked >= model.DOCK_MIN_WIDTH { .Some(docked) } else { .None }
+            float_width: if float > 0 { .Some(float) } else { .None }
         }
         pdf_pages: field<model.PdfPages>(v, "pdfPages")
         window: field<model.WindowSize>(v, "window")
@@ -285,11 +294,22 @@ pub struct Choices {
     pub answer_language: model.LanguageId = .Python
 }
 
+/// An address the Browser tab may reopen: http or https, in any case, as Electron's `isWeb`.
+pub fn is_web(url: str) -> bool {
+    let low = std.text.ascii_lower_str(url)
+    low.starts_with("http://") || low.starts_with("https://")
+}
+
 pub fn Choices.read(v: std.json.Value) -> model.Choices {
     if !readable(v) { return model.Choices {} }
+    let pages = entries<model.id.Class, str>(v, "browserPages")
+    let web = model.IdMap.new<model.id.Class, str>()
+    for k in pages.keys() {
+        if pages.get_view(k) is .Some(u) && model.is_web(u) { web.insert(k, u.to_owned()) }
+    }
     model.Choices {
         last_class: field<model.Id<model.id.Class>>(v, "lastClass")
-        browser_pages: entries<model.id.Class, str>(v, "browserPages")
+        browser_pages: web
         answer_language: field<model.LanguageId>(v, "answerLanguage") ?? .Python
     }
 }
@@ -353,6 +373,9 @@ pub enum UiChange {
     CodeDraft { message: model.Id<model.id.Message>, text: str }
     CheckDraft { session: model.Id<model.id.Session>, kind: model.CheckKind, text: str }
     CheckShowing { session: model.Id<model.id.Session>, kind: model.CheckKind }
+    /// No check box of the lesson is on screen, so the tutors are no longer told about its
+    /// draft. Send it through `Ui.hide_check`, which knows whether another box took its place.
+    CheckHidden { session: model.Id<model.id.Session> }
     /// The check was passed: its draft goes.
     CheckPassed { session: model.Id<model.id.Session>, kind: model.CheckKind }
     /// The lesson ended: all its drafts go.
@@ -364,7 +387,10 @@ pub enum UiChange {
     PanelWidth { width: u64 }
     Swapped { swapped: bool }
     Split { split: model.Split }
+    /// The whole lesson dock but its floating width, which `FloatWidth` sets.
     Dock { dock: model.Dock }
+    /// A floating lesson was dragged by its side to this width.
+    FloatWidth { width: u64 }
     PdfPages { pages: Option<model.PdfPages> }
     Window { size: model.WindowSize }
     Focus { state: model.FocusState }
@@ -377,9 +403,9 @@ pub enum UiChange {
 
 pub fn UiChange.doc(c: model.UiChange) -> model.UiDoc {
     match c {
-        .ChatDraft { .. } | .CodeDraft { .. } | .CheckDraft { .. } | .CheckShowing { .. } | .CheckPassed { .. } | .LessonEnded { .. } => .Drafts
+        .ChatDraft { .. } | .CodeDraft { .. } | .CheckDraft { .. } | .CheckShowing { .. } | .CheckHidden { .. } | .CheckPassed { .. } | .LessonEnded { .. } => .Drafts
         .ReadingPosition { .. } | .QuickPosition { .. } => .Positions
-        .Sidebar { .. } | .Panel { .. } | .PanelWidth { .. } | .Swapped { .. } | .Split { .. } | .Dock { .. } | .PdfPages { .. } | .Window { .. } => .Layout
+        .Sidebar { .. } | .Panel { .. } | .PanelWidth { .. } | .Swapped { .. } | .Split { .. } | .Dock { .. } | .FloatWidth { .. } | .PdfPages { .. } | .Window { .. } => .Layout
         .Focus { .. } | .FocusToday { .. } => .Focus
         .LastClass { .. } | .BrowserPage { .. } | .AnswerLanguage { .. } => .Choices
     }
@@ -395,7 +421,8 @@ pub fn UiChange.coalesce_key(c: model.UiChange) -> str {
         }
         .CodeDraft { message, .. } => "code/${message.text()}"
         .CheckDraft { session, kind, .. } | .CheckPassed { session, kind } => "check/${session.text()}/${std.json.encode(kind)}"
-        .CheckShowing { session, .. } => "showing/${session.text()}"
+        // One key, so the last of them is the one applied.
+        .CheckShowing { session, .. } | .CheckHidden { session } => "showing/${session.text()}"
         .LessonEnded { session } => "lesson/${session.text()}"
         .ReadingPosition { class, source, view, .. } => "reading/${class.text()}/${source.text()}/${std.json.encode(view)}"
         .QuickPosition { class, .. } => "quick/${class.text()}"
@@ -405,6 +432,7 @@ pub fn UiChange.coalesce_key(c: model.UiChange) -> str {
         .Swapped { .. } => "swapped"
         .Split { .. } => "split"
         .Dock { .. } => "dock"
+        .FloatWidth { .. } => "float-width"
         .PdfPages { .. } => "pdf-pages"
         .Window { .. } => "window"
         .Focus { .. } => "focus"
@@ -451,10 +479,11 @@ pub fn Ui.apply(mut u: model.Ui, c: model.UiChange) {
             if text.trim().is_empty() { let _ = u.drafts.code.remove(message) } else { u.drafts.code.insert(message, text.clone()) }
         }
         .CheckDraft { session, kind, text } => {
-            check_draft_set(mut u.drafts, session, kind, if text.is_empty() { .None } else { .Some(text.clone()) })
+            check_draft_set(mut u.drafts, session, kind, if text.trim().is_empty() { .None } else { .Some(text.clone()) })
         }
         .CheckPassed { session, kind } => check_draft_set(mut u.drafts, session, kind, .None)
         .CheckShowing { session, kind } => u.drafts.showing.insert(session, kind)
+        .CheckHidden { session } => { let _ = u.drafts.showing.remove(session) }
         .LessonEnded { session } => {
             let _ = u.drafts.checks.remove(session)
             let _ = u.drafts.showing.remove(session)
@@ -487,18 +516,29 @@ pub fn Ui.apply(mut u: model.Ui, c: model.UiChange) {
                 ratio: if r < model.SPLIT_RATIO.0 { model.SPLIT_RATIO.0 } else if r > model.SPLIT_RATIO.1 || r.is_nan() { model.SPLIT_RATIO.1 } else { r }
             }
         }
-        .Dock { dock } => u.layout.dock = model.Layout.read(std.json.Value.parse("{\"dock\":${std.json.encode(dock)}}") ?? std.json.Value.Null).dock
+        .Dock { dock } => {
+            let float = u.layout.dock.float_width
+            u.layout.dock = model.Layout.read(std.json.Value.parse("{\"dock\":${std.json.encode(dock)}}") ?? std.json.Value.Null).dock
+            u.layout.dock.float_width = float
+        }
+        .FloatWidth { width } => u.layout.dock.float_width = if width > 0 { .Some(width) } else { .None }
         .PdfPages { pages } => u.layout.pdf_pages = pages
         .Window { size } => u.layout.window = .Some(size)
         .Focus { state } => u.focus.state = state
         .FocusToday { day } => u.focus.today = .Some(day.clone())
         .LastClass { class } => u.choices.last_class = .Some(class.clone())
         .BrowserPage { class, url } => match url {
-            .Some(page) => u.choices.browser_pages.insert(class, page.clone())
+            .Some(page) => if model.is_web(page) { u.choices.browser_pages.insert(class, page.clone()) }
             .None => { let _ = u.choices.browser_pages.remove(class) }
         }
         .AnswerLanguage { language } => u.choices.answer_language = language
     }
+}
+
+/// The change to send when the box of `kind` leaves the screen: `.None` when another check's box
+/// is the one showing now, as Electron's `hideCheckDraft` leaves it alone.
+pub fn Ui.hide_check(u: model.Ui, session: model.Id<model.id.Session>, kind: model.CheckKind) -> Option<model.UiChange> {
+    if u.drafts.showing.get_view(session) == .Some(kind) { .Some(.CheckHidden { session: session.clone() }) } else { .None }
 }
 
 /// A deleted class takes its drafts, places and Browser page with it.
