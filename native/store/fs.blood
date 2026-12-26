@@ -42,40 +42,73 @@ pub fn write_json<T: std.Json>(path: str, value: T) needs { std.sys.Fs, std.sys.
     write_atomic(path, text.view_of())?
 }
 
+/// A file a read could not take as it was, and where its original bytes are kept, so the app can
+/// tell the learner what was left out and where to find it.
+@derive(std.Eq, Show)
+pub struct Recovery {
+    /// The file that was read.
+    pub path: str,
+    /// The copy of its bytes: `<path>.corrupt-<millis>` when the whole file was set aside, or
+    /// `<path>.skipped-<hash>` when list elements were left out and the file stayed in place.
+    pub backup: str,
+    /// List elements left out; 0 when the whole file was set aside.
+    pub skipped: u64,
+}
+
 /// The value in the JSON file at `path`. A missing file is `fallback`. A file that does not decode
 /// as `T` is renamed to `<path>.corrupt-<millis>` and reads as `fallback`, so one bad file never
 /// stops the app and its content is kept for the learner.
 pub fn read_json<T: std.Json>(path: str, move fallback: T) -> T needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let .Some(text) = read_existing(path)? else {
-        return fallback
+    let (value, _) = read_json_reported(path, move fallback)?
+    value
+}
+
+/// `read_json`, also answering the file it set aside, if any.
+pub fn read_json_reported<T: std.Json>(path: str, move fallback: T) -> (T, Option<Recovery>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let text = match read_existing(path)? {
+        .Missing => return (fallback, .None),
+        .SetAside(backup) => return (fallback, .Some(Recovery { path: path.clone(), backup, skipped: 0 })),
+        .Text(text) => text,
     }
-    try { std.json.decode<T>(text)? } catch {
-        std.json.Bad { .. } => {
-            set_aside(path)?
-            fallback
-        },
+    let decoded: Option<T> = try std.json.decode<T>(text)
+    if decoded is .Some(value) {
+        return (value, .None)
     }
+    let backup = set_aside(path)?
+    (fallback, .Some(Recovery { path: path.clone(), backup, skipped: 0 }))
 }
 
 /// The elements of the JSON list at `path`, skipping each one that does not decode as `T`: a
 /// record of a kind the port dropped (a web source, a thread with a code widget) costs only itself.
 /// A missing file is empty; a file that is not a JSON list is set aside as `read_json` does.
-pub fn read_json_list<T: std.Json>(path: str) -> Vec<T> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let .Some(text) = read_existing(path)? else {
-        return []
+/// Also answers what was left out. When elements are skipped the file's bytes are first copied to
+/// `<path>.skipped-<hash>`: the next save writes the list without them, and a damaged record must
+/// not vanish with it. The name comes from the content, so reading the same bytes again reuses the
+/// copy instead of making another.
+pub fn read_json_list_reported<T: std.Json>(path: str) -> (Vec<T>, Option<Recovery>) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let text = match read_existing(path)? {
+        .Missing => return ([], .None),
+        .SetAside(backup) => return ([], .Some(Recovery { path: path.clone(), backup, skipped: 0 })),
+        .Text(text) => text,
     }
-    let .Some(items) = decode_known<T>(text) else {
-        set_aside(path)?
-        return []
+    let .Some((items, skipped)) = decode_known<T>(text) else {
+        let backup = set_aside(path)?
+        return ([], .Some(Recovery { path: path.clone(), backup, skipped: 0 }))
     }
-    items
+    if skipped == 0 {
+        return (items, .None)
+    }
+    let backup = keep_copy(path, text)?
+    (items, .Some(Recovery { path: path.clone(), backup, skipped }))
 }
 
-/// `None` when `text` is not one JSON list; otherwise the elements that decode as `T`.
-priv fn decode_known<T: std.Json>(text: str) -> Option<Vec<T>> {
+/// `None` when `text` is not one JSON list; otherwise the elements that decode as `T` and how
+/// many did not.
+priv fn decode_known<T: std.Json>(text: str) -> Option<(Vec<T>, u64)> {
     try {
         let list = std.json.Cursor.new(text)
         let kept: Vec<T> = []
+        let skipped: u64 = 0
         loop {
             let .Some(item) = list.next_elem()? else {
                 break
@@ -83,33 +116,56 @@ priv fn decode_known<T: std.Json>(text: str) -> Option<Vec<T>> {
             let decoded: Option<T> = try item.decode<T>()
             if decoded is .Some(value) {
                 kept.push(move value)
+            } else {
+                skipped += 1
             }
         }
         if !list.at_end() {
             return .None
         }
-        .Some(kept)
+        .Some((kept, skipped))
     } catch {
         std.json.Bad { .. } => .None,
     }
 }
 
-/// The text of `path`, or `None` when there is no such file. Bytes that are not UTF-8 are set aside
-/// as corrupt and read as no file.
-priv fn read_existing(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    try { .Some(std.sys.Fs.read_text(path)?) } catch {
-        std.Malformed { .. } => {
-            set_aside(path)?
-            .None
-        },
-        std.sys.IoError { kind, .. } if kind == .NotFound => .None,
+/// What reading a JSON file found.
+priv enum Existing {
+    Missing,
+    Text(str),
+    /// The bytes were not UTF-8 and were set aside here.
+    SetAside(str),
+}
+
+/// The text of `path`. Bytes that are not UTF-8 are set aside as corrupt. Only a missing file
+/// reads as missing: any other failure (no permission, say) is raised, so a file that is there
+/// but unreadable never reads as empty and is then saved over.
+priv fn read_existing(path: str) -> Existing needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    try { .Text(std.sys.Fs.read_text(path)?) } catch {
+        std.Malformed { .. } => .SetAside(set_aside(path)?),
+        std.sys.IoError { kind, .. } if kind == .NotFound => .Missing,
         e => fail e,
     }
 }
 
-/// Keeps a corrupt file as `<path>.corrupt-<millis>`. A rename that fails is reported rather than
-/// ignored as the Electron app does: the next write would otherwise replace the bytes unseen.
-priv fn set_aside(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+/// Keeps a corrupt file as `<path>.corrupt-<millis>` and answers that path. A rename that fails is
+/// reported rather than ignored as the Electron app does: the next write would otherwise replace
+/// the bytes unseen.
+priv fn set_aside(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let millis = std.sys.Clock.wall().ns / 1_000_000
-    std.sys.Fs.rename(path, "$path.corrupt-$millis")?
+    let backup = "$path.corrupt-$millis"
+    std.sys.Fs.rename(path, backup)?
+    backup
+}
+
+/// Copies `text`, the bytes of `path`, to `<path>.skipped-<hash>` unless that copy exists, and
+/// answers its path. The write is atomic, so an existing copy is always a whole one.
+priv fn keep_copy(path: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let digest = std.bytes.Bytes.new()
+    digest.push_u64_be(std.hash.xxh64(text, 0))
+    let backup = "$path.skipped-${std.enc.hex_str(digest.view_of())}"
+    if !std.sys.Fs.exists(backup)? {
+        std.sys.Fs.write_durable(backup, text, .Ordered)?
+    }
+    backup
 }

@@ -2,18 +2,20 @@ namespace mint.store
 
 /// `settings.json`, sanitized field by field: a value that is missing, of the wrong type or outside
 /// the port's set (`"provider": "codex"`) reads as that field's default, and the model id is
-/// trimmed. Never saved reads as `Settings.defaults()` without writing. A file from before
-/// `SCHEMA_VERSION` is rewritten in the current form; one that is not a JSON object is set aside.
+/// trimmed. Never saved reads as `Settings.defaults()` without writing. A file of the port's own
+/// from before `SCHEMA_VERSION` is rewritten in the current form; one the Electron app wrote is
+/// read but never rewritten, as that would drop its keys. One that is not a JSON object is set aside.
 pub fn DataDir.read_settings(dir: DataDir) -> mint.model.Settings needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let path = dir.settings_path()
-    let .Some(text) = read_existing(path)? else {
-        return mint.model.Settings.defaults()
+    let text = match read_existing(path)? {
+        .Missing | .SetAside(_) => return mint.model.Settings.defaults(),
+        .Text(text) => text,
     }
     let .Some(stored) = sanitize(text) else {
-        set_aside(path)?
+        let _ = set_aside(path)?
         return mint.model.Settings.defaults()
     }
-    if stored.schema_version >= mint.model.SCHEMA_VERSION {
+    if stored.schema_version >= mint.model.SCHEMA_VERSION || is_electron_settings(text) {
         return stored
     }
     dir.write_settings(stored)?
@@ -25,6 +27,28 @@ pub fn DataDir.write_settings(dir: DataDir, move settings: mint.model.Settings) 
     settings.schema_version = mint.model.SCHEMA_VERSION
     write_json(dir.settings_path(), settings)?
     settings
+}
+
+/// Keys only the Electron app writes. It saves every key on each write and never `schemaVersion`.
+priv const ELECTRON_ONLY_KEYS: [str; 7] = ["codexModel", "trustedDomains", "font", "monoFont", "fontSize", "lessonView", "focus"]
+
+/// Whether `text` is settings the Electron app wrote: an object with no `schemaVersion` and at
+/// least one key only that app writes.
+priv fn is_electron_settings(text: str) -> bool {
+    try {
+        let root = std.json.Cursor.new(text)
+        if root.kind()? != .Object || root.get_field("schemaVersion")?.is_some() {
+            return false
+        }
+        for key in ELECTRON_ONLY_KEYS {
+            if root.get_field(key)?.is_some() {
+                return true
+            }
+        }
+        false
+    } catch {
+        std.json.Bad { .. } => false,
+    }
 }
 
 /// `None` when `text` is not a JSON object.
