@@ -1,0 +1,161 @@
+namespace mint.sources
+
+priv fn block_texts(section: mint.model.SourceSection) -> Vec<str> {
+    [b.text.clone() for b in section.blocks]
+}
+
+priv fn notes_markdown() -> str {
+    std.text.join([
+        "---",
+        "tags: [notes]",
+        "---",
+        "Preamble with **bold** and a [link](https://example.com).",
+        "",
+        "# Linear Algebra Notes",
+        "",
+        "Vectors are arrows.",
+        "They have *direction* and magnitude.",
+        "",
+        "## Eigenvalues",
+        "",
+        "### Definition",
+        "",
+        "- Item one",
+        "- Item `two`",
+        "  continues here",
+        "1. Numbered",
+        "",
+        "> A quoted line",
+        "> continues",
+        "",
+        "```python",
+        "def f(x):",
+        "    return x  # keep indentation",
+        "```",
+        "",
+        "| a | b |",
+        "|---|---|",
+        "| 1 | 2 |",
+        "",
+        "snake_case_name stays intact.",
+    ], "\n")
+}
+
+test "# and ## start sections and deeper headings become blocks" {
+    let source = parse_markdown(notes_markdown(), "notes.md")?
+    assert source.kind == mint.model.SourceKind.Markdown
+    assert source.title == "Linear Algebra Notes"
+    let want_labels: Vec<str> = ["Introduction", "Linear Algebra Notes", "Eigenvalues"]
+    assert labels_of(source.sections) == want_labels
+    let intro: Vec<str> = ["Preamble with bold and a link."]
+    assert block_texts(source.sections[0]) == intro
+    let notes: Vec<str> = ["Vectors are arrows. They have direction and magnitude."]
+    assert block_texts(source.sections[1]) == notes
+
+    let eigen = source.sections[2].blocks.clone()
+    let kinds: Vec<mint.model.BlockType> = [b.kind for b in eigen]
+    let want_kinds: Vec<mint.model.BlockType> = [.Heading, .ListItem, .ListItem, .ListItem, .Quote, .Code, .Paragraph, .Paragraph, .Paragraph]
+    assert kinds == want_kinds
+    let want_texts: Vec<str> = [
+        "Definition",
+        "Item one",
+        "Item two continues here",
+        "Numbered",
+        "A quoted line continues",
+        "def f(x):\n    return x  # keep indentation",
+        "a | b",
+        "1 | 2",
+        "snake_case_name stays intact.",
+    ]
+    assert block_texts(source.sections[2]) == want_texts
+    assert eigen[0].level == .Some(3)
+    assert eigen[1].level == .None
+}
+
+test "repeated chapter headings stay apart" {
+    let doc = parse_markdown("# One\n\n## Exercises\n\nFirst set.\n\n# Two\n\n## Exercises\n\nSecond set.\n", "book.md")?
+    let want: Vec<str> = ["Exercises", "Exercises (2)"]
+    assert labels_of(doc.sections) == want
+    assert doc.sections[1].blocks[0].text == "Second set."
+}
+
+test "the title is the front matter title, then the first # heading, then the file name" {
+    assert parse_markdown("---\ntitle: \"From Front\"\n---\nBody", "x.md")?.title == "From Front"
+    assert parse_markdown("---\ntitle: 'Single'\n---\n# Heading\n\nBody", "x.md")?.title == "Single"
+    assert parse_markdown("Just text.\n\n### Small heading\n\nMore.", "my_notes.md")?.title == "my notes"
+}
+
+test "a document without # or ## headings is split into parts" {
+    let source = parse_markdown("One.\n\n### Small\n\nTwo.", "x.md")?
+    let want: Vec<str> = ["Part 1"]
+    assert labels_of(source.sections) == want
+    assert source.sections[0].blocks[1].kind == mint.model.BlockType.Heading
+}
+
+test "setext headings start sections" {
+    let source = parse_markdown("Title\n=====\n\nBody text.\n\nNext\n----\n\nMore.", "x.md")?
+    let want: Vec<str> = ["Title", "Next"]
+    assert labels_of(source.sections) == want
+}
+
+test "a long heading is cut to a label and keeps its full text as the title" {
+    let heading = "A very long heading that keeps going and going well past the sixty character limit"
+    let source = parse_markdown("## $heading\n\nBody.", "x.md")?
+    assert source.sections[0].label.ends_with("…")
+    assert source.sections[0].title == .Some(heading)
+}
+
+test "closing hashes, thematic breaks, checkboxes and tilde fences are handled" {
+    let source = parse_markdown("# Top #\n\n* * *\n\n- [x] done\n- [ ] open\n\n~~~\nraw ``` text\n~~~\n\n> one\n>\n> two", "x.md")?
+    assert source.sections[0].label == "Top"
+    let want: Vec<str> = ["done", "open", "raw ``` text", "one", "two"]
+    assert block_texts(source.sections[0]) == want
+}
+
+test "an unclosed fence runs to the end of the file" {
+    let source = parse_markdown("# A\n\n```\nline one\n\nline two", "x.md")?
+    assert source.sections[0].blocks[0].text == "line one\n\nline two"
+}
+
+test "a file with no text is refused" {
+    let msg = try { parse_markdown(" \n\n ", "empty.md")?; "" } catch { ImportError { message } => message }
+    assert msg == "This file has no text."
+}
+
+test "inline markdown is stripped as the Electron app strips it" {
+    let cases: Vec<(str, str)> = [
+        ("A **bold** and __strong__ word", "A bold and strong word"),
+        ("a *b* c *d*e* f", "a b c *d*e* f"),
+        ("x_y_z and _it_ here", "x_y_z and it here"),
+        ("`code` and ``a`b`` and ```x```", "code and a`b and x"),
+        ("<b>bold</b> <https://x.y/z> <br/> <a href=\"q\">t</a> a < b > c", "bold https://x.y/z  t a < b > c"),
+        ("![alt](i.png) [t][r] [x](y) \\*not\\* ~~s~~", "alt t x \\not\\ s"),
+        ("2 * 3 * 4", "2 * 3 * 4"),
+        ("**a** **b**", "a b"),
+        ("* not italic*", "* not italic*"),
+        ("_a_b_ __x__y", "_a_b_ xy"),
+        ("escaped \\# and \\[x\\]", "escaped # and [x]"),
+    ]
+    for (input, want) in cases {
+        assert strip_inline_markdown(input) == want
+    }
+}
+
+test "the e2e Markdown fixture imports into its ## sections" {
+    provide { std.sys.SystemFs } {
+        let text = std.sys.Fs.read_text("sources/testdata/eigen.md")?
+        let source = parse_markdown(text, "eigen.md")?
+        assert source.title == "Eigenvectors and Eigenvalues: A Short Primer"
+        let want: Vec<str> = ["Vectors that keep their direction", "The defining equation", "Why they matter"]
+        assert labels_of(source.sections) == want
+        assert source.sections[1].blocks.len() == 5
+        assert source.sections[1].blocks[2].kind == mint.model.BlockType.ListItem
+        assert source.sections[2].blocks[1] == mint.model.SourceBlock {
+            id: "s2b1",
+            kind: .Quote,
+            text: "A matrix is easiest to understand in the coordinate system of its eigenvectors.",
+            level: .None,
+            t: .None,
+        }
+    }
+}

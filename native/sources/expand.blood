@@ -1,0 +1,113 @@
+namespace mint.sources
+
+/// Folders below a picked folder that the walk enters, at most.
+priv const MAX_WALK_DEPTH: u64 = 4
+
+/// Files one pick expands to, at most.
+priv const MAX_WALK_FILES: u64 = 60
+
+/// The files a pick expands to, and whether the limit left some out.
+@derive(std.Eq, Show)
+pub struct Expanded {
+    pub files: Vec<str>,
+    pub truncated: bool,
+}
+
+/// Build and dependency folders a project walk skips.
+priv fn is_skipped_dir(name: str) -> bool {
+    name == "node_modules" || name == "__pycache__" || name == "venv" || name == ".venv" || name == "dist" || name == "build" || name == "out"
+}
+
+/// The end of the digit run starting at `at`.
+priv fn digits_end(s: str, at: u64) -> u64 {
+    let end = at
+    while end < s.len() && std.text.is_ascii_digit(s.byte(end)) { end += 1 }
+    end
+}
+
+/// Compares two digit runs by value; leading zeros do not count.
+priv fn compare_numbers(a: str, b: str) -> Ordering {
+    let za: u64 = 0
+    while za + 1 < a.len() && a.byte(za) == '0' { za += 1 }
+    let zb: u64 = 0
+    while zb + 1 < b.len() && b.byte(zb) == '0' { zb += 1 }
+    let la = a.len() - za
+    let lb = b.len() - zb
+    if la != lb { return if la < lb { .Less } else { .Greater } }
+    std.text.cmp(a[za..a.len()], b[zb..b.len()])
+}
+
+/// File name order as people expect it: digit runs compare as numbers ("2" before "10") and
+/// letter case is ignored; names equal by that rule fall back to byte order.
+priv fn natural_order(a: str, b: str) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(j)
+        if std.text.is_ascii_digit(ca) && std.text.is_ascii_digit(cb) {
+            let ea = digits_end(a, i)
+            let eb = digits_end(b, j)
+            let by_value = compare_numbers(a[i..ea], b[j..eb])
+            if !(by_value is .Equal) { return by_value }
+            i = ea
+            j = eb
+            continue
+        }
+        let la = std.text.ascii_lower(ca)
+        let lb = std.text.ascii_lower(cb)
+        if la != lb { return if la < lb { .Less } else { .Greater } }
+        i += 1
+        j += 1
+    }
+    let rest_a = a.len() - i
+    let rest_b = b.len() - j
+    if rest_a != rest_b { return if rest_a < rest_b { .Less } else { .Greater } }
+    std.text.cmp(a, b)
+}
+
+priv struct Walk {
+    files: Vec<str>,
+    seen: Set<str>,
+    truncated: bool,
+}
+
+priv fn add_file(mut w: Walk, path: str) {
+    if w.seen.contains(path) { return }
+    if w.files.len() >= MAX_WALK_FILES {
+        w.truncated = true
+        return
+    }
+    w.seen.insert(path.clone())
+    w.files.push(path.clone())
+}
+
+priv fn walk(mut w: Walk, dir: str, depth: u64) needs { std.sys.Fs } {
+    // At the limit the walk goes on until it meets one more file, so `truncated` is only set
+    // when something was left out.
+    if depth > MAX_WALK_DEPTH || w.truncated { return }
+    let .Some(entries) = (try std.sys.Fs.list(dir)).ok() else { return }
+    entries.sort_by { a, b => natural_order(a.name, b.name) }
+    for e in entries {
+        if e.name.starts_with(".") || e.hidden { continue }
+        let full = std.path.join(dir, e.name)
+        if e.kind == std.sys.FileKind.Dir {
+            if !is_skipped_dir(e.name) { walk(mut w, full, depth + 1) }
+        } else if e.kind == std.sys.FileKind.File && is_supported_extension(extension_of(full)) {
+            add_file(mut w, full)
+        }
+    }
+}
+
+/// Turns picked paths (files and folders) into the files to import. Folders are walked like a
+/// project: hidden entries, symbolic links and build folders are skipped, files of supported
+/// kinds are kept in natural order, and the walk is bounded in depth and size. Files picked
+/// explicitly are always kept, so an unsupported or missing one still reports its error.
+pub fn expand_paths(paths: [str]) -> Expanded needs { std.sys.Fs } {
+    let w = Walk { files: [], seen: [], truncated: false }
+    for p in paths {
+        let is_dir = if (try std.sys.Fs.stat(p)).ok() is .Some(info) { info.kind == std.sys.FileKind.Dir } else { false }
+        if is_dir { walk(mut w, p, 0) } else { add_file(mut w, p) }
+    }
+    Expanded { files: w.files, truncated: w.truncated }
+}

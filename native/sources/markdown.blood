@@ -1,0 +1,695 @@
+namespace mint.sources
+
+// Inline markdown. Each pass below replaces one regular expression of `stripInlineMarkdown` in
+// the Electron app (src/main/sources/text.ts), in the same order, with the same leftmost and
+// lazy matching, so blocks keep the text the stored highlights and citations were made against.
+
+/// First index of byte `b` in `s` at or after `from`, if any.
+priv fn find_byte(s: str, from: u64, b: u8) -> Option<u64> {
+    for i in from..s.len() {
+        if s.byte(i) == b { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether `s[at..]` starts with `n` copies of byte `b`.
+priv fn run_at(s: str, at: u64, b: u8, n: u64) -> bool {
+    if at + n > s.len() { return false }
+    for i in at..at + n {
+        if s.byte(i) != b { return false }
+    }
+    true
+}
+
+/// `![alt](target)` -> alt.
+priv fn strip_images(s: str) -> str {
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        if s.byte(i) == '!' && s.byte(i + 1) == '[' {
+            if find_byte(s, i + 2, ']') is .Some(close) {
+                if close + 1 < s.len() && s.byte(close + 1) == '(' {
+                    if find_byte(s, close + 2, ')') is .Some(end) {
+                        out.push(s[copied..i])
+                        out.push(s[i + 2..close])
+                        i = end + 1
+                        copied = i
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(s[copied..s.len()])
+    out
+}
+
+/// `[text](target)` -> text when `opener` is `(` and `closer` is `)`; `[text][ref]` -> text
+/// when they are `[` and `]`.
+priv fn strip_links(s: str, opener: u8, closer: u8) -> str {
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '[' {
+            if find_byte(s, i + 1, ']') is .Some(close) {
+                if close > i + 1 && close + 1 < s.len() && s.byte(close + 1) == opener {
+                    if find_byte(s, close + 2, closer) is .Some(end) {
+                        out.push(s[copied..i])
+                        out.push(s[i + 1..close])
+                        i = end + 1
+                        copied = i
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(s[copied..s.len()])
+    out
+}
+
+/// `<https://...>` -> the address.
+priv fn strip_autolinks(s: str) -> str {
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '<' {
+            let scheme: u64 = if std.text.matches_at(s, i + 1, "https://") { 8 } else if std.text.matches_at(s, i + 1, "http://") { 7 } else { 0 }
+            if scheme > 0 {
+                let p = i + 1 + scheme
+                while p < s.len() && s.byte(p) != '>' && !is_space_at(s, p) {
+                    let (_, len) = char_at(s, p)
+                    p += len
+                }
+                if p > i + 1 + scheme && p < s.len() && s.byte(p) == '>' {
+                    out.push(s[copied..i])
+                    out.push(s[i + 1..p])
+                    i = p + 1
+                    copied = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(s[copied..s.len()])
+    out
+}
+
+/// End of an inline HTML tag starting at `at` (`<b>`, `</a>`, `<br/>`, `<a href="x">`), if one does.
+priv fn tag_end(s: str, at: u64) -> Option<u64> {
+    let p = at + 1
+    if p < s.len() && s.byte(p) == '/' { p += 1 }
+    if p >= s.len() || !std.text.is_ascii_alpha(s.byte(p)) { return .None }
+    p += 1
+    while p < s.len() && (std.text.is_ascii_alnum(s.byte(p)) || s.byte(p) == '-') { p += 1 }
+    if p >= s.len() { return .None }
+    let b = s.byte(p)
+    if b == '>' { return .Some(p + 1) }
+    if b == '/' {
+        if p + 1 < s.len() && s.byte(p + 1) == '>' { return .Some(p + 2) }
+        return .None
+    }
+    if is_space_at(s, p) {
+        if find_byte(s, p, '>') is .Some(close) { return .Some(close + 1) }
+    }
+    .None
+}
+
+priv fn strip_tags(s: str) -> str {
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '<' {
+            if tag_end(s, i) is .Some(end) {
+                out.push(s[copied..i])
+                i = end
+                copied = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(s[copied..s.len()])
+    out
+}
+
+/// Start of the first `n`-byte run of `b` at or after `from` on the same line, if any.
+priv fn find_run(s: str, from: u64, b: u8, n: u64) -> Option<u64> {
+    let e = from
+    while e < s.len() && s.byte(e) != '\n' {
+        if run_at(s, e, b, n) { return .Some(e) }
+        e += 1
+    }
+    .None
+}
+
+/// `` `code` `` -> code, trimmed; the closing run has as many backticks as the opening one.
+priv fn strip_code_spans(s: str) -> str {
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '`' {
+            let run: u64 = 0
+            while i + run < s.len() && s.byte(i + run) == '`' { run += 1 }
+            // A greedy opening run that finds no partner backs off one backtick at a time.
+            let n = run
+            let matched = false
+            while n > 0 && !matched {
+                let start = i + n
+                if start < s.len() && s.byte(start) != '\n' {
+                    if find_run(s, start + 1, '`', n) is .Some(close) {
+                        out.push(s[copied..i])
+                        out.push(trim_space(s[start..close]))
+                        i = close + n
+                        copied = i
+                        matched = true
+                    }
+                }
+                n -= 1
+            }
+            if matched { continue }
+        }
+        i += 1
+    }
+    out.push(s[copied..s.len()])
+    out
+}
+
+/// `**bold**` and `__bold__` -> bold. The text must not start or end with white space.
+priv fn strip_bold(s: str) -> str {
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        let b = s.byte(i)
+        if (b == '*' || b == '_') && s.byte(i + 1) == b {
+            let start = i + 2
+            if start < s.len() && s.byte(start) != '\n' && !is_space_at(s, start) {
+                let e = start + 1
+                let close: Option<u64> = .None
+                while e + 1 < s.len() && s.byte(e - 1) != '\n' {
+                    if s.byte(e) == b && s.byte(e + 1) == b && !is_space_before(s, e) {
+                        close = .Some(e)
+                        break
+                    }
+                    e += 1
+                }
+                if close is .Some(c) {
+                    out.push(s[copied..i])
+                    out.push(s[start..c])
+                    i = c + 2
+                    copied = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(s[copied..s.len()])
+    out
+}
+
+/// `*italic*` or `_italic_` -> italic. The opening mark must follow the start or a character
+/// that is not a word character (nor `*`, for `*`), and the closing one must not be followed by
+/// a word character, so `snake_case` and `2 * 3 * 4` stay as they are.
+priv fn strip_italic(s: str, mark: u8) -> str {
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == mark {
+            let opens = if i == 0 {
+                true
+            } else if i - 1 < copied {
+                false
+            } else {
+                let prev = s.byte(i - 1)
+                !is_word_byte(prev) && (mark != '*' || prev != '*')
+            }
+            let start = i + 1
+            if opens && start < s.len() && s.byte(start) != mark && !is_space_at(s, start) {
+                if find_byte(s, start + 1, mark) is .Some(close) {
+                    let after_ok = close + 1 >= s.len() || !is_word_byte(s.byte(close + 1))
+                    if !is_space_before(s, close) && after_ok {
+                        out.push(s[copied..i])
+                        out.push(s[start..close])
+                        i = close + 1
+                        copied = i
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    out.push(s[copied..s.len()])
+    out
+}
+
+/// `~~struck~~` -> struck.
+priv fn strip_strikethrough(s: str) -> str {
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        if s.byte(i) == '~' && s.byte(i + 1) == '~' && i + 2 < s.len() && s.byte(i + 2) != '\n' {
+            if find_run(s, i + 3, '~', 2) is .Some(close) {
+                out.push(s[copied..i])
+                out.push(s[i + 2..close])
+                i = close + 2
+                copied = i
+                continue
+            }
+        }
+        i += 1
+    }
+    out.push(s[copied..s.len()])
+    out
+}
+
+priv const ESCAPABLE: str = "\\`*_{}[]()#+-.!|>~"
+
+priv fn is_escapable(b: u8) -> bool {
+    find_byte(ESCAPABLE, 0, b).is_some()
+}
+
+/// `\*` -> `*` for the characters markdown lets a backslash escape.
+priv fn strip_escapes(s: str) -> str {
+    let out = ""
+    let copied: u64 = 0
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        if s.byte(i) == '\\' && is_escapable(s.byte(i + 1)) {
+            out.push(s[copied..i])
+            copied = i + 1
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    out.push(s[copied..s.len()])
+    out
+}
+
+/// Strips inline markdown so block text is plain prose: link and image text stay, targets,
+/// tags and emphasis marks go.
+priv fn strip_inline_markdown(text: str) -> str {
+    let s = strip_images(text)
+    s = strip_links(s, '(', ')')
+    s = strip_links(s, '[', ']')
+    s = strip_autolinks(s)
+    s = strip_tags(s)
+    s = strip_code_spans(s)
+    s = strip_bold(s)
+    s = strip_italic(s, '*')
+    s = strip_italic(s, '_')
+    s = strip_strikethrough(s)
+    strip_escapes(s)
+}
+
+// Block structure.
+
+/// Leading spaces of a line when there are at most three, as `^ {0,3}` allows.
+priv fn indent_of(line: str) -> Option<u64> {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' { n += 1 }
+    if n <= 3 { .Some(n) } else { .None }
+}
+
+/// Whether `line[from..]` is only white space.
+priv fn blank_from(line: str, from: u64) -> bool {
+    skip_spaces(line, from) >= line.len()
+}
+
+/// An ATX heading (`## Title ##`): its level and raw text.
+priv fn atx_heading(line: str) -> Option<(u8, str)> {
+    let .Some(at) = indent_of(line) else { return .None }
+    let hashes: u64 = 0
+    while at + hashes < line.len() && line.byte(at + hashes) == '#' && hashes < 6 { hashes += 1 }
+    if hashes == 0 { return .None }
+    let rest_at = at + hashes
+    let level = hashes.to_u8()
+    if rest_at >= line.len() { return .Some((level, "")) }
+    let first = line.byte(rest_at)
+    if first == '#' {
+        // A seventh `#` only matches as closing hashes of an empty heading.
+        let p = rest_at
+        while p < line.len() && line.byte(p) == '#' { p += 1 }
+        return if blank_from(line, p) { .Some((level, "")) } else { .None }
+    }
+    if !is_space_at(line, rest_at) { return .None }
+    let text = trim_end_space(line[skip_spaces(line, rest_at)..line.len()])
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '#' { end -= 1 }
+    .Some((level, trim_end_space(text[0..end])))
+}
+
+/// An opening code fence: its marker byte and length.
+priv fn fence_open(line: str) -> Option<(u8, u64)> {
+    let .Some(at) = indent_of(line) else { return .None }
+    if at >= line.len() { return .None }
+    let mark = line.byte(at)
+    if mark != '`' && mark != '~' { return .None }
+    let n: u64 = 0
+    while at + n < line.len() && line.byte(at + n) == mark { n += 1 }
+    if n >= 3 { .Some((mark, n)) } else { .None }
+}
+
+priv fn closes_fence(line: str, mark: u8, size: u64) -> bool {
+    let .Some(at) = indent_of(line) else { return false }
+    let n: u64 = 0
+    while at + n < line.len() && line.byte(at + n) == mark { n += 1 }
+    n >= size && blank_from(line, at + n)
+}
+
+/// `===` or `---` under a single paragraph line.
+priv fn is_setext_underline(line: str) -> bool {
+    let .Some(at) = indent_of(line) else { return false }
+    if at >= line.len() { return false }
+    let mark = line.byte(at)
+    if mark != '=' && mark != '-' { return false }
+    let p = at
+    while p < line.len() && line.byte(p) == mark { p += 1 }
+    blank_from(line, p)
+}
+
+/// Three or more of the same `-`, `*` or `_`, with any white space between them.
+priv fn is_thematic_break(line: str) -> bool {
+    let .Some(at) = indent_of(line) else { return false }
+    if at >= line.len() { return false }
+    let mark = line.byte(at)
+    if mark != '-' && mark != '*' && mark != '_' { return false }
+    let count: u64 = 0
+    let p = at
+    while p < line.len() {
+        if line.byte(p) == mark {
+            count += 1
+            p += 1
+        } else if is_space_at(line, p) {
+            let (_, len) = char_at(line, p)
+            p += len
+        } else {
+            return false
+        }
+    }
+    count >= 3
+}
+
+/// The text after a `>` quote marker and one optional space.
+priv fn quote_text(line: str) -> Option<str> {
+    let .Some(at) = indent_of(line) else { return .None }
+    if at >= line.len() || line.byte(at) != '>' { return .None }
+    let p = at + 1
+    if p < line.len() && is_space_at(line, p) {
+        let (_, len) = char_at(line, p)
+        p += len
+    }
+    .Some(line[p..line.len()].clone())
+}
+
+priv fn is_table_row(line: str) -> bool {
+    let t = trim_space(line)
+    t.len() >= 2 && t.starts_with("|") && t.ends_with("|")
+}
+
+/// Strips one leading and one trailing `|` from a trimmed table row.
+priv fn row_inner(line: str) -> str {
+    let t = trim_space(line)
+    let start: u64 = if t.starts_with("|") { 1 } else { 0 }
+    let end = t.len()
+    if end > start && t.ends_with("|") { end -= 1 }
+    t[start..end].clone()
+}
+
+/// `|---|:--:|`: every cell is dashes with optional alignment colons.
+priv fn is_table_separator(line: str) -> bool {
+    for cell in row_inner(line).split("|") {
+        let c = trim_space(cell)
+        let start: u64 = if c.starts_with(":") { 1 } else { 0 }
+        let end = c.len()
+        if end > start && c.ends_with(":") { end -= 1 }
+        if end <= start { return false }
+        for i in start..end {
+            if c.byte(i) != '-' { return false }
+        }
+    }
+    true
+}
+
+/// The text of a list item (`- x`, `* x`, `1. x`, `2) x`, `- [x] x`), if the line starts one.
+priv fn list_item_text(line: str) -> Option<str> {
+    let p = skip_spaces(line, 0)
+    if p >= line.len() { return .None }
+    let b = line.byte(p)
+    if b == '-' || b == '*' || b == '+' {
+        p += 1
+    } else {
+        let digits: u64 = 0
+        while p + digits < line.len() && std.text.is_ascii_digit(line.byte(p + digits)) { digits += 1 }
+        if digits == 0 || digits > 9 || p + digits >= line.len() { return .None }
+        let after = line.byte(p + digits)
+        if after != '.' && after != ')' { return .None }
+        p += digits + 1
+    }
+    if p >= line.len() || !is_space_at(line, p) { return .None }
+    p = skip_spaces(line, p)
+    // A task box followed by white space is not part of the text.
+    if p + 3 < line.len() && line.byte(p) == '[' && line.byte(p + 2) == ']' {
+        let mark = line.byte(p + 1)
+        if (mark == ' ' || mark == 'x' || mark == 'X') && is_space_at(line, p + 3) {
+            p = skip_spaces(line, p + 3)
+        }
+    }
+    .Some(line[p..line.len()].clone())
+}
+
+/// Leading and trailing JavaScript white space removed.
+priv fn trim_space(s: str) -> str {
+    let start = skip_spaces(s, 0)
+    trim_end_space(s[start..s.len()])
+}
+
+/// The open state of the line parser; the current section is always the last one.
+priv struct MarkdownParse {
+    sections: Vec<RawSection>,
+    preamble: Vec<RawBlock>,
+    first_h1: Option<str>,
+    paragraph: Vec<str>,
+    quote: Vec<str>,
+    list_item: Option<str>,
+}
+
+priv fn push_block(mut p: MarkdownParse, move b: RawBlock) {
+    if trim_space(b.text).is_empty() { return }
+    let n = p.sections.len()
+    if n == 0 { p.preamble.push(b) } else { p.sections[n - 1].blocks.push(b) }
+}
+
+priv fn flush_paragraph(mut p: MarkdownParse) {
+    if p.paragraph.is_empty() { return }
+    let text = strip_inline_markdown(std.text.join(p.paragraph, " "))
+    p.paragraph = []
+    push_block(mut p, RawBlock { kind: .Paragraph, text })
+}
+
+priv fn flush_quote(mut p: MarkdownParse) {
+    if p.quote.is_empty() { return }
+    let text = strip_inline_markdown(std.text.join(p.quote, " "))
+    p.quote = []
+    push_block(mut p, RawBlock { kind: .Quote, text })
+}
+
+priv fn flush_list(mut p: MarkdownParse) {
+    let .Some(item) = p.list_item.clone() else { return }
+    p.list_item = .None
+    push_block(mut p, RawBlock { kind: .ListItem, text: strip_inline_markdown(item) })
+}
+
+priv fn flush_all(mut p: MarkdownParse) {
+    flush_paragraph(mut p)
+    flush_quote(mut p)
+    flush_list(mut p)
+}
+
+/// `#` and `##` start sections; deeper headings become heading blocks.
+priv fn add_heading(mut p: MarkdownParse, level: u8, raw: str) {
+    flush_all(mut p)
+    let text = collapse_whitespace(strip_inline_markdown(raw))
+    if text.is_empty() { return }
+    if level > 2 {
+        push_block(mut p, RawBlock { kind: .Heading, text, level: .Some(level) })
+        return
+    }
+    if level == 1 && p.first_h1.is_none() { p.first_h1 = .Some(text.clone()) }
+    let label = truncate_label(text)
+    let title: Option<str> = if label != text { .Some(text) } else { .None }
+    p.sections.push(RawSection { label, title, blocks: [] })
+}
+
+/// Line-oriented markdown covering what study notes and READMEs use: ATX and setext headings,
+/// fenced code, lists, block quotes, tables and paragraphs. Returns the raw sections and the
+/// first `#` heading.
+priv fn parse_markdown_blocks(text: str) -> (Vec<RawSection>, Option<str>) {
+    let lines = text.split("\n")
+    let p = MarkdownParse { sections: [], preamble: [], first_h1: .None, paragraph: [], quote: [], list_item: .None }
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1
+
+        if fence_open(line) is .Some((mark, size)) {
+            flush_all(mut p)
+            let code: Vec<str> = []
+            while i < lines.len() && !closes_fence(lines[i], mark, size) {
+                code.push(lines[i].clone())
+                i += 1
+            }
+            // Step past the closing fence; an unclosed fence runs to the end of the file.
+            i += 1
+            push_block(mut p, RawBlock { kind: .Code, text: std.text.join(code, "\n") })
+            continue
+        }
+
+        if trim_space(line).is_empty() {
+            flush_all(mut p)
+            continue
+        }
+
+        if atx_heading(line) is .Some((level, raw)) {
+            add_heading(mut p, level, raw)
+            continue
+        }
+
+        if p.paragraph.len() == 1 && is_setext_underline(line) {
+            let raw = p.paragraph[0].clone()
+            p.paragraph = []
+            let level: u8 = if trim_space(line).starts_with("=") { 1 } else { 2 }
+            add_heading(mut p, level, raw)
+            continue
+        }
+
+        if is_thematic_break(line) {
+            flush_all(mut p)
+            continue
+        }
+
+        if quote_text(line) is .Some(quoted) {
+            flush_paragraph(mut p)
+            flush_list(mut p)
+            // A bare `>` separates quoted paragraphs.
+            if trim_space(quoted).is_empty() { flush_quote(mut p) } else { p.quote.push(quoted) }
+            continue
+        }
+
+        if is_table_row(line) {
+            flush_all(mut p)
+            if !is_table_separator(line) {
+                let cells: Vec<str> = []
+                for cell in row_inner(line).split("|") {
+                    let c = collapse_whitespace(cell)
+                    if !c.is_empty() { cells.push(c) }
+                }
+                push_block(mut p, RawBlock { kind: .Paragraph, text: strip_inline_markdown(std.text.join(cells, " | ")) })
+            }
+            continue
+        }
+
+        if list_item_text(line) is .Some(item) {
+            flush_paragraph(mut p)
+            flush_quote(mut p)
+            flush_list(mut p)
+            p.list_item = .Some(item)
+            continue
+        }
+
+        // An indented or lazy line continues the open list item or quote.
+        if p.list_item.clone() is .Some(item) {
+            p.list_item = .Some("$item ${trim_space(line)}")
+            continue
+        }
+        if !p.quote.is_empty() {
+            p.quote.push(trim_space(line))
+            continue
+        }
+        p.paragraph.push(trim_space(line))
+    }
+    flush_all(mut p)
+
+    if p.sections.is_empty() { return (chunk_into_parts(p.preamble, PARAGRAPHS_PER_PART), p.first_h1) }
+    if p.preamble.is_empty() { return (p.sections, p.first_h1) }
+    let all: Vec<RawSection> = [RawSection { label: "Introduction", blocks: p.preamble }]
+    for s in move std.mem.take(mut p.sections) { all.push(s) }
+    (all, p.first_h1)
+}
+
+/// `title:` from a front matter block, without surrounding quotes.
+priv fn front_matter_title(front: str) -> Option<str> {
+    let at: u64 = 0
+    while at < front.len() {
+        if std.text.matches_at(front, at, "title:") {
+            let start = skip_spaces(front, at + 6)
+            if start < front.len() {
+                let end = find_byte(front, start, '\n') ?? front.len()
+                let title = trim_space(front[start..end])
+                let n = title.len()
+                if n >= 2 {
+                    let q = title.byte(0)
+                    if (q == '"' || q == '\'') && title.byte(n - 1) == q { title = title[1..n - 1].clone() }
+                }
+                return if title.is_empty() { .None } else { .Some(title) }
+            }
+        }
+        let .Some(nl) = find_byte(front, at, '\n') else { return .None }
+        at = nl + 1
+    }
+    .None
+}
+
+/// Splits off YAML front matter (`---` ... `---` or `...`): the body and the front matter's title.
+priv fn split_front_matter(text: str) -> (str, Option<str>) {
+    if !text.starts_with("---\n") { return (text.clone(), .None) }
+    // The newline before the closing line; the front matter between may be empty.
+    let nl = find_byte(text, 4, '\n') ?? text.len()
+    while nl < text.len() {
+        if text.byte(nl) == '\n' && (std.text.matches_at(text, nl + 1, "---") || std.text.matches_at(text, nl + 1, "...")) {
+            let after = nl + 4
+            let ws_end = skip_spaces(text, after)
+            let body_at: Option<u64> = .None
+            if ws_end >= text.len() {
+                body_at = .Some(text.len())
+            } else {
+                // The block ends at the last line break of the white space after the marker.
+                let k = ws_end
+                while k > after && body_at.is_none() {
+                    k -= 1
+                    if text.byte(k) == '\n' { body_at = .Some(k + 1) }
+                }
+            }
+            if body_at is .Some(b) {
+                let front = if nl > 4 { text[4..nl].clone() } else { "" }
+                return (text[b..text.len()].clone(), front_matter_title(front))
+            }
+        }
+        nl = (find_byte(text, nl + 1, '\n')) ?? text.len()
+    }
+    (text.clone(), .None)
+}
+
+/// Imports a Markdown file. The title is the front matter `title`, else the first `#` heading,
+/// else the file name.
+pub fn parse_markdown(text: str, file_name: str) -> Parsed fails { ImportError } {
+    let (body, front_title) = split_front_matter(clean_text(text))
+    let (raw, first_h1) = parse_markdown_blocks(body)
+    let sections = normalize_sections(raw)
+    if sections.is_empty() { fail ImportError { message: "This file has no text." } }
+    let title = front_title ?? first_h1 ?? title_from_file_name(file_name)
+    Parsed { kind: .Markdown, title, sections }
+}

@@ -1,0 +1,181 @@
+namespace mint.sources
+
+/// A minimal valid PDF where `pages[i]` holds the text lines of page i + 1, drawn with
+/// Helvetica in WinAnsi encoding. Lines are PDF literal string bodies, so `\225` is a byte.
+/// Ports `buildPdf` from the Electron tests, with room for extra trailer entries.
+priv fn build_pdf_with(pages: Vec<Vec<str>>, info: str, trailer_extra: str) -> Vec<u8> {
+    let objects: Vec<str> = ["", "<< /Type /Catalog /Pages 2 0 R >>"]
+    let kids: Vec<str> = ["${5 + i * 2} 0 R" for i in 0..pages.len()]
+    objects.push("<< /Type /Pages /Kids [${std.text.join(kids, " ")}] /Count ${pages.len()} >>")
+    objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    objects.push(info.clone())
+    for i in 0..pages.len() {
+        let content_id = 6 + i * 2
+        let ops = ""
+        if !pages[i].is_empty() {
+            let parts: Vec<str> = ["BT", "/F1 11 Tf", "14 TL", "72 720 Td"]
+            for line in pages[i] { parts.push("($line) Tj T*") }
+            parts.push("ET")
+            ops = std.text.join(parts, "\n")
+        }
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents $content_id 0 R >>")
+        objects.push("<< /Length ${ops.len()} >>\nstream\n$ops\nendstream")
+    }
+    let out = "%PDF-1.4\n"
+    let offsets: Vec<u64> = [0]
+    for id in 1..objects.len() {
+        offsets.push(out.len())
+        out.push("$id 0 obj\n${objects[id]}\nendobj\n")
+    }
+    let xref_at = out.len()
+    out.push("xref\n0 ${objects.len()}\n0000000000 65535 f \n")
+    for id in 1..objects.len() {
+        let digits = "${offsets[id]}"
+        out.push("${std.text.repeat("0", 10 - digits.len())}$digits 00000 n \n")
+    }
+    out.push("trailer\n<< /Size ${objects.len()} /Root 1 0 R /Info 4 0 R$trailer_extra >>\nstartxref\n$xref_at\n%%EOF\n")
+    std.bytes.of_str(out)
+}
+
+priv fn build_pdf(pages: Vec<Vec<str>>, title: str) -> Vec<u8> {
+    let info = if title.is_empty() { "<< /Producer (mint tests) >>" } else { "<< /Title ($title) /Producer (mint tests) >>" }
+    build_pdf_with(pages, info, "")
+}
+
+priv fn pdf_error(data: [u8], file_name: str) -> str {
+    try { parse_pdf(data, file_name)?; "" } catch { ImportError { message } => message }
+}
+
+test "a PDF imports one section per page with paragraphs and de-hyphenation" {
+    let data = build_pdf([
+        [
+            "Photosynthesis is the process by which green plants turn light",
+            "into chemical energy. It takes place in the chloroplasts of the",
+            "leaf and needs water and carbon dioxide.",
+            "Chlorophyll absorbs mostly red and blue light and reflects the",
+            "green part of the spectrum, which is why leaves look green to us.",
+        ],
+        ["The light reactions produce oxygen as a by-product of splitting", "water. This infor-", "mation is well established."],
+    ], "Plant Biology Primer")
+    let source = parse_pdf(data, "biology.pdf")?
+    assert source.kind == mint.model.SourceKind.Pdf
+    assert source.title == "Plant Biology Primer"
+    let want_labels: Vec<str> = ["p. 1", "p. 2"]
+    assert labels_of(source.sections) == want_labels
+    let want_page1: Vec<str> = [
+        "Photosynthesis is the process by which green plants turn light into chemical energy. It takes place in the chloroplasts of the leaf and needs water and carbon dioxide.",
+        "Chlorophyll absorbs mostly red and blue light and reflects the green part of the spectrum, which is why leaves look green to us.",
+    ]
+    assert block_texts(source.sections[0]) == want_page1
+    assert block_texts(source.sections[1])[0].contains("This information is well established.")
+}
+
+test "a PDF without a title falls back to the file name" {
+    let source = parse_pdf(build_pdf([["Hello world."]], ""), "lecture_notes.pdf")?
+    assert source.title == "lecture notes"
+    assert source.author == .None
+}
+
+test "a placeholder title from the producer is ignored" {
+    let source = parse_pdf(build_pdf([["Hello world."]], "Microsoft Word - notes.docx"), "real_name.pdf")?
+    assert source.title == "real name"
+}
+
+test "WinAnsi bytes decode to Unicode, so a bullet starts a list item" {
+    let source = parse_pdf(build_pdf([["\\225 Bullet from the font encoding", "caf\\351 au lait."]], ""), "x.pdf")?
+    let blocks = source.sections[0].blocks.clone()
+    assert blocks[0].kind == mint.model.BlockType.ListItem
+    assert blocks[0].text == "Bullet from the font encoding café au lait."
+}
+
+test "a page with no text is dropped and a PDF with no text at all is refused" {
+    let source = parse_pdf(build_pdf([[], ["Second page."]], ""), "x.pdf")?
+    let want: Vec<str> = ["p. 2"]
+    assert labels_of(source.sections) == want
+    assert source.sections[0].id == "s0"
+    assert pdf_error(build_pdf([[], []], ""), "scan.pdf") == "This PDF has no selectable text (it may be a scan). Try an OCR'd copy."
+}
+
+test "a file that is not a PDF is refused with the reason" {
+    let msg = pdf_error(std.bytes.of_str("not a pdf at all, really"), "x.pdf")
+    assert msg.starts_with("This file could not be read as a PDF (")
+    assert msg.ends_with(").")
+}
+
+test "an encrypted PDF asks for the password to be removed" {
+    let data = build_pdf_with([["Secret."]], "<< /Producer (mint tests) >>", " /Encrypt << >>")
+    assert pdf_error(data, "x.pdf") == "This PDF is password-protected. Remove the password and try again."
+}
+
+test "page text is rebuilt into paragraphs and list items" {
+    let page = std.text.join([
+        "12",
+        "The first paragraph of this page is long enough that it wraps onto",
+        "a second line.",
+        "",
+        "• A bullet point",
+        "• Another one.",
+        "The closing paragraph is also long enough to wrap, and it splits a para-",
+        "graph across the line break.",
+        "13",
+    ], "\n")
+    let blocks = page_text_to_blocks(page)
+    let kinds: Vec<mint.model.BlockType> = [b.kind for b in blocks]
+    let want_kinds: Vec<mint.model.BlockType> = [.Paragraph, .ListItem, .ListItem, .Paragraph]
+    assert kinds == want_kinds
+    let texts: Vec<str> = [b.text.clone() for b in blocks]
+    let want: Vec<str> = [
+        "The first paragraph of this page is long enough that it wraps onto a second line.",
+        "A bullet point",
+        "Another one.",
+        "The closing paragraph is also long enough to wrap, and it splits a paragraph across the line break.",
+    ]
+    assert texts == want
+}
+
+test "numbered and lettered lines are list items, a real hyphen before a capital stays" {
+    let blocks = page_text_to_blocks("1. First step\n(b) Second step\nJean-\nPaul wrote it.")
+    let texts: Vec<str> = [b.text.clone() for b in blocks]
+    let want: Vec<str> = ["First step", "Second step Jean- Paul wrote it."]
+    assert texts == want
+}
+
+test "producer placeholder titles say nothing about the document" {
+    let cases: Vec<(str, Option<str>)> = [
+        ("Untitled", .None),
+        ("Microsoft Word - notes.docx", .None),
+        ("slide 3", .None),
+        ("Document12", .None),
+        ("ab", .None),
+        ("none", .None),
+        ("paper.PDF", .None),
+        ("  Real   Title ", .Some("Real Title")),
+        ("Microsoft Wordsmith", .Some("Microsoft Wordsmith")),
+    ]
+    for (raw, want) in cases {
+        assert meaningful_title(raw) == want
+    }
+}
+
+test "the e2e PDF fixture imports with page sections, its title and its author" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read("sources/testdata/eigen.pdf")?
+        let source = parse_pdf(data, "eigen.pdf")?
+        assert source.title == "Eigenvectors and Eigenvalues: A Short Primer"
+        assert source.author == .Some("mint fixtures")
+        let want: Vec<str> = ["p. 1", "p. 2"]
+        assert labels_of(source.sections) == want
+        let page1 = source.sections[0].blocks.clone()
+        assert page1.len() == 6
+        assert page1[0].text.starts_with("Eigenvectors and Eigenvalues: A Short Primer Vectors that keep their direction Most vectors")
+        assert page1[3] == mint.model.SourceBlock {
+            id: "s0b3",
+            kind: .ListItem,
+            text: "The characteristic equation is det(A minus lambda I) equals 0.",
+            level: .None,
+            t: .None,
+        }
+        assert source.sections[1].blocks[1].text.ends_with("how much variation lies along each one.")
+        assert word_count(source.sections) > 250
+    }
+}

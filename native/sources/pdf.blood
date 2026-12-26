@@ -1,0 +1,275 @@
+namespace mint.sources
+
+priv const NO_TEXT_MESSAGE: str = "This PDF has no selectable text (it may be a scan). Try an OCR'd copy."
+priv const PASSWORD_MESSAGE: str = "This PDF is password-protected. Remove the password and try again."
+
+/// The byte `pdf.extract_all_text` ends each page with.
+priv const PAGE_END: u8 = 12
+
+priv fn all_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Titles producers fill in that say nothing about the document: "Untitled", "Document1",
+/// "Slide 3", "Microsoft Word - notes.docx", a bare file name.
+priv fn is_placeholder_title(title: str) -> bool {
+    let t = std.text.ascii_lower_str(title)
+    if t == "untitled" || t == "unknown" || t == "none" || t == "null" { return true }
+    for prefix in ["document", "presentation"] {
+        if t.starts_with(prefix) && all_digits(t[prefix.len()..t.len()]) { return true }
+    }
+    if t.starts_with("slide") && all_digits(trim_space(t[5..t.len()])) { return true }
+    for app in ["microsoft word", "microsoft powerpoint"] {
+        if t.starts_with(app) && (t.len() == app.len() || !is_word_byte(t.byte(app.len()))) { return true }
+    }
+    let dot = (try t.rfind(".")).ok() ?? t.len()
+    if dot < t.len() {
+        let ext = t[dot + 1..t.len()]
+        for known in ["pdf", "doc", "docx", "ppt", "pptx", "tex", "indd", "odt", "rtf", "txt"] {
+            if ext == known { return true }
+        }
+    }
+    false
+}
+
+/// The document title from PDF metadata, unless it is missing, too short or a placeholder.
+priv fn meaningful_title(raw: str) -> Option<str> {
+    let title = collapse_whitespace(raw)
+    if char_count(title) < 3 || is_placeholder_title(title) { return .None }
+    .Some(title)
+}
+
+/// Bullet glyphs and dashes that start a list item in extracted PDF text.
+priv fn is_bullet_char(c: u32) -> bool {
+    c == '*' || c == '-' || c == 0x2022 || c == 0x25e6 || c == 0x25aa || c == 0x2023 || c == 0x2219 || c == 0xb7 || c == 0x25cf || c == 0x25cb || c == 0x25a0 || c == 0x25a1 || c == 0x2013 || c == 0x2014
+}
+
+/// Bytes of a list marker at the start of `line` ("• ", "3. ", "(b) ") with the white space after it.
+priv fn bullet_len(line: str) -> Option<u64> {
+    if line.is_empty() { return .None }
+    let (c, len) = char_at(line, 0)
+    let p: u64 = 0
+    if is_bullet_char(c) {
+        p = len
+    } else {
+        if line.byte(p) == '(' { p += 1 }
+        let digits: u64 = 0
+        while p + digits < line.len() && std.text.is_ascii_digit(line.byte(p + digits)) { digits += 1 }
+        if digits >= 1 && digits <= 3 {
+            p += digits
+        } else if digits == 0 && p < line.len() && std.text.is_ascii_lower(line.byte(p)) {
+            p += 1
+        } else {
+            return .None
+        }
+        if p >= line.len() || (line.byte(p) != '.' && line.byte(p) != ')') { return .None }
+        p += 1
+    }
+    if p >= line.len() || !is_space_at(line, p) { return .None }
+    .Some(skip_spaces(line, p))
+}
+
+/// Ends like a sentence: `.`, `!`, `?`, `:` or `;`, then any closing quotes or brackets.
+priv fn ends_sentence(line: str) -> bool {
+    let end = line.len()
+    while end > 0 {
+        let start = char_before(line, end)
+        let (c, _) = char_at(line, start)
+        if !(c == '"' || c == '\'' || c == ')' || c == ']' || c == 0x201d || c == 0x2019) { break }
+        end = start
+    }
+    if end == 0 { return false }
+    let b = line.byte(end - 1)
+    b == '.' || b == '!' || b == '?' || b == ':' || b == ';'
+}
+
+/// Starts like a sentence: an optional opening quote or bracket, then a capital or a digit.
+priv fn starts_sentence(line: str) -> bool {
+    if line.is_empty() { return false }
+    let (c, len) = char_at(line, 0)
+    let at: u64 = if c == '"' || c == '\'' || c == '(' || c == '[' || c == 0x201c || c == 0x2018 { len } else { 0 }
+    at < line.len() && (std.text.is_ascii_upper(line.byte(at)) || std.text.is_ascii_digit(line.byte(at)))
+}
+
+/// A bare page number ("12", "Page 3") at the top or bottom of a page.
+priv fn is_page_number(line: str) -> bool {
+    let t = std.text.ascii_lower_str(line)
+    if t.starts_with("page") {
+        let digits_at = skip_spaces(t, 4)
+        if digits_at > 4 { t = t[digits_at..t.len()].clone() }
+    }
+    t.len() >= 1 && t.len() <= 4 && all_digits(t)
+}
+
+/// Joins a wrapped line onto the paragraph so far, undoing end-of-line hyphenation
+/// ("infor-" + "mation"); a hyphen before a capital stays ("Jean-" + "Paul").
+priv fn join_line(paragraph: str, line: str) -> str {
+    if paragraph.is_empty() { return line.clone() }
+    let n = paragraph.len()
+    let hyphenated = n >= 2 && paragraph.byte(n - 1) == '-' && std.text.is_ascii_lower(paragraph.byte(n - 2))
+    if hyphenated && !line.is_empty() && std.text.is_ascii_lower(line.byte(0)) {
+        return "${paragraph[0..n - 1]}$line"
+    }
+    "$paragraph $line"
+}
+
+/// The length of a typical full line on a page; lines noticeably shorter likely end a
+/// paragraph. `.None` when there are too few lines to tell.
+priv fn typical_line_length(lines: [str]) -> Option<u64> {
+    let lengths: Vec<u64> = []
+    for line in lines {
+        if !line.is_empty() { lengths.push(char_count(line)) }
+    }
+    if lengths.len() < 3 { return .None }
+    lengths.sort()
+    .Some(lengths[lengths.len() * 3 / 4])
+}
+
+/// Rebuilds paragraphs from a page's text lines. PDF text has no paragraph markup, so a block
+/// ends at a blank line, at a bullet, and where a line ends a sentence, is shorter than a full
+/// line, and the next one starts like a new sentence.
+priv fn page_text_to_blocks(page_text: str) -> Vec<RawBlock> {
+    let lines: Vec<str> = [collapse_whitespace(line) for line in unify_newlines(page_text).split("\n")]
+
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    for i in 0..lines.len() {
+        if !lines[i].is_empty() {
+            if first.is_none() { first = .Some(i) }
+            last = .Some(i)
+        }
+    }
+    for edge in [first, last] {
+        if edge is .Some(i) {
+            if is_page_number(lines[i]) { lines[i] = "" }
+        }
+    }
+
+    let full_line = typical_line_length(lines)
+    let blocks: Vec<RawBlock> = []
+    let current: Option<RawBlock> = .None
+    let previous = ""
+    for line in lines {
+        if line.is_empty() {
+            flush_block(mut blocks, mut current)
+            previous = ""
+            continue
+        }
+        let bullet = bullet_len(line)
+        let shorter = if full_line is .Some(full) { char_count(previous) * 100 < full * 85 } else { true }
+        let paragraph_ended = !previous.is_empty() && ends_sentence(previous) && starts_sentence(line) && shorter
+        if bullet.is_some() || paragraph_ended || current.is_none() {
+            flush_block(mut blocks, mut current)
+            current = if bullet is .Some(n) {
+                .Some(RawBlock { kind: .ListItem, text: line[n..line.len()].clone() })
+            } else {
+                .Some(RawBlock { kind: .Paragraph, text: line.clone() })
+            }
+        } else if current is .Some(open) {
+            current = .Some(RawBlock { kind: open.kind, text: join_line(open.text, line) })
+        }
+        previous = line.clone()
+    }
+    flush_block(mut blocks, mut current)
+    blocks
+}
+
+priv fn flush_block(mut blocks: Vec<RawBlock>, mut current: Option<RawBlock>) {
+    if current.clone() is .Some(b) {
+        if !trim_space(b.text).is_empty() { blocks.push(b) }
+    }
+    current = .None
+}
+
+/// Text of a PDF string object: UTF-16BE or UTF-8 when marked with a byte order mark,
+/// PDFDocEncoding (read as Windows-1252, which agrees on printable text) otherwise.
+priv fn decode_pdf_string(data: [u8]) -> str {
+    let n = data.len()
+    if n >= 3 && data[0] == 0xef && data[1] == 0xbb && data[2] == 0xbf { return std.text.from_utf8_lossy(data[3..n]) }
+    if n < 2 || data[0] != 0xfe || data[1] != 0xff { return std.text.from_windows_1252(data) }
+    let out = ""
+    let i: u64 = 2
+    while i + 1 < n {
+        let unit = (data[i].to_u32() << 8) | data[i + 1].to_u32()
+        i += 2
+        if unit >= 0xd800 && unit < 0xdc00 && i + 1 < n {
+            let low = (data[i].to_u32() << 8) | data[i + 1].to_u32()
+            if low >= 0xdc00 && low < 0xe000 {
+                i += 2
+                std.text.push_scalar(mut out, 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00))
+                continue
+            }
+        }
+        std.text.push_scalar(mut out, if unit >= 0xd800 && unit < 0xe000 { 0xfffd } else { unit })
+    }
+    out
+}
+
+/// A string entry of the document information dictionary, such as `Title` or `Author`.
+priv fn info_entry(data: [u8], mut doc: pdf.Doc, key: str) -> Option<str> fails { pdf.Error } {
+    let .Some((num, _)) = doc.info_ref else { return .None }
+    let info = pdf.get_obj(data, mut doc, num)?
+    let .Some(entry) = pdf.dict_get(data, doc.arena, doc.objstm_pool.view_of(), info, key) else { return .None }
+    let value = pdf.resolve_obj(data, mut doc, entry)?
+    let .Str(span) = pdf.arena_get(doc.arena, value) else { return .None }
+    let raw = std.bytes.Bytes.new()
+    pdf.push_span(mut raw, data, doc.arena.pool(), doc.objstm_pool.view_of(), span)
+    .Some(decode_pdf_string(raw.view_of()))
+}
+
+/// The text of each page, in page order, with the metadata title and author.
+priv struct PdfText {
+    pages: Vec<str>,
+    title: Option<str>,
+    author: Option<str>,
+}
+
+priv fn read_pdf_text(data: [u8]) -> PdfText fails { pdf.Error } {
+    let doc = pdf.parse_doc(data)?
+    // Metadata is optional; a broken information dictionary must not fail the import.
+    let title = (try info_entry(data, mut doc, "Title")).ok() ?? .None
+    let author = (try info_entry(data, mut doc, "Author")).ok() ?? .None
+
+    let page_list = pdf.collect_pages(data, mut doc)?
+    let text = std.bytes.Bytes.new()
+    pdf.extract_all_text(data, mut doc, page_list.view_of(), mut text)?
+    // Text comes out as the fonts' single-byte codes; the fonts mint can read use WinAnsi.
+    let bytes = text.view_of()
+    let pages: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes[i] == PAGE_END {
+            pages.push(std.text.from_windows_1252(bytes[start..i]))
+            start = i + 1
+        }
+    }
+    while pages.len() < page_list.len() { pages.push("") }
+    PdfText { pages, title, author }
+}
+
+priv fn pdf_failure(e: pdf.Error) -> ImportError {
+    let message = match e {
+        .Unsupported { what } if what == "encrypted PDF" => PASSWORD_MESSAGE,
+        _ => "This file could not be read as a PDF (${pdf.format_pdf_error(e)}).",
+    }
+    ImportError { message }
+}
+
+/// Imports a PDF: one section per page with text, labeled `p. N`. The title is the metadata
+/// title when it means something, else the file name.
+pub fn parse_pdf(data: [u8], file_name: str) -> Parsed fails { ImportError } {
+    let text = read_pdf_text(data) catch { e => fail pdf_failure(e) }
+    let raw: Vec<RawSection> = []
+    for i in 0..text.pages.len() {
+        raw.push(RawSection { label: "p. ${i + 1}", blocks: page_text_to_blocks(text.pages[i]) })
+    }
+    let sections = normalize_sections(raw)
+    if sections.is_empty() { fail ImportError { message: NO_TEXT_MESSAGE } }
+    let title = meaningful_title(text.title ?? "") ?? title_from_file_name(file_name)
+    let author_text = collapse_whitespace(text.author ?? "")
+    let author: Option<str> = if author_text.is_empty() { .None } else { .Some(author_text) }
+    Parsed { kind: .Pdf, title, author, sections }
+}
