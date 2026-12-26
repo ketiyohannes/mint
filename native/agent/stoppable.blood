@@ -1,0 +1,74 @@
+namespace mint.agent
+
+/// How often a call in flight looks at its `CancelSource`, so Stop ends it within about this long.
+priv const STOP_POLL_MS: i64 = 50
+
+/// The `http.Client` it wraps, with every call stopped as soon as `cancel` fires: a request still
+/// connecting, waiting for its head (up to ten minutes for a whole answer) or for the next piece of
+/// a stream fails `RequestError.Cancelled` at once, which `Runtime.Live` reports as `Aborted`.
+///
+/// `pkg/http` gives up a blocked call only when the task scope it runs in is cancelled; it never
+/// looks at a `CancelSource`. So each call runs in a scope of its own, beside a task that cancels
+/// that scope once `cancel` fires. The model worker provides this around each request.
+pub layer mint.agent.StoppableClient(cancel: std.tasks.CancelSource): http.Client needs { http.Client, std.tasks.Tasks } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        stoppable(cancel) { => try http.Client.open(req) }?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        stoppable(cancel) { => try http.Client.read_body(mut handle, max_bytes) }?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<std.Result<http.ClientResponse, http.ClientError>> {
+        let results: Vec<std.Result<http.ClientResponse, http.ClientError>> = []
+        let batch = try stoppable(cancel, { => .Ok(http.Client.execute_all(reqs, max_in_flight)) })
+        match move batch {
+            .Ok(all) => results = all,
+            // `stoppable` passes on only what the batch returns, and the batch itself never fails.
+            .Err(_) => {
+                for req in reqs {
+                    results.push(.Err(stopped(req.method, req.url)))
+                }
+            },
+        }
+        results
+    }
+}
+
+/// Runs `call` on this thread in a scope of its own, beside a task that cancels the scope once
+/// `cancel` fires and is itself cancelled once `call` returns.
+priv fn stoppable<T: ?Discard>(cancel: std.tasks.CancelSource, call: () -> std.Result<T, http.ClientError>) -> T needs { std.tasks.Tasks } fails { http.ClientError } {
+    let out = scope {
+        let token = std.tasks.scope_token()
+        let watcher = fork { cancel_when_stopped(cancel, token) }
+        let result = call()
+        // The call is over: cancelling the scope wakes the watcher, which then just returns.
+        token.cancel()
+        std.tasks.Task.join_ok(move watcher)
+        result
+    }
+    match move out {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+}
+
+/// What `pkg/http` answers for a call its scope cancelled.
+priv fn stopped(method: http.Method, url: str) -> http.ClientError {
+    http.ClientError.Request { method, url: url.clone(), kind: .Cancelled }
+}
+
+/// Cancels `call` once `cancel` fires. Returns at once when its own task is cancelled, as it is when
+/// the call ends first: `std.tasks.sleep` wakes then, which waiting on `cancel`'s token would not.
+priv fn cancel_when_stopped(cancel: std.tasks.CancelSource, call: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    while !cancel.is_cancelled() {
+        if (try std.tasks.sleep(std.time.millis(STOP_POLL_MS))) is .Err(_) {
+            return
+        }
+    }
+    call.cancel()
+}

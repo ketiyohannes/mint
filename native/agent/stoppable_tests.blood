@@ -1,0 +1,235 @@
+namespace mint.agent
+
+// Stop against the real transport: `http.Client.Reactor` (what the app's `http.Client.Live` runs)
+// talking to a loopback socket that answers late or never.
+
+/// When the tests press Stop, and the longest a stopped request may then take to end.
+priv const STOP_AFTER_MS: i64 = 300
+priv const STOP_WITHIN_MS: u64 = 2_000
+
+/// The app's transport policy, plus the plain-HTTP loopback address the tests listen on.
+pub fn loopback_policy() -> http.ClientReactorConfig {
+    http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+}
+
+/// Sends what is meant for the Anthropic API to `127.0.0.1:port` instead, over plain HTTP.
+pub layer mint.agent.LoopbackClient(port: u16): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.Client.open(to_loopback(req, port))?
+    }
+
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        http.Client.read_body(mut handle, max_bytes)?
+    }
+
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        http.Client.close_body(move handle)?
+    }
+
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<std.Result<http.ClientResponse, http.ClientError>> {
+        let moved: Vec<http.ClientRequest> = []
+        for req in reqs {
+            moved.push(to_loopback(req, port))
+        }
+        http.Client.execute_all(moved, max_in_flight)
+    }
+}
+
+priv fn to_loopback(req: http.ClientRequest, port: u16) -> http.ClientRequest {
+    let path = (try std.text.strip_prefix(req.url, "https://api.anthropic.com")).ok() ?? req.url.clone()
+    http.ClientRequest {
+        method: req.method,
+        url: "http://127.0.0.1:$port$path",
+        headers: req.headers.clone(),
+        body: req.body.clone(),
+        timeout: req.timeout,
+        max_response_bytes: req.max_response_bytes,
+    }
+}
+
+/// Takes one connection, reads the request, sends `head` and nothing more, says so on `reached`,
+/// then holds the connection open until `done` says the test is over.
+pub fn answer_then_stall(listener: std.os.Fd, head: str, reached: std.sync.Channel<bool>, done: std.sync.Channel<bool>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let peer = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move peer)
+    let request = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(peer, mut request, 65536)?
+    let reply = std.bytes.Bytes.new()
+    reply.push_str(head)
+    std.sys.Net.send(peer, reply.view_of())?
+    if reached.try_send(true) is .Err(_) {}
+    let _ = try done.recv()
+}
+
+priv fn stop_after(cancel: std.tasks.CancelSource, ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+    cancel.cancel()
+}
+
+priv struct StoppedRun {
+    outcome: std.Result<JobResult, AgentError>,
+    events: Vec<StreamEvent>,
+    /// From the start of the job to its end.
+    took_ms: u64,
+}
+
+/// Runs `request`, presses Stop on `cancel` after `STOP_AFTER_MS`, and times the job.
+priv fn run_and_stop(request: JobRequest, cancel: std.tasks.CancelSource) -> StoppedRun needs { Runtime, std.tasks.Tasks, std.sys.Clock } {
+    scope {
+        let stopper = fork { stop_after(cancel, STOP_AFTER_MS) }
+        let events: Vec<StreamEvent> = []
+        let started = std.sys.Clock.now()
+        let outcome = try Runtime.run(request, cancel, { move e => events.push(move e) }) { call => ToolOutput.unknown(call) }
+        let took_ms = (std.sys.Clock.now() - started) / 1_000_000
+        std.tasks.Task.join_ok(move stopper)
+        StoppedRun { outcome, events, took_ms }
+    }
+}
+
+priv fn listen_loopback() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+}
+
+test "stopping a whole-answer job ends its request while the model has not answered" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        // Never accepted: the connection opens and the request is sent, but no answer comes.
+        let listener = listen_loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cancel = std.tasks.CancelSource.new()
+        let run = provide { http.Client.Reactor(loopback_policy()) } {
+            provide { LoopbackClient(port) } {
+                provide { StoppableClient(cancel) } {
+                    provide { Runtime.Live(live_config()) } { run_and_stop(live_structured_job(), cancel) }
+                }
+            }
+        }
+        std.tasks.CancelSource.close(move cancel)
+        assert run.outcome is .Err(e) && e.kind == .Aborted
+        assert run.took_ms < STOP_WITHIN_MS
+    }
+}
+
+test "stopping a streaming job ends it while the stream is silent after its head" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = listen_loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let reached: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        let done: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        let cancel = std.tasks.CancelSource.new()
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 100000\r\n\r\n"
+        let run = scope {
+            let server = fork { try answer_then_stall(listener, head, reached, done) }
+            let run = provide { http.Client.Reactor(loopback_policy()) } {
+                provide { LoopbackClient(port) } {
+                    provide { StoppableClient(cancel) } {
+                        provide { Runtime.Live(live_config()) } { run_and_stop(live_stream_job(), cancel) }
+                    }
+                }
+            }
+            if done.send(true) is .Err(_) {}
+            assert std.tasks.Task.join_ok(move server) is .Ok(())
+            run
+        }
+        std.sync.Channel.release(move reached)
+        std.sync.Channel.release(move done)
+        std.tasks.CancelSource.close(move cancel)
+        assert run.outcome is .Err(e) && e.kind == .Aborted
+        assert run.took_ms < STOP_WITHIN_MS
+    }
+}
+
+test "stopping a streaming job ends it mid-answer, after the text that came" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = listen_loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let reached: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        let done: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        let cancel = std.tasks.CancelSource.new()
+        let head = std.text.join([
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 100000\r\n\r\n",
+            sse_event("message_start", r#"{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-6","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1,"output_tokens":1}}}"#),
+            sse_event("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#),
+            sse_event("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}"#),
+        ], "")
+        let run = scope {
+            let server = fork { try answer_then_stall(listener, head, reached, done) }
+            let run = provide { http.Client.Reactor(loopback_policy()) } {
+                provide { LoopbackClient(port) } {
+                    provide { StoppableClient(cancel) } {
+                        provide { Runtime.Live(live_config()) } { run_and_stop(live_stream_job(), cancel) }
+                    }
+                }
+            }
+            if done.send(true) is .Err(_) {}
+            assert std.tasks.Task.join_ok(move server) is .Ok(())
+            run
+        }
+        std.sync.Channel.release(move reached)
+        std.sync.Channel.release(move done)
+        std.tasks.CancelSource.close(move cancel)
+        assert run.events == [StreamEvent.Delta("Hello")]
+        assert run.outcome is .Err(e) && e.kind == .Aborted
+        assert run.took_ms < STOP_WITHIN_MS
+    }
+}
+
+test "stopping a provider check ends it while the service has not answered" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = listen_loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let cancel = std.tasks.CancelSource.new()
+        let (check, took_ms) = provide { http.Client.Reactor(loopback_policy()) } {
+            provide { LoopbackClient(port) } {
+                provide { StoppableClient(cancel) } {
+                    provide { Runtime.Live(live_config()) } {
+                        scope {
+                            let stopper = fork { stop_after(cancel, STOP_AFTER_MS) }
+                            let started = std.sys.Clock.now()
+                            let check = Runtime.check()
+                            let took_ms = (std.sys.Clock.now() - started) / 1_000_000
+                            std.tasks.Task.join_ok(move stopper)
+                            (check, took_ms)
+                        }
+                    }
+                }
+            }
+        }
+        std.tasks.CancelSource.close(move cancel)
+        assert check == ProviderCheck { ok: false, message: "Stopped." }
+        assert took_ms < STOP_WITHIN_MS
+    }
+}
+
+test "a request nobody stops still gets its answer through the stoppable client" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let listener = listen_loopback()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let reached: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        let done: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        let cancel = std.tasks.CancelSource.new()
+        let body = live_message(r#"[{"type":"text","text":"{\"a\":\"x\"}"}]"#, "end_turn")
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\n\r\n$body"
+        let outcome = scope {
+            let server = fork { try answer_then_stall(listener, head, reached, done) }
+            let outcome = provide { http.Client.Reactor(loopback_policy()) } {
+                provide { LoopbackClient(port) } {
+                    provide { StoppableClient(cancel) } {
+                        provide { Runtime.Live(live_config()) } { try live_run(live_structured_job()) }
+                    }
+                }
+            }
+            if done.send(true) is .Err(_) {}
+            assert std.tasks.Task.join_ok(move server) is .Ok(())
+            outcome
+        }
+        std.sync.Channel.release(move reached)
+        std.sync.Channel.release(move done)
+        std.tasks.CancelSource.close(move cancel)
+        assert outcome is .Ok((result, _)) && result.text == r#"{"a":"x"}"#
+    }
+}
