@@ -43,7 +43,7 @@ test "a class that cannot be read is hidden and named, and the settings and othe
         assert d.state.toasts.any { t => t.kind == .Error && t.text.contains("“${broken.title}” could not be read") }
         // A settings change keeps what was read, and the hidden class is not touched.
         d.send(.SetTheme(.Dark))
-        let saved = data().read_settings()?
+        let saved = data().read_settings_reported()?.0
         assert saved.provider == .Demo
         assert saved.study_depth == .Quick
         assert saved.theme == .Dark
@@ -88,6 +88,8 @@ priv fn importing_class() -> State {
     send_now(mut s, .Booted(empty_boot()))
     send_now(mut s, .SetProvider(.Demo))
     send_now(mut s, .NewCourseFromFolder(FOLDER))
+    let class_id = queued_creation(s)
+    send_now(mut s, .ClassCreated { class_id })
     send_now(mut s, .Send("I want to understand eigenvectors."))
     let _ = std.mem.replace(mut s.outbox, [])
     s
@@ -312,5 +314,243 @@ test "saved items that could not be read are named with the copy kept, and the c
         assert d.state.toasts.any { t => t.kind == .Error && t.text.starts_with(recovered) }
         d.send(.OpenClass(class.id.clone()))
         assert d.state.open_class_index().is_some()
+    }
+}
+
+/// Every file under `root` with its bytes, in path order.
+priv fn files_under(root: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<(str, Vec<u8>)> = []
+    let folders: Vec<str> = [root.clone()]
+    while (try folders.pop()).ok() is .Some(folder) {
+        for entry in std.sys.Fs.list(folder)? {
+            let path = std.path.join(folder, entry.name)
+            if entry.kind == .Dir {
+                folders.push(path)
+            } else {
+                files.push((path.clone(), std.sys.Fs.read(path)?))
+            }
+        }
+    }
+    files.sort_by { a, b => a.0.cmp(b.0) }
+    files
+}
+
+test "a new class whose id is taken leaves that class byte for byte and gets an id of its own" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        first.send(.SetProvider(.Demo))
+        let seed = first.state.ids
+        first.send(.NewCourseFromFolder(FOLDER))
+        first.send(.Send("I want to understand eigenvectors."))
+        let taken = first.state.classes[0].id.clone()
+        let before = files_under(data().class_path(taken)?)?
+
+        // A second run whose generator hands out the same id: the class folder is already there.
+        let other = "/materials/Notes"
+        std.sys.Fs.make_dir_all(other)?
+        std.sys.Fs.write("$other/eigen.md", files.md)?
+        let d = Driver.open(data(), at(NOW))
+        d.state.ids = seed
+        d.send(.NewCourseFromFolder(other))
+        assert files_under(data().class_path(taken)?)? == before
+        let ci = d.state.open_class_index() ?? 0
+        let made = d.state.loaded[ci].meta.id.clone()
+        assert made != taken
+        assert !d.state.loaded[ci].materials.is_empty()
+        assert data().read_state(made)?.sources.len() == d.state.loaded[ci].materials.len()
+        assert d.state.classes.len() == 2
+        assert !d.state.toasts.any({ t => t.kind == .Error })
+    }
+}
+
+/// Random bytes that are never there.
+priv layer NoRandom: std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        fail std.os.Errno { code: 5 }
+    }
+}
+
+priv fn seed_of_boot(dir: mint.store.DataDir) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost } {
+    if boot(dir) is .Booted(b) { b.seed } else { 0 }
+}
+
+test "without random bytes, boot seeds ids from the time, never from one constant" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, ui.desktop.CredentialHost.Memory, NoRandom } {
+        let first = seed_of_boot(data())
+        std.sys.Clock.Test.advance(std.time.millis(3))
+        let second = seed_of_boot(data())
+        assert first != second
+        assert first != 0 && second != 0
+    }
+}
+
+/// The id of the class creation `s` last queued.
+priv fn queued_creation(s: State) -> str {
+    for r in s.outbox {
+        if r is .Io(.CreateClass(meta)) {
+            return meta.id.clone()
+        }
+    }
+    ""
+}
+
+test "a new class is neither shown nor written to until its folder is made, and gives up after three taken ids" {
+    let s = State.new(at(NOW))
+    send_now(mut s, .Booted(empty_boot()))
+    send_now(mut s, .NewCourseFromFolder(FOLDER))
+    // Only the folder is asked for; the import waits for it.
+    assert s.outbox.len() == 2
+    assert !s.outbox.any({ r => r is .Io(.ExpandFolder { .. }) })
+    assert s.loaded.is_empty() && s.classes.is_empty() && s.open_class_id.is_none()
+    let tried: Vec<str> = []
+    for _ in 0..3 {
+        let id = queued_creation(s)
+        assert !tried.contains(id)
+        tried.push(id.clone())
+        let _ = std.mem.replace(mut s.outbox, [])
+        send_now(mut s, .CreateFailed { class_id: id, taken: true, message: "Exists" })
+    }
+    assert s.outbox.is_empty()
+    assert s.loaded.is_empty() && s.classes.is_empty() && s.open_class_id.is_none()
+    assert s.toasts.any { t => t.kind == .Error && t.text == CREATE_FAILED_MESSAGE }
+
+    // Any other failure is reported at once, with nothing installed.
+    send_now(mut s, .NewCourseFromFolder(FOLDER))
+    let id = queued_creation(s)
+    let _ = std.mem.replace(mut s.outbox, [])
+    send_now(mut s, .CreateFailed { class_id: id.clone(), taken: false, message: "Something went wrong: Denied" })
+    assert s.outbox.is_empty() && s.loaded.is_empty()
+    // A late answer for it changes nothing.
+    send_now(mut s, .ClassCreated { class_id: id })
+    assert s.loaded.is_empty() && s.outbox.is_empty()
+}
+
+test "sources written before a quit cut the import short are listed again at the next start" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        first.send(.SetProvider(.Demo))
+        first.send(.NewCourseFromFolder(FOLDER))
+        let class_id = first.state.classes[0].id.clone()
+        let imported = data().read_state(class_id)?.sources
+        assert imported.len() == 2
+        // The app quit after the files were stored but before the list was written.
+        data().write_state_file(class_id, .Sources([]))?
+        // And during a file whose folder never got its doc.json.
+        let half = std.path.join(std.path.join(data().class_path(class_id)?, "sources"), "src_half")
+        std.sys.Fs.make_dir_all(half)?
+        std.sys.Fs.write(std.path.join(half, "original.md"), b"# Half")?
+
+        let d = Driver.open(data(), at(NOW))
+        let listed = data().read_state(class_id)?.sources
+        assert listed.len() == 2
+        for s in imported {
+            assert listed.any({ x => x.id == s.id })
+        }
+        // A folder without a doc.json is left as it is and not listed.
+        assert std.sys.Fs.exists(std.path.join(half, "original.md"))?
+        d.send(.OpenClass(class_id.clone()))
+        let ci = d.state.open_class_index() ?? 0
+        assert d.state.loaded[ci].materials.len() == 2
+        // Starting again changes nothing.
+        let path = std.path.join(std.path.join(data().class_path(class_id)?, "state"), "sources.json")
+        let written = std.sys.Fs.read(path)?
+        let _ = Driver.open(data(), at(NOW))
+        assert std.sys.Fs.read(path)? == written
+    }
+}
+
+test "a late lesson brief is kept but does not replace the lesson the learner opened meanwhile" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let first_topic = start_next(mut d)
+        let first = d.state.open_lesson().map({ move x => x.id }) ?? ""
+        d.send(.CloseLesson)
+        let topics = mint.learning.all_topics(class_of(d).state.curriculum)
+        let .Some(other) = topics.find({ t => t.id != first_topic }) else {
+            assert false
+            return
+        }
+        d.hold_model = true
+        d.send(.StartTopic(other.id.clone()))
+        assert d.state.brief_loading()
+        // The learner goes back to the first lesson before the second one's brief is written.
+        d.send(.ResumeLesson(first.clone()))
+        d.release()
+        assert d.state.open_lesson().map({ move x => x.id }) == .Some(first.clone())
+        assert d.state.view.dock_open
+        // The brief is not lost: the second lesson waits with it.
+        let c = class_of(d)
+        assert c.state.sessions.any({ x => x.topic_id == other.id && x.brief.is_some() })
+        assert data().read_class(c.meta.id)?.and_then({ move m => m.open_lesson_id }) == .Some(first)
+    }
+}
+
+test "a message refused because another chat's intake is pending stays in the composer" {
+    let s = importing_class()
+    send_now(mut s, .NewChat)
+    send_now(mut s, .SetDraft("And from another chat"))
+    send_now(mut s, .Send("And from another chat"))
+    assert s.toasts.any { t => t.kind == .Error && t.text == BUSY_MESSAGE }
+    assert s.draft() == "And from another chat"
+    let ci = s.open_class_index() ?? 0
+    assert s.loaded[ci].state.threads.len() == 1
+}
+
+test "a bare /quiz and /explain take the review due now, not when the class last changed" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()) } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let mastered = start_next(mut d)
+        finish_open_lesson(mut d)
+        let title = mint.learning.find_topic(class_of(d).state.curriculum, mastered).map({ move t => t.title }) ?? ""
+        // Two days on, the first review is due; nothing has recomputed the class since.
+        d.state.now = at("2026-12-28T09:00:00.000Z")
+        d.send(.NewChat)
+        d.hold_model = true
+        d.send(.Send("/quiz"))
+        assert d.state.jobs.len() == 1
+        assert d.state.jobs[0].purpose is .Quiz { focus, .. } && focus.starts_with("$title: ")
+        d.release()
+        d.send(.Send("/explain"))
+        assert d.state.open_thread().and_then({ move t => t.item_id }) == .Some(mastered)
+    }
+}
+
+test "settings that are not JSON are set aside, and the learner is told where the copy is" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text(data().settings_path(), "{ torn")?
+        let d = Driver.open(data(), at(NOW))
+        assert d.state.settings == mint.model.Settings.defaults()
+        let told = "Your settings could not be read, so the defaults are in use. A copy was kept: settings.json.corrupt-"
+        assert d.state.toasts.any { t => t.kind == .Error && t.text.starts_with(told) }
+        // The copy is where the message says, and new changes are saved.
+        assert std.sys.Fs.list("/data")?.any({ e => e.name.starts_with("settings.json.corrupt-") })
+        d.send(.SetTheme(.Dark))
+        assert data().read_settings_reported()?.0.theme == .Dark
+    }
+}
+
+test "a data folder whose settings cannot be read is located, booted on defaults, and never overwritten" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()) } {
+        std.sys.Env.Test.set(mint.store.DATA_DIR_ENV, "/data")
+        // A folder where the file should be.
+        std.sys.Fs.make_dir_all("/data/settings.json")?
+        let dir = mint.store.DataDir.locate()?
+        let d = Driver.open(dir, at(NOW))
+        assert d.state.booted
+        assert d.state.toasts.any { t => t.kind == .Error && t.text.starts_with("Your settings could not be read") }
+        d.send(.SetTheme(.Dark))
+        assert d.state.settings.theme == .Dark
+        assert std.sys.Fs.list("/data/settings.json")?.is_empty()
     }
 }

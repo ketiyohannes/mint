@@ -201,9 +201,15 @@ priv fn send(mut s: State, text: str) {
         error(mut s, BUSY_MESSAGE)
         return
     }
+    let command = slash_command(message)
+    // Refused before the draft is taken, so the learner's text stays in the composer.
+    if command.is_none() && intake_refused(s) {
+        error(mut s, BUSY_MESSAGE)
+        return
+    }
     let key = draft_key(s)
     if s.view.drafts.remove(key) is .Some(_) {}
-    if slash_command(message) is .Some((command, arg)) {
+    if command is .Some((command, arg)) {
         run_command(mut s, command, arg)
         return
     }
@@ -276,6 +282,18 @@ priv fn waits_in(m: Msg, thread_id: str) -> bool {
 /// Whether the class's intake is already asked for, running or waiting for the import.
 priv fn intake_pending(s: State, d: ClassData) -> bool {
     d.waiting.any({ m => m is .StartIntake { .. } }) || s.jobs.any({ j => j.class_id == d.meta.id && j.purpose is .Intake { .. } })
+}
+
+/// Whether a plain message in the open class would start an intake while another is pending.
+priv fn intake_refused(s: State) -> bool {
+    let .Some(id) = s.open_class_id.clone() else {
+        return false
+    }
+    let .Some(i) = class_index(s, id) else {
+        return false
+    }
+    let d = s.loaded[i]
+    d.meta.stage == .Intake && pending_questions(d).is_none() && !has_questions(d) && intake_pending(s, d)
 }
 
 priv fn start_intake(mut s: State, mut d: ClassData, message: str) {
@@ -642,8 +660,8 @@ priv fn run_command(mut s: State, command: mint.model.ChatCommand, arg_text: str
 }
 
 /// What the learner is working on: the open lesson's topic, else the latest unfinished one, else
-/// the next one.
-priv fn current_topic(d: ClassData) -> Option<mint.model.Topic> {
+/// the lesson `/lesson` would start `now` (a review due now comes first).
+priv fn current_topic(d: ClassData, now: std.time.Timestamp) -> Option<mint.model.Topic> {
     let open: Option<str> = .None
     for session in d.state.sessions {
         if session.ended_at.is_none() {
@@ -657,14 +675,15 @@ priv fn current_topic(d: ClassData) -> Option<mint.model.Topic> {
     if open is .Some(id) {
         return mint.learning.find_topic(d.state.curriculum, id)
     }
-    let next = d.reviews_due.get_cloned(0) ?? (d.next_topic_id.clone() ?? "")
+    // Asked now, not from `reviews_due`, which was worked out at the class's last change.
+    let next = mint.learning.next_lesson(d.state.curriculum, d.progress, now) ?? ""
     mint.learning.find_topic(d.state.curriculum, next)
 }
 
 priv fn tool(mut s: State, mut d: ClassData, command: mint.model.ChatCommand, arg: str) {
     let focus = if !arg.is_empty() {
         arg.clone()
-    } else if current_topic(d) is .Some(t) {
+    } else if current_topic(d, s.now) is .Some(t) {
         "${t.title}: ${t.objective}"
     } else if !d.meta.mission.topic.is_empty() {
         d.meta.mission.topic.clone()
@@ -703,7 +722,7 @@ priv fn find_topic_by_name(d: ClassData, arg: str) -> Option<mint.model.Topic> {
 
 /// `/explain <topic>`: one chat per topic, where the tutor explains it in full.
 priv fn explain(mut s: State, mut d: ClassData, arg: str) {
-    let found = if arg.is_empty() { current_topic(d) } else { find_topic_by_name(d, arg) }
+    let found = if arg.is_empty() { current_topic(d, s.now) } else { find_topic_by_name(d, arg) }
     let .Some(topic) = found else {
         error(mut s, if arg.is_empty() { "There is no plan yet. Answer the intake questions first." } else { "No lesson matches \"$arg\"." })
         return

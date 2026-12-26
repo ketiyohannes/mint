@@ -29,12 +29,22 @@ streamed pieces, and the run says how many. Each step prints one line and waits 
 failure toast (a file that would not import, say) ends the step at once. A passing run prints `smoke: ok`, removes its temp folder and exits 0. A failing run
 prints `smoke: failed at <step>`, keeps the folder for inspection and exits 1.
 
+### The data folder
+
+The app keeps its data in `MINT_NATIVE_DATA_DIR` when set, else `~/Library/Application Support/mint-native/data`. It
+never reads the Electron app's `MINT_DATA_DIR`. A folder the app owns holds `mint-native.json`. The app writes that
+marker only into a folder that is new or empty, or whose every `class.json` it wrote itself (`schemaVersion` 1 or more,
+no `trustedDomains`) with nothing else it does not write. Any other folder, such as the Electron app's profile, is
+refused with "This folder belongs to the desktop mint app. Choose another data folder." and left byte for byte as it
+was. The check reads no settings once the marker is there, so unreadable settings never stop the app from starting.
+
 ### The API key in the window
 
 The Keychain binding is not thread-safe, so the workers use an in-memory copy of the key that the app fills from the
-Keychain at start. Saving or removing a key in Settings writes the Keychain on the window thread first, then the
-in-memory copy, before any later action can start a model job. If the Keychain refuses, the change is dropped and a
-toast reports it.
+Keychain at start. Only the window thread changes the key: saving or removing one in Settings writes the Keychain
+first, then the in-memory copy, in the order the learner asked, before any later action can start a model job. No
+worker request carries a key, so an older key can never be written back after a newer change. If the Keychain refuses,
+the change is dropped and a toast reports it.
 
 ### Workers and shutdown
 
@@ -46,8 +56,17 @@ finishes every queued write before the app exits.
 ### Boot
 
 Settings and each class are read on their own. A class that cannot be read is hidden and named in a toast; settings
-that cannot be read show the defaults, and changes to them are kept in memory so they never overwrite the file. Until
-boot answers, learner actions are refused and the folder buttons are disabled.
+that cannot be read show the defaults, and changes to them are kept in memory so they never overwrite the file.
+Settings that are not JSON are set aside as `settings.json.corrupt-<millis>`, and a toast names the copy. Sources that
+an import cut short by quitting stored but never listed (a `doc.json` of the class not in `sources.json`) are listed
+again, oldest first; a source folder without one is left alone. Until boot answers, learner actions are refused and
+the folder buttons are disabled.
+
+### New classes
+
+A new class's folder is made before anything else is written for it: the class opens and its folder imports only once
+the IO worker answers that the folder was created. A folder already there (an id the generator repeated) is never
+written to; the class tries a fresh id, up to three, then reports that it could not be created.
 
 ## Modules
 
@@ -55,7 +74,7 @@ Root namespace `mint`, one folder per module:
 
 | Folder      | Holds                                                                                             |
 | ----------- | ------------------------------------------------------------------------------------------------- |
-| `model/`    | Plain domain types with `@derive(std.Json)`, ids (`new_id`) and timestamps (`iso`, `now_iso`).    |
+| `model/`    | Plain domain types with `@derive(std.Json)`, ids (`id_from_bytes`) and timestamps (`iso`).        |
 | `store/`    | Data folder, atomic JSON files, settings, the Keychain secret.                                    |
 | `learning/` | Deterministic rules: mastery, topic status, reviews, independence, curriculum checks.             |
 | `sources/`  | PDF, Markdown and text import into sections and blocks; `content.md` rendering.                   |

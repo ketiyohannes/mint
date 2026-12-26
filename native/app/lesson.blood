@@ -103,7 +103,7 @@ priv fn start_lesson(mut s: State, mut d: ClassData, thread_id: Option<str>, arg
         // A lesson already under way picks up where it was.
         let session_id = d.state.sessions[i].id.clone()
         set_open_lesson(mut s, mut d, .Some(session_id.clone()))
-        announce_lesson(mut s, mut d, thread_id, topic, kind, session_id)
+        announce_lesson(mut s, mut d, thread_id, topic, kind, session_id, true)
         return
     }
     if s.jobs.any({ j => j.class_id == d.meta.id && j.purpose is .Brief { .. } }) {
@@ -112,10 +112,12 @@ priv fn start_lesson(mut s: State, mut d: ClassData, thread_id: Option<str>, arg
     }
     let label = if kind == .Review { "Preparing your review" } else { "Writing your session brief" }
     let request = mint.jobs.build_lesson_brief(context(d), topic, kind)
-    start_job(mut s, d, label, .Brief { thread_id: thread_id.clone(), topic_id: topic.id.clone(), kind }, move request)
+    start_job(mut s, d, label, .Brief { thread_id: thread_id.clone(), topic_id: topic.id.clone(), kind, opened: d.meta.open_lesson_id.clone() }, move request)
 }
 
-priv fn brief_answered(mut s: State, mut d: ClassData, thread_id: Option<str>, topic_id: str, kind: mint.model.SessionType, text: str) fails { mint.jobs.JobError } {
+/// Stores the brief in its lesson. The lesson opens unless the learner opened another lesson of
+/// the class while the brief was being written: then it waits, announced, to be resumed.
+priv fn brief_answered(mut s: State, mut d: ClassData, thread_id: Option<str>, topic_id: str, kind: mint.model.SessionType, opened: Option<str>, text: str) fails { mint.jobs.JobError } {
     let .Some(topic) = mint.learning.find_topic(d.state.curriculum, topic_id) else {
         fail unusable(TOPIC_GONE_MESSAGE)
     }
@@ -132,9 +134,13 @@ priv fn brief_answered(mut s: State, mut d: ClassData, thread_id: Option<str>, t
         d.state.sessions.push(session)
     }
     save_state(mut s, d, .Sessions)
-    set_open_lesson(mut s, mut d, .Some(session_id.clone()))
-    let showing = still_showing(s, d, thread_id)
-    announce_lesson(mut s, mut d, thread_id, topic, kind, session_id)
+    // Closing the dock meanwhile is not choosing another lesson.
+    let replaced = d.meta.open_lesson_id is .Some(now_open) && now_open != session_id && opened != .Some(now_open.clone())
+    if !replaced {
+        set_open_lesson(mut s, mut d, .Some(session_id.clone()))
+    }
+    let showing = !replaced && still_showing(s, d, thread_id)
+    announce_lesson(mut s, mut d, thread_id, topic, kind, session_id, !replaced)
     // The first reading opens in the panel beside the lesson, if the learner is still there.
     if showing && brief.readings.get_cloned(0) is .Some(r) {
         s.view.source = .Some(SourceView { source_id: r.source_id.clone(), section: .Some(r.section.clone()) })
@@ -148,13 +154,14 @@ priv fn still_showing(s: State, d: ClassData, thread_id: Option<str>) -> bool {
     holds(s.open_class_id, d.meta.id) && s.open_thread_id == thread_id
 }
 
-/// The lesson's message in the chat that is showing (or a chat of its own), and the dock opens.
-priv fn announce_lesson(mut s: State, mut d: ClassData, thread_id: Option<str>, topic: mint.model.Topic, kind: mint.model.SessionType, session_id: str) {
+/// The lesson's message in the chat that is showing (or a chat of its own), and the dock opens
+/// when `may_open` and the learner is still there.
+priv fn announce_lesson(mut s: State, mut d: ClassData, thread_id: Option<str>, topic: mint.model.Topic, kind: mint.model.SessionType, session_id: str, may_open: bool) {
     let word = if kind == .Review { "Review" } else { "Lesson" }
     let text = "**$word: ${topic.title}.** ${topic.objective}\n\nAsk me anything about it here."
     let widget = mint.model.Widget.Lesson { session_id: session_id.clone() }
     let m = tutor_message(mut s, text, .Some(widget))
-    let showing = still_showing(s, d, thread_id)
+    let showing = may_open && still_showing(s, d, thread_id)
     let chat = if thread_id is .Some(t) && thread_index(d, t) is .Some(i) {
         d.state.threads[i].session_id = .Some(session_id.clone())
         append_messages(mut s, mut d, t, [m])
