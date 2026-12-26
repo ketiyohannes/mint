@@ -1,0 +1,47 @@
+namespace mint.agent
+
+/// A resolver that never answers, as `getaddrinfo` does when DNS is unreachable.
+priv fn stuck_resolver() -> Resolver {
+    Resolver { program: "/bin/sh", args: ["-c", "sleep 30", "resolver"] }
+}
+
+priv fn printing_resolver(lines: str) -> Resolver {
+    Resolver { program: "/bin/sh", args: ["-c", "printf '$lines'", "resolver"] }
+}
+
+test "stopping a job while its host name is being looked up ends it at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, StoppableLookup(stuck_resolver()) } {
+        let cancel = std.tasks.CancelSource.new()
+        let run = provide { http.Client.Reactor(http.ClientReactorConfig.default()) } {
+            provide { StoppableClient(cancel) } {
+                provide { Runtime.Live(live_config()) } { run_and_stop(live_structured_job(), cancel) }
+            }
+        }
+        std.tasks.CancelSource.close(move cancel)
+        assert run.outcome is .Err(e) && e.kind == .Aborted
+        assert run.took_ms < STOP_WITHIN_MS
+    }
+}
+
+test "a lookup returns the resolver's addresses, IPv4 first" {
+    provide { std.sys.Host, StoppableLookup(printing_resolver(r"name: x\nipv6_address: ::1\n\nname: x\nip_address: 127.0.0.1\nip_address: 127.0.0.1\n")) } {
+        assert http.HostLookup.resolve("example.test")? == ["127.0.0.1", "::1"]
+    }
+}
+
+test "an unknown host fails with no address, and IP literals skip the resolver" {
+    provide { std.sys.Host, StoppableLookup(stuck_resolver()) } {
+        assert http.HostLookup.resolve("10.0.0.1")? == ["10.0.0.1"]
+        assert http.HostLookup.resolve("[::1]")? == ["::1"]
+    }
+    provide { std.sys.Host, StoppableLookup(printing_resolver("")) } {
+        let failed = try http.HostLookup.resolve("nothing.invalid")
+        assert failed is .Err(http.FetchError.NoAddress { .. })
+    }
+}
+
+test "the system resolver finds localhost" {
+    provide { std.sys.Host, StoppableLookup(Resolver.system()) } {
+        assert http.HostLookup.resolve("localhost")?.contains("127.0.0.1")
+    }
+}
