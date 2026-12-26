@@ -1,0 +1,116 @@
+/// The one window loop mint runs: the app's `run_ui` and the test host's stage both turn it.
+namespace host
+
+/// Gives `host.Native` every open window's slots from the frame each just presented, all in one
+/// batch. A slot two windows drew, or one frame drew twice, goes to the first only.
+priv fn give_placements<WinId: std.Copy + std.Eq + std.Storable, Msg: std.Storable>(mut r: ui.app.Runner<WinId, Msg>) needs { host.Native } {
+    let shown: Vec<host.Shown> = []
+    let given: Vec<u32> = []
+    for ix in 0..r.open_count() {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lw) {
+            defer r.restore_slot(ix, move lw)
+            shown.push(host.shown(lw.sh.host_handle(), lw.session.scene.surfaces(), mut given))
+        }
+    }
+    host.Native.place(shown)
+}
+
+/// One full desktop turn. A copy of `Runner.next` from Blood 0.0.22 (pkg/ui/app/runner.blood,
+/// lines 2680 to 2764) with two additions, both marked below: the shell also watches the host's
+/// wake descriptor, sending `wake`, so an event from a page ends the loop's sleep; and once every
+/// window has presented, before the wakes are reconciled and the loop polls, the host gets every
+/// window's slots, so each view sits on the frame just shown. Blood has no hook between present
+/// and poll, which is why this is a copy. Returns `false` when the app should exit.
+@inline
+pub fn next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg: std.Clone + std.Storable>(
+    mut r: ui.app.Runner<WinId, Msg>,
+    mut state: S,
+    wake: Msg,
+    shell: |S, mut ui.app.Shell<WinId, Msg>| -> (),
+    draw: |WinId, S, mut ui.View<Msg>| -> (),
+    update: |mut S, move Msg, mut ui.Cmds<Msg>| -> (),
+) -> bool from {} needs { ui.WindowHost, host.Native } {
+    if r.should_exit() { return false }
+    let clean = false
+    defer { if !clean { r.abort_turn() } }
+
+    let wake_fd = host.Native.wake_fd()
+    let shell_retries: u8 = 0u8
+    let shell_mode: u8 = 1u8
+    let probe_slot: u64 = 0u64
+    let probe_info = ui.WindowInfo {}
+    let pump = ui.app.TurnPump<Msg>.Done
+    loop {
+        if shell_mode != 0u8 {
+            let mode = shell_mode
+            shell_mode = 0u8
+            if mode == 3u8 { r.sh.begin_change_probe(r.slot_id(probe_slot), probe_info) } else { r.sh.clear() }
+            shell(state, mut r.sh)
+            // Added: the host's wake descriptor.
+            if wake_fd >= 0i32 { r.sh.fd(wake_fd, wake.clone()) }
+            if mode == 1u8 {
+                r.reconcile_windows()
+                pump = r.begin_pre_shell()
+            } else if mode == 3u8 {
+                pump = r.finish_shell_change(probe_slot, probe_info)
+            }
+        }
+        match move pump {
+            .Done => {
+                if r.is_post_route() { break }
+                if r.should_exit() { clean = true; return false }
+                if r.take_shell_dirty() {
+                    if shell_retries < 4u8 {
+                        shell_retries += 1u8
+                        shell_mode = 1u8
+                        pump = .Done
+                        continue
+                    }
+                    r.wake_now()
+                }
+                if r.take_shell_then_step() {
+                    let sp = r.begin_step()
+                    if !(sp is .Done) {
+                        pump = move sp
+                        continue
+                    }
+                }
+                if r.check_quit_after_step() { clean = true; return false }
+                if r.open_count() == 0u64 { r.sample_clock() }
+                let qp = r.maybe_queue_quit()
+                if !(qp is .Done) {
+                    pump = move qp
+                    continue
+                }
+                // Added: every window has presented; place the views before the loop sleeps.
+                give_placements(mut r)
+                r.reconcile_wakes()
+                r.begin_post_route()
+                pump = r.poll_and_begin_route()
+            }
+            .Draw { slot } => {
+                let wid = r.slot_id(slot)
+                let leased = r.take_slot(slot)
+                if move leased is .Some(lw) {
+                    defer r.restore_slot(slot, move lw)
+                    draw(wid, state, mut lw.session.scene.draft)
+                }
+                pump = r.after_draw()
+            }
+            .On { slot, msg } => {
+                let sink = r.begin_on_any(slot)
+                update(mut state, move msg, mut sink)
+                pump = r.end_on_any(slot, move sink)
+            }
+            .ShellChange { slot, info } => {
+                probe_slot = slot
+                probe_info = info
+                shell_mode = 3u8
+                pump = .Done
+            }
+        }
+    }
+    clean = true
+    !r.should_exit()
+}

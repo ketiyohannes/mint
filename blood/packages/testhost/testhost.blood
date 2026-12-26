@@ -1,7 +1,8 @@
 /// Test-only host, never linked into the shipping app. `render` draws the real `mint.draw`
 /// offscreen through Metal and writes a PNG, refusing if the host has an NSWindow. `app` runs the
 /// app's own `mint.start` in a real window the guard keeps off screen, driven over descriptors 3
-/// and 4. Neither starts unless the guard vouches for the process (native/guard_mac.m).
+/// and 4; `stage` runs a test screen of the host's web views the same way (stage.blood). None
+/// starts unless the guard vouches for the process (native/guard_mac.m).
 namespace testhost
 
 pub extern service Guard {
@@ -26,11 +27,13 @@ pub const NO_GPU: u8 = 10u8
 pub const USAGE: u8 = 64u8
 
 @derive(Copy, Eq, Show)
-pub enum Mode { Render, App, Unknown }
+pub enum Mode { Render, App, Editing, Stage, Unknown }
 
 pub fn mode_of(word: str) -> Mode {
     if word == "render" { return .Render }
     if word == "app" { return .App }
+    if word == "editing" { return .Editing }
+    if word == "stage" { return .Stage }
     .Unknown
 }
 
@@ -109,14 +112,16 @@ pub fn render(s: mint.State) -> Result<image.Image, Refusal> needs { ui.WindowHo
 priv fn usage() -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: mint-testhost render OUT.png [STEP]  (STEP 0-${READY_STEP - 1} is a tour step, ${READY_STEP} is the ready screen)")
     std.sys.Stdio.eprintln("       mint-testhost app  (driven over descriptors 3 and 4; see blood/scripts/lib/testhost.mjs)")
+    std.sys.Stdio.eprintln("       mint-testhost editing  (the app with a note in the larger editor, driven the same way)")
+    std.sys.Stdio.eprintln("       mint-testhost stage  (the host's web views on a test screen, driven the same way)")
     USAGE
 }
 
 /// The app runs on the very layers it ships with, so what a test drives is what ships.
-pub fn main() -> u8 { provide { mint.Layers, Guard, Driver } { run() } }
+pub fn main() -> u8 { provide { mint.Layers, Guard, Driver, Stage } { run() } }
 
 /// Exit codes: 20 the guard did not vouch for the process, 64 usage; `render` and `app` below.
-pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, ui.WindowHost, std.tasks.Tasks, mint.Pipe, services.Signal, store.Disk, store.SecretStore, services.Provider, host.Native, host.Sound, Guard, Driver } {
+pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, ui.WindowHost, std.tasks.Tasks, mint.Pipe, services.Signal, store.Disk, store.SecretStore, services.Provider, host.Native, host.Sound, Guard, Driver, Stage } {
     if !admitted(Guard.token()) {
         std.sys.Stdio.eprintln("testhost: the guard did not vouch for this process, so nothing opens")
         return REFUSED
@@ -126,22 +131,46 @@ pub fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock
     match mode {
         .Render => render_main(args)
         .App => app_main()
+        .Editing => editing_main()
+        .Stage => stage_start()
         .Unknown => usage()
     }
 }
 
-/// Exit 10 without a Metal device and 21 without the driver's descriptors; otherwise whatever the
-/// app's own `start` returns.
-priv fn app_main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ui.WindowHost, std.tasks.Tasks, mint.Pipe, services.Signal, store.Disk, store.SecretStore, services.Provider, host.Native, host.Sound, Driver } {
+/// Exit 10 without a Metal device and 21 without the driver's descriptors.
+priv fn driven(mode: str) -> Option<u8> needs { std.sys.Stdio, Driver } {
     if Driver.has_metal() != 1 {
         std.sys.Stdio.eprintln("testhost: no Metal device, so the app cannot draw a window")
-        return NO_GPU
+        return .Some(NO_GPU)
     }
     if Driver.start() != 1 {
-        std.sys.Stdio.eprintln("testhost: app needs the driver on descriptors 3 and 4")
-        return NO_DRIVER
+        std.sys.Stdio.eprintln("testhost: $mode needs the driver on descriptors 3 and 4")
+        return .Some(NO_DRIVER)
     }
+    .None
+}
+
+/// `app`: whatever the app's own `start` returns; see `driven` for the exits before it.
+priv fn app_main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ui.WindowHost, std.tasks.Tasks, mint.Pipe, services.Signal, store.Disk, store.SecretStore, services.Provider, host.Native, host.Sound, Driver } {
+    if driven("app") is .Some(code) { return code }
     mint.start()
+}
+
+/// `editing`: the app's own `start_editing`, so its own window loop shows a note's editor page;
+/// see `driven` for the exits before it.
+priv fn editing_main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ui.WindowHost, std.tasks.Tasks, mint.Pipe, services.Signal, store.Disk, store.SecretStore, services.Provider, host.Native, host.Sound, Driver } {
+    if driven("editing") is .Some(code) { return code }
+    mint.start_editing()
+}
+
+/// `stage`: exit 22 when its pages are missing; see `driven` for the exits before it.
+priv fn stage_start() -> u8 needs { std.sys.Stdio, ui.WindowHost, host.Native, Driver, Stage } {
+    if Stage.pages() != 1 {
+        std.sys.Stdio.eprintln("testhost: the stage's pages are not in blood/packages/testhost/web")
+        return NO_PAGES
+    }
+    if driven("stage") is .Some(code) { return code }
+    stage_main()
 }
 
 /// `render OUT.png [STEP]`. Exit codes: 0 written, 64 usage, 10 no Metal device, 11 host has

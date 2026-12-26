@@ -1,0 +1,299 @@
+/// `stage`: a small test-only screen on `host.next`, for what no feature draws yet. It shows the
+/// live host's web views in each layout the embed spike checked (one view, resized, split,
+/// clipped, absent, faded, moved to a second window, beside a third) with a Blood field, a
+/// button, a popover and a shortcut around them, and counts what reaches each, so the scenarios
+/// in packages/host/e2e can drive it like a person and read it back through the driver.
+namespace testhost
+
+pub extern service Stage {
+    fn pages() -> i32 = "mint_testhost_pages"
+}
+
+/// The exit code when the stage's pages are not where the host looks for them.
+pub const NO_PAGES: u8 = 22u8
+
+@derive(Copy, Eq, Show)
+pub enum StageWin { Main, Second }
+
+@derive(Copy, Eq, Show)
+pub enum Layout { Single, Resize, Split, Clip, Absent, Faded, Moved, Pair }
+
+@derive(Eq, Show)
+pub enum StageMsg {
+    Show(testhost.Layout)
+    Second
+    Menu
+    CloseMenu
+    MenuItem
+    AddView
+    Name { text: str }
+    Click
+    Shortcut
+    CloseViews
+    OpenViews
+    Wake
+}
+
+@derive(Eq, Show)
+pub struct StageState {
+    pub layout: testhost.Layout = .Single
+    pub second: bool = false
+    pub menu: bool = false
+    pub name: str = ""
+    pub clicks: u64 = 0
+    pub shortcuts: u64 = 0
+    pub menu_clicks: u64 = 0
+    pub dismissals: u64 = 0
+    pub messages: u64 = 0
+    pub last: str = ""
+    /// Whether the views should be open: Close views and Open views flip it.
+    pub open: bool = true
+    /// Whether the third view, a diagram, should be open.
+    pub extra: bool = false
+    pub views: u64 = 0
+    pub dropped: u64 = 0
+}
+
+/// The views the stage holds, each with the inbox that checks its page's messages: two editors
+/// and, once asked for, a diagram.
+pub linear struct StageViews {
+    priv a: Option<host.WebView<host.kind.Editor>>
+    priv b: Option<host.WebView<host.kind.Editor>>
+    priv c: Option<host.WebView<host.kind.Diagram>>
+    priv inboxes: Vec<(u64, host.Inbox<host.kind.Editor>)>
+    priv diagram: Vec<(u64, host.Inbox<host.kind.Diagram>)>
+}
+
+/// The places the stage's views are shown at, so each has the slot a real one would.
+pub fn place_a() -> host.Place { .Editor(.Larger) }
+pub fn place_b() -> host.Place { host.Place.read("editor/note/stage") ?? .Editor(.Larger) }
+pub fn place_c() -> host.Place { host.Place.read("diagram/stage") ?? .Editor(.Larger) }
+
+/// What the stage sends each view as soon as it opens, before its page has loaded: the host
+/// holds it and delivers it once, in order.
+pub const EARLY: [str; 2] = ["{\"n\":1}", "{\"n\":2}"]
+
+priv fn spec(w: f32, h: f32) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(w, h) } }
+}
+
+pub fn stage_windows(s: testhost.StageState, mut sh: ui.app.Shell<testhost.StageWin, testhost.StageMsg>) {
+    sh.window_with(.Main, "Stage", spec(800.0, 600.0))
+    if s.second { sh.window_with(.Second, "Stage 2", spec(500.0, 400.0)) }
+}
+
+priv fn slot(p: host.Place) -> u32 { host.Slot.of(p).raw() }
+
+priv fn draw_body(s: testhost.StageState, mut v: ui.View<testhost.StageMsg>) {
+    let rounded = v.style(ui.Style { radius: 12.0, corners: .Rounded })
+    match s.layout {
+        .Single => v.surface_styled("a", slot(place_a()), .Fixed { pt: 400.0 }, .Fixed { pt: 300.0 }, rounded)
+        .Resize => v.surface("a", slot(place_a()), .Fixed { pt: 500.0 }, .Fixed { pt: 200.0 })
+        .Split => v.row("split", ui.Box { gap: 10.0, h: .Fixed { pt: 300.0 } }) { mut v =>
+            v.surface("a", slot(place_a()), .Fill, .Fill)
+            v.surface("b", slot(place_b()), .Fill, .Fill)
+        }
+        .Clip => {
+            v.col("clip", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 150.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                v.surface_styled("a", slot(place_a()), .Fixed { pt: 400.0 }, .Fixed { pt: 300.0 }, rounded)
+            }
+        }
+        .Absent => v.surface("b", slot(place_b()), .Fixed { pt: 400.0 }, .Fixed { pt: 300.0 })
+        .Faded => {
+            v.surface_styled("a", slot(place_a()), .Fixed { pt: 400.0 }, .Fixed { pt: 300.0 }, v.style(ui.Style { opacity: 0.0 }))
+        }
+        .Moved => v.text("moved", "The view is in the second window", ui.StyleId.none())
+        .Pair => v.row("pair", ui.Box { gap: 10.0 }) { mut v =>
+            v.surface_styled("a", slot(place_a()), .Fixed { pt: 400.0 }, .Fixed { pt: 300.0 }, rounded)
+            v.surface("c", slot(place_c()), .Fixed { pt: 200.0 }, .Fixed { pt: 150.0 })
+        }
+    }
+}
+
+priv fn draw_main(s: testhost.StageState, mut v: ui.View<testhost.StageMsg>) {
+    let t = ui.Theme.dark()
+    let bg = v.style(ui.Style { bg: .Some(t.bg) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods { cmd: true }, .Shortcut)
+        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: v.style(ui.Style { pad: ui.Insets.all(16.0) }) }) { mut v =>
+            v.row("bar", ui.Box { gap: 8.0 }) { mut v =>
+                v.field("name", "Name", s.name, ui.FieldSpec { w: .Fixed { pt: 240.0 } }, { move t => testhost.StageMsg.Name { text: t } })
+                v.button("click", "Click", .Click)
+            }
+            v.col("body", ui.Box { h: .Fixed { pt: 300.0 } }) { mut v => draw_body(s, mut v) }
+            v.row("layouts", ui.Box { gap: 6.0 }) { mut v =>
+                v.button("single", "Single", .Show(.Single))
+                v.button("resize", "Resize", .Show(.Resize))
+                v.button("split", "Split", .Show(.Split))
+                v.button("clip", "Clip", .Show(.Clip))
+                v.button("absent", "Absent", .Show(.Absent))
+                v.button("faded", "Faded", .Show(.Faded))
+                v.button("moved", "Moved", .Show(.Moved))
+            }
+            v.row("actions", ui.Box { gap: 6.0 }) { mut v =>
+                v.button("menu", "Menu", .Menu)
+                v.button("second", "Second window", .Second)
+                v.button("close", "Close views", .CloseViews)
+                v.button("open", "Open views", .OpenViews)
+            }
+            v.row("counts", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("clicks", "Clicks ${s.clicks}", ui.StyleId.none())
+                v.text("shortcuts", "Shortcuts ${s.shortcuts}", ui.StyleId.none())
+                v.text("menu_clicks", "Menu clicks ${s.menu_clicks}", ui.StyleId.none())
+                v.text("dismissals", "Dismissals ${s.dismissals}", ui.StyleId.none())
+                v.text("messages", "Messages ${s.messages}", ui.StyleId.none())
+                v.text("views", "Views ${s.views}", ui.StyleId.none())
+                v.text("dropped", "Dropped ${s.dropped}", ui.StyleId.none())
+            }
+            v.text("last", "Last ${s.last}", ui.StyleId.none())
+        }
+        ui.kit.popover(mut v, "pop", s.menu, .Dark, ui.kit.PopoverConfig { width: 220.0, side: .Top, align: .Start }, .CloseMenu) { mut v =>
+            v.button("p1", "Count", .MenuItem)
+            v.button("p2", "Add view", .AddView)
+            v.button("p3", "Count again", .MenuItem)
+            // The popover hides the rest of the window from the accessibility tree, so it shows
+            // its own count.
+            v.text("p_clicks", "Menu clicks ${s.menu_clicks}", ui.StyleId.none())
+        }
+    }
+}
+
+priv fn draw_second(s: testhost.StageState, mut v: ui.View<testhost.StageMsg>) {
+    let t = ui.Theme.dark()
+    let st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
+    v.col("root2", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: st }) { mut v =>
+        v.text("title", "Second window", ui.StyleId.none())
+        if s.layout == .Moved { v.surface("a", slot(place_a()), .Fixed { pt: 300.0 }, .Fixed { pt: 200.0 }) }
+    }
+}
+
+pub fn draw_stage(w: testhost.StageWin, s: testhost.StageState, mut v: ui.View<testhost.StageMsg>) {
+    match w {
+        .Main => draw_main(s, mut v)
+        .Second => draw_second(s, mut v)
+    }
+}
+
+pub fn update_stage(mut s: testhost.StageState, move m: testhost.StageMsg) {
+    match move m {
+        .Show(l) => {
+            s.layout = l
+            if l == .Moved { s.second = true }
+        }
+        .Second => s.second = !s.second
+        .Menu => s.menu = !s.menu
+        .CloseMenu => {
+            s.menu = false
+            s.dismissals += 1
+        }
+        .MenuItem => s.menu_clicks += 1
+        .AddView => {
+            s.extra = true
+            s.layout = .Pair
+        }
+        .Name { text } => s.name = text
+        .Click => s.clicks += 1
+        .Shortcut => s.shortcuts += 1
+        .CloseViews => s.open = false
+        .OpenViews => s.open = true
+        .Wake => {}
+    }
+}
+
+/// What a host event changes on the stage: every page message is counted, and the last one an
+/// inbox passed is shown. Answers whether it changed anything.
+pub fn take_event(mut s: testhost.StageState, mut v: testhost.StageViews, move e: host.Event) -> bool {
+    match move e {
+        .Message(a) => {
+            s.messages += 1
+            let view = a.view()
+            for i in 0..v.inboxes.len() {
+                if v.inboxes[i].0 != view { continue }
+                if move v.inboxes[i].1.check(move a) is .Some(m) { s.last = m.body().to_owned() }
+                return true
+            }
+            for i in 0..v.diagram.len() {
+                if v.diagram[i].0 != view { continue }
+                if move v.diagram[i].1.check(move a) is .Some(m) { s.last = m.body().to_owned() }
+                return true
+            }
+            true
+        }
+        .Loaded { view, page } => {
+            for i in 0..v.inboxes.len() { if v.inboxes[i].0 == view { v.inboxes[i].1.navigated(page) } }
+            for i in 0..v.diagram.len() { if v.diagram[i].0 == view { v.diagram[i].1.navigated(page) } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn open_editor(p: host.Place, mut inboxes: Vec<(u64, host.Inbox<host.kind.Editor>)>) -> Option<host.WebView<host.kind.Editor>> needs { host.Native } {
+    let .Editor(place) = p else { return .None }
+    let w = host.WebView.editor(place)
+    inboxes.push((w.id(), host.Inbox.of(w)))
+    for m in EARLY { w.send(.None, m) }
+    .Some(w)
+}
+
+priv fn destroy_view<K>(move o: Option<host.WebView<K>>) needs { host.Native } {
+    if move o is .Some(w) { w.destroy() }
+}
+
+/// Opens and destroys views as the state asks.
+pub fn sync_views(s: testhost.StageState, mut v: testhost.StageViews) needs { host.Native } {
+    if s.open {
+        if v.a.is_none() { destroy_view(std.mem.replace(mut v.a, open_editor(place_a(), mut v.inboxes))) }
+        if v.b.is_none() { destroy_view(std.mem.replace(mut v.b, open_editor(place_b(), mut v.inboxes))) }
+        if s.extra && v.c.is_none() {
+            let .Diagram { message } = place_c() else { return }
+            let w = host.WebView.diagram(message)
+            v.diagram.push((w.id(), host.Inbox.of(w)))
+            for m in EARLY { w.send(.None, m) }
+            destroy_view(std.mem.replace(mut v.c, .Some(w)))
+        }
+    } else {
+        destroy_view(std.mem.replace(mut v.a, .None))
+        destroy_view(std.mem.replace(mut v.b, .None))
+        destroy_view(std.mem.replace(mut v.c, .None))
+        v.inboxes.clear()
+        v.diagram.clear()
+    }
+}
+
+pub fn StageViews.close(move v: testhost.StageViews) needs { host.Native } {
+    let testhost.StageViews { a, b, c, inboxes: _, diagram: _ } = move v
+    destroy_view(move a)
+    destroy_view(move b)
+    destroy_view(move c)
+}
+
+/// Runs the stage until the app is asked to quit. Exit 0.
+pub fn stage_main() -> u8 needs { ui.WindowHost, host.Native } {
+    let r = ui.app.Runner.open<testhost.StageWin, testhost.StageMsg>()
+    let s = testhost.StageState {}
+    let views = testhost.StageViews { a: .None, b: .None, c: .None, inboxes: [], diagram: [] }
+    host.Native.shortcuts([host.Chord { ch: 'b', mods: ui.Mods { cmd: true } }])
+    sync_views(s, mut views)
+    s.views = host.Native.open_count()
+    r.wake_now()
+    while host.next(mut r, mut s, .Wake, stage_windows, draw_stage, { st, move m, mut _c => update_stage(mut st, move m) }) {
+        sync_views(s, mut views)
+        let changed = false
+        loop {
+            let .Some(e) = host.Native.next() else { break }
+            if take_event(mut s, mut views, move e) { changed = true }
+        }
+        let views_now = host.Native.open_count()
+        let dropped = host.Native.dropped()
+        if views_now != s.views || dropped != s.dropped {
+            s.views = views_now
+            s.dropped = dropped
+            changed = true
+        }
+        if changed { r.invalidate_all() }
+    }
+    r.close()
+    views.close()
+    0u8
+}

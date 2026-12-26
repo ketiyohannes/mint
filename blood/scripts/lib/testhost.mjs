@@ -43,9 +43,12 @@ async function within(promise, ms, late) {
 }
 
 export class App {
-  constructor({ bin = TESTHOST, args = ['app'], env = {}, home, readyMs = 30000, driver = true } = {}) {
+  // prepare(home), when given, runs on the fresh home before the test host starts, to lay files
+  // the app should find there.
+  constructor({ bin = TESTHOST, args = ['app'], env = {}, home, readyMs = 30000, driver = true, prepare } = {}) {
     this.home = home ?? freshHome()
     this.ownHome = !home
+    prepare?.(this.home)
     this.stderr = ''
     this.stdout = ''
     this.next = 1
@@ -180,6 +183,23 @@ export class App {
   js(code, view) {
     return this.send('js', view === undefined ? { code } : { code, view })
   }
+  // The value of an expression in the page of the host's view `web` (an id from slots()).
+  async page(web, code) {
+    return (await this.send('js', { code, web })).value
+  }
+  // The host's web views in windows, each with its frame and counts, and each window's order of
+  // content views, bottom first.
+  slots() {
+    return this.send('slots')
+  }
+  hit(at) {
+    const args = this.pointOf(at)
+    if (at?.window !== undefined) args.window = at.window
+    return this.send('hit', args)
+  }
+  ime(marked, commit) {
+    return this.send('ime', { marked, commit })
+  }
   key(key, mods) {
     return this.send('key', mods ? { key, mods } : { key })
   }
@@ -297,9 +317,21 @@ export async function launch(opts) {
   return app
 }
 
+// WebKit writes one key to the test host's defaults domain through cfprefsd, which ignores the
+// private home (embed spike), so the domain lands in the real ~/Library/Preferences. Nothing
+// else of the test host's is ever there, and it is removed once no test host runs.
+export const STRAY_PREFS = path.join(os.homedir(), 'Library/Preferences/mint-testhost.plist')
+
+export function removeStrayPrefs() {
+  if (live.size || !fs.existsSync(STRAY_PREFS)) return
+  spawnSync('defaults', ['delete', 'mint-testhost'], { stdio: 'ignore' })
+  fs.rmSync(STRAY_PREFS, { force: true })
+}
+
 // Ends every app this process started and removes their homes; synchronous enough for exit.
 export async function closeAll() {
   await Promise.all([...live].map((a) => a.close()))
+  removeStrayPrefs()
 }
 
 export function killAllNow() {
@@ -310,6 +342,7 @@ export function killAllNow() {
     if (a.ownHome) fs.rmSync(a.home, { recursive: true, force: true })
   }
   live.clear()
+  removeStrayPrefs()
 }
 
 export const liveApps = () => [...live]

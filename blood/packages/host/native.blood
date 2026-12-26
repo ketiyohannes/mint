@@ -20,7 +20,8 @@ pub enum Dropped {
 pub enum Event {
     /// A page sent a message; see `Inbox.check`.
     Message(host.Arrival)
-    /// A view finished loading a page; its inbox must forget the old one.
+    /// A view's main frame started showing a new page, before any script of that page ran; its
+    /// inbox must forget the old one.
     Loaded { view: u64, page: u64 }
     /// The Browser tab's page changed.
     Navigated { view: u64, url: str, title: str, loading: bool, back: bool, forward: bool }
@@ -34,13 +35,29 @@ pub enum Event {
     Dropped { x: f32, y: f32, items: Vec<host.Dropped> }
 }
 
+/// What a layer of `host.Native` can show. A build that cannot show one tells the learner so,
+/// instead of opening something dead.
+@derive(Copy, Eq, Show)
+pub enum Ability { WebPages, PdfPages, SecureField }
+
+/// A key chord the app takes even while a web view has the keyboard: the web view hands it to
+/// the window as the key it is, instead of to its page.
+@derive(Copy, Eq, Show)
+pub struct Chord {
+    /// The key's character, lower case, as `ui.KeyIn.Char` names it.
+    pub ch: u32
+    pub mods: ui.Mods
+}
+
 pub service Native {
     fn open_web(kind: host.WebKind, slot: Option<host.Slot>) -> u64;
     fn open_pdf(path: str, slot: host.Slot) -> u64;
     fn open_secure(slot: host.Slot) -> u64;
-    fn place(view: u64, at: host.Placement);
-    fn hide(view: u64);
-    /// JSON for a page with a bridge, with the run it belongs to (0 for none).
+    /// Where every view's slot was drawn in each window's last presented frame, all windows at
+    /// once. A view whose slot is in none of them is hidden, not destroyed, and keeps its page.
+    fn place(shown: Vec<host.Shown>);
+    /// JSON for a page with a bridge, with the run it belongs to (0 for none). What is sent
+    /// before the view's page has loaded waits, in order, and reaches the page once.
     fn send(view: u64, run: u64, body: str);
     fn navigate(view: u64, url: str);
     fn go(view: u64, nav: host.Nav);
@@ -51,11 +68,17 @@ pub service Native {
     fn take_typed(field: u64, mut into: Vec<u8>);
     fn destroy(view: u64);
     fn next() -> Option<host.Event>;
+    /// A descriptor that turns readable when an event waits, for the window loop to sleep on;
+    /// -1 for a layer whose events never arrive by themselves.
+    fn wake_fd() -> i32;
+    /// The chords the app takes while a web view has the keyboard; replaces the last list.
+    fn shortcuts(chords: Vec<host.Chord>);
     /// How many views are open; 0 after every one was destroyed.
     fn open_count() -> u64;
-    /// Whether this layer shows anything; false for `Native.Unavailable`, so the app can say
-    /// what it cannot do instead of failing in silence.
-    fn available() -> bool;
+    /// How many page messages were dropped because too many waited, since start.
+    fn dropped() -> u64;
+    /// Whether this layer can show `what`.
+    fn can(what: host.Ability) -> bool;
 }
 
 /// Kinds whose pages talk to mint.
@@ -97,10 +120,6 @@ pub fn WebView.exercise() -> host.WebView<host.kind.Exercise> needs { host.Nativ
 /// The id events name this view by.
 pub fn WebView.id<K>(w: host.WebView<K>) -> u64 { w.id }
 
-pub fn WebView.place<K>(w: host.WebView<K>, at: host.Placement) needs { host.Native } { host.Native.place(w.id, at) }
-
-pub fn WebView.hide<K>(w: host.WebView<K>) needs { host.Native } { host.Native.hide(w.id) }
-
 /// Sends JSON to the page, for the run given or none.
 pub fn WebView.send<K: host.Talks>(w: host.WebView<K>, run: Option<host.RunId>, body: str) needs { host.Native } {
     let r: u64 = match run {
@@ -133,8 +152,6 @@ pub fn PdfSlot.open(source: model.Id<model.id.Source>, path: str) -> host.PdfSlo
 
 pub fn PdfSlot.id(p: host.PdfSlot) -> u64 { p.id }
 
-pub fn PdfSlot.place(p: host.PdfSlot, at: host.Placement) needs { host.Native } { host.Native.place(p.id, at) }
-
 /// Scrolls to a page, counted from 1.
 pub fn PdfSlot.show_page(p: host.PdfSlot, page: u64) needs { host.Native } { host.Native.show_page(p.id, page) }
 
@@ -149,8 +166,6 @@ pub linear struct SecureField { priv id: u64 }
 pub fn SecureField.open(name: model.SecretName) -> host.SecureField needs { host.Native } {
     host.SecureField { id: host.Native.open_secure(host.Slot.of(.Secret { name })) }
 }
-
-pub fn SecureField.place(f: host.SecureField, at: host.Placement) needs { host.Native } { host.Native.place(f.id, at) }
 
 /// What was typed, as a secret, and the field cleared; `.None` when nothing but spaces was typed,
 /// as Electron saves no blank key. A key is kept as typed, spaces and all, as Electron keeps it.

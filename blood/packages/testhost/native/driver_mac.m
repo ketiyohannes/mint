@@ -308,18 +308,40 @@ static NSEvent *key_event(NSWindow *w, bool down, NSString *chars, NSString *pla
                           characters:chars charactersIgnoringModifiers:plain isARepeat:NO keyCode:code];
 }
 
+// The window input goes to becomes the in-process key window, with the notifications AppKit
+// posts when a window becomes key, so views that track it (WebKit's do) see an active window.
+// Answers whether it changed.
+static bool make_key(NSWindow *w) {
+    NSWindow *old = g_key;
+    if (old == w) return false;
+    g_key = w;
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    if (old) [nc postNotificationName:NSWindowDidResignKeyNotification object:old];
+    [nc postNotificationName:NSWindowDidBecomeKeyNotification object:w];
+    return true;
+}
+
+// How long input waits after its window became key. WebKit sends a window's new state to its
+// page later in the run loop than the input, so a page whose window just became key would drop
+// the first press; a person never clicks that soon after a window comes forward.
+static const double KEY_SETTLE_S = 0.1;
+
 // Posts the events, then a sentinel; the command is answered when the app has taken it.
 static void post_batch(id rid, NSWindow *w, NSArray<NSEvent *> *events) {
     if (!g_batches) { g_batches = [NSMutableArray array]; g_batch_ids = [NSMutableDictionary dictionary]; }
-    g_key = w;
+    bool fresh = make_key(w);
     unsigned long seq = ++g_seq;
     Batch b = { seq, w.windowNumber, 0, 0, 0, false };
     [g_batches addObject:[NSValue valueWithBytes:&b objCType:@encode(Batch)]];
     g_batch_ids[@(seq)] = rid ?: [NSNull null];
-    for (NSEvent *e in events) [NSApp postEvent:e atStart:NO];
     NSEvent *s = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0
                                 windowNumber:w.windowNumber context:nil subtype:SENTINEL data1:(NSInteger)seq data2:0];
-    [NSApp postEvent:s atStart:NO];
+    void (^post)(void) = ^{
+        for (NSEvent *e in events) [NSApp postEvent:e atStart:NO];
+        [NSApp postEvent:s atStart:NO];
+    };
+    if (fresh) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(KEY_SETTLE_S * NSEC_PER_SEC)), dispatch_get_main_queue(), post);
+    else post();
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(INPUT_LIMIT_S * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         for (NSUInteger i = 0; i < g_batches.count; i++) {
             Batch x;
@@ -488,7 +510,8 @@ static NSDictionary *window_info(NSWindow *w) {
     return @{ @"number": @(w.windowNumber), @"class": NSStringFromClass([w class]), @"title": w.title ?: @"", @"frame": rect(w.frame),
               @"content": @{ @"w": @(c.width / u), @"h": @(c.height / u) }, @"visible": @(w.isVisible), @"onscreen": @((bool)(w.isOnActiveSpace && w.isVisible)),
               @"alpha": @(w.alphaValue), @"key": @(w.isKeyWindow), @"blood": @((bool)(mv != nil)), @"scale": @(u),
-              @"occluded": @((bool)((w.occlusionState & NSWindowOcclusionStateVisible) == 0)) };
+              @"occluded": @((bool)((w.occlusionState & NSWindowOcclusionStateVisible) == 0)),
+              @"responder": w.firstResponder ? NSStringFromClass([w.firstResponder class]) : @"" };
 }
 
 static void cmd_windows(id rid) {
@@ -577,14 +600,120 @@ static void collect_web_views(NSView *v, Class wk, NSMutableArray *into) {
     for (NSView *s in v.subviews) collect_web_views(s, wk, into);
 }
 
+// ---- the host's web views ----
+//
+// The host's slot views (packages/host/native/macos/web.m) carry mint* properties for this: the
+// view and slot they hold, and how often they were placed, parented and loaded. They are read by
+// key, so nothing here links against the host.
+
+static void collect_slot_views(NSView *v, Class slot, NSMutableArray *into) {
+    if ([v isKindOfClass:slot]) { [into addObject:v]; return; }
+    for (NSView *s in v.subviews) collect_slot_views(s, slot, into);
+}
+
+static NSArray<NSView *> *slot_views(void) {
+    Class slot = NSClassFromString(@"MintSlotView");
+    NSMutableArray *out = [NSMutableArray array];
+    if (slot) for (NSWindow *w in NSApp.windows) if (w.contentView) collect_slot_views(w.contentView, slot, out);
+    return out;
+}
+
+static NSView *web_in(NSView *v) {
+    Class wk = NSClassFromString(@"WKWebView");
+    NSMutableArray *found = [NSMutableArray array];
+    if (wk) collect_web_views(v, wk, found);
+    return found.firstObject;
+}
+
+static uint64_t prop(NSView *v, NSString *key) { return [[v valueForKey:key] unsignedLongLongValue]; }
+
+// A view's frame in Blood's logical points from the top left of its window's Blood view.
+static NSDictionary *logical_frame(NSView *v) {
+    NSWindow *w = v.window;
+    if (!w) return rect(NSZeroRect);
+    return rect(logical_rect(w, [w convertRectToScreen:[v convertRect:v.bounds toView:nil]]));
+}
+
+static NSDictionary *slot_info(NSView *c) {
+    NSWindow *w = c.window;
+    NSView *root = c.superview;
+    NSView *web = web_in(c);
+    NSView *rounder = c.subviews.firstObject;
+    double u = ui_scale(metal_view(w));
+    NSUInteger at = [root.subviews indexOfObjectIdenticalTo:c];
+    pid_t pid = 0;
+    SEL ps = NSSelectorFromString(@"_webProcessIdentifier");
+    if ([web respondsToSelector:ps]) pid = ((pid_t (*)(id, SEL))objc_msgSend)(web, ps);
+    NSURL *url = [web respondsToSelector:@selector(URL)] ? [web valueForKey:@"URL"] : nil;
+    return @{ @"view": @(prop(c, @"mintView")), @"slot": @(prop(c, @"mintSlot")), @"window": @(w.windowNumber),
+              @"frame": logical_frame(c), @"web": web ? logical_frame(web) : rect(NSZeroRect), @"hidden": @(c.isHidden),
+              @"index": @(at == NSNotFound ? -1 : (long)at), @"placed": @(prop(c, @"mintPlaced")), @"parents": @(prop(c, @"mintParents")),
+              @"page": @(prop(c, @"mintPage")), @"loads": @(prop(c, @"mintLoads")), @"clips": @(c.layer.masksToBounds),
+              @"radius": @(rounder.layer.cornerRadius / u), @"masked": @((bool)(rounder.layer.mask != nil)), @"pid": @(pid),
+              @"url": url.absoluteString ?: @"" };
+}
+
+static NSArray *subview_classes(NSView *root) {
+    NSMutableArray *out = [NSMutableArray array];
+    for (NSView *s in root.subviews) [out addObject:NSStringFromClass([s class])];
+    return out;
+}
+
+// Every web view the host has in a window, and each window's content view order, bottom first.
+static void cmd_slots(id rid) {
+    NSMutableArray *slots = [NSMutableArray array];
+    for (NSView *c in slot_views()) [slots addObject:slot_info(c)];
+    NSMutableArray *order = [NSMutableArray array];
+    for (NSWindow *w in blood_windows()) [order addObject:@{ @"window": @(w.windowNumber), @"subviews": subview_classes(w.contentView) }];
+    answer(rid, @{ @"slots": slots, @"order": order });
+}
+
+// What AppKit's hit test finds at a point, as a click there would reach it.
+static void cmd_hit(id rid, NSDictionary *d) {
+    NSString *why = nil;
+    NSWindow *w = target_window(d, &why);
+    double x, y;
+    if (!w || !point_arg(d, nil, &x, &y, &why)) { refuse(rid, why); return; }
+    NSView *frame = w.contentView.superview ?: w.contentView;
+    NSPoint p = window_point(w, x, y);
+    NSView *hit = [frame hitTest:frame.superview ? [frame.superview convertPoint:p fromView:nil] : p];
+    Class slot = NSClassFromString(@"MintSlotView");
+    NSView *in = hit;
+    while (in && !(slot && [in isKindOfClass:slot])) in = in.superview;
+    answer(rid, @{ @"class": hit ? NSStringFromClass([hit class]) : @"", @"view": @(in ? prop(in, @"mintView") : 0) });
+}
+
+// Text through the key window's first responder as an input method gives it: marked text first,
+// then the committed text in its place.
+static void cmd_ime(id rid, NSDictionary *d) {
+    NSString *why = nil;
+    NSWindow *w = target_window(d, &why);
+    NSString *marked = text(d, @"marked"), *commit = text(d, @"commit");
+    if (!w) { refuse(rid, why); return; }
+    if (!marked || !commit) { refuse(rid, @"marked and commit must be strings"); return; }
+    id r = w.firstResponder;
+    if (![r conformsToProtocol:@protocol(NSTextInputClient)]) { refuse(rid, [NSString stringWithFormat:@"the first responder %@ takes no input method text", NSStringFromClass([r class])]); return; }
+    id<NSTextInputClient> c = r;
+    [c setMarkedText:marked selectedRange:NSMakeRange(marked.length, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+    bool had = [c hasMarkedText];
+    [c insertText:commit replacementRange:NSMakeRange(NSNotFound, 0)];
+    answer(rid, @{ @"marked": @(had), @"after": @([c hasMarkedText]), @"responder": NSStringFromClass([r class]) });
+}
+
 static void cmd_js(id rid, NSDictionary *d) {
     NSString *code = text(d, @"code");
-    double index = 0;
+    double index = 0, which = 0;
     if (!code) { refuse(rid, @"code must be a string of JavaScript"); return; }
     if (d[@"view"] && (!number(d, @"view", &index) || index < 0 || index != floor(index))) { refuse(rid, @"view must be the index of a web view, from 0"); return; }
+    if (d[@"web"] && (!number(d, @"web", &which) || which < 1 || which != floor(which))) { refuse(rid, @"web must be the id of one of the host's views, from 1"); return; }
     Class wk = NSClassFromString(@"WKWebView");
     NSMutableArray *views = [NSMutableArray array];
-    if (wk) for (NSWindow *w in NSApp.windows) if (w.contentView) collect_web_views(w.contentView.superview ?: w.contentView, wk, views);
+    if (d[@"web"]) {
+        for (NSView *c in slot_views()) if (prop(c, @"mintView") == (uint64_t)which && web_in(c)) [views addObject:web_in(c)];
+        if (!views.count) { refuse(rid, [NSString stringWithFormat:@"the host has no view %llu in a window", (unsigned long long)which]); return; }
+    } else if (wk) {
+        for (NSWindow *w in NSApp.windows) if (w.contentView) collect_web_views(w.contentView.superview ?: w.contentView, wk, views);
+    }
     if ((NSUInteger)index >= views.count) { refuse(rid, [NSString stringWithFormat:@"no web view %ld: the app has %lu", (long)index, (unsigned long)views.count]); return; }
     __block bool done = false;
     void (^finish)(id, NSError *) = ^(id value, NSError *err) {
@@ -624,7 +753,7 @@ static NSDictionary *polls(void) {
     return @{ @"polls": @(atomic_load(&g_polls)), @"waits": @(atomic_load(&g_waits)), @"waiting": @((bool)(atomic_load(&g_waiting) > 0)) };
 }
 
-static NSString *const COMMANDS = @"ping, windows, views, tree, click, right_click, key, type, scroll, drag, js, polls, blocked, clipboard, memory, startup, quit";
+static NSString *const COMMANDS = @"ping, windows, views, tree, click, right_click, key, type, ime, scroll, drag, js, slots, hit, polls, blocked, clipboard, memory, startup, quit";
 
 static void on_main(id rid, NSString *cmd, NSDictionary *d) {
     @try {
@@ -638,6 +767,9 @@ static void on_main(id rid, NSString *cmd, NSDictionary *d) {
         else if ([cmd isEqual:@"scroll"]) cmd_scroll(rid, d);
         else if ([cmd isEqual:@"drag"]) cmd_drag(rid, d);
         else if ([cmd isEqual:@"js"]) cmd_js(rid, d);
+        else if ([cmd isEqual:@"ime"]) cmd_ime(rid, d);
+        else if ([cmd isEqual:@"slots"]) cmd_slots(rid);
+        else if ([cmd isEqual:@"hit"]) cmd_hit(rid, d);
         else if ([cmd isEqual:@"clipboard"]) answer(rid, @{ @"text": mint_testhost_clipboard() });
         else if ([cmd isEqual:@"quit"]) { answer(rid, @{ @"quitting": @YES }); [NSApp terminate:nil]; }
     } @catch (NSException *e) {
