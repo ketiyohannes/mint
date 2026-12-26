@@ -15,9 +15,8 @@ pub fn run_io(dir: mint.store.DataDir, request: IoRequest) -> Msg needs { std.sy
                 std.sys.IoError { kind, path } => .SaveFailed { class_id: .None, message: unexpected("could not save settings (${kind} at ${path})") },
             }
         },
-        .SaveKey(key) => save_key(key),
         .LoadClass(class_id) => load_class(dir, class_id),
-        .CreateClass(meta) => written(.Some(meta.id.clone()), try write(dir, request)),
+        .CreateClass(meta) => create_one(dir, meta),
         .WriteClass(meta) => written(.Some(meta.id.clone()), try write(dir, request)),
         .DeleteClass(class_id) => delete_one(dir, class_id),
         .WriteState { class_id, .. } => written(.Some(class_id.clone()), try write(dir, request)),
@@ -47,7 +46,6 @@ pub struct StoreFailure {
 priv fn write(dir: mint.store.DataDir, request: IoRequest) needs { std.sys.Fs, std.sys.Random } fails { StoreFailure } {
     try {
         match request {
-            .CreateClass(meta) => dir.create_class(meta.clone())?,
             .WriteClass(meta) => dir.write_class(meta.clone())?,
             .WriteState { class_id, file } => dir.write_state_file(class_id, file.clone())?,
             _ => {},
@@ -57,6 +55,20 @@ priv fn write(dir: mint.store.DataDir, request: IoRequest) needs { std.sys.Fs, s
         mint.store.Error.ClassGone { .. } => fail StoreFailure { message: CLASS_GONE_MESSAGE },
         mint.store.Error.InvalidId { id } => fail StoreFailure { message: unexpected("invalid id ${id}") },
         mint.store.Error.NoHome => fail StoreFailure { message: unexpected("there is no home folder to keep data in") },
+    }
+}
+
+/// Makes a new class's folder and `class.json`, telling a taken id apart from other failures.
+priv fn create_one(dir: mint.store.DataDir, meta: mint.model.ClassMeta) -> Msg needs { std.sys.Fs, std.sys.Random } {
+    let class_id = meta.id.clone()
+    try {
+        dir.create_class(meta.clone())?
+        .ClassCreated { class_id }
+    } catch {
+        std.sys.IoError { kind, path } if kind == .Exists => .CreateFailed { class_id: class_id.clone(), taken: true, message: unexpected("${kind} at ${path}") },
+        std.sys.IoError { kind, path } => .CreateFailed { class_id: class_id.clone(), taken: false, message: unexpected("could not create the class (${kind} at ${path})") },
+        mint.store.Error.InvalidId { id } => .CreateFailed { class_id: class_id.clone(), taken: false, message: unexpected("invalid id ${id}") },
+        mint.store.Error.ClassGone { .. } | mint.store.Error.NoHome => .CreateFailed { class_id: class_id.clone(), taken: false, message: unexpected("there is no folder to keep the class in") },
     }
 }
 
@@ -73,28 +85,24 @@ priv fn delete_one(dir: mint.store.DataDir, class_id: str) -> Msg needs { std.sy
     }
 }
 
-priv fn save_key(key: str) -> Msg needs { ui.desktop.CredentialHost } {
-    try {
-        mint.store.save_api_key(key)?
-        .KeySaved { has_key: mint.store.has_api_key() }
-    } catch {
-        ui.desktop.CredentialError.Unsupported => .SaveFailed { class_id: .None, message: "Secure storage is not available on this system, so keys cannot be saved." },
-        ui.desktop.CredentialError.NotFound | ui.desktop.CredentialError.InvalidKey | ui.desktop.CredentialError.InvalidSecret | ui.desktop.CredentialError.AccessDenied | ui.desktop.CredentialError.Failed => .SaveFailed { class_id: .None, message: "The key could not be saved in the Keychain." },
-    }
-}
-
 /// Settings, whether a key is saved, and every class with what its list row needs. Settings and
-/// each class are read on their own: a failed read is reported and costs only itself. Every state
+/// each class are read on their own: a failed read is reported and costs only itself. Sources an
+/// import cut short by a quit stored but never listed are listed again here, before any class loads. Every state
 /// file is read here first, so this is where a file the store set aside or trimmed is reported;
 /// later reads of the same class find the copy already made.
 pub fn boot(dir: mint.store.DataDir) -> Msg needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost } {
-    let seed = seed_from(std.sys.Random.bytes(8) ?? [])
+    let seed = boot_seed()
     let has_key = mint.store.has_api_key()
     let problems: Vec<str> = []
-    let read = try dir.read_settings()
+    let read = try dir.read_settings_reported()
     let settings_read = read.is_ok()
     let settings = match move read {
-        .Ok(settings) => settings,
+        .Ok((settings, set_aside)) => {
+            if set_aside is .Some(r) {
+                problems.push("Your settings could not be read, so the defaults are in use. A copy was kept: ${base_name(r.backup)}.")
+            }
+            settings
+        },
         .Err(e) => {
             problems.push("Your settings could not be read, so changes to them will not be saved this time (${e.kind} at ${e.path}).")
             mint.model.Settings.defaults()
@@ -108,9 +116,13 @@ pub fn boot(dir: mint.store.DataDir) -> Msg needs { std.sys.Fs, std.sys.Clock, s
             }
             for meta in scan.classes {
                 match try read_listing(dir, meta) {
-                    .Ok((listing, recovered)) => {
+                    .Ok((listing, recovered, sources)) => {
                         if !recovered.is_empty() {
                             problems.push(recovered_message(meta.title, recovered))
+                        }
+                        let relisted: Option<Vec<mint.model.SourceMeta>> = try dir.recover_sources(meta.id, sources)
+                        if relisted.is_none() {
+                            problems.push("Some sources of “${meta.title}” could not be listed again. They are still in its folder.")
                         }
                         classes.push(listing)
                     },
@@ -143,10 +155,11 @@ priv fn recovered_message(title: str, recovered: Vec<mint.store.Recovery>) -> st
     "Some saved items in “$title” could not be read. $kept: ${std.text.join(names, ", ")}."
 }
 
-priv fn read_listing(dir: mint.store.DataDir, meta: mint.model.ClassMeta) -> (ClassListing, Vec<mint.store.Recovery>) needs { std.sys.Fs, std.sys.Clock } fails { StoreFailure } {
+/// A class's list row, the state files set aside or trimmed on the way, and its listed sources.
+priv fn read_listing(dir: mint.store.DataDir, meta: mint.model.ClassMeta) -> (ClassListing, Vec<mint.store.Recovery>, Vec<mint.model.SourceMeta>) needs { std.sys.Fs, std.sys.Clock } fails { StoreFailure } {
     try {
         let read = dir.read_state_reported(meta.id)?
-        (ClassListing { meta: meta.clone(), curriculum: read.state.curriculum.clone(), progress: read.state.progress.clone() }, read.recovered.clone())
+        (ClassListing { meta: meta.clone(), curriculum: read.state.curriculum.clone(), progress: read.state.progress.clone() }, read.recovered.clone(), read.state.sources.clone())
     } catch {
         std.sys.IoError { kind, path } => fail StoreFailure { message: "${kind} at ${path}" },
         mint.store.Error.InvalidId { id } => fail StoreFailure { message: "invalid id ${id}" },
@@ -154,13 +167,28 @@ priv fn read_listing(dir: mint.store.DataDir, meta: mint.model.ClassMeta) -> (Cl
     }
 }
 
-/// The first eight bytes as a number, so ids differ from run to run.
-priv fn seed_from(bytes: [u8]) -> u64 {
-    let n: u64 = 0
-    for i in 0..std.num.min(bytes.len(), 8) {
-        n = (n << 8) | bytes[i].to_u64()
+/// Eight random bytes as a number, so ids differ from run to run. Without them the wall clock and
+/// the monotonic clock stand in: a fixed fallback would give every such run the same ids. A clash
+/// that still happens is caught when the class folder is made, which never replaces another class.
+priv fn boot_seed() -> u64 needs { std.sys.Random, std.sys.Clock } {
+    if (try std.sys.Random.bytes(8)) is .Ok(bytes) && bytes.len() >= 8 {
+        let n: u64 = 0
+        for i in 0..8 {
+            n = (n << 8) | bytes[i].to_u64()
+        }
+        return n
     }
-    n
+    time_seed(std.sys.Clock.wall().ns.to_u64(), std.sys.Clock.now())
+}
+
+/// splitmix64's finalizer over both readings, so close times give unrelated seeds; never zero.
+@overflow(wrap)
+priv fn time_seed(wall: u64, mono: u64) -> u64 {
+    let z = wall ^ (mono * 0x9E3779B97F4A7C15) ^ 0x6D696E74
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z = z ^ (z >> 31)
+    if z == 0 { 1 } else { z }
 }
 
 /// A class's files and the text of each of its sources.

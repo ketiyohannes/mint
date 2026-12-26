@@ -155,25 +155,19 @@ priv const KEYCHAIN_FAILED: str = "The key could not be saved in the Keychain."
 priv const KEYCHAIN_MISSING: str = "Secure storage is not available on this system, so keys cannot be saved."
 priv const KEY_COPY_FAILED: str = "The key was saved in the Keychain, but mint could not use it. Restart mint."
 
-/// Writes queued key changes to the Keychain, then to the workers' in-memory copy. A change the
-/// Keychain refuses is dropped and reported, so the in-memory copy never holds a key the Keychain
-/// lacks.
+/// Writes each key change `update` asked for to the Keychain, then to the workers' in-memory copy,
+/// oldest first, and answers it here. The workers never see a key change, so none can replay an
+/// older key after a newer change. A change the Keychain refuses is dropped and reported, so the
+/// in-memory copy never holds a key the Keychain lacks.
 priv fn persist_keys(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen) needs { Keychain, ui.desktop.CredentialHost, ui.WindowHost, std.sys.Clock } {
-    let kept: Vec<mint.app.Request> = []
-    let refused: Vec<str> = []
-    let queued = std.mem.replace(mut s.app.outbox, [])
-    for q in move queued {
-        let refusal: Option<str> = if q is .Io(mint.app.IoRequest.SaveKey(key)) { keychain_refusal(key) } else { .None }
-        if refusal is .Some(message) {
-            refused.push(message.clone())
+    for key in s.app.take_key_changes() {
+        let answer: mint.app.Msg = if keychain_refusal(key) is .Some(message) {
+            .SaveFailed { class_id: .None, message: message.clone() }
         } else {
-            kept.push(move q)
+            .KeySaved { has_key: mint.store.has_api_key() }
         }
-    }
-    s.app.outbox = kept
-    for message in refused {
         s.app.now = std.sys.Clock.wall()
-        let _ = r.send(mut s, Win.Main, mint.ui.Msg.App(.SaveFailed { class_id: .None, message: message.clone() }), mint.ui.update)
+        let _ = r.send(mut s, Win.Main, mint.ui.Msg.App(answer), mint.ui.update)
     }
 }
 
@@ -201,7 +195,6 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
         let r = ui.app.Runner.open<Win, mint.ui.Msg>()
         let deltas: u64 = 0
         mint.app.with_workers(dir, p) {
-            // The boot request goes out before the first frame.
             flush(mut s, p)
             while turn(mut r, mut s, p, mut deltas) {
                 if s.local.picking_folder {
@@ -222,7 +215,7 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
 }
 
 /// The data folder `DataDir.locate` finds, or `None` after saying why there is none.
-priv fn data_dir() -> Option<mint.store.DataDir> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn data_dir() -> Option<mint.store.DataDir> needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     try {
         .Some(mint.store.DataDir.locate()?)
     } catch {
@@ -537,7 +530,17 @@ priv fn smoke(folder_arg: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, 
             },
         }
         let (root, folder) = made
-        let dir = own ?? mint.store.DataDir { root: std.path.join(root, "data") }
+        let dir = if own is .Some(located) {
+            located.clone()
+        } else {
+            // A fresh folder, claimed as the window claims its own.
+            let claimed: Option<mint.store.DataDir> = try mint.store.DataDir.open(std.path.join(root, "data"))
+            let .Some(fresh) = claimed else {
+                say("smoke: failed at data folder")
+                return 1
+            }
+            fresh
+        }
         say("smoke: data folder ${dir.root}, materials ${folder}")
         let s = mint.ui.Screen.new(mint.app.State.new(std.sys.Clock.wall()), false, dir.root)
         let p = mint.app.Pipes.new()

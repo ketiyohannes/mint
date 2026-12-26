@@ -306,3 +306,35 @@ test "a file the app may not read is reported, never defaulted and saved over" {
         assert names_in(std.path.parent(threads)?)? == ["threads.json"]
     }
 }
+
+test "sources stored but never listed are appended oldest first, and only real sources of the class count" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let dir = DataDir { root: "/data" }
+        dir.create_class(sample_meta("class_a", "2026-01-01T00:00:00.000Z"))?
+        let listed = sample_doc("class_a", "src_listed")
+        let _ = dir.write_source(listed.clone(), "listed", .None)?
+        dir.write_state_file("class_a", .Sources([listed.meta.clone()]))?
+        let late = sample_doc("class_a", "src_late")
+        late.meta.added_at = "2026-01-03T00:00:00.000Z"
+        let early = sample_doc("class_a", "src_early")
+        early.meta.added_at = "2026-01-02T00:00:00.000Z"
+        let _ = dir.write_source(late, "late", .None)?
+        let _ = dir.write_source(early, "early", .None)?
+        // A doc of another class, one filed under another id, and one that does not decode.
+        let stray = sample_doc("class_b", "src_stray")
+        put_file("/data/classes/class_a/sources/src_stray/doc.json", std.bytes.of_str(std.json.encode(stray)))?
+        put_file("/data/classes/class_a/sources/src_moved/doc.json", std.bytes.of_str(std.json.encode(sample_doc("class_a", "src_other"))))?
+        put_file("/data/classes/class_a/sources/src_torn/doc.json", b"{ torn")?
+
+        let added = dir.recover_sources("class_a", [listed.meta.clone()])?
+        assert added.len() == 2 && added[0].id == "src_early" && added[1].id == "src_late"
+        let ids: Vec<str> = []
+        for m in dir.read_state("class_a")?.sources {
+            ids.push(m.id.clone())
+        }
+        assert ids == ["src_listed", "src_early", "src_late"]
+        // The torn doc is left where it was, not set aside or removed.
+        assert std.sys.Fs.read_text("/data/classes/class_a/sources/src_torn/doc.json")? == "{ torn"
+        assert dir.recover_sources("class_a", dir.read_state("class_a")?.sources)?.is_empty()
+    }
+}

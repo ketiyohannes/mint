@@ -26,6 +26,9 @@ pub const KEY_REMOVED_MESSAGE: str = "Key removed."
 pub const SESSION_SAVED_MESSAGE: str = "Session saved."
 pub const STARTING_MESSAGE: str = "mint is still starting. Try again in a moment."
 pub const DELETE_FAILED_MESSAGE: str = "The class could not be deleted"
+pub const CREATE_FAILED_MESSAGE: str = "The class could not be created. Try again."
+/// Ids a new class tries before giving up; each clash means the generator repeated itself.
+priv const MAX_CREATE_TRIES: u64 = 3
 
 /// Applies `msg`, then every step it queued, then refreshes what the learning rules derive.
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
@@ -54,7 +57,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
 priv fn waits_for_boot(msg: Msg) -> bool {
     match msg {
         .SetPanelTab(_) | .CloseSource | .DismissToast(_) => false,
-        .Booted(_) | .ClassLoaded { .. } | .LoadFailed { .. } | .FolderExpanded { .. } | .FileImported { .. } | .ImportFailed { .. } => false,
+        .Booted(_) | .ClassCreated { .. } | .CreateFailed { .. } | .ClassLoaded { .. } | .LoadFailed { .. } | .FolderExpanded { .. } | .FileImported { .. } | .ImportFailed { .. } => false,
         .StreamDelta { .. } | .StreamReset { .. } | .JobDone { .. } | .JobFailed { .. } | .ProviderChecked(_) => false,
         .SettingsSaved(_) | .KeySaved { .. } | .Saved | .SaveFailed { .. } | .ClassDeleted { .. } | .DeleteFailed { .. } => false,
         .StartIntake { .. } | .PlanAfterIntake { .. } => false,
@@ -82,8 +85,8 @@ priv fn handle(mut s: State, move msg: Msg) {
             s.settings.theme = theme
             save_settings(mut s)
         },
-        .SaveKey(key) => s.outbox.push(.Io(.SaveKey(key.trim()))),
-        .RemoveKey => s.outbox.push(.Io(.SaveKey(""))),
+        .SaveKey(key) => s.key_changes.push(key.trim()),
+        .RemoveKey => s.key_changes.push(""),
         .TestProvider => {
             s.checking_provider = true
             s.provider_check = .None
@@ -125,6 +128,8 @@ priv fn handle(mut s: State, move msg: Msg) {
         .CloseSource => s.view.source = .None,
         .DismissToast(id) => s.toasts.retain { t => t.id != id },
         .Booted(boot) => booted(mut s, boot),
+        .ClassCreated { class_id } => class_created(mut s, class_id),
+        .CreateFailed { class_id, taken, message } => create_failed(mut s, class_id, taken, message),
         .ClassLoaded { class_id, meta, state, materials } => class_loaded(mut s, class_id, meta, state, materials),
         .LoadFailed { class_id, message } => {
             if holds(s.open_class_id, class_id) {
@@ -431,15 +436,54 @@ priv fn new_course(mut s: State, path: str) {
         schema_version: mint.model.SCHEMA_VERSION,
     }
     s.outbox.push(.Io(.CreateClass(meta.clone())))
-    s.outbox.push(.Io(.ExpandFolder { class_id: id.clone(), paths: [folder.clone()] }))
-    let d = new_class_data(move meta, mint.store.ClassState.empty(), [])
+    s.creating.push(Creation { meta, folder: folder.clone(), tries: 1, opened_from: s.open_class_id.clone() })
+}
+
+/// The new class is on disk: it joins the list, its folder imports, and it opens unless the
+/// learner opened another class meanwhile.
+priv fn class_created(mut s: State, class_id: str) {
+    let .Some(i) = s.creating.find_index({ c => c.meta.id == class_id }) else {
+        return
+    }
+    let .Ok(c) = try s.creating.remove(i) else {
+        return
+    }
+    let id = c.meta.id.clone()
+    s.outbox.push(.Io(.ExpandFolder { class_id: id.clone(), paths: [c.folder.clone()] }))
+    let d = new_class_data(c.meta.clone(), mint.store.ClassState.empty(), [])
     d.import = .Some(ImportProgress { done: 0, total: 0 })
     put_class(mut s, move d)
+    if s.open_class_id != c.opened_from {
+        return
+    }
     s.open_class_id = .Some(id)
     s.open_thread_id = .None
     s.view.panel_tab = .Sources
     s.view.source = .None
     s.view.dock_open = false
+}
+
+/// A taken id is tried again under a fresh one, up to `MAX_CREATE_TRIES`; any other failure, or
+/// running out of tries, is reported. Nothing was installed or queued for the failed id.
+priv fn create_failed(mut s: State, class_id: str, taken: bool, message: str) {
+    let .Some(i) = s.creating.find_index({ c => c.meta.id == class_id }) else {
+        return
+    }
+    let .Ok(c) = try s.creating.remove(i) else {
+        return
+    }
+    if !taken {
+        error(mut s, message)
+        return
+    }
+    if c.tries >= MAX_CREATE_TRIES {
+        error(mut s, CREATE_FAILED_MESSAGE)
+        return
+    }
+    c.meta.id = s.ids.next_id("class")
+    c.tries += 1
+    s.outbox.push(.Io(.CreateClass(c.meta.clone())))
+    s.creating.push(c)
 }
 
 priv fn new_class_data(move meta: mint.model.ClassMeta, move state: mint.store.ClassState, move materials: Vec<mint.jobs.Material>) -> ClassData {

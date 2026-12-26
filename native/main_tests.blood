@@ -19,24 +19,51 @@ priv layer Keychain.Refusing: Keychain {
     }
 }
 
-priv fn key_screen(move request: mint.app.Request) -> mint.ui.Screen {
+/// A booted window with no classes.
+priv fn booted_screen() -> mint.ui.Screen {
     let s = mint.ui.Screen.new(mint.app.State.new(std.time.Timestamp { ns: 0 }), false, "/data")
-    s.app.outbox = [request]
+    let boot = mint.app.Boot { settings: mint.model.Settings.defaults(), settings_read: true, has_key: false, classes: [], seed: 1, problems: [] }
+    let c: ui.Cmds<mint.ui.Msg> = ui.Cmds.new()
+    mint.ui.update(mut s, .App(.Booted(boot)), mut c)
+    // The boot request the fresh state queued has been answered.
+    let _ = std.mem.replace(mut s.app.outbox, [])
     s
+}
+
+/// A headless window showing `s`, so answers sent to it are applied.
+priv fn open_window(mut s: mint.ui.Screen) -> ui.app.Runner<Win, mint.ui.Msg> needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<Win, mint.ui.Msg>(.Scale1x)
+    r.set_idle_wait_ms(0)
+    for _ in 0..10 {
+        if r.is_open(Win.Main) {
+            break
+        }
+        let _ = r.next(mut s, shell, { _w, st, mut v => mint.ui.draw(st, mut v) }, mint.ui.update)
+    }
+    assert r.is_open(Win.Main)
+    r
+}
+
+priv fn press(mut s: mint.ui.Screen, move m: mint.app.Msg) {
+    let c: ui.Cmds<mint.ui.Msg> = ui.Cmds.new()
+    mint.ui.update(mut s, .App(m), mut c)
 }
 
 test "a removed key is gone from the workers' copy before any later message can start a model job" {
     provide { std.sys.Clock.Fixed, ui.desktop.CredentialHost.Memory, ui.WindowHost, Keychain.Taking } {
         mint.store.save_api_key("sk-old")?
-        let r = ui.app.Runner.open_headless<Win, mint.ui.Msg>(.Scale1x)
-        let s = key_screen(.Io(.SaveKey("")))
+        let s = booted_screen()
+        let r = open_window(mut s)
+        press(mut s, .RemoveKey)
         persist_keys(mut r, mut s)
         assert mint.store.read_api_key().is_none()
-        // The IO worker still gets the request, to report the change.
-        assert s.app.outbox.len() == 1
-        let t = key_screen(.Io(.SaveKey("sk-new")))
-        persist_keys(mut r, mut t)
+        assert !s.app.has_key
+        assert s.app.toasts.any { t => t.text == mint.app.KEY_REMOVED_MESSAGE }
+        press(mut s, .SaveKey("sk-new"))
+        persist_keys(mut r, mut s)
         assert mint.store.read_api_key() == .Some("sk-new")
+        assert s.app.has_key
+        assert s.app.outbox.is_empty()
         r.close()
     }
 }
@@ -44,11 +71,35 @@ test "a removed key is gone from the workers' copy before any later message can 
 test "a key the Keychain refuses never reaches the workers' copy" {
     provide { std.sys.Clock.Fixed, ui.desktop.CredentialHost.Memory, ui.WindowHost, Keychain.Refusing } {
         mint.store.save_api_key("sk-old")?
-        let r = ui.app.Runner.open_headless<Win, mint.ui.Msg>(.Scale1x)
-        let s = key_screen(.Io(.SaveKey("sk-new")))
+        let s = booted_screen()
+        let r = open_window(mut s)
+        press(mut s, .SaveKey("sk-new"))
         persist_keys(mut r, mut s)
         assert mint.store.read_api_key() == .Some("sk-old")
         assert s.app.outbox.is_empty()
+        assert s.app.toasts.any { t => t.kind == .Error && t.text == KEYCHAIN_FAILED }
+        r.close()
+    }
+}
+
+test "a key saved and then removed is never brought back by work still queued for the workers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, ui.WindowHost, Keychain.Taking } {
+        let s = booted_screen()
+        let r = open_window(mut s)
+        press(mut s, .SaveKey("sk-A"))
+        persist_keys(mut r, mut s)
+        assert mint.store.read_api_key() == .Some("sk-A")
+        press(mut s, .RemoveKey)
+        persist_keys(mut r, mut s)
+        assert mint.store.read_api_key().is_none()
+        // The IO worker may run what was queued only now, after the removal.
+        let dir = mint.store.DataDir { root: "/data" }
+        for q in move std.mem.replace(mut s.app.outbox, []) {
+            if q is .Io(x) {
+                let _ = mint.app.run_io(dir, x)
+            }
+            assert mint.store.read_api_key().is_none()
+        }
         r.close()
     }
 }
