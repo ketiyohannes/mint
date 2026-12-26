@@ -1,0 +1,238 @@
+namespace mint.learning
+
+// Ported from the "learning engine" cases in `tests/unit/core-logic.test.ts`, plus the rules in
+// `src/main/learning/engine.ts` and `dueLabel` (`src/renderer/src/lib/api.ts`) they rely on.
+
+/// The instant `iso` names; shared by the sibling test files.
+priv fn stamp(iso: str) -> std.time.Timestamp {
+    std.time.parse_rfc3339(iso) ?? std.time.Timestamp { ns: 0 }
+}
+
+priv fn raw_topic(id: str, title: str, prerequisites: Vec<str>) -> RawTopic {
+    RawTopic { id: .Some(id.clone()), title: title.clone(), objective: "", prerequisites: prerequisites.clone(), sources: [], practice: "", gate: "" }
+}
+
+/// Topics `a` then `b`, `b` needing `a`, built the way the TS test builds it.
+priv fn two_topic_plan() -> mint.model.Curriculum {
+    let raw = RawCurriculum {
+        summary: "",
+        project: .None,
+        assumptions: [],
+        cadence: "",
+        milestones: [RawMilestone { title: "M", deliverable: "", topics: [raw_topic("a", "A", []), raw_topic("b", "B", ["a"])] }],
+    }
+    validate_curriculum(raw, [], .None, stamp("2026-01-01T00:00:00Z")).curriculum
+}
+
+priv fn learn_session(kind: mint.model.SessionType) -> mint.model.Session {
+    mint.model.Session {
+        id: "s",
+        class_id: "c",
+        topic_id: "a",
+        kind,
+        phase: .Explain,
+        started_at: "",
+        ended_at: .None,
+        brief: .None,
+        prompts: mint.model.CheckTexts.empty(),
+        code_checks: .None,
+        attempts: [],
+        wrap: .None,
+    }
+}
+
+priv fn status_of(progress: Map<str, mint.model.TopicProgress>, id: str) -> Option<mint.model.TopicStatus> {
+    match progress.get_view(id) {
+        .Some(p) => .Some(p.status),
+        .None => .None,
+    }
+}
+
+test "unlocks topics only when prerequisites are mastered, and schedules reviews" {
+    let plan: Option<mint.model.Curriculum> = .Some(two_topic_plan())
+    let progress = recompute_progress(plan, Map.new())
+    assert status_of(progress, "a") == .Some(.Available)
+    assert status_of(progress, "b") == .Some(.Locked)
+    assert next_topic_id(plan, progress) == .Some("a")
+    let now = stamp("2026-01-01T00:00:00Z")
+    let a = progress.get("a")?
+    for kind in mint.model.CheckKind.all() {
+        a = apply_check(move a, kind, true, learn_session(.Learn), now)
+    }
+    progress.insert("a", move a)
+    progress = recompute_progress(plan, progress)
+    assert status_of(progress, "a") == .Some(.Mastered)
+    assert progress.get("a")?.next_review_at == .Some("2026-01-02T00:00:00.000Z")
+    assert status_of(progress, "b") == .Some(.Available)
+    assert reviews_due(progress, stamp("2026-01-03T00:00:00Z")) == ["a"]
+    assert reviews_due(progress, stamp("2026-01-01T12:00:00Z")).is_empty()
+}
+
+test "a failed check never counts, and reviews move along the spacing ladder" {
+    let p = apply_check(empty_progress("a"), .Explain, false, learn_session(.Learn), stamp("2026-01-01T00:00:00Z"))
+    assert !p.checks.explain.passed
+    let now = stamp("2026-01-01T00:00:00Z")
+    let up = apply_review_outcome(mint.model.TopicProgress { review_stage: 1, ..p.clone() }, true, now)
+    assert up.review_stage == 2
+    assert up.next_review_at == .Some("2026-01-08T00:00:00.000Z")
+    let down = apply_review_outcome(mint.model.TopicProgress { review_stage: 3, ..p }, false, now)
+    assert down.review_stage == 0
+    assert down.next_review_at == .Some("2026-01-02T00:00:00.000Z")
+    assert down.last_studied_at == .Some("2026-01-01T00:00:00.000Z")
+}
+
+test "a pass records when and in which session, and marks the topic studied" {
+    let now = stamp("2026-03-04T05:06:07.890Z")
+    let p = apply_check(empty_progress("a"), .Apply, true, learn_session(.Learn), now)
+    assert p.checks.apply == mint.model.CheckState { passed: true, at: .Some("2026-03-04T05:06:07.890Z"), session_id: .Some("s") }
+    assert p.last_studied_at == .Some("2026-03-04T05:06:07.890Z")
+    assert !is_mastered(p) && p.next_review_at == .None
+}
+
+test "review sessions never change checks" {
+    let now = stamp("2026-01-01T00:00:00Z")
+    let p = apply_check(empty_progress("a"), .Explain, true, learn_session(.Review), now)
+    assert !p.checks.explain.passed
+    assert p.last_studied_at == .Some("2026-01-01T00:00:00.000Z")
+}
+
+test "mastery needs the required checks, all three when none are set" {
+    let p = empty_progress("a")
+    assert !is_mastered(p)
+    p.checks.explain = mint.model.CheckState { passed: true, at: .None, session_id: .None }
+    assert !is_mastered(p)
+    p.required = .Some([mint.model.CheckKind.Explain])
+    assert is_mastered(p)
+    p.required = .Some([mint.model.CheckKind.Explain, mint.model.CheckKind.Apply])
+    assert !is_mastered(p)
+}
+
+test "fewer required checks master on the spot, and a mastered topic stays mastered" {
+    let now = stamp("2026-01-01T00:00:00Z")
+    let p = apply_check(empty_progress("a"), .Explain, true, learn_session(.Learn), now)
+    assert !is_mastered(p)
+    let quick = require_checks(move p, [mint.model.CheckKind.Explain], now)
+    assert is_mastered(quick)
+    assert quick.required == .Some([mint.model.CheckKind.Explain])
+    assert quick.next_review_at == .Some("2026-01-02T00:00:00.000Z")
+    // A later, deeper setting asks for more: mastery and the schedule hold.
+    let later = require_checks(quick.clone(), mint.model.CheckKind.all(), stamp("2026-02-01T00:00:00Z"))
+    assert later == quick
+    // No checks asked: nothing changes.
+    let none = require_checks(empty_progress("b"), [], now)
+    assert none == empty_progress("b")
+}
+
+test "the first review is scheduled once" {
+    let now = stamp("2026-01-01T00:00:00Z")
+    let p = empty_progress("a")
+    for kind in mint.model.CheckKind.all() {
+        p = apply_check(move p, kind, true, learn_session(.Learn), now)
+    }
+    assert p.next_review_at == .Some("2026-01-02T00:00:00.000Z")
+    let again = apply_check(move p, .Explain, true, learn_session(.Learn), stamp("2026-01-05T00:00:00Z"))
+    assert again.next_review_at == .Some("2026-01-02T00:00:00.000Z")
+}
+
+test "status is derived from evidence, never trusted from disk" {
+    let plan: Option<mint.model.Curriculum> = .Some(two_topic_plan())
+    let stored: Map<str, mint.model.TopicProgress> = Map.new()
+    // Claims to be mastered with nothing passed.
+    stored.insert("a", mint.model.TopicProgress { status: .Mastered, ..empty_progress("a") })
+    // Studied before its prerequisite was mastered: in progress, not locked.
+    stored.insert("b", mint.model.TopicProgress { last_studied_at: .Some("2026-01-01T00:00:00.000Z"), ..empty_progress("b") })
+    let progress = recompute_progress(plan, stored)
+    assert status_of(progress, "a") == .Some(.Available)
+    assert status_of(progress, "b") == .Some(.InProgress)
+    // A passed check alone makes an unlocked topic in progress.
+    let a = empty_progress("a")
+    a.checks.apply = mint.model.CheckState { passed: true, at: .None, session_id: .None }
+    let started: Map<str, mint.model.TopicProgress> = Map.new()
+    started.insert("a", move a)
+    assert status_of(recompute_progress(plan, started), "a") == .Some(.InProgress)
+    // No plan, no topics.
+    assert recompute_progress(.None, started).len() == 0
+}
+
+test "the next topic prefers one in progress whose prerequisites are mastered" {
+    let plan: Option<mint.model.Curriculum> = .Some(two_topic_plan())
+    let stored: Map<str, mint.model.TopicProgress> = Map.new()
+    stored.insert("b", mint.model.TopicProgress { last_studied_at: .Some("2026-01-01T00:00:00.000Z"), ..empty_progress("b") })
+    let progress = recompute_progress(plan, stored)
+    // `b` is in progress but `a` is not mastered: `a` comes first.
+    assert next_topic_id(plan, progress) == .Some("a")
+    let a = empty_progress("a")
+    a.checks.explain = mint.model.CheckState { passed: true, at: .None, session_id: .None }
+    a.required = .Some([mint.model.CheckKind.Explain])
+    progress.insert("a", move a)
+    progress = recompute_progress(plan, progress)
+    assert next_topic_id(plan, progress) == .Some("b")
+    let b = empty_progress("b")
+    b.checks.explain = mint.model.CheckState { passed: true, at: .None, session_id: .None }
+    b.required = .Some([mint.model.CheckKind.Explain])
+    progress.insert("b", move b)
+    progress = recompute_progress(plan, progress)
+    assert next_topic_id(plan, progress) == .None
+    assert next_topic_id(.None, progress) == .None
+}
+
+test "refreshing keeps the progress of topics a new plan dropped" {
+    let plan: Option<mint.model.Curriculum> = .Some(two_topic_plan())
+    let stored: Map<str, mint.model.TopicProgress> = Map.new()
+    let gone = empty_progress("gone")
+    gone.required = .Some([mint.model.CheckKind.Explain])
+    gone.checks.explain = mint.model.CheckState { passed: true, at: .None, session_id: .None }
+    stored.insert("gone", gone.clone())
+    let refreshed = refresh_progress(plan, stored)
+    assert refreshed.keys() == ["gone", "a", "b"]
+    // Stored as it was: readers recompute and only see the current plan.
+    assert refreshed.get("gone")? == gone
+    assert status_of(refreshed, "a") == .Some(.Available)
+}
+
+test "reviews due are mastered topics past their date, soonest first" {
+    let stored: Map<str, mint.model.TopicProgress> = Map.new()
+    stored.insert("late", mint.model.TopicProgress { status: .Mastered, next_review_at: .Some("2026-01-05T00:00:00.000Z"), ..empty_progress("late") })
+    stored.insert("early", mint.model.TopicProgress { status: .Mastered, next_review_at: .Some("2026-01-02T00:00:00.000Z"), ..empty_progress("early") })
+    stored.insert("future", mint.model.TopicProgress { status: .Mastered, next_review_at: .Some("2026-02-01T00:00:00.000Z"), ..empty_progress("future") })
+    stored.insert("learning", mint.model.TopicProgress { status: .InProgress, next_review_at: .Some("2026-01-01T00:00:00.000Z"), ..empty_progress("learning") })
+    stored.insert("exact", mint.model.TopicProgress { status: .Mastered, next_review_at: .Some("2026-01-10T00:00:00.000Z"), ..empty_progress("exact") })
+    let now = stamp("2026-01-10T00:00:00Z")
+    assert reviews_due(stored, now) == ["early", "late", "exact"]
+    // The next lesson is the first review due, else the next topic.
+    let plan: Option<mint.model.Curriculum> = .Some(two_topic_plan())
+    assert next_lesson(plan, stored, now) == .Some("early")
+    assert next_lesson(plan, recompute_progress(plan, Map.new()), now) == .Some("a")
+}
+
+test "due labels read like the Electron app's" {
+    let now = stamp("2026-01-10T00:00:00Z")
+    let cases: Vec<(Option<str>, str)> = [
+        (.None, ""),
+        (.Some("2026-01-09T23:59:59.999Z"), "due now"),
+        (.Some("2026-01-10T00:00:00.000Z"), "due now"),
+        (.Some("2026-01-10T00:00:00.001Z"), "due today"),
+        (.Some("2026-01-10T11:59:59.999Z"), "due today"),
+        (.Some("2026-01-10T12:00:00.000Z"), "due tomorrow"),
+        (.Some("2026-01-11T11:59:59.999Z"), "due tomorrow"),
+        (.Some("2026-01-11T12:00:00.000Z"), "due in 2 days"),
+        (.Some("2026-01-13T00:00:00.000Z"), "due in 3 days"),
+        (.Some("2026-03-11T00:00:00.000Z"), "due in 60 days"),
+    ]
+    for (at, want) in cases {
+        assert due_label(at, now) == want
+    }
+}
+
+test "the review stage never leaves the ladder" (seed: u64, mut t: std.Tape) {
+    let now = stamp("2026-01-01T00:00:00Z")
+    let p = mint.model.TopicProgress { review_stage: t.uint_span(0, 5), ..empty_progress("a") }
+    for _ in 0..t.uint_span(1, 40) {
+        let before = p.review_stage
+        let passed = t.bool()
+        p = apply_review_outcome(move p, passed, now)
+        assert p.review_stage < REVIEW_DAYS.len()
+        assert p.review_stage == if passed { std.num.min(before + 1, 5) } else { 0 }
+        assert p.next_review_at.is_some()
+    }
+}

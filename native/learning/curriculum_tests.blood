@@ -1,0 +1,252 @@
+namespace mint.learning
+
+// Ported from "curriculum validation" in `tests/unit/core-logic.test.ts` and the plan-editing case
+// in `tests/unit/links.test.ts`. Exact repairs, ids and lists were produced by running the TS
+// `validateCurriculum` and `withoutTopic` under Node on the same input.
+
+priv fn when() -> std.time.Timestamp {
+    std.time.parse_rfc3339("2026-05-06T07:08:09.010Z") ?? std.time.Timestamp { ns: 0 }
+}
+
+priv fn ref(source_id: str, section: str) -> mint.model.SourceRef {
+    mint.model.SourceRef { source_id: source_id.clone(), section: section.clone(), note: .None }
+}
+
+priv fn topic_of(id: str, title: str, prerequisites: Vec<str>, sources: Vec<mint.model.SourceRef>) -> RawTopic {
+    RawTopic { id: .Some(id.clone()), title: title.clone(), objective: "o", prerequisites: prerequisites.clone(), sources: sources.clone(), practice: "", gate: "" }
+}
+
+priv fn repaired_raw() -> RawCurriculum {
+    RawCurriculum {
+        summary: "s",
+        project: .None,
+        assumptions: [" a "],
+        cadence: "weekly",
+        milestones: [
+            RawMilestone {
+                title: "M1",
+                deliverable: "d",
+                topics: [
+                    topic_of("basics", "Basics", ["later", "ghost"], [ref("s1", "p.2")]),
+                    topic_of("basics", "Basics two", ["Basics"], [ref("missing", "x")]),
+                ],
+            },
+            RawMilestone { title: "Empty", deliverable: "", topics: [] },
+            RawMilestone { title: "M2", deliverable: "d", topics: [topic_of("later", "Later", ["basics"], [ref("s1", "Nowhere")])] },
+        ],
+    }
+}
+
+priv fn one_source() -> Vec<SourceIndex> {
+    [SourceIndex { source_id: "s1", title: "s1", section_labels: ["p. 1", "p. 2"] }]
+}
+
+priv fn ids_of(plan: mint.model.Curriculum) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in all_topics(.Some(plan.clone())) {
+        out.push(t.id.clone())
+    }
+    out
+}
+
+test "dedupes ids, drops loops and unknown prerequisites, fixes source refs, reports repairs" {
+    let checked = validate_curriculum(repaired_raw(), one_source(), .None, when())
+    let topics = all_topics(.Some(checked.curriculum.clone()))
+    assert ids_of(checked.curriculum) == ["basics", "basics-2", "later"]
+    assert topics[0].prerequisites.is_empty()
+    assert topics[1].prerequisites == ["basics"]
+    assert topics[1].sources.is_empty()
+    assert topics[0].sources[0].section == "p. 2"
+    assert topics[2].sources[0].section == "p. 1"
+    assert checked.curriculum.milestones.len() == 2
+    assert checked.repairs.len() >= 5
+    assert checked.curriculum.version == 1
+    assert checked.repairs == [
+        r#"Dropped empty milestone "Empty"."#,
+        r#""Basics": removed prerequisite "Later" because it comes later (it would create a loop)."#,
+        r#""Basics": removed unknown prerequisite "ghost"."#,
+        r#""Basics two": removed a reference to a source that does not exist."#,
+        r#""Later": section "Nowhere" not found in "s1"; pointed to the start instead."#,
+    ]
+    // Milestone ids count the dropped one; the result is stamped with the time it was made.
+    assert checked.curriculum.milestones[0].id == "m1-m1" && checked.curriculum.milestones[1].id == "m3-m2"
+    assert checked.curriculum.updated_at == "2026-05-06T07:08:09.010Z"
+    assert checked.curriculum.summary == "s" && checked.curriculum.assumptions == ["a"] && checked.curriculum.removed.is_empty()
+}
+
+test "keeps topic ids stable across revisions so progress carries over" {
+    let first = validate_curriculum(repaired_raw(), one_source(), .None, when()).curriculum
+    let raw = repaired_raw()
+    let renamed = raw.milestones[0].topics[0].clone()
+    renamed.id = .Some("brand-new-id")
+    raw.milestones = [RawMilestone { title: "M1", deliverable: "d", topics: [renamed] }]
+    let second = validate_curriculum(raw, one_source(), .Some(first), when()).curriculum
+    assert second.milestones[0].topics[0].id == "basics"
+    assert second.version == 2
+}
+
+test "trims what the model wrote, resolves prerequisites by id, title or slug, and forgets removals it plans again" {
+    let raw = RawCurriculum {
+        summary: "  Sum ",
+        project: .Some(mint.model.Project { title: "  Proj ", deliverable: " Del " }),
+        assumptions: [" x ", "  ", "y"],
+        cadence: " weekly ",
+        milestones: [
+            RawMilestone {
+                title: " Vectors & Spaces ",
+                deliverable: " d ",
+                topics: [
+                    RawTopic {
+                        id: .None,
+                        title: "  ",
+                        objective: " o ",
+                        prerequisites: [],
+                        sources: [
+                            mint.model.SourceRef { source_id: "s1", section: "Intro", note: .Some("") },
+                            mint.model.SourceRef { source_id: "s1", section: "Dot", note: .Some("n") },
+                        ],
+                        practice: " p ",
+                        gate: " g ",
+                    },
+                    RawTopic { id: .None, title: "Dot Product", objective: "", prerequisites: ["untitled topic", "Untitled-Topic", "dot product"], sources: [], practice: "", gate: "" },
+                    RawTopic { id: .Some("Cross"), title: "Cross product!", objective: "", prerequisites: ["dot-product", " CROSS ", "cross product!"], sources: [], practice: "", gate: "" },
+                ],
+            },
+            RawMilestone {
+                title: "",
+                deliverable: "",
+                topics: [RawTopic { id: .None, title: "dot product", objective: "", prerequisites: ["cross"], sources: [ref("s2", "p. 3")], practice: "", gate: "" }],
+            },
+        ],
+    }
+    let previous = validate_curriculum(repaired_raw(), one_source(), .None, when()).curriculum
+    previous.version = 7
+    previous.removed = ["DOT PRODUCT ", "Old one"]
+    let sources = [
+        SourceIndex { source_id: "s1", title: "Notes", section_labels: ["Intro", "Dot products"] },
+        SourceIndex { source_id: "s2", title: "Empty", section_labels: [] },
+    ]
+    let checked = validate_curriculum(raw, sources, .Some(previous), when())
+    let plan = checked.curriculum.clone()
+    assert plan.version == 8 && plan.summary == "Sum" && plan.cadence == "weekly"
+    assert plan.project == .Some(mint.model.Project { title: "Proj", deliverable: "Del" })
+    assert plan.assumptions == ["x", "y"]
+    assert plan.removed == ["Old one"]
+    assert plan.milestones[0].id == "m1-vectors-spaces" && plan.milestones[0].title == "Vectors & Spaces" && plan.milestones[0].deliverable == "d"
+    assert plan.milestones[1].id == "m2-item"
+    assert ids_of(plan) == ["untitled-topic", "dot-product", "cross", "dot-product-2"]
+    let topics = all_topics(.Some(plan))
+    assert topics[0].title == "Untitled topic" && topics[0].objective == "o" && topics[0].practice == "p" && topics[0].gate == "g"
+    // An empty note means none (intake.ts clears it before validating).
+    assert topics[0].sources == [ref("s1", "Intro"), mint.model.SourceRef { source_id: "s1", section: "Dot products", note: .Some("n") }]
+    assert topics[1].prerequisites == ["untitled-topic"]
+    assert topics[2].prerequisites == ["dot-product"]
+    assert topics[3].prerequisites == ["cross"]
+    assert topics[3].sources == [ref("s2", "")]
+    assert checked.repairs == [r#""dot product": section "p. 3" not found in "Empty"; pointed to the start instead."#]
+    // A project with a blank title is no project.
+    raw.project = .Some(mint.model.Project { title: " ", deliverable: "x" })
+    assert validate_curriculum(raw, [], .None, when()).curriculum.project == .None
+}
+
+priv fn plain_topic(id: str, prerequisites: Vec<str>) -> mint.model.Topic {
+    mint.model.Topic { id: id.clone(), title: std.text.upper(id), objective: "", prerequisites: prerequisites.clone(), sources: [], practice: "", gate: "" }
+}
+
+priv fn three_topic_plan() -> mint.model.Curriculum {
+    mint.model.Curriculum {
+        version: 3,
+        updated_at: "2026-01-01T00:00:00.000Z",
+        summary: "",
+        project: .None,
+        assumptions: [],
+        cadence: "",
+        milestones: [
+            mint.model.Milestone { id: "m1", title: "One", deliverable: "", topics: [plain_topic("a", [])] },
+            mint.model.Milestone { id: "m2", title: "Two", deliverable: "", topics: [plain_topic("b", ["a"]), plain_topic("c", ["a", "b"])] },
+        ],
+        removed: [],
+    }
+}
+
+test "drops a part of the plan left with no lessons, and forgets a removal the plan undoes" {
+    let plan = three_topic_plan()
+    let .Some(next) = without_topic(plan, "a", when()) else {
+        assert false
+        return
+    }
+    assert next.milestones.len() == 1 && next.milestones[0].id == "m2"
+    assert next.milestones[0].topics[0].prerequisites.is_empty()
+    assert next.milestones[0].topics[1].prerequisites == ["b"]
+    assert next.version == 3
+    assert next.removed == ["A"]
+    assert next.updated_at == "2026-05-06T07:08:09.010Z"
+    let .Some(after_b) = without_topic(next, "b", when()) else {
+        assert false
+        return
+    }
+    assert after_b.removed == ["A", "B"]
+    assert without_topic(plan, "nope", when()) == .None
+    // A plan that has a removed lesson again was asked for it: it is no longer remembered as removed.
+    let raw = RawCurriculum {
+        summary: "",
+        project: .None,
+        assumptions: [],
+        cadence: "",
+        milestones: [RawMilestone { title: "Two", deliverable: "", topics: [RawTopic { id: .None, title: "A", objective: "", prerequisites: [], sources: [], practice: "", gate: "" }] }],
+    }
+    assert validate_curriculum(raw, [], .Some(after_b), when()).curriculum.removed == ["B"]
+}
+
+test "a removed lesson's dependants inherit its prerequisites, and the plan remembers forty removals" {
+    let plan = three_topic_plan()
+    plan.milestones = [
+        mint.model.Milestone {
+            id: "m1",
+            title: "One",
+            deliverable: "",
+            topics: [plain_topic("a", []), plain_topic("x", []), plain_topic("b", ["a", "x"]), plain_topic("c", ["b", "a"])],
+        },
+    ]
+    let .Some(next) = without_topic(plan, "b", when()) else {
+        assert false
+        return
+    }
+    assert ids_of(next) == ["a", "x", "c"]
+    assert next.milestones[0].topics[2].prerequisites == ["a", "x"]
+    let removed: Vec<str> = []
+    for i in 0..40 {
+        removed.push(if i == 5 { "A" } else { "T$i" })
+    }
+    plan.removed = removed
+    let .Some(capped) = without_topic(plan, "a", when()) else {
+        assert false
+        return
+    }
+    assert capped.removed.len() == MAX_REMOVED
+    assert capped.removed[0] == "T0" && capped.removed[4] == "T4" && capped.removed[5] == "T6" && capped.removed[39] == "A"
+}
+
+test "every prerequisite of a validated plan comes earlier in it" (seed: u64, mut t: std.Tape) {
+    // Random titles and prerequisite names, many of them colliding, cannot make a loop.
+    let names = ["A", "a", "B", "b c", "B-C", "d", "D!", "e", "ghost", ""]
+    let topics: Vec<RawTopic> = []
+    for _ in 0..t.uint_span(1, 12) {
+        let prerequisites: Vec<str> = []
+        for _ in 0..t.uint_span(0, 4) {
+            prerequisites.push(names[t.pick(names.len())].clone())
+        }
+        let id: Option<str> = if t.bool() { .Some(names[t.pick(names.len())].clone()) } else { .None }
+        topics.push(RawTopic { id, title: names[t.pick(names.len())].clone(), objective: "", prerequisites, sources: [], practice: "", gate: "" })
+    }
+    let raw = RawCurriculum { summary: "", project: .None, assumptions: [], cadence: "", milestones: [RawMilestone { title: "M", deliverable: "", topics }] }
+    let plan = validate_curriculum(raw, [], .None, when()).curriculum
+    let seen: Vec<str> = []
+    for topic in all_topics(.Some(plan)) {
+        assert !seen.contains(topic.id)
+        for pre in topic.prerequisites {
+            assert seen.contains(pre)
+        }
+        seen.push(topic.id.clone())
+    }
+}

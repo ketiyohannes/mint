@@ -1,0 +1,297 @@
+namespace mint.learning
+
+// The session rules of `src/main/services/sessions.ts`, ported from the two session cases in
+// `tests/unit/core-services.test.ts` ("runs the session loop to mastery..." and "gives lessons fewer
+// checks at a lighter study depth..."), driven here through the pure functions the app calls.
+
+priv fn verdict_of(result: mint.model.VerdictResult) -> mint.model.Verdict {
+    mint.model.Verdict { result, feedback: "", misconceptions: [] }
+}
+
+/// What the app does on submit: check the answer, append the judged attempt, update progress.
+priv fn submit(mut session: mint.model.Session, mut progress: Map<str, mint.model.TopicProgress>, kind: mint.model.CheckKind, answer: str, result: mint.model.VerdictResult, depth: mint.model.StudyDepth, now: std.time.Timestamp) fails { LessonError } {
+    let text = checked_answer(session, kind, answer)?
+    let prompt = check_prompt(session.prompts, kind) ?? ""
+    session.attempts.push(mint.model.CheckAttempt { id: "att${session.attempts.len()}", kind, prompt, answer: text, at: mint.model.iso(now), verdict: .Some(verdict_of(result)) })
+    let next = progress_after_check(progress.lookup(session.topic_id), session, kind, result, depth, now)
+    progress.insert(session.topic_id.clone(), move next)
+}
+
+/// What the app does on a phase change: write the check's prompt or the wrap if missing, then enter.
+priv fn go(move session: mint.model.Session, mut progress: Map<str, mint.model.TopicProgress>, phase: mint.model.Phase, depth: mint.model.StudyDepth, now: std.time.Timestamp) -> mint.model.Session fails { LessonError } {
+    check_step(session, phase, depth)?
+    if missing_prompt(session, phase) is .Some(kind) {
+        session = set_prompt(move session, kind, "Prompt for ${phase_label(phase)}", .None)
+    }
+    if needs_wrap(session, phase) {
+        let proposed = mint.model.SessionWrap { records: [], terms: [], summary: " Done. " }
+        session.wrap = .Some(clean_wrap(proposed, session.topic_id, []))
+    }
+    let entered = enter_phase(move session, phase, depth)?
+    progress.insert(entered.topic_id.clone(), required_progress(progress.lookup(entered.topic_id), entered, depth, now))
+    entered
+}
+
+priv fn begin(topic_id: str, kind: mint.model.SessionType, mut progress: Map<str, mint.model.TopicProgress>, depth: mint.model.StudyDepth, now: std.time.Timestamp) -> mint.model.Session {
+    let session = new_session("ses_$topic_id", "class_1", topic_id, kind, now)
+    progress.insert(topic_id.clone(), start_progress(progress.lookup(topic_id), session, depth, now))
+    session
+}
+
+priv fn status_in(progress: Map<str, mint.model.TopicProgress>, id: str) -> mint.model.TopicStatus {
+    match progress.get_view(id) {
+        .Some(p) => if is_mastered(p) { .Mastered } else { .InProgress },
+        .None => .Locked,
+    }
+}
+
+priv fn required_in(progress: Map<str, mint.model.TopicProgress>, id: str) -> Option<Vec<mint.model.CheckKind>> {
+    match progress.get_view(id) {
+        .Some(p) => p.required.clone(),
+        .None => .None,
+    }
+}
+
+test "runs the session loop to mastery with a spaced review" {
+    let now = stamp("2026-01-01T10:00:00Z")
+    let progress: Map<str, mint.model.TopicProgress> = Map.new()
+    let s = begin("eigen", .Learn, mut progress, .Thorough, now)
+    assert s.phase == .Brief && s.started_at == "2026-01-01T10:00:00.000Z" && s.kind == .Learn
+    // Starting the same lesson again resumes it.
+    let sessions = [s.clone()]
+    assert open_session_index(sessions, "eigen", .Learn) == .Some(0)
+    assert open_session_index(sessions, "eigen", .Review) == .None
+    s = go(move s, mut progress, .Read, .Thorough, now)?
+    for kind in mint.model.CheckKind.all() {
+        s = go(move s, mut progress, check_phase(kind), .Thorough, now)?
+        assert check_prompt(s.prompts, kind).is_some()
+        submit(mut s, mut progress, kind, "idk", .Fail, .Thorough, now)?
+        submit(mut s, mut progress, kind, "An eigenvector keeps its direction.", .Pass, .Thorough, now)?
+    }
+    assert (try submit(mut s, mut progress, .Explain, "   ", .Pass, .Thorough, now)) is .Err(LessonError.EmptyAnswer)
+    let long = ""
+    for _ in 0..12_001 {
+        long.push("x")
+    }
+    assert (try submit(mut s, mut progress, .Explain, long, .Pass, .Thorough, now)) is .Err(LessonError.AnswerTooLong)
+    assert s.attempts.len() == 6
+    s = go(move s, mut progress, .Wrap, .Thorough, now)?
+    assert s.wrap is .Some(w) && w.summary == "Done."
+    assert !needs_wrap(s, .Wrap) && !needs_wrap(new_session("n", "c", "t", .Learn, now), .Read)
+    let finished_at = stamp("2026-01-01T10:30:00Z")
+    let after = progress_after_finish(progress.lookup("eigen"), s, .Thorough, finished_at)
+    s = finish_session(move s, finished_at)
+    assert s.ended_at == .Some("2026-01-01T10:30:00.000Z") && s.phase == .Wrap
+    let .Some(p) = after else {
+        assert false
+        return
+    }
+    assert is_mastered(p)
+    assert p.next_review_at == .Some("2026-01-02T10:00:00.000Z")
+    // An ended session takes no more answers or steps.
+    assert (try checked_answer(s, .Explain, "more")) == .Err(LessonError.Ended)
+    assert (try check_step(s, .Explain, .Thorough)) is .Err(LessonError.Ended)
+}
+
+test "gives lessons fewer checks at a lighter study depth, and masters a topic by the checks its lesson has" {
+    let now = stamp("2026-01-01T10:00:00Z")
+    let progress: Map<str, mint.model.TopicProgress> = Map.new()
+    // Quick: the lesson is brief, read, explain, wrap. Passing Explain masters the topic.
+    let s = begin("second", .Learn, mut progress, .Quick, now)
+    assert session_phases(s, .Quick).len() == 4
+    assert (try go(s.clone(), mut progress, .Apply, .Quick, now)) is .Err(LessonError.MissingStep)
+    s = go(move s, mut progress, .Explain, .Quick, now)?
+    submit(mut s, mut progress, .Explain, "answer", .Pass, .Quick, now)?
+    assert status_in(progress, "second") == .Mastered
+    assert required_in(progress, "second") == .Some([mint.model.CheckKind.Explain])
+    assert progress.get("second")?.next_review_at.is_some()
+    // A deeper setting brings the other steps back into the open lesson, and takes nothing away.
+    assert session_phases(s, .Thorough).len() == 6
+    s = go(move s, mut progress, .Apply, .Thorough, now)?
+    assert s.prompts.apply.is_some()
+    assert status_in(progress, "second") == .Mastered
+    // Back at Quick, the step that was opened stays in this lesson; Distinguish, never opened, is gone.
+    assert (try check_step(s, .Distinguish, .Quick)) is .Err(LessonError.MissingStep)
+    assert session_phases(s, .Quick) == [mint.model.Phase.Brief, mint.model.Phase.Read, mint.model.Phase.Explain, mint.model.Phase.Apply, mint.model.Phase.Wrap]
+    s = go(move s, mut progress, .Wrap, .Quick, now)?
+    let done = progress_after_finish(progress.lookup("second"), s, .Quick, now)
+    assert done is .Some(p) && is_mastered(p)
+
+    // A lesson begun at Thorough and finished at Quick: the topic needs only the checks the lesson ended with.
+    let t = begin("third", .Learn, mut progress, .Thorough, now)
+    t = go(move t, mut progress, .Explain, .Thorough, now)?
+    submit(mut t, mut progress, .Explain, "answer", .Pass, .Thorough, now)?
+    assert status_in(progress, "third") == .InProgress
+    assert required_in(progress, "third") == .Some(mint.model.CheckKind.all())
+    // The setting alone changes no record: only the next step recomputes what the lesson needs.
+    t = go(move t, mut progress, .Wrap, .Quick, now)?
+    assert status_in(progress, "third") == .Mastered
+    assert required_in(progress, "third") == .Some([mint.model.CheckKind.Explain])
+}
+
+test "a lesson starts on its brief, marks the topic studied and sets what it requires" {
+    let now = stamp("2026-02-03T04:05:06.007Z")
+    let fresh = new_session("ses_1", "class_1", "vectors", .Learn, now)
+    assert fresh == mint.model.Session {
+        id: "ses_1",
+        class_id: "class_1",
+        topic_id: "vectors",
+        kind: .Learn,
+        phase: .Brief,
+        started_at: "2026-02-03T04:05:06.007Z",
+        ended_at: .None,
+        brief: .None,
+        prompts: mint.model.CheckTexts.empty(),
+        code_checks: .None,
+        attempts: [],
+        wrap: .None,
+    }
+    let p = start_progress(.None, fresh, .Standard, now)
+    assert p.topic_id == "vectors" && p.last_studied_at == .Some("2026-02-03T04:05:06.007Z")
+    assert p.required == .Some([mint.model.CheckKind.Explain, mint.model.CheckKind.Apply])
+    // A review tests what was mastered and changes no requirement.
+    let review = new_session("ses_2", "class_1", "vectors", .Review, now)
+    let q = start_progress(.None, review, .Quick, now)
+    assert q.required == .None && q.last_studied_at.is_some()
+}
+
+test "a mastered topic is reviewed, anything else is learned" {
+    let progress: Map<str, mint.model.TopicProgress> = Map.new()
+    let done = empty_progress("done")
+    done.required = .Some([mint.model.CheckKind.Explain])
+    done.checks.explain = mint.model.CheckState { passed: true, at: .None, session_id: .None }
+    progress.insert("done", mint.model.TopicProgress { status: .Mastered, ..done })
+    progress.insert("open", empty_progress("open"))
+    assert lesson_type(progress, "done") == .Review
+    assert lesson_type(progress, "open") == .Learn
+    assert lesson_type(progress, "missing") == .Learn
+}
+
+test "only an unfinished session of the same topic and type is resumed" {
+    let now = stamp("2026-01-01T00:00:00Z")
+    let ended = finish_session(new_session("a", "c", "t", .Learn, now), now)
+    let other = new_session("b", "c", "u", .Learn, now)
+    let review = new_session("c", "c", "t", .Review, now)
+    let open = new_session("d", "c", "t", .Learn, now)
+    assert open_session_index([ended, other, review, open], "t", .Learn) == .Some(3)
+}
+
+test "a review finishes by its latest attempt at each check it has" {
+    let now = stamp("2026-01-10T00:00:00Z")
+    let base = mint.model.TopicProgress { review_stage: 2, status: .Mastered, ..empty_progress("t") }
+    let review = new_session("r", "c", "t", .Review, now)
+    review.phase = .Wrap
+    // No attempts: nothing passed, the ladder restarts.
+    assert !review_passed(review, .Quick)
+    let none = progress_after_finish(.Some(base.clone()), review, .Quick, now)
+    assert none is .Some(p) && p.review_stage == 0 && p.next_review_at == .Some("2026-01-11T00:00:00.000Z")
+    // A failed then passed Explain: the latest counts. Apply, not in a Quick lesson and never tried, is dropped.
+    review.prompts.explain = .Some("Explain.")
+    review.attempts.push(mint.model.CheckAttempt { id: "1", kind: .Explain, prompt: "", answer: "a", at: "", verdict: .Some(verdict_of(.Fail)) })
+    review.attempts.push(mint.model.CheckAttempt { id: "2", kind: .Explain, prompt: "", answer: "b", at: "", verdict: .Some(verdict_of(.Pass)) })
+    assert review_passed(review, .Quick)
+    assert review_passed(review, .Thorough)
+    let up = progress_after_finish(.Some(base.clone()), review, .Quick, now)
+    assert up is .Some(p) && p.review_stage == 3 && p.next_review_at == .Some("2026-01-24T00:00:00.000Z")
+    // A partial is not a pass.
+    review.attempts.push(mint.model.CheckAttempt { id: "3", kind: .Apply, prompt: "", answer: "c", at: "", verdict: .Some(verdict_of(.Partial)) })
+    assert !review_passed(review, .Quick)
+    // A review of a topic with no stored progress leaves it alone.
+    assert progress_after_finish(.None, review, .Quick, now) == .None
+    // Review checks never mark the topic's checks.
+    let checked = progress_after_check(.Some(base.clone()), review, .Explain, .Pass, .Quick, now)
+    assert checked.checks == base.checks && checked.review_stage == 2
+}
+
+test "ending a lesson early keeps the checks it passed" {
+    let now = stamp("2026-01-01T00:00:00Z")
+    let progress: Map<str, mint.model.TopicProgress> = Map.new()
+    let s = begin("t", .Learn, mut progress, .Thorough, now)
+    s = go(move s, mut progress, .Explain, .Thorough, now)?
+    submit(mut s, mut progress, .Explain, "answer", .Pass, .Thorough, now)?
+    let before = progress.get("t")?
+    let .Some(kept) = abandon_session(move s, stamp("2026-01-01T00:05:00Z")) else {
+        assert false
+        return
+    }
+    assert kept.ended_at == .Some("2026-01-01T00:05:00.000Z") && kept.phase == .Explain && kept.attempts.len() == 1
+    assert progress.get("t")? == before && before.checks.explain.passed
+    // A lesson with no answers is deleted instead.
+    assert abandon_session(new_session("x", "c", "t", .Learn, now), now) == .None
+}
+
+test "answers are checked before they are judged" {
+    let now = stamp("2026-01-01T00:00:00Z")
+    let s = new_session("s", "c", "t", .Learn, now)
+    assert (try checked_answer(s, .Explain, "an answer")) == .Err(LessonError.CheckNotOpen)
+    s = set_prompt(move s, .Explain, "Explain it.", .Some("python"))
+    assert checked_answer(s, .Explain, "  an answer \n")? == "an answer"
+    assert s.code_checks is .Some(c) && c.explain == .Some("python")
+    let limit = ""
+    for _ in 0..MAX_ANSWER {
+        limit.push("x")
+    }
+    assert checked_answer(s, .Explain, limit)?.len() == MAX_ANSWER
+    let messages = [
+        (LessonError.Ended, "This session has ended."),
+        (LessonError.MissingStep, "This lesson does not have that step at the study depth set in Settings."),
+        (LessonError.EmptyAnswer, "Write your answer first. \"I don't know\" is a fine answer too."),
+        (LessonError.AnswerTooLong, "That answer is too long to check. Keep it to the part that answers the question."),
+        (LessonError.CheckNotOpen, "Open this check first."),
+    ]
+    for (e, text) in messages {
+        assert e.message() == text
+    }
+}
+
+test "a brief keeps readings of real sources and four questions" {
+    let topic = mint.model.Topic {
+        id: "t",
+        title: "T",
+        objective: "",
+        prerequisites: [],
+        sources: [mint.model.SourceRef { source_id: "src_1", section: "p. 1", note: .None }],
+        practice: "",
+        gate: "",
+    }
+    let brief = mint.model.Brief {
+        win: "  Win ",
+        why_it_matters: " Why ",
+        readings: [
+            mint.model.SourceRef { source_id: "src_2", section: "Intro", note: .Some("") },
+            mint.model.SourceRef { source_id: "gone", section: "x", note: .None },
+            mint.model.SourceRef { source_id: "src_2", section: "End", note: .Some("Skim") },
+        ],
+        questions: [" a ", "", "b", "  ", "c", "d", "e"],
+    }
+    let clean = clean_brief(brief, topic, ["src_1", "src_2"])
+    assert clean.win == "Win" && clean.why_it_matters == "Why"
+    assert clean.readings == [
+        mint.model.SourceRef { source_id: "src_2", section: "Intro", note: .None },
+        mint.model.SourceRef { source_id: "src_2", section: "End", note: .Some("Skim") },
+    ]
+    assert clean.questions == ["a", "b", "c", "d"]
+    // No reading left: the topic's own sources.
+    assert clean_brief(brief, topic, ["src_1"]).readings == topic.sources
+}
+
+test "a wrap keeps four records tagged with the topic and five new terms" {
+    let records: Vec<mint.model.RecordProposal> = []
+    for i in 0..6 {
+        records.push(mint.model.RecordProposal { title: "r$i", body: "", evidence: "", kind: .Understanding, topic_id: .Some("other") })
+    }
+    let terms: Vec<mint.model.GlossaryProposal> = []
+    for name in ["Vector", " vector ", "  ", "scalar", "a", "b", "c", "d", "e"] {
+        terms.push(mint.model.GlossaryProposal { term: name.clone(), definition: "", avoid: [], evidence: "" })
+    }
+    let glossary = [mint.model.GlossaryTerm { id: "term_1", term: "VECTOR", definition: "", avoid: [], source_ref: .None, added_at: "", updated_at: "" }]
+    let wrap = clean_wrap(mint.model.SessionWrap { records, terms, summary: "  Good.  " }, "vectors", glossary)
+    assert wrap.summary == "Good."
+    assert wrap.records.len() == 4 && wrap.records[3].title == "r3"
+    assert wrap.records.all({ r => r.topic_id == .Some("vectors") })
+    let names: Vec<str> = []
+    for t in wrap.terms {
+        names.push(t.term.clone())
+    }
+    assert names == ["scalar", "a", "b", "c", "d"]
+}
