@@ -36,7 +36,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             // `Keychain.Live` keeps the Keychain it was provided with; everything inside sees the
             // in-memory copy.
             provide { Keychain.Live } {
-                provide { ui.desktop.CredentialHost.Memory, mint.sources.PdfKitSys, mint.sources.PdfReader.Native } { run_window() }
+                provide { ui.desktop.CredentialHost.Memory, mint.sources.PdfKitSys, mint.sources.PdfReader.Native, mint.platform.NativeHost } { run_window() }
             }
         }
     }
@@ -198,6 +198,44 @@ priv const KEY_COPY_FAILED: str = "The key was saved in the Keychain, but mint c
 /// oldest first, and answers it here. The workers never see a key change, so none can replay an
 /// older key after a newer change. A change the Keychain refuses is dropped and reported, so the
 /// in-memory copy never holds a key the Keychain lacks.
+/// The host handle each window's native views were last placed in; 0 while it is closed.
+@derive(Copy)
+priv struct Hosted { main: u64, lesson: u64, panel: u64 }
+
+/// Moves the native views of every window to where its last frame drew their slots, and removes
+/// those of a window that closed.
+priv fn host_views(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut hosted: Hosted) needs { mint.platform.NativeHost } {
+    hosted.main = host_window(mut r, Win.Main, hosted.main)
+    hosted.lesson = host_window(mut r, Win.Lesson, hosted.lesson)
+    hosted.panel = host_window(mut r, Win.Panel, hosted.panel)
+}
+
+priv fn host_window(mut r: ui.app.Runner<Win, mint.ui.Msg>, w: Win, was: u64) -> u64 needs { mint.platform.NativeHost } {
+    let handle = r.window_handle(w)
+    if was != 0 && was != handle {
+        let _ = mint.platform.drop_window(was)
+    }
+    if handle == 0 {
+        return 0
+    }
+    let changed = was != handle
+    let placements: Vec<ui.engine.SurfacePlacement> = []
+    if r.find_slot(w) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lw) {
+            changed = changed || lw.session.scene.surfaces_changed()
+            for at in lw.session.scene.surfaces() {
+                placements.push(at)
+            }
+            r.restore_slot(ix, move lw)
+        }
+    }
+    if changed {
+        let _ = mint.platform.place_surfaces(handle, placements.view_of())
+    }
+    handle
+}
+
 priv fn persist_keys(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen) needs { Keychain, ui.desktop.CredentialHost, ui.WindowHost, std.sys.Clock } {
     for key in s.app.take_key_changes() {
         let answer: mint.app.Msg = if keychain_refusal(key) is .Some(message) {
@@ -221,7 +259,7 @@ priv fn keychain_refusal(key: str) -> Option<str> needs { Keychain, ui.desktop.C
     .None
 }
 
-priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, http.Client, Keychain, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.desktop.Host, ui.WindowHost } {
+priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, http.Client, Keychain, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.desktop.Host, ui.WindowHost, mint.platform.NativeHost } {
     let .Some(dir) = data_dir() else {
         return 1
     }
@@ -247,9 +285,11 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
         let r = ui.app.Runner.open<Win, mint.ui.Msg>()
         let deltas: u64 = 0
         let io_pending: u64 = 0
+        let hosted = Hosted { main: 0, lesson: 0, panel: 0 }
         mint.app.with_workers(dir, p) {
             flush(mut s, p, mut io_pending)
             while turn(mut r, mut s, p, mut deltas, mut io_pending) {
+                host_views(mut r, mut hosted)
                 if s.local.picking_folder {
                     let picked = pick_folder()
                     let _ = r.send(mut s, Win.Main, mint.ui.Msg.FolderPicked(picked), mint.ui.update)

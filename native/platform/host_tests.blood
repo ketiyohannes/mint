@@ -1,0 +1,79 @@
+namespace mint.platform
+
+// These run against the shell's real `UiMetalView` class inside an unshown window, the same
+// hierarchy the shell builds. Nothing here puts a window on the screen.
+
+@derive(Copy)
+priv struct HostPage { show_reader: bool }
+
+@derive(Copy)
+priv enum HostMsg { Nothing }
+
+priv fn host_page(s: HostPage, mut v: ui.View<HostMsg>) {
+    v.col("page", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        v.rect("head", ui.Box { w: .Fill, h: .Fixed(100.0) })
+        if s.show_reader {
+            v.surface("reader", SLOT_READER, .Fill, .Fixed(200.0))
+        }
+        v.surface("note", SLOT_NOTE, .Fixed(300.0), .Fixed(150.0))
+    }
+}
+
+/// The placements Blood lays out for `s` in a 900 by 700 window.
+priv fn laid_out(s: HostPage) -> Vec<ui.engine.SurfacePlacement> {
+    let scene = ui.Scene.open<HostMsg>(4096, 900.0, 700.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, host_page)
+    let out: Vec<ui.engine.SurfacePlacement> = []
+    for p in scene.surfaces() { out.push(p) }
+    out
+}
+
+/// The slot's frame as the host sees it: x, y, w, h, then 1 when shown.
+priv fn frame_of(handle: u64, slot: u32) -> Option<(f32, f32, f32, f32, bool)> needs { NativeHost, std.mem.Arena } {
+    let f: [f32] = std.slice.new<f32>(5, 0.0)
+    if NativeHost.frame(handle, slot, mut f) != 1 { return .None }
+    .Some((f[0], f[1], f[2], f[3], f[4] == 1.0))
+}
+
+test "hosted views go where Blood drew their slots, y-down, and take the clicks there" {
+    provide { NativeHost, std.mem.Arena } {
+        let handle: u64 = 4101
+        assert NativeHost.offscreen(handle, 900.0, 700.0) == 1
+        let placements = laid_out(HostPage { show_reader: true })
+        assert place_surfaces(handle, placements.view_of()) == 2
+        let .Some((x, y, w, h, shown)) = frame_of(handle, SLOT_READER) else { assert false; return }
+        assert shown && x == 20.0 && y == 132.0 && w == 860.0 && h == 200.0
+        let .Some((nx, ny, nw, nh, note_shown)) = frame_of(handle, SLOT_NOTE) else { assert false; return }
+        assert note_shown && nx == 20.0 && ny == 344.0 && nw == 300.0 && nh == 150.0
+        assert NativeHost.hit(handle, 30.0, 140.0) == HIT_SLOT + SLOT_READER.to_u64()
+        assert NativeHost.hit(handle, 30.0, 350.0) == HIT_SLOT + SLOT_NOTE.to_u64()
+        assert NativeHost.hit(handle, 30.0, 40.0) == HIT_BLOOD
+        assert drop_window(handle) == 2
+    }
+}
+
+test "a slot no screen drew is hidden, comes back when drawn again, and goes when the window closes" {
+    provide { NativeHost, std.mem.Arena } {
+        let handle: u64 = 4102
+        assert NativeHost.offscreen(handle, 900.0, 700.0) == 1
+        assert place_surfaces(handle, laid_out(HostPage { show_reader: true }).view_of()) == 2
+        assert place_surfaces(handle, laid_out(HostPage { show_reader: false }).view_of()) == 1
+        let .Some((_, _, _, _, reader_shown)) = frame_of(handle, SLOT_READER) else { assert false; return }
+        assert !reader_shown
+        assert NativeHost.hit(handle, 30.0, 140.0) != HIT_SLOT + SLOT_READER.to_u64()
+        assert place_surfaces(handle, laid_out(HostPage { show_reader: true }).view_of()) == 2
+        let .Some((_, _, _, _, back)) = frame_of(handle, SLOT_READER) else { assert false; return }
+        assert back
+        assert drop_window(handle) == 2
+        assert frame_of(handle, SLOT_READER) is .None
+        assert NativeHost.hit(handle, 30.0, 140.0) == HIT_BLOOD
+    }
+}
+
+test "a window with no native view places nothing" {
+    provide { NativeHost } {
+        assert place_surfaces(4199, laid_out(HostPage { show_reader: true }).view_of()) == 0
+        assert drop_window(4199) == 0
+    }
+}
