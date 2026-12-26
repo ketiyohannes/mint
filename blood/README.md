@@ -137,7 +137,7 @@ provides it.
 | `packages/model/command_tests.blood` | request ids, coalescing, failure and refusal words, free text cut where Electron cuts it |
 | `packages/model/desk_tests.blood` | the desk follows events, `Started` and early changes; progress and ready PDF pages survive opening a class; an import's progress and the refresh it brings |
 | `packages/model/unknown_tests.blood` | fields a newer version wrote survive a save, also when list elements move |
-| `packages/model/{golden,ids,interface,records}_tests.blood` | model types against Electron's recorded answers, ids and stamps both ways, interface state, records |
+| `packages/model/{golden,ids,interface,records}_tests.blood` | model types against Electron's recorded answers, ids and stamps both ways, interface state as Electron's `localStorage` kept it (a blank draft goes, a check box that leaves the screen stops being shown, both lesson widths, web pages only), records |
 | `packages/policy/links_tests.blood` | finding links as Electron's links.ts does, replayed from its recorded answers |
 | `packages/policy/*_tests.blood` | web address policy: golden, hostile, oracle and parity cases |
 | `packages/store/store_tests.blood` | disk, documents, class folders, settings and the in-memory secret store |
@@ -158,18 +158,23 @@ provides it.
 | `app/notices_tests.blood` | a refused request shows one notice until it is dismissed; a draft reaches the desk in the same turn |
 | `app/intents_tests.blood` | intents wait for their own class to load and arrive once, in order |
 | `app/roundtrip_tests.blood` | commands and events over real threads and the wake pipe |
-| `app/stop_tests.blood` | Stop while more jobs than threads are stalled |
+| `app/stop_tests.blood` | Stop while more jobs than threads are stalled; Stop behind a held save is answered once the save ends |
 | `app/term_tests.blood` | a stopped or deleted job's children get SIGTERM, then SIGKILL after the grace period; quit inside it |
 | `app/group_tests.blood` | a child that keeps starting others leaves nothing in its group once its job ends it (50 runs) |
 | `app/stderr_tests.blood` | a child that writes 512 MiB to stderr leaves mint's memory bounded, its stdout whole and its stderr's tail kept |
 | `app/import_tests.blood` | an import over real threads: not in this build, stopped through its request id, placed |
 | `app/delete_tests.blood` | deleting a class answers its live requests and drops their late results |
-| `app/burst_tests.blood` | edits during a stalled save stay bounded and keep the last text; a full backlog refuses |
-| `app/{turn,wake,child,quit,data}_tests.blood` | the UI turn, waking (8 s of racy rounds, at least 2,000 of them split), children, quit by the deadline and its own kill of children that ignore SIGTERM, data folder |
+| `app/burst_tests.blood` | every edit of a burst is sent while a save is held, the queues stay bounded and the last text is kept; a full backlog refuses |
+| `app/{turn,wake,child,quit,data}_tests.blood` | the UI turn, waking (at least 8 s of rounds, and on until 2,000 of them were split), children, quit by the deadline while another thread holds the children's lock and its own kill of children that ignore SIGTERM, data folder |
 | `app/secret_tests.blood` | a secret from the root reaches the store; refused, stopped, queued at quit or with no room; Save key through a secure field open while settings shows it |
 | `app/hooks_tests.blood` | the scripted provider, the held disk save, what a failed job shows, a child's environment and folder |
 | `app/started_tests.blood` | interface state from one run is on the desk in the next; an unreadable document is kept aside |
 | `packages/testhost/testhost_tests.blood` | step mapping, blank-frame detection, guard on a null host |
+
+The threaded tests prove by order, not by speed: a save, a lock or a child is held until the test
+has seen what it must. A clock only caps how long a failing run waits, or is mint's own deadline,
+as quit's is. Timings are printed, not asserted; the plan's speed budgets are for `scripts/perf`
+on an idle Mac.
 
 CI (`.github/workflows/blood.yml`) installs the pinned release archive, verifies its SHA-256,
 runs `scripts/check`, then probes Metal with `scripts/render --allow-no-gpu`, because GitHub's
