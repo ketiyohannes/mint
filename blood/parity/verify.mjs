@@ -21,6 +21,10 @@ SNN) and nothing else, then fails naming each listed test that:
   failed     it ran and failed
   no runner  its kind has no runner yet; it fails until the slice that brings one lands
   stale      the results belong to another commit or to a dirty tree
+A perf test also fails as:
+  over budget  the median of a figure with a budget is over it
+  no samples   a figure with a budget has fewer samples than the runs
+  no budget    the scenario states no budget
 
 Test ids. A part's test id is "<item>.<n>", such as F-027.1, and the test that proves it carries
 the id in brackets in its own name, so the name is the only list:
@@ -32,6 +36,9 @@ which runner a kind uses and which slice brings it. Runners this script knows:
   blood-test  blood --json test --engine native -k "[id]"..., verdict cache off, plus blood --json lint
   e2e         blood/scripts/e2e --json FILE -k "[id]"..., which builds its own test host first; a test
               that ends without asserting is empty, and one with no Metal device is refused
+  perf        blood/scripts/perf --json FILE -k "[id]"..., the same way; the id is in the scenario's
+              title, and it passes only when every run ran and each budgeted median, worked out
+              here from the samples, is within its budget
 Any other runner named in the table fails its parts until it is added here. A runner script that
 takes -k and --json and writes the same results file as scripts/e2e (scripts/lib/e2e-run.mjs) is
 one line: RUNNERS.<name> = scriptRunner('<name>').
@@ -127,62 +134,126 @@ function bloodTest(ids, cwd, blood) {
   return out
 }
 
-// A runner script under blood/scripts/ (e2e, and later perf): one run for every listed id, read
-// back from the results file it writes. In a throwaway copy it is the copy's own script, so the
-// copy builds and runs its own test host.
+// A runner script under blood/scripts/ (e2e, perf): one run for every listed id, read back from
+// the results file it writes. In a throwaway copy it is the copy's own script, so the copy builds
+// and runs its own test host. Gives the report, or a refusal for every id.
+function runScript(name, ids, cwd, blood) {
+  const script = path.join(cwd, 'scripts', name)
+  if (!fs.existsSync(script)) return { refused: 'scripts/' + name + ' does not exist' }
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mint-verify-' + name + '-'))
+  try {
+    const file = path.join(tmp, 'results.json')
+    const r = spawnSync(script, ['--json', file, ...ids.flatMap((id) => ['-k', tag(id)])], { cwd, encoding: 'utf8', maxBuffer: 1 << 28, env: { ...process.env, BLOOD: blood } })
+    let report
+    try {
+      report = JSON.parse(fs.readFileSync(file, 'utf8'))
+    } catch {
+      return { refused: 'scripts/' + name + ' wrote no results (exit ' + r.status + '): ' + (r.stderr || r.stdout || '').trim().split('\n').slice(-3).join(' | ') }
+    }
+    if (report.build && !report.build.ok) return { refused: first(report.build.detail) }
+    return { report }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+}
+
+// The one test of a runner's report that carries id, or the status saying why there is none.
+function soleTest(report, id) {
+  const hits = (report.tests ?? []).filter((t) => String(t.name).includes(tag(id)))
+  if (!hits.length) {
+    const unloaded = (report.refused ?? []).map((f) => f.file)
+    return unloaded.length ? { status: 'refused', detail: 'no test carries ' + tag(id) + ', and these scenarios did not load: ' + unloaded.join(', ') } : null
+  }
+  if (hits.length > 1) return { status: 'duplicate', detail: hits.length + ' tests carry ' + tag(id) + ': ' + [...new Set(hits.map((t) => t.name))].join('; ') }
+  return { test: hits[0] }
+}
+
 const SCRIPT_STATUS = { passed: 'passed', failed: 'failed', empty: 'empty', skipped: 'skipped' }
 
 function scriptRunner(name) {
   return (ids, cwd, blood) => {
     const out = Object.fromEntries(ids.map((id) => [id, { status: 'missing', detail: 'no ' + name + ' test carries ' + tag(id) + ' in its name' }]))
     if (!ids.length) return out
-    const script = path.join(cwd, 'scripts', name)
-    const refuseAll = (detail) => {
-      for (const id of ids) out[id] = { status: 'refused', detail }
-      return out
-    }
-    if (!fs.existsSync(script)) return refuseAll('scripts/' + name + ' does not exist')
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mint-verify-' + name + '-'))
-    try {
-      const file = path.join(tmp, 'results.json')
-      const r = spawnSync(script, ['--json', file, ...ids.flatMap((id) => ['-k', tag(id)])], { cwd, encoding: 'utf8', maxBuffer: 1 << 28, env: { ...process.env, BLOOD: blood } })
-      let report
-      try {
-        report = JSON.parse(fs.readFileSync(file, 'utf8'))
-      } catch {
-        return refuseAll('scripts/' + name + ' wrote no results (exit ' + r.status + '): ' + (r.stderr || r.stdout || '').trim().split('\n').slice(-3).join(' | '))
+    const { report, refused } = runScript(name, ids, cwd, blood)
+    for (const id of ids) {
+      if (refused) {
+        out[id] = { status: 'refused', detail: refused }
+        continue
       }
-      if (report.build && !report.build.ok) return refuseAll(first(report.build.detail))
-      const unloaded = (report.refused ?? []).map((f) => f.file)
-      for (const id of ids) {
-        const hits = (report.tests ?? []).filter((t) => String(t.name).includes(tag(id)))
-        if (!hits.length) {
-          if (unloaded.length) out[id] = { status: 'refused', detail: 'no test carries ' + tag(id) + ', and these scenarios did not load: ' + unloaded.join(', ') }
-          continue
-        }
-        const names = [...new Set(hits.map((t) => t.name))]
-        if (hits.length > 1) {
-          out[id] = { status: 'duplicate', detail: hits.length + ' tests carry ' + tag(id) + ': ' + names.join('; ') }
-          continue
-        }
-        const t = hits[0]
-        const status = SCRIPT_STATUS[t.status] ?? 'refused'
-        const detail =
-          t.status === 'no gpu'
-            ? (first(t.detail).startsWith('no Metal device') ? '' : 'no Metal device: ') + first(t.detail)
-            : status === 'passed'
-              ? t.asserts + ' asserts, ' + t.ms + ' ms'
-              : first(t.detail)
-        out[id] = { status, name: t.name, detail }
+      const one = soleTest(report, id)
+      if (!one) continue
+      if (!one.test) {
+        out[id] = one
+        continue
       }
-      return out
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true })
+      const t = one.test
+      const status = SCRIPT_STATUS[t.status] ?? 'refused'
+      const detail =
+        t.status === 'no gpu'
+          ? (first(t.detail).startsWith('no Metal device') ? '' : 'no Metal device: ') + first(t.detail)
+          : status === 'passed'
+            ? t.asserts + ' asserts, ' + t.ms + ' ms'
+            : first(t.detail)
+      out[id] = { status, name: t.name, detail }
     }
+    return out
   }
 }
 
-const RUNNERS = { 'blood-test': bloodTest, e2e: scriptRunner('e2e') }
+const median = (xs) => {
+  const s = [...xs].sort((a, b) => a - b)
+  return s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2
+}
+
+// perf: a listed scenario passes only when every run ran and the median of each budgeted figure,
+// worked out here from its samples rather than taken from the runner's verdict, is within budget.
+function perfRunner(ids, cwd, blood) {
+  const out = Object.fromEntries(ids.map((id) => [id, { status: 'missing', detail: 'no perf scenario carries ' + tag(id) + ' in its title' }]))
+  if (!ids.length) return out
+  const { report, refused } = runScript('perf', ids, cwd, blood)
+  for (const id of ids) {
+    if (refused) {
+      out[id] = { status: 'refused', detail: refused }
+      continue
+    }
+    const one = soleTest(report, id)
+    if (!one) continue
+    if (!one.test) {
+      out[id] = one
+      continue
+    }
+    const t = one.test
+    const name = t.name
+    if (t.status === 'no gpu') {
+      out[id] = { status: 'refused', name, detail: (first(t.detail).startsWith('no Metal device') ? '' : 'no Metal device: ') + first(t.detail) }
+      continue
+    }
+    const runs = Number(report.runs) > 0 ? Number(report.runs) : 1
+    const failedRun = (t.runs ?? []).find((r) => !r.ok)
+    if (t.status === 'failed' || failedRun || (t.runs ?? []).length < runs) {
+      out[id] = { status: 'failed', name, detail: first(t.detail) || (failedRun ? 'run ' + failedRun.run + ' failed' : (t.runs ?? []).length + ' of ' + runs + ' runs ran') }
+      continue
+    }
+    const budgeted = Object.entries(t.metrics ?? {}).filter(([, m]) => typeof m.budget === 'number')
+    if (!budgeted.length) {
+      out[id] = { status: 'no budget', name, detail: 'the scenario states no budget, so nothing can be within one' }
+      continue
+    }
+    const short = budgeted.filter(([, m]) => !Array.isArray(m.samples) || m.samples.filter((x) => typeof x === 'number' && Number.isFinite(x)).length < runs)
+    if (short.length) {
+      out[id] = { status: 'no samples', name, detail: short.map(([k, m]) => k + ' has ' + (Array.isArray(m.samples) ? m.samples.length : 0) + ' of ' + runs + ' samples').join('; ') }
+      continue
+    }
+    const figures = budgeted.map(([k, m]) => ({ k, unit: m.unit, budget: m.budget, median: median(m.samples) }))
+    const over = figures.filter((f) => f.median > f.budget)
+    const say = (f) => f.k + ' median ' + Math.round(f.median * 10) / 10 + ' ' + f.unit + ' of ' + f.budget
+    if (over.length) out[id] = { status: 'over budget', name, detail: over.map(say).join('; ') }
+    else out[id] = { status: 'passed', name, detail: figures.map(say).join('; ') + (t.provisional ? '; provisional, other builds ran' : '') }
+  }
+  return out
+}
+
+const RUNNERS = { 'blood-test': bloodTest, e2e: scriptRunner('e2e'), perf: perfRunner }
 
 function runAll(listed, kinds, bloodDir, blood) {
   const results = {}

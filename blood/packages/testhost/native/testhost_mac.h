@@ -11,3 +11,7 @@ NSDictionary *mint_testhost_blocked(void);
 NSString *mint_testhost_clipboard(void);
 int mint_testhost_tree(pid_t *out, int cap);
 int32_t mint_testhost_onscreen(void);
+void mint_testhost_measure_after_guard(void);
+void mint_testhost_measure_start(void);
+NSDictionary *mint_testhost_startup(void);
+int mint_testhost_measured_tree(pid_t *out, int cap);

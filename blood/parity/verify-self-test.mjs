@@ -9,8 +9,9 @@ import { fileURLToPath } from 'node:url'
 
 const VERIFY = fileURLToPath(new URL('./verify.mjs', import.meta.url))
 const SCRIPTS = fileURLToPath(new URL('../scripts/', import.meta.url))
-// The e2e runner as it is in this repository, copied into the fixture so verify drives the real one.
-const RUNNER = ['e2e', 'lib/e2e.mjs', 'lib/e2e-run.mjs', 'lib/e2e-cli.mjs', 'lib/testhost.mjs']
+// The e2e and perf runners as they are in this repository, copied into the fixture so verify
+// drives the real ones.
+const RUNNER = ['e2e', 'perf', 'lib/e2e.mjs', 'lib/e2e-run.mjs', 'lib/e2e-cli.mjs', 'lib/testhost.mjs', 'lib/perf.mjs', 'lib/perf-run.mjs', 'lib/perf-cli.mjs']
 
 const TESTS = `namespace fx;
 
@@ -63,6 +64,23 @@ test('[T-E2EGPU.1] drawing needs a Metal device', () => {
 
 const E2E_SOURCE = '// Small arithmetic for the end-to-end fixture.\nexport const double = (x) => x * 2\n'
 
+// Performance scenarios need no test host either: each run returns its figures, one file each.
+const perfScenario = (id, title, figures, budget = { ms: 20 }) =>
+  "import { scenario } from '../../scripts/lib/perf.mjs'\n\n" +
+  'scenario({\n' +
+  '  title: ' + JSON.stringify('[' + id + '.1] ' + title) + ',\n' +
+  "  units: { ms: 'ms', mib: 'MiB' },\n" +
+  '  budget: ' + JSON.stringify(budget) + ',\n' +
+  '  run: () => (' + figures + ')\n' +
+  '})\n'
+
+const PERF = {
+  'fx-pass': perfScenario('T-PERFPASS', 'doubling takes 10 ms of its 20', '{ ms: 10, mib: 4 }'),
+  'fx-over': perfScenario('T-PERFOVER', 'doubling takes 30 ms of its 20', '{ ms: 30, mib: 4 }'),
+  'fx-none': perfScenario('T-PERFNONE', 'doubling reports no time', '{ mib: 4 }'),
+  'fx-unbudgeted': perfScenario('T-PERFNOBUDGET', 'doubling has no budget', '{ ms: 10, mib: 4 }', {})
+}
+
 const CASES = [
   // [slice, kind, test id, how verify must fail (null: it must pass)]
   ['SPASS', 'unit', 'T-PASS', null],
@@ -71,7 +89,7 @@ const CASES = [
   ['SEMPTY', 'unit', 'T-EMPTY', 'empty'],
   ['SFAIL', 'unit', 'T-FAIL', 'failed'],
   ['SDUP', 'unit', 'T-DUP', 'duplicate'],
-  ['SRUNNER', 'perf', 'T-PERF', 'no runner'],
+  ['SRUNNER', 'picture', 'T-PICTURE', 'no runner'],
   ['SBREAK', 'unit', 'T-BREAK', null],
   ['SUNBROKEN', 'unit', 'T-UNBROKEN', 'unbroken'],
   ['SNOBREAK', 'unit', 'T-NOBREAK', 'no break'],
@@ -84,7 +102,12 @@ const CASES = [
   ['SE2EDUP', 'e2e', 'T-E2EDUP', 'duplicate'],
   ['SE2EGPU', 'e2e', 'T-E2EGPU', 'refused'],
   ['SE2EBREAK', 'e2e', 'T-E2EBREAK', null],
-  ['SE2EREFUSE', 'e2e', 'T-E2EREFUSE', 'refused']
+  ['SE2EREFUSE', 'e2e', 'T-E2EREFUSE', 'refused'],
+  ['SPERFPASS', 'perf', 'T-PERFPASS', null],
+  ['SPERFMISSING', 'perf', 'T-PERFMISSING', 'missing'],
+  ['SPERFOVER', 'perf', 'T-PERFOVER', 'over budget'],
+  ['SPERFNONE', 'perf', 'T-PERFNONE', 'no samples'],
+  ['SPERFNOBUDGET', 'perf', 'T-PERFNOBUDGET', 'no budget']
 ]
 
 // Cases that need a later commit of the fixture, run after the rest.
@@ -94,7 +117,7 @@ function registry() {
   const slices = { S00: { needs: [], packages: [] } }
   for (const [s] of CASES) slices[s] = { needs: ['S00'], packages: [] }
   return {
-    kinds: { unit: { runner: 'blood-test', from: 'S00' }, e2e: { runner: 'e2e', from: 'S00' }, perf: { runner: 'perf', from: 'S00' } },
+    kinds: { unit: { runner: 'blood-test', from: 'S00' }, e2e: { runner: 'e2e', from: 'S00' }, perf: { runner: 'perf', from: 'S00' }, picture: { runner: 'picture', from: 'S03' } },
     slices,
     features: CASES.map(([s, kind, id]) => ({ id, name: id, slice: s, parts: [{ test: id + '.1', kind, proves: s, does: 'The fixture case ' + id + '.' }] }))
   }
@@ -124,7 +147,8 @@ export function selfTest(blood) {
       'blood/pkg/fx_tests.blood': TESTS,
       'blood/parity/registry.json': JSON.stringify(registry(), null, 1) + '\n',
       'blood/app/e2e/fx.mjs': E2E_SOURCE,
-      'blood/app/e2e/fx.e2e.mjs': SCENARIOS
+      'blood/app/e2e/fx.e2e.mjs': SCENARIOS,
+      ...Object.fromEntries(Object.entries(PERF).map(([name, text]) => ['blood/app/perf/' + name + '.perf.mjs', text]))
     })
     for (const f of RUNNER) {
       fs.mkdirSync(path.dirname(path.join(dir, 'blood/scripts', f)), { recursive: true })

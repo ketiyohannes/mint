@@ -28,7 +28,7 @@ Exit: 0 every test passed, 1 a test failed, ended without asserting, or a scenar
       2 usage or no test matched, 10 no Metal device (and nothing else failed).
 `
 
-class Usage extends Error {}
+export class Usage extends Error {}
 
 function parse(argv) {
   const o = { filters: [], timeout: 60, json: null, build: true, list: false, files: [] }
@@ -55,19 +55,20 @@ function parse(argv) {
   return o
 }
 
-export function scenarioFiles(dir = BLOOD_DIR) {
+// kind is e2e or perf: app/<kind>/*.<kind>.mjs, then packages/*/<kind>/*.<kind>.mjs.
+export function scenarioFiles(dir = BLOOD_DIR, kind = 'e2e') {
   const files = []
   const add = (d) => {
     if (!fs.existsSync(d)) return
-    for (const f of fs.readdirSync(d).sort()) if (f.endsWith('.e2e.mjs')) files.push(path.join(d, f))
+    for (const f of fs.readdirSync(d).sort()) if (f.endsWith('.' + kind + '.mjs')) files.push(path.join(d, f))
   }
-  add(path.join(dir, 'app/e2e'))
+  add(path.join(dir, 'app', kind))
   const pkgs = path.join(dir, 'packages')
-  if (fs.existsSync(pkgs)) for (const p of fs.readdirSync(pkgs).sort()) add(path.join(pkgs, p, 'e2e'))
+  if (fs.existsSync(pkgs)) for (const p of fs.readdirSync(pkgs).sort()) add(path.join(pkgs, p, kind))
   return files
 }
 
-function build() {
+export function build() {
   if (!fs.existsSync(path.join(BLOOD_DIR, 'packages/testhost/package.blood'))) return { ok: true, detail: 'no test host package here; nothing to build' }
   const blood = bloodBin()
   if (!blood) return { ok: false, detail: 'blood not found; install 0.0.22 or set BLOOD' }
@@ -202,7 +203,8 @@ function cleanExit(code) {
   process.exit(code)
 }
 
-export async function cli(argv) {
+// The entry point of scripts/e2e, and of scripts/perf with its own name, usage and main.
+export async function cli(argv, { name = 'e2e', help = usage, run = main } = {}) {
   process.on('SIGINT', () => cleanExit(130))
   process.on('SIGTERM', () => cleanExit(143))
   process.on('SIGHUP', () => cleanExit(129))
@@ -210,16 +212,16 @@ export async function cli(argv) {
   let code
   try {
     if (argv.includes('-h') || argv.includes('--help')) {
-      console.log(usage())
+      console.log(help())
       code = 0
-    } else code = await main(argv)
+    } else code = await run(argv)
   } catch (e) {
     if (!(e instanceof Usage)) {
       console.error(e?.stack ?? String(e))
       cleanExit(1)
     }
-    console.error('e2e: ' + e.message)
-    console.error(usage())
+    console.error(name + ': ' + e.message)
+    console.error(help())
     code = 2
   }
   if (liveApps().length) await closeAll()
