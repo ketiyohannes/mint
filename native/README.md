@@ -1,0 +1,57 @@
+# mint native
+
+The core of mint rewritten as a native macOS app in [Blood](https://github.com/anomalyco/blood) (toolchain 0.0.22,
+pinned in `package.blood`). The Electron app in the repository root stays the reference for behaviour.
+
+## Commands
+
+Run these in `native/` with `~/.blood/bin` on `PATH`.
+
+| Command                             | What it does                                               |
+| ----------------------------------- | ---------------------------------------------------------- |
+| `blood test`                        | Unit tests (`*_tests.blood` beside each file).             |
+| `blood check`                       | Types, ownership and effects for the whole package.        |
+| `blood lint`                        | Style and dead-code lints.                                 |
+| `blood build mint.main -o out/mint` | Builds the app binary.                                     |
+| `out/mint --smoke`                  | Starts headless and exits; never opens a window.           |
+
+Do not run `blood run` or `out/mint` without `--smoke`: it opens a window on your screen.
+
+## Modules
+
+Root namespace `mint`, one folder per module:
+
+| Folder      | Holds                                                                                             |
+| ----------- | ------------------------------------------------------------------------------------------------- |
+| `model/`    | Plain domain types with `@derive(std.Json)`, ids (`new_id`) and timestamps (`iso`, `now_iso`).    |
+| `store/`    | Data folder, atomic JSON files, settings, the Keychain secret.                                    |
+| `learning/` | Deterministic rules: mastery, topic status, reviews, independence, curriculum checks.             |
+| `sources/`  | PDF, Markdown and text import into sections and blocks; `content.md` rendering.                   |
+| `agent/`    | The `Runtime` service (`runtime.blood`) and its Live (Messages API) and Demo layers.              |
+| `jobs/`     | Prompts, JSON schemas, output checks and Demo answers for each model job.                         |
+| `app/`      | `State`, `Msg` and the pure `update`; the outbox the main loop hands to the IO and model workers. |
+| `ui/`       | Views drawn with `pkg/ui`.                                                                        |
+| `main.blood`| The window loop and the two workers.                                                              |
+
+Only `store/` and `agent/` reach the outside world, through services that tests replace (`std.sys.MemFs`,
+`http.Client.Stub`, `CredentialHost.Memory`, the Demo runtime). Model output changes state only after it decodes and
+passes a check in code, and every job has a Demo answer.
+
+## JSON compatibility
+
+`model/` reads and writes the Electron app's files: camelCase keys, string enums such as `"in-progress"`, tagged
+unions on `kind`. Optional TS fields are `Option` and are left out when empty. Differences:
+
+- Enums list the ported scope only (for example `SourceKind` is `pdf | markdown | text`), so a record of a dropped
+  kind fails to decode and the store skips it. `ClassMode` keeps `simple` and `quick` so such classes are recognised.
+- Fields of dropped features (fonts, focus, trusted domains, video ids) are skipped on read and not written.
+- `settings.json` and `class.json` gain `schemaVersion: 1`; a file without it reads as version 0.
+- `WidgetAnswer` never touches disk; skipping questions is its own `skip-questions` variant.
+
+## Scope
+
+Kept: course mode with the learner's own materials (PDF, Markdown, text), the Teach tutor style, the Claude Messages API
+and Demo runtimes, the learning rules, atomic JSON state, settings and the Keychain key.
+
+Dropped: Simple and Quick modes, the Coach style UI, trusted-source search, diagrams, learner code, Codex, YouTube,
+Word, HTML, notes, annotations, the updater, popout windows and exports.

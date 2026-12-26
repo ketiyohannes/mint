@@ -1,0 +1,194 @@
+namespace mint.model
+
+// Samples are shaped as the Electron app writes them (`src/shared/types.ts`, `JSON.stringify`).
+
+priv fn round_trips<T: std.Json + std.Eq>(value: T) -> bool {
+    try { std.json.decode<T>(std.json.encode(value))? == value } catch { std.json.Bad { .. } => false }
+}
+
+test "a curriculum with nested milestones, topics and sources reads from TS JSON and round-trips" {
+    let text = r#"{
+      "version": 2,
+      "updatedAt": "2026-01-01T00:00:00.000Z",
+      "summary": "Linear algebra for graphics.",
+      "project": { "title": "A tiny renderer", "deliverable": "A spinning cube" },
+      "assumptions": ["Knows high-school algebra"],
+      "cadence": "Three short sessions a week",
+      "milestones": [
+        {
+          "id": "m1",
+          "title": "Vectors",
+          "deliverable": "Move a point",
+          "topics": [
+            {
+              "id": "vectors",
+              "title": "Vectors",
+              "objective": "Add and scale vectors",
+              "prerequisites": [],
+              "sources": [{ "sourceId": "src_0123456789ab", "section": "p. 12" }],
+              "practice": "Add two arrows",
+              "gate": "Explain addition"
+            },
+            {
+              "id": "dot",
+              "title": "Dot product",
+              "objective": "Use the dot product",
+              "prerequisites": ["vectors"],
+              "sources": [{ "sourceId": "src_0123456789ab", "section": "Dot product", "note": "Skip the proof" }],
+              "practice": "Angle between arrows",
+              "gate": "Tell when two vectors are orthogonal"
+            }
+          ]
+        }
+      ]
+    }"#
+    let plan = std.json.decode<Curriculum>(text)?
+    assert plan.version == 2 && plan.removed.len() == 0
+    assert plan.project == .Some(Project { title: "A tiny renderer", deliverable: "A spinning cube" })
+    let dot = plan.milestones[0].topics[1].clone()
+    assert dot.prerequisites == ["vectors"]
+    assert dot.sources[0] == SourceRef { source_id: "src_0123456789ab", section: "Dot product", note: .Some("Skip the proof") }
+    assert plan.milestones[0].topics[0].sources[0].note == .None
+    assert round_trips(plan.clone())
+
+    let encoded = std.json.encode(plan.clone())
+    assert encoded.contains(r#""sourceId":"src_0123456789ab","section":"p. 12"}"#)
+    assert !encoded.contains("removed") && !encoded.contains("source_id")
+
+    let unplanned = std.json.decode<Curriculum>(text.replace(r#"{ "title": "A tiny renderer", "deliverable": "A spinning cube" }"#, "null"))?
+    assert unplanned.project == .None
+    assert std.json.encode(unplanned).contains(r#""project":null"#)
+}
+
+test "a proposal keeps its status and repairs" {
+    let text = r#"{"id":"prop_aaaaaaaaaaaa","createdAt":"2026-01-01T00:00:00.000Z","reason":"First plan","curriculum":{"version":1,"updatedAt":"2026-01-01T00:00:00.000Z","summary":"","project":null,"assumptions":[],"cadence":"","milestones":[],"removed":["Old lesson"]},"status":"pending","repairs":["Dropped an unknown prerequisite"]}"#
+    let proposal = std.json.decode<CurriculumProposal>(text)?
+    assert proposal.status == .Pending && proposal.curriculum.removed == ["Old lesson"]
+    assert std.json.encode(proposal) == text
+}
+
+test "the progress map reads TS checks records and writes the same JSON" {
+    let text = r#"{"vectors":{"topicId":"vectors","status":"in-progress","checks":{"explain":{"passed":true,"at":"2026-01-02T10:00:00.000Z","sessionId":"ses_0123456789ab"},"apply":{"passed":false},"distinguish":{"passed":false}},"required":["explain","apply"],"reviewStage":0,"lastStudiedAt":"2026-01-02T10:00:00.000Z"},"dot":{"topicId":"dot","status":"locked","checks":{"explain":{"passed":false},"apply":{"passed":false},"distinguish":{"passed":false}},"reviewStage":0}}"#
+    let progress = std.json.decode<Map<str, TopicProgress>>(text)?
+    let vectors = progress.get("vectors")?
+    assert vectors.status == .InProgress
+    assert vectors.checks.explain.passed && vectors.checks.explain.session_id == .Some("ses_0123456789ab")
+    assert !vectors.checks.apply.passed && vectors.checks.apply.at == .None
+    assert vectors.required == .Some([CheckKind.Explain, CheckKind.Apply])
+    assert vectors.next_review_at == .None
+    let dot = progress.get("dot")?
+    assert dot.status == .Locked && dot.required == .None && dot.checks == CheckStates.unpassed()
+    assert std.json.encode(progress) == text
+}
+
+test "a session with its optional fields absent reads and writes without them" {
+    let text = r#"{"id":"ses_0123456789ab","classId":"class_0123456789ab","topicId":"vectors","type":"learn","phase":"explain","startedAt":"2026-01-02T10:00:00.000Z","prompts":{},"attempts":[]}"#
+    let session = std.json.decode<Session>(text)?
+    assert session.kind == .Learn && session.phase == .Explain
+    assert session.ended_at == .None && session.brief == .None && session.wrap == .None && session.code_checks == .None
+    assert session.prompts == CheckTexts.empty()
+    assert std.json.encode(session) == text
+}
+
+test "a finished session keeps its brief, attempts, verdicts and wrap" {
+    let text = r#"{"id":"ses_1","classId":"class_1","topicId":"vectors","type":"review","phase":"wrap","startedAt":"2026-01-02T10:00:00.000Z","endedAt":"2026-01-02T10:30:00.000Z","brief":{"win":"Add vectors","whyItMatters":"Everything moves","readings":[{"sourceId":"src_1","section":"p. 12"}],"questions":["What is a vector?"]},"prompts":{"explain":"Explain addition."},"codeChecks":{"apply":"python"},"attempts":[{"id":"att_1","kind":"explain","prompt":"Explain addition.","answer":"Tip to tail.","at":"2026-01-02T10:10:00.000Z","verdict":{"result":"partial","feedback":"Close. [[cite:src_1|p. 12]]","misconceptions":["Order matters"]}}],"wrap":{"records":[{"title":"Adds vectors","body":"Tip to tail","evidence":"att_1","kind":"understanding","topicId":"vectors"}],"terms":[{"term":"vector","definition":"An arrow","avoid":["scalar"],"evidence":"att_1"}],"summary":"Good start."}}"#
+    let session = std.json.decode<Session>(text)?
+    assert session.kind == .Review
+    assert session.prompts.explain == .Some("Explain addition.") && session.prompts.apply == .None
+    assert session.code_checks is .Some(c) && c.apply == .Some("python")
+    assert session.attempts[0].verdict is .Some(v) && v.result == .Partial
+    assert session.wrap is .Some(w) && w.records[0].kind == .Understanding && w.terms[0].avoid == ["scalar"]
+    assert std.json.encode(session) == text
+}
+
+test "a thread with a questions widget and a source anchor round-trips" {
+    let text = r#"{"id":"thr_0123456789ab","classId":"class_1","anchor":{"kind":"source","sourceId":"src_1","sectionLabel":"p. 12","ranges":[{"blockId":"s0b1","start":0,"end":12}],"quote":"A vector has"},"title":"Vectors","messages":[{"id":"msg_1","role":"user","text":"What is this?","at":"2026-01-02T10:00:00.000Z"},{"id":"msg_2","role":"tutor","text":"A few questions first.","at":"2026-01-02T10:00:05.000Z","rung":4,"widget":{"kind":"questions","questions":[{"id":"q1","header":"Goal","question":"Why are you learning this?","options":[{"label":"Work","description":"For my job"},{"label":"Fun"}],"multiSelect":false}],"answers":{"q1":["Work"]}}},{"id":"msg_3","role":"tutor","text":"Sorry.","at":"2026-01-02T10:01:00.000Z","error":true}],"rung":2,"pinned":false,"sessionId":"ses_1","createdAt":"2026-01-02T10:00:00.000Z","updatedAt":"2026-01-02T10:01:00.000Z"}"#
+    let thread = std.json.decode<Thread>(text)?
+    assert thread.anchor is .Source { section_label, ranges, .. } && section_label == "p. 12" && ranges[0].end == 12
+    assert thread.messages[0].role == .User && thread.messages[0].widget == .None
+    assert thread.messages[1].rung == .Some(RUNG_EXPLANATION)
+    let .Some(Widget.Questions { questions, answers, skipped }) = thread.messages[1].widget.clone() else {
+        assert false
+        return
+    }
+    assert questions[0].options[1].description == .None && !questions[0].multi_select
+    assert answers is .Some(a) && a.get("q1")? == ["Work"]
+    assert skipped == .None
+    assert thread.messages[2].error == .Some(true)
+    assert std.json.encode(thread) == text
+}
+
+test "every kept widget and anchor kind reads its TS shape" {
+    let widgets = [
+        (r#"{"kind":"plan","version":3}"#, Widget.Plan { version: 3 }),
+        (r#"{"kind":"lesson","sessionId":"ses_1"}"#, Widget.Lesson { session_id: "ses_1" }),
+        (
+            r#"{"kind":"quiz","title":"Check","questions":[{"prompt":"2+2?","options":["3","4"],"answer":1,"explanation":"Count."}],"choices":[1]}"#,
+            Widget.Quiz {
+                title: "Check",
+                questions: [QuizQuestion { prompt: "2+2?", options: ["3", "4"], answer: 1, explanation: "Count." }],
+                choices: .Some([1]),
+            },
+        ),
+    ]
+    for (text, widget) in widgets {
+        assert std.json.decode<Widget>(text)? == widget && std.json.encode(widget) == text
+    }
+    let anchors = [
+        (r#"{"kind":"general"}"#, Anchor.General { context: .None }),
+        (r#"{"kind":"message","threadId":"thr_1","messageId":"msg_1","quote":"so"}"#, Anchor.Message { thread_id: "thr_1", message_id: "msg_1", quote: "so" }),
+    ]
+    for (text, anchor) in anchors {
+        assert std.json.decode<Anchor>(text)? == anchor && std.json.encode(anchor) == text
+    }
+    let skip = WidgetAnswer.SkipQuestions
+    assert round_trips(skip) && round_trips(WidgetAnswer.Quiz { choices: [0, 2] })
+}
+
+test "settings read TS keys, skip unported ones and default missing ones" {
+    let text = r#"{"provider":"demo","claudeModel":"claude-sonnet-5-6","codexModel":"","trustedDomains":["arxiv.org"],"theme":"dark","font":"inter","lessonView":"dock","studyDepth":"standard","tutorStyle":"coach","focus":{"block":25}}"#
+    let settings = std.json.decode<Settings>(text)?
+    assert settings == Settings { provider: .Demo, claude_model: "claude-sonnet-5-6", study_depth: .Standard, tutor_style: .Coach, theme: .Dark, schema_version: 0 }
+    assert std.json.decode<Settings>("{}")? == Settings {}
+    let fresh = Settings.defaults()
+    assert fresh.provider == .Claude && fresh.study_depth == .Thorough && fresh.theme == .Light && fresh.schema_version == SCHEMA_VERSION
+    assert std.json.encode(fresh) == r#"{"provider":"claude","claudeModel":"","studyDepth":"thorough","tutorStyle":"teach","theme":"light","schemaVersion":1}"#
+    assert (try std.json.decode<Settings>(r#"{"provider":"codex"}"#)).is_err()
+}
+
+test "class meta reads a TS class without mode and keeps an open lesson" {
+    let text = r#"{"id":"class_0123456789ab","title":"New class","createdAt":"2026-01-01T00:00:00.000Z","updatedAt":"2026-01-01T00:00:00.000Z","stage":"intake","mission":{"topic":"","why":"","successLooksLike":[],"constraints":[],"outOfScope":[]},"intake":{"timeline":"","timePerWeek":"","sessionLength":"","priorExperience":"","preferences":"","materialsMode":"own"},"trustedDomains":["arxiv.org"],"hue":212,"openLessonId":"ses_1"}"#
+    let meta = std.json.decode<ClassMeta>(text)?
+    assert meta.title == UNNAMED_CLASS && meta.stage == .Intake && meta.mode == .None
+    assert meta.hue == 212 && meta.open_lesson_id == .Some("ses_1") && meta.schema_version == 0
+    assert meta.intake.materials_mode == .Own
+    assert round_trips(meta)
+    let simple = std.json.decode<ClassMeta>(text.replace(r#""stage":"intake","#, r#""stage":"active","mode":"simple","#))?
+    assert simple.mode == .Some(ClassMode.Simple)
+}
+
+test "a source doc is the meta's keys and its sections in one object" {
+    let text = r#"{"id":"src_0123456789ab","classId":"class_1","kind":"markdown","title":"Notes","origin":"user","addedAt":"2026-01-01T00:00:00.000Z","wordCount":5,"sectionCount":1,"originalFile":"sources/src_0123456789ab/original.md","sections":[{"id":"s0","label":"Intro","blocks":[{"id":"s0b0","type":"heading","text":"Intro","level":1},{"id":"s0b1","type":"list-item","text":"one two"}]}]}"#
+    let doc = std.json.decode<SourceDoc>(text)?
+    assert doc.meta.kind == .Markdown && doc.meta.origin == .User && doc.meta.url == .None
+    assert doc.sections[0].blocks[0].kind == .Heading && doc.sections[0].blocks[0].level == .Some(1)
+    assert doc.sections[0].blocks[1].kind == .ListItem && doc.sections[0].blocks[1].level == .None
+    assert std.json.encode(doc.clone()) == text
+    let meta = std.json.decode<SourceMeta>(text)?
+    assert meta == doc.meta
+}
+
+test "evidence records, glossary terms and help events read their TS shape" {
+    let record = std.json.decode<LearningRecord>(r#"{"id":"lr_1","number":3,"slug":"adds-vectors","title":"Adds vectors","body":"b","evidence":"e","kind":"prior-knowledge","supersededBy":"lr_2","createdAt":"2026-01-01T00:00:00.000Z"}"#)?
+    assert record.kind == .PriorKnowledge && record.superseded_by == .Some("lr_2") && record.topic_id == .None
+    assert round_trips(record)
+    let term = std.json.decode<GlossaryTerm>(r#"{"id":"term_1","term":"vector","definition":"An arrow","avoid":[],"sourceRef":{"sourceId":"src_1","section":"p. 1"},"addedAt":"a","updatedAt":"b"}"#)?
+    assert term.source_ref is .Some(r) && r.section == "p. 1"
+    let help = std.json.decode<HelpEvent>(r#"{"id":"help_1","at":"a","threadId":"thr_1","rung":3,"defaultRung":2,"escalated":true}"#)?
+    assert help.rung == RUNG_HINT && help.default_rung == RUNG_GUIDING_QUESTION && help.escalated
+    let history = std.json.decode<Vec<ScorePoint>>(r#"[{"at":"a","score":0.42},{"at":"b","score":1}]"#)?
+    assert history[0].score == 0.42 && history[1].score == 1.0
+    let diagnostic = std.json.decode<Diagnostic>(r#"{"questions":["Why?"],"answers":["Work"],"result":{"summary":"s","startingLevel":"beginner","records":[]}}"#)?
+    assert diagnostic.result is .Some(r) && r.starting_level == "beginner"
+    assert std.json.encode(Diagnostic { questions: [], answers: [], result: .None }) == r#"{"questions":[],"answers":[]}"#
+}

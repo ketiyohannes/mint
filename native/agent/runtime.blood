@@ -1,0 +1,135 @@
+namespace mint.agent
+
+/// How hard the model thinks. Every request sends one; the Messages API's own default is medium.
+@derive(std.Eq, Copy, Show)
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+}
+
+/// One block of the system prompt. Stable instructions come first and set `cache`, so the
+/// Messages API can reuse them as a prompt-cache prefix.
+@derive(std.Eq, Show)
+pub struct SystemBlock {
+    pub text: str,
+    pub cache: bool = false,
+}
+
+/// A client tool the model may call during a job. `input_schema` is JSON Schema text.
+@derive(std.Eq, Show)
+pub struct ToolSpec {
+    pub name: str,
+    pub description: str,
+    pub input_schema: str,
+}
+
+/// A tool call from the model. `input` is the JSON object the model sent, as text.
+@derive(std.Eq, Show)
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub input: str,
+}
+
+/// The answer to a `ToolCall`, sent back as its `tool_result`.
+@derive(std.Eq, Show)
+pub struct ToolOutput {
+    pub content: str,
+    pub is_error: bool = false,
+}
+
+/// The answer for a job that offers no tools, should the model call one anyway.
+pub fn ToolOutput.unknown(call: ToolCall) -> ToolOutput {
+    ToolOutput { content: "There is no tool named ${call.name}.", is_error: true }
+}
+
+/// One self-contained model job: the system blocks and prompt carry all the context it needs.
+@derive(std.Eq, Show)
+pub struct JobRequest {
+    /// Short machine name of the job, for logs and progress.
+    pub purpose: str,
+    pub system: Vec<SystemBlock>,
+    pub prompt: str,
+    /// Strict JSON Schema text. Set for structured jobs, whose result text is then one JSON value.
+    pub schema: Option<str> = .None,
+    pub effort: Effort = .Medium,
+    /// Report text as it arrives through `on_event`.
+    pub stream: bool = false,
+    /// Client tools; the runtime runs the tool loop and calls `on_tool` for each call.
+    pub tools: Vec<ToolSpec> = [],
+    pub max_tokens: u64 = 16000,
+    /// What the Demo runtime answers: the job's deterministic answer, computed by `jobs/` from the
+    /// same inputs (JSON text for a structured job).
+    pub demo: str,
+}
+
+/// Why the model stopped. Tool-use turns are handled inside the runtime; a refusal or a broken
+/// structured answer fails with `AgentError` instead.
+@derive(std.Eq, Copy, Show)
+pub enum StopReason {
+    EndTurn,
+    /// The answer was cut off at `max_tokens`. A structured job treats it as invalid output.
+    MaxTokens,
+}
+
+@derive(std.Eq, Show)
+pub struct JobResult {
+    /// The final answer: plain text, or the JSON text of a structured job.
+    pub text: str,
+    pub stop: StopReason,
+}
+
+@derive(std.Eq, Copy, Show)
+pub enum AgentErrorKind {
+    /// The caller cancelled the job.
+    Aborted,
+    /// No key, or the key was refused.
+    Auth,
+    /// The service could not be reached or is overloaded.
+    Unavailable,
+    /// The answer did not match the job's schema.
+    InvalidOutput,
+    Failed,
+}
+
+/// Why a job failed. `message` is short and fit to show the learner.
+@derive(std.Eq, Show)
+pub struct AgentError {
+    pub kind: AgentErrorKind,
+    pub message: str,
+}
+
+/// What a running job reports to the UI. `Runtime.run` itself only sends `Delta` and `Reset`; the
+/// caller sends `Done` or `Error` once `run` returns, so each stream ends with exactly one of them.
+@derive(std.Eq, Show)
+pub enum StreamEvent {
+    Delta(str),
+    /// Drop the text shown so far, before a retry.
+    Reset,
+    Done,
+    Error(AgentError),
+}
+
+/// Whether a runtime can answer right now, for Settings.
+@derive(std.Eq, Show)
+pub struct ProviderCheck {
+    pub ok: bool,
+    pub message: str,
+}
+
+/// Runs model jobs. `agent/` provides `Runtime.Live` (Messages API) and `Runtime.Demo`; tests
+/// provide their own layer.
+pub service Runtime {
+    /// Runs `request` to its final answer. Streaming jobs send each text piece to `on_event` as it
+    /// arrives; each tool call is answered by `on_tool`. Fails `AgentError` with kind `Aborted` once
+    /// `cancel` is cancelled.
+    fn run(
+        request: JobRequest,
+        cancel: std.tasks.CancelSource,
+        on_event: (move StreamEvent) -> (),
+        on_tool: (ToolCall) -> ToolOutput,
+    ) -> JobResult fails { AgentError };
+
+    fn check() -> ProviderCheck;
+}

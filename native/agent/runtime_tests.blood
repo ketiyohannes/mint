@@ -1,0 +1,84 @@
+namespace mint.agent
+
+/// A fake runtime: streams the prompt back word by word, asks the first tool for its input, and
+/// stops when cancelled.
+priv layer Runtime.Echo: Runtime {
+    fn run(
+        request: JobRequest,
+        cancel: std.tasks.CancelSource,
+        on_event: (move StreamEvent) -> (),
+        on_tool: (ToolCall) -> ToolOutput,
+    ) -> JobResult fails { AgentError } {
+        if cancel.is_cancelled() {
+            fail AgentError { kind: .Aborted, message: "Stopped." }
+        }
+        let text = request.prompt.clone()
+        if request.tools.get_view(0) is .Some(tool) {
+            let out = on_tool(ToolCall { id: "call_1", name: tool.name.clone(), input: request.prompt.clone() })
+            text = out.content
+        }
+        if request.stream {
+            for word in text.split(" ") {
+                on_event(.Delta(word.clone()))
+            }
+        }
+        JobResult { text, stop: .EndTurn }
+    }
+
+    fn check() -> ProviderCheck {
+        ProviderCheck { ok: true, message: "Echo." }
+    }
+}
+
+/// Code under test: a job runner that collects the streamed pieces.
+priv fn ask(request: JobRequest, cancel: std.tasks.CancelSource) -> (str, Vec<StreamEvent>) needs { Runtime } fails { AgentError } {
+    let events: Vec<StreamEvent> = []
+    let result = Runtime.run(request, cancel, { move e => events.push(move e) }) { call => ToolOutput.unknown(call) }?
+    (result.text, events)
+}
+
+priv fn request(prompt: str) -> JobRequest {
+    JobRequest { purpose: "test", system: [SystemBlock { text: "Be brief.", cache: true }], prompt: prompt.clone(), demo: "" }
+}
+
+test "a function that needs Runtime runs against a fake layer" {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { Runtime.Echo } {
+        let streamed = request("one two")
+        streamed.stream = true
+        let (text, events) = ask(streamed, cancel)?
+        assert text == "one two"
+        assert events == [StreamEvent.Delta("one"), StreamEvent.Delta("two")]
+
+        let (quiet, none) = ask(request("one two"), cancel)?
+        assert quiet == "one two" && none.len() == 0
+        assert Runtime.check().ok
+    }
+}
+
+test "a job that offers tools gets each call answered by the caller" {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    provide { Runtime.Echo } {
+        let with_tool = request("find x")
+        with_tool.tools.push(ToolSpec { name: "search_sources", description: "Search.", input_schema: "{}" })
+        let (text, _) = ask(with_tool, cancel)?
+        assert text == "There is no tool named search_sources."
+    }
+}
+
+test "a cancelled job fails as aborted" {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    cancel.cancel()
+    provide { Runtime.Echo } {
+        let failed = try ask(request("hi"), cancel)
+        assert failed is .Err(e) && e.kind == .Aborted
+    }
+}
+
+test "a request leaves optional settings at their defaults" {
+    let r = request("hi")
+    assert r.schema == .None && r.effort == .Medium && !r.stream && r.tools.len() == 0 && r.max_tokens == 16000
+}
