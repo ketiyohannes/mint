@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url'
 import { Context, Failure, NoGpu, loadingFile, registeredTests } from './e2e.mjs'
 import { BLOOD_DIR, bloodBin, closeAll, killAllNow, liveApps, outline } from './testhost.mjs'
 
-export const usage = () => `usage: blood/scripts/e2e [-k TEXT]... [--timeout SEC] [--json FILE] [--no-build] [--list]
+export const usage = () => `usage: blood/scripts/e2e [-k TEXT]... [--timeout SEC] [--json FILE] [--no-build] [--list] [FILE.e2e.mjs...]
 
 Runs the end-to-end scenarios: every test registered by blood/app/e2e/*.e2e.mjs and
 blood/packages/*/e2e/*.e2e.mjs (see blood/scripts/lib/e2e.mjs for how to write one). Each test
@@ -20,6 +20,7 @@ guard keeps off screen. Nothing else is opened, and nothing is left running or o
   --json FILE    also write the results as JSON, for blood/scripts/verify
   --no-build     reuse blood/out/mint-testhost
   --list         print the tests that would run, and run none
+  FILE.e2e.mjs   load only these scenario files instead of finding them
 
 On a failure it prints the accessibility tree of the test's running apps and each test host's
 stderr. Env: BLOOD (default: blood on PATH, then ~/.blood/bin/blood).
@@ -30,7 +31,7 @@ Exit: 0 every test passed, 1 a test failed, ended without asserting, or a scenar
 class Usage extends Error {}
 
 function parse(argv) {
-  const o = { filters: [], timeout: 60, json: null, build: true, list: false }
+  const o = { filters: [], timeout: 60, json: null, build: true, list: false, files: [] }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     const value = () => {
@@ -46,7 +47,10 @@ function parse(argv) {
     } else if (a === '--json') o.json = path.resolve(value())
     else if (a === '--no-build') o.build = false
     else if (a === '--list') o.list = true
-    else throw new Usage('unknown argument ' + JSON.stringify(a))
+    else if (!a.startsWith('-') && a.endsWith('.e2e.mjs')) {
+      if (!fs.existsSync(a)) throw new Usage('no scenario file ' + a)
+      o.files.push(path.resolve(a))
+    } else throw new Usage('unknown argument ' + JSON.stringify(a))
   }
   return o
 }
@@ -118,7 +122,7 @@ async function runOne(t, limitS) {
 
 export async function main(argv) {
   const o = parse(argv)
-  const files = scenarioFiles()
+  const files = o.files.length ? o.files : scenarioFiles()
   const report = { runner: 'e2e', build: null, tests: [], refused: [] }
   const write = () => o.json && fs.writeFileSync(o.json, JSON.stringify(report, null, 1) + '\n')
 
