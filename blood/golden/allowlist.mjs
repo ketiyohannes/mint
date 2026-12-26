@@ -1,6 +1,7 @@
 // What golden records: pure parts of today's TypeScript, module by module. A function is replayed
 // on every input the unit tests gave it; "tests" keeps only the calls a test file makes itself,
-// for functions whose other callers pass state that a single run makes up (paths, times, ids).
+// for functions whose other callers pass state that a single run makes up (paths, times, ids, or
+// how much of a stream had arrived).
 // "html" answers are stored as a tree of elements and text, so markup formatting is not compared.
 
 export const MODULES = [
@@ -20,7 +21,7 @@ export const MODULES = [
   },
   { path: 'src/main/learning/curriculum.ts', fns: ['validateCurriculum', 'withoutTopic', 'matchSection'] },
   { path: 'src/main/learning/contents.ts', fns: ['validateContents'] },
-  { path: 'src/main/learning/quick.ts', fns: ['hasToolCallMarkup', 'earlierPartsContext', 'cleanMinutes', 'validateQuickPlan', 'cleanSectionBody'] },
+  { path: 'src/main/learning/quick.ts', fns: [{ name: 'hasToolCallMarkup', from: 'tests' }, 'earlierPartsContext', 'cleanMinutes', 'validateQuickPlan', 'cleanSectionBody'] },
   { path: 'src/shared/curriculum.ts', fns: ['allTopics', 'findTopic'] },
   {
     path: 'src/shared/focus.ts',
