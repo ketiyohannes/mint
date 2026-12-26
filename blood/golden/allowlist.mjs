@@ -87,6 +87,31 @@ export const MODULES = [
       'reviewNote'
     ]
   },
+  {
+    path: 'src/main/jobs/demo.ts',
+    fns: [
+      'sourceProposals',
+      'diagnosticQuestions',
+      'diagnosticResult',
+      'curriculum',
+      'contents',
+      'quickPlan',
+      'quickSection',
+      'brief',
+      'checkPrompt',
+      'verdict',
+      'wrap',
+      'tutorReply',
+      'glossaryCheck',
+      'diagram',
+      'reference',
+      'noteReview',
+      'intakeQuestions',
+      'quiz',
+      'exercise',
+      'codeReview'
+    ]
+  },
   { path: 'src/main/agents/claude.ts', fns: ['claudeSystemPrompt', 'parseJsonLoose'] },
   {
     path: 'src/renderer/src/lib/markdown.ts',

@@ -303,7 +303,7 @@ test "every job sends the tutor Electron's request, field by field, on every rec
                 n += 1
             }
         }
-        let _ = dbg(n)
+        let _ = n
         if !problems.is_empty() { std.r#test.fail_msg("${problems.len()} differences:\n\n${agents.join(problems.view_of(), "\n\n")}") }
     }
 }
@@ -330,7 +330,7 @@ test "[F-030.2] Demo answers equal Electron's for the same inputs" {
                 n += 1
             }
         }
-        let _ = dbg(n)
+        let _ = n
         if !problems.is_empty() { std.r#test.fail_msg("${problems.len()} differences:\n\n${agents.join(problems.view_of(), "\n\n")}") }
     }
 }
@@ -353,5 +353,105 @@ test "the study box is described as Electron describes it" {
             let want = text(on_disk(c.returns ?? .Null))
             if got != want { std.r#test.fail_msg("describeStudyBox: got\n$got\nElectron gave\n$want") }
         }
+    }
+}
+
+priv const DEMO: str = "src/main/jobs/demo.ts"
+
+priv fn value_of<T: std.Json>(x: T) -> std.json.Value { std.json.Value.parse(agents.js_json(x)) ?? std.json.Value.Null }
+
+priv fn ctx_at(c: replay.Case, i: u64) -> agents.ClassContext fails { agents.jobs_golden_tests.Unread } { decoded<agents.ClassContext>(arg(c, i), "ctx")? }
+
+/// Runs the recorded call of Demo answer `name` (demo.ts) in Blood.
+priv fn run_demo(name: str, c: replay.Case) -> std.json.Value fails { agents.jobs_golden_tests.Unread } {
+    match name {
+        "sourceProposals" => value_of(agents.demo_source_proposals(ctx_at(c, 0)?))
+        "diagnosticQuestions" => value_of(agents.demo_diagnostic_questions(ctx_at(c, 0)?))
+        "diagnosticResult" => value_of(agents.demo_diagnostic_result(decoded<model.Diagnostic>(arg(c, 0), "diagnostic")?))
+        "curriculum" => value_of(agents.demo_curriculum(ctx_at(c, 0)?))
+        "contents" => value_of(agents.demo_contents(ctx_at(c, 0)?))
+        "quickPlan" => value_of(agents.demo_quick_plan(text(arg(c, 0)), opt<f64>(arg(c, 1), "minutes")?))
+        "quickSection" => {
+            let course = decoded<model.QuickCourse>(stamped(arg(c, 0)), "course")?
+            let index = decoded<u64>(arg(c, 1), "index")?
+            if index >= course.sections.len() { fail agents.jobs_golden_tests.Unread.Arg { message: "section $index is not in the course" } }
+            std.json.Value.Str { value: agents.demo_quick_section(course, index) }
+        }
+        "brief" => value_of(agents.demo_brief(ctx_at(c, 0)?, topic(arg(c, 1))?))
+        "checkPrompt" => value_of(agents.demo_check_prompt(topic(arg(c, 0))?, decoded<model.CheckKind>(arg(c, 1), "kind")?))
+        "verdict" => {
+            let earlier: Vec<model.CheckAttempt> = if arg(c, 2) is .Null { [] } else { decoded<Vec<model.CheckAttempt>>(stamped(arg(c, 2)), "earlier")? }
+            value_of(agents.demo_verdict(text(arg(c, 0)), decoded<model.CheckKind>(arg(c, 1), "kind")?, earlier))
+        }
+        "wrap" => value_of(agents.demo_wrap(topic(arg(c, 0))?, decoded<model.Session>(stamped(arg(c, 1)), "session")?))
+        "tutorReply" => std.json.Value.Str { value: agents.demo_tutor_reply(thread_context(arg(c, 0))?) }
+        "glossaryCheck" => value_of(agents.demo_glossary_check(text(arg(c, 0)), text(arg(c, 1))))
+        "diagram" => value_of(agents.demo_diagram(text(arg(c, 0))))
+        "reference" => value_of(agents.demo_reference(ctx_at(c, 0)?, if arg(c, 1) is .Null { .None } else { .Some(topic(arg(c, 1))?) }))
+        "noteReview" => std.json.Value.Str { value: agents.demo_note_review(decoded<model.NoteDoc>(stamped(arg(c, 0)), "note")?) }
+        "intakeQuestions" => value_of(agents.demo_intake_questions(ctx_at(c, 0)?, text(arg(c, 1))))
+        "quiz" => value_of(agents.demo_quiz(ctx_at(c, 0)?, text(arg(c, 1))))
+        "exercise" => value_of(agents.demo_exercise(text(arg(c, 0)), opt<model.CodeLanguage>(arg(c, 1), "language")?))
+        "codeReview" => std.json.Value.Str { value: agents.demo_code_review(decoded<u64>(arg(c, 0), "passed")?, decoded<u64>(arg(c, 1), "total")?) }
+        _ => fail agents.jobs_golden_tests.Unread.Arg { message: "no Blood Demo answer for $name" }
+    }
+}
+
+/// `v` with every object's keys in order, so two answers compare by content: a key order is not
+/// part of an answer.
+priv fn sorted(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let order: Vec<u64> = []
+            for i in 0..keys.len() {
+                let at = order.len()
+                while at > 0 && keys[i] < keys[order[at - 1]] { at -= 1 }
+                let _ = try { order.insert(at, i)? }
+            }
+            let ks: Vec<str> = []
+            let vs: Vec<std.json.Value> = []
+            for i in order {
+                ks.push(keys[i].clone())
+                vs.push(sorted(values[i]))
+            }
+            model.object_of(move ks, move vs)
+        }
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(sorted(items[i])) }
+            std.json.Value.List { items: out }
+        }
+        _ => v.clone()
+    }
+}
+
+/// Every Demo answer of demo.ts, each with its recorded calls.
+priv const DEMOS: [str; 20] = [
+    "sourceProposals", "diagnosticQuestions", "diagnosticResult", "curriculum", "contents", "quickPlan", "quickSection", "brief", "checkPrompt",
+    "verdict", "wrap", "tutorReply", "glossaryCheck", "diagram", "reference", "noteReview", "intakeQuestions", "quiz", "exercise", "codeReview",
+]
+
+test "[F-030.2] each Demo answer equals Electron's demo.ts on every recorded input" {
+    provide { std.sys.Host } {
+        let n: u64 = 0
+        let problems: Vec<str> = []
+        for name in DEMOS {
+            let cases = replay.cases(DEMO, name)
+            for i in 0..cases.len() {
+                let c = cases[i]
+                let got = match move try { run_demo(name, c)? } {
+                    .Ok(v) => v
+                    .Err(e) => {
+                        problems.push("$name case $i: $e")
+                        continue
+                    }
+                }
+                let want = on_disk(c.returns ?? .Null)
+                if sorted(got) != sorted(want) { problems.push("$name case $i (${agents.head16(std.json.encode(c.args), 600)}): ${differs(got, want)}") }
+                n += 1
+            }
+        }
+        let _ = n
+        if !problems.is_empty() { std.r#test.fail_msg("${problems.len()} differences:\n\n${agents.join(problems.view_of(), "\n\n")}") }
     }
 }
