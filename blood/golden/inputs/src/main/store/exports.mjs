@@ -81,7 +81,13 @@ push('missionMd', [meta()])
 push('missionMd', [
   meta({
     title: odd,
-    mission: mission({ topic: 'Topology', why: 'Read proofs\nwith confidence', successLooksLike: ['Prove Urysohn', '', 'Teach it'], constraints: ['', 'No paid books', 'Evenings'], outOfScope: ['proofs', ''] }),
+    mission: mission({
+      topic: 'Topology',
+      why: 'Read proofs\nwith confidence',
+      successLooksLike: ['Prove Urysohn', '', 'Teach it'],
+      constraints: ['', 'No paid books', 'Evenings'],
+      outOfScope: ['proofs', '']
+    }),
     intake: intake({ timePerWeek: '3 hours', timeline: '' })
   })
 ])
@@ -134,7 +140,18 @@ push('curriculumMd', [
   },
   sources
 ])
-push('curriculumMd', [{ version: 3, updatedAt: T0, summary: 'Short.', project: { title: '', deliverable: '' }, assumptions: [], cadence: '', milestones: [{ id: 'm1', title: 'Only', deliverable: 'x', topics: [topic('t1')] }] }, []])
+push('curriculumMd', [
+  {
+    version: 3,
+    updatedAt: T0,
+    summary: 'Short.',
+    project: { title: '', deliverable: '' },
+    assumptions: [],
+    cadence: '',
+    milestones: [{ id: 'm1', title: 'Only', deliverable: 'x', topics: [topic('t1')] }]
+  },
+  []
+])
 
 const item = (id, title, summary, refs = []) => ({ id, title, summary, sources: refs })
 push('contentsMd', [meta(), { updatedAt: T0, summary: '', items: [] }, []])
@@ -166,12 +183,47 @@ push('glossaryMd', [
     term('term_4', '', { definition: '' })
   ]
 ])
-push('glossaryMd', [meta(), terms(['apple', 'Apple', 'APPLE', 'apples', 'résumé', 'Résumé', 'resume', 'resumé', 'Resume', 'role', 'rôle', 'Rolle', 'cote', 'côte', 'coté', 'côté', 'naïve', 'naive', 'Naive'])])
+push('glossaryMd', [
+  meta(),
+  terms(['apple', 'Apple', 'APPLE', 'apples', 'résumé', 'Résumé', 'resume', 'resumé', 'Resume', 'role', 'rôle', 'Rolle', 'cote', 'côte', 'coté', 'côté', 'naïve', 'naive', 'Naive'])
+])
 push('glossaryMd', [meta(), terms(['a b', 'ab', 'a-b', 'a_b', 'a.b', "a'b", 'a’b', 'a–b', 'a—b', 'a/b', 'a(b)', 'a, b', 'a: b', '"a"', '“a”', 'a\u00a0b', ' a', 'a ', 'a  b'])])
 push('glossaryMd', [meta(), terms(['10', '9', '2-norm', 'L1', 'l1', 'L2', 'l10', '1st', '1.5', '0', '007', 'x2', 'x10', 'A1', 'a1', '½'])])
 push('glossaryMd', [
   meta(),
-  terms(['Gödel', 'Godel', 'Erdős', 'Erdos', 'Łukasiewicz', 'Lukasiewicz', 'Straße', 'Strasse', 'strasse', 'Æther', 'aether', 'Ørsted', 'Orsted', 'œuvre', 'oeuvre', 'Þorn', 'thorn', 'Ðe', 'De', 'đe', 'İstanbul', 'Istanbul', 'ıi', 'Nguyễn', 'Nguyen', 'Việt', 'Viet', 'ﬁne', 'fine', 'Ĳssel', 'IJssel'])
+  terms([
+    'Gödel',
+    'Godel',
+    'Erdős',
+    'Erdos',
+    'Łukasiewicz',
+    'Lukasiewicz',
+    'Straße',
+    'Strasse',
+    'strasse',
+    'Æther',
+    'aether',
+    'Ørsted',
+    'Orsted',
+    'œuvre',
+    'oeuvre',
+    'Þorn',
+    'thorn',
+    'Ðe',
+    'De',
+    'đe',
+    'İstanbul',
+    'Istanbul',
+    'ıi',
+    'Nguyễn',
+    'Nguyen',
+    'Việt',
+    'Viet',
+    'ﬁne',
+    'fine',
+    'Ĳssel',
+    'IJssel'
+  ])
 ])
 // Outside Latin, mint orders by code point after lowercasing; these agree with Node.
 push('glossaryMd', [meta(), terms(['λ', 'Λ', 'α', 'Ω', 'ω', 'β', 'a', 'z', 'б', 'а', 'Я', 'я', '日本', '中'])])
@@ -183,13 +235,65 @@ const next = (n) => {
   state = (state * 1103515245 + 12345) % 2147483648
   return state % n
 }
-const WORDY = [...'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789   -\'.,()/:', 'é', 'è', 'ê', 'ë', 'à', 'â', 'ä', 'á', 'ç', 'ñ', 'ö', 'ü', 'ó', 'í', 'ú', 'ø', 'å', 'æ', 'œ', 'ß', 'ł', 'É', 'Ö', 'Ü', 'Å', 'Ø', '’', '–', '—', '“', '”', '\u00a0', 'ı', 'İ', 'ð', 'þ', 'ğ', 'ş', 'č', 'ř', 'ž', 'ő', 'ű']
+const WORDY = [
+  ..."abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789   -'.,()/:",
+  'é',
+  'è',
+  'ê',
+  'ë',
+  'à',
+  'â',
+  'ä',
+  'á',
+  'ç',
+  'ñ',
+  'ö',
+  'ü',
+  'ó',
+  'í',
+  'ú',
+  'ø',
+  'å',
+  'æ',
+  'œ',
+  'ß',
+  'ł',
+  'É',
+  'Ö',
+  'Ü',
+  'Å',
+  'Ø',
+  '’',
+  '–',
+  '—',
+  '“',
+  '”',
+  '\u00a0',
+  'ı',
+  'İ',
+  'ð',
+  'þ',
+  'ğ',
+  'ş',
+  'č',
+  'ř',
+  'ž',
+  'ő',
+  'ű'
+]
 // The characters store's collation table covers: ASCII, Latin-1 to Spacing Modifier Letters,
 // Latin Extended Additional, General Punctuation, the euro sign and the Latin ligatures, less
 // the few ICU orders as two letters it has no single place for (ŀ Ŀ ʧ ʨ ʩ).
 const LEFT_OUT = [0x13f, 0x140, 0x2a7, 0x2a8, 0x2a9]
 const SUPPORTED = []
-for (const [lo, hi] of [[0x20, 0x7e], [0xa0, 0x2ff], [0x1e00, 0x1eff], [0x2010, 0x205e], [0x20ac, 0x20ac], [0xfb00, 0xfb06]])
+for (const [lo, hi] of [
+  [0x20, 0x7e],
+  [0xa0, 0x2ff],
+  [0x1e00, 0x1eff],
+  [0x2010, 0x205e],
+  [0x20ac, 0x20ac],
+  [0xfb00, 0xfb06]
+])
   for (let cp = lo; cp <= hi; cp++) if (!/\p{Cn}|\p{Cs}/u.test(String.fromCodePoint(cp)) && !LEFT_OUT.includes(cp)) SUPPORTED.push(String.fromCodePoint(cp))
 const MARKS = Array.from({ length: 0x63 }, (_, i) => String.fromCodePoint(0x300 + i))
 const word = (pool, marks) => {
