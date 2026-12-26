@@ -1,0 +1,116 @@
+namespace mint.app
+
+// The two kinds of worker the main loop runs beside the window, and `route`, which hands each
+// request from `State.outbox` to the worker that runs it. The app forks one IO worker (file work
+// must stay in order) and a few model workers (a long plan must not hold up a chat reply).
+
+/// Model workers the app runs, so a plan, a reply and a check can be written at once.
+pub const MODEL_WORKERS: u64 = 3
+
+/// Runs file work in order until `jobs` closes.
+pub fn io_worker(dir: mint.store.DataDir, jobs: std.sync.Channel<IoRequest>, results: std.sync.Channel<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost } {
+    while (try jobs.recv()).ok() is .Some(request) {
+        if results.send(run_io(dir, request)) is .Err(_) {
+            return
+        }
+    }
+}
+
+/// Runs model work until `jobs` closes. Stream text goes to `results` as it arrives.
+pub fn model_worker(jobs: std.sync.Channel<ModelRequest>, results: std.sync.Channel<Msg>, board: Shared<Mutex<Set<str>>>) needs { http.Client, ui.desktop.CredentialHost } {
+    while (try jobs.recv()).ok() is .Some(request) {
+        let job_id = if request is .Job(job) { job.id.clone() } else { "" }
+        run_model(request, { id => is_cancelled(board, id) }) { move m =>
+            if results.send(m) is .Err(_) {}
+        }
+        forget_job(board, job_id)
+    }
+}
+
+/// Hands each request to its worker; a stop goes on the cancel board at once.
+pub fn route(move requests: Vec<Request>, io: std.sync.Channel<IoRequest>, model: std.sync.Channel<ModelRequest>, board: Shared<Mutex<Set<str>>>) {
+    for r in move requests {
+        match move r {
+            .Io(x) => {
+                if io.send(x) is .Err(_) {}
+            },
+            .Model(x) => {
+                if model.send(x) is .Err(_) {}
+            },
+            .Cancel(job_id) => cancel_job(board, job_id),
+        }
+    }
+}
+
+/// Runs `State` synchronously: each message is applied, then every request it queued runs at once
+/// and its result is applied, until nothing is left. Tests and headless runs use it in place of the
+/// threaded workers, under `std.sys.MemFs`, a fixed clock and the Demo runtime.
+pub struct Driver {
+    pub state: State,
+    pub dir: mint.store.DataDir,
+    /// While set, model work waits in `held` instead of running, so a test can stop it first.
+    pub hold_model: bool,
+    priv held: Vec<ModelRequest>,
+    /// Jobs the learner stopped.
+    priv cancelled: Set<str>,
+}
+
+/// A driver for a fresh app at `now`, booted from `dir`.
+pub fn Driver.open(dir: mint.store.DataDir, now: std.time.Timestamp) -> Driver needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
+    let d = Driver { state: State.new(now), dir: dir.clone(), hold_model: false, held: [], cancelled: Set.new() }
+    d.drain()
+    d
+}
+
+/// Applies `msg`, then runs everything it led to.
+pub fn Driver.send(mut d: Driver, move msg: Msg) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
+    d.apply(move msg)
+    d.drain()
+}
+
+/// Runs the model work held back by `hold_model`, and what follows from it.
+pub fn Driver.release(mut d: Driver) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
+    d.hold_model = false
+    let held = std.mem.replace(mut d.held, [])
+    for request in move held {
+        d.run_model_request(move request)
+    }
+    d.drain()
+}
+
+priv fn Driver.apply(mut d: Driver, move msg: Msg) {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut d.state, move msg, mut cmds)
+}
+
+priv fn Driver.run_model_request(mut d: Driver, move request: ModelRequest) needs { http.Client, ui.desktop.CredentialHost } {
+    let results: Vec<Msg> = []
+    run_model(request, { id => d.cancelled.contains(id) }) { move m => results.push(m) }
+    for m in move results {
+        d.apply(move m)
+    }
+}
+
+priv fn Driver.drain(mut d: Driver) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
+    while !d.state.outbox.is_empty() {
+        let requests = std.mem.replace(mut d.state.outbox, [])
+        for r in move requests {
+            match move r {
+                .Io(x) => {
+                    let m = run_io(d.dir, x)
+                    d.apply(move m)
+                },
+                .Model(x) => {
+                    if d.hold_model {
+                        d.held.push(x)
+                    } else {
+                        d.run_model_request(move x)
+                    }
+                },
+                .Cancel(job_id) => {
+                    let _ = d.cancelled.insert(job_id)
+                },
+            }
+        }
+    }
+}

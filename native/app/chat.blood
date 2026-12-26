@@ -1,0 +1,702 @@
+namespace mint.app
+
+// The class chat (`ChatService` and `ThreadService` in the Electron app): the intake questions
+// before the first plan, tutor replies, and the tools (quiz, lesson, plan, explain).
+
+pub const NO_MATERIALS_MESSAGE: str = "Thanks. I could not read any of your materials, so there is nothing to plan from yet. Start a class from a folder with PDF, Markdown or text files."
+pub const PLANNING_MESSAGE: str = "Thanks. I am reading your materials and drafting a plan, which takes a minute. Meanwhile your sources are open in the panel: start skimming, or ask me anything."
+
+/// Whitespace runs as one space, trimmed, then cut to `max` (the Electron app's chat `clip`).
+priv fn squash(s: str, max: u64) -> str {
+    let words = std.text.split_whitespace(s)
+    mint.learning.clip(std.text.join(words, " "), max)
+}
+
+/// The composer draft key of the open chat.
+priv fn draft_key(s: State) -> str {
+    s.open_thread_id.clone() ?? NEW_CHAT_DRAFT
+}
+
+/// A chat title: the message without a leading `> quote`, on one line, at most 70 characters.
+priv fn chat_title(text: str) -> str {
+    let lines: Vec<str> = []
+    let in_quote = true
+    for line in text.lines() {
+        if in_quote && (line.starts_with(">") || line.trim().is_empty()) {
+            continue
+        }
+        in_quote = false
+        lines.push(line.clone())
+    }
+    let body = if lines.is_empty() { text.clone() } else { std.text.join(lines, "\n") }
+    let t = squash(body, std.u64.MAX)
+    if js_length(t) > MAX_TITLE { "${mint.learning.clip(t, MAX_TITLE - 3)}…" } else if t.is_empty() { "New chat" } else { t }
+}
+
+/// Length in UTF-16 units, as JavaScript counts it.
+priv fn js_length(s: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        n += if d.len == 4 { 2 } else { 1 }
+        at += d.len
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------------------------
+// Threads and messages
+// ---------------------------------------------------------------------------------------------
+
+priv fn thread_index(d: ClassData, id: str) -> Option<u64> {
+    d.state.threads.find_index { t => t.id == id }
+}
+
+priv fn new_message(mut s: State, role: mint.model.Role, text: str, move widget: Option<mint.model.Widget>) -> mint.model.ThreadMessage {
+    mint.model.ThreadMessage { id: s.ids.next_id("msg"), role, text: text.clone(), at: mint.model.iso(s.now), rung: .None, error: .None, widget }
+}
+
+priv fn user_message(mut s: State, text: str) -> mint.model.ThreadMessage {
+    new_message(mut s, .User, text, .None)
+}
+
+priv fn tutor_message(mut s: State, text: str, move widget: Option<mint.model.Widget>) -> mint.model.ThreadMessage {
+    new_message(mut s, .Tutor, text, move widget)
+}
+
+/// Appends messages to a chat. A chat deleted meanwhile takes none.
+priv fn append_messages(mut s: State, mut d: ClassData, thread_id: str, move messages: Vec<mint.model.ThreadMessage>) {
+    let .Some(i) = thread_index(d, thread_id) else {
+        return
+    }
+    for m in move messages {
+        d.state.threads[i].messages.push(m)
+    }
+    d.state.threads[i].updated_at = mint.model.iso(s.now)
+    save_state(mut s, d, .Threads)
+}
+
+/// A tutor message without a widget; `error` marks a failure.
+priv fn tutor_note(mut s: State, mut d: ClassData, thread_id: str, text: str, error: bool) {
+    let m = tutor_message(mut s, text, .None)
+    if error {
+        m.error = .Some(true)
+    }
+    append_messages(mut s, mut d, thread_id, [m])
+}
+
+/// A new main chat with these messages; answers its id.
+priv fn create_chat(mut s: State, mut d: ClassData, title: str, move messages: Vec<mint.model.ThreadMessage>, session_id: Option<str>, about: Option<(str, str)>) -> str {
+    let now = mint.model.iso(s.now)
+    let id = s.ids.next_id("thr")
+    let context: Option<str> = .None
+    let item_id: Option<str> = .None
+    if about is .Some((item, text)) {
+        item_id = .Some(item.clone())
+        context = .Some(mint.learning.clip(text, 2000))
+    }
+    d.state.threads.push(mint.model.Thread {
+        id: id.clone(),
+        class_id: d.meta.id.clone(),
+        anchor: .General { context },
+        title: chat_title(title),
+        messages,
+        rung: mint.model.RUNG_EXPLANATION,
+        pinned: false,
+        session_id: session_id.clone(),
+        item_id,
+        created_at: now.clone(),
+        updated_at: now,
+    })
+    save_state(mut s, d, .Threads)
+    id
+}
+
+/// The open chat with `message` added by the learner, or a new chat starting with it.
+priv fn post_user_message(mut s: State, mut d: ClassData, text: str, title: str) -> str {
+    if s.open_thread_id.clone() is .Some(id) && thread_index(d, id).is_some() {
+        append_messages(mut s, mut d, id, [user_message(mut s, text)])
+        return id
+    }
+    let id = create_chat(mut s, mut d, title, [user_message(mut s, text)], .None, .None)
+    s.open_thread_id = .Some(id.clone())
+    id
+}
+
+priv fn open_chat(mut s: State, id: str) {
+    let .Some(class_id) = s.open_class_id.clone() else {
+        error(mut s, NO_CLASS_MESSAGE)
+        return
+    }
+    let .Some(i) = class_index(s, class_id) else {
+        return
+    }
+    if thread_index(s.loaded[i], id).is_none() {
+        error(mut s, CHAT_GONE_MESSAGE)
+        return
+    }
+    s.open_thread_id = .Some(id.clone())
+}
+
+priv fn delete_chat(mut s: State, id: str) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    if thread_index(d, id).is_none() {
+        error(mut s, CHAT_GONE_MESSAGE)
+        put_class(mut s, move d)
+        return
+    }
+    let stopping: Vec<str> = []
+    for j in s.jobs {
+        if holds(stoppable_thread(j.purpose), id) {
+            stopping.push(j.id.clone())
+        }
+    }
+    for job_id in stopping {
+        s.outbox.push(.Cancel(job_id.clone()))
+        if take_job(mut s, job_id) is .Some(_) {}
+    }
+    d.state.threads.retain { t => t.id != id }
+    save_state(mut s, d, .Threads)
+    if holds(s.open_thread_id, id) {
+        s.open_thread_id = .None
+    }
+    if s.view.drafts.remove(id) is .Some(_) {}
+    put_class(mut s, move d)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sending
+// ---------------------------------------------------------------------------------------------
+
+/// The slash commands a message may start with.
+priv fn slash_command(text: str) -> Option<(mint.model.ChatCommand, str)> {
+    let commands: Vec<(str, mint.model.ChatCommand)> = [("/quiz", .Quiz), ("/lesson", .Lesson), ("/plan", .Plan), ("/explain", .Explain)]
+    for (name, command) in commands {
+        if text == name {
+            return .Some((command, ""))
+        }
+        if text.starts_with("$name ") || text.starts_with("$name\n") {
+            return .Some((command, text[name.len()..text.len()].trim()))
+        }
+    }
+    .None
+}
+
+priv fn send(mut s: State, text: str) {
+    let message = mint.learning.clip(text.trim(), MAX_MESSAGE)
+    if message.is_empty() {
+        error(mut s, EMPTY_MESSAGE)
+        return
+    }
+    if s.open_class_id.is_none() {
+        error(mut s, NO_CLASS_MESSAGE)
+        return
+    }
+    if s.open_thread_id.clone() is .Some(t) && thread_busy(s, t) {
+        error(mut s, BUSY_MESSAGE)
+        return
+    }
+    let key = draft_key(s)
+    if s.view.drafts.remove(key) is .Some(_) {}
+    if slash_command(message) is .Some((command, arg)) {
+        run_command(mut s, command, arg)
+        return
+    }
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    send_in_class(mut s, mut d, message)
+    put_class(mut s, move d)
+}
+
+priv fn send_in_class(mut s: State, mut d: ClassData, message: str) {
+    if d.meta.stage == .Intake {
+        // Typing instead of picking options answers the open questions in the learner's own words.
+        if pending_questions(d) is .Some((thread_id, message_id)) {
+            answer_questions(mut s, mut d, thread_id, .Some(message_id), Map.new(), message, false)
+            return
+        }
+        if !has_questions(d) {
+            start_intake(mut s, mut d, message)
+            return
+        }
+    }
+    let thread_id = post_user_message(mut s, mut d, message, message)
+    reply(mut s, d, thread_id)
+}
+
+/// A tutor reply to the last message of a chat, streamed.
+priv fn reply(mut s: State, d: ClassData, thread_id: str) {
+    let .Some(i) = thread_index(d, thread_id) else {
+        return
+    }
+    let input = mint.jobs.ReplyInput { thread: d.state.threads[i].clone(), anchor_context: "", lesson: lesson_input(s, d) }
+    let request = mint.jobs.build_tutor_reply(context(d), input)
+    start_job(mut s, d, "", .Reply { thread_id: thread_id.clone() }, move request)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Intake
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_questions(w: Option<mint.model.Widget>) -> bool {
+    w is .Some(mint.model.Widget.Questions { .. })
+}
+
+priv fn has_questions(d: ClassData) -> bool {
+    d.state.threads.any { t => t.messages.any({ m => is_questions(m.widget) }) }
+}
+
+/// The questions card still waiting for answers: its chat and message.
+priv fn pending_questions(d: ClassData) -> Option<(str, str)> {
+    for t in d.state.threads {
+        for m in t.messages {
+            if m.widget is .Some(mint.model.Widget.Questions { answers, skipped, .. }) && answers.is_none() && skipped.is_none() {
+                return .Some((t.id.clone(), m.id.clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn start_intake(mut s: State, mut d: ClassData, message: str) {
+    let thread_id = post_user_message(mut s, mut d, message, message)
+    // The questions are about the materials, which may still be importing.
+    if d.import.is_some() {
+        d.waiting.push(.StartIntake { class_id: d.meta.id.clone(), thread_id, message: message.clone() })
+        return
+    }
+    run_intake(mut s, mut d, thread_id, message)
+}
+
+priv fn run_intake(mut s: State, mut d: ClassData, thread_id: str, message: str) {
+    let request = mint.jobs.build_intake_questions(context(d), message)
+    start_job(mut s, d, "Reading your materials", .Intake { thread_id: thread_id.clone() }, move request)
+}
+
+priv fn intake_answered(mut s: State, mut d: ClassData, thread_id: str, move out: mint.jobs.IntakeQuestions) {
+    if d.meta.title == mint.model.UNNAMED_CLASS && !out.title.is_empty() {
+        d.meta.title = out.title.clone()
+        d.meta.mission.topic = out.title.clone()
+        touch(mut d, s.now)
+        save_meta(mut s, d)
+    }
+    if out.questions.is_empty() {
+        answer_questions(mut s, mut d, thread_id, .None, Map.new(), "", false)
+        return
+    }
+    let widget = mint.model.Widget.Questions { questions: out.questions.clone(), answers: .None, skipped: .None }
+    append_messages(mut s, mut d, thread_id, [tutor_message(mut s, out.intro, .Some(widget))])
+}
+
+priv fn answer_widget(mut s: State, thread_id: str, message_id: str, move answer: mint.model.WidgetAnswer) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    answer_in_class(mut s, mut d, thread_id, message_id, move answer)
+    put_class(mut s, move d)
+}
+
+priv fn answer_in_class(mut s: State, mut d: ClassData, thread_id: str, message_id: str, move answer: mint.model.WidgetAnswer) {
+    let .Some(ti) = thread_index(d, thread_id) else {
+        error(mut s, CHAT_GONE_MESSAGE)
+        return
+    }
+    let .Some(mi) = d.state.threads[ti].messages.find_index({ m => m.id == message_id && m.widget.is_some() }) else {
+        error(mut s, "That item is no longer in the chat.")
+        return
+    }
+    let widget = d.state.threads[ti].messages[mi].widget.clone()
+    match move answer {
+        .Questions { answers, note } => {
+            if !is_questions(widget) {
+                error(mut s, "That answer does not fit this item.")
+                return
+            }
+            answer_questions(mut s, mut d, thread_id, .Some(message_id.clone()), answers, note ?? "", false)
+        },
+        .SkipQuestions => {
+            if !is_questions(widget) {
+                error(mut s, "That answer does not fit this item.")
+                return
+            }
+            answer_questions(mut s, mut d, thread_id, .Some(message_id.clone()), Map.new(), "", true)
+        },
+        .Quiz { choices } => {
+            let .Some(mint.model.Widget.Quiz { title, questions, choices: before }) = widget else {
+                error(mut s, "That answer does not fit this item.")
+                return
+            }
+            if before.is_some() {
+                error(mut s, "This quiz is already answered.")
+                return
+            }
+            // A choice outside a question's options counts as no answer.
+            let picked: Vec<u64> = []
+            for i in 0..questions.len() {
+                let c = choices.get_cloned(i) ?? std.u64.MAX
+                picked.push(if c < questions[i].options.len() { c } else { std.u64.MAX })
+            }
+            d.state.threads[ti].messages[mi].widget = .Some(mint.model.Widget.Quiz { title, questions, choices: .Some(picked) })
+            d.state.threads[ti].updated_at = mint.model.iso(s.now)
+            save_state(mut s, d, .Threads)
+        },
+    }
+}
+
+/// Records the intake answers as the mission and the diagnostic, then plans once the materials are in.
+priv fn answer_questions(mut s: State, mut d: ClassData, thread_id: str, message_id: Option<str>, answers: Map<str, Vec<str>>, note_text: str, skip: bool) {
+    let .Some(ti) = thread_index(d, thread_id) else {
+        error(mut s, CHAT_GONE_MESSAGE)
+        return
+    }
+    let questions: Vec<mint.model.ChoiceQuestion> = []
+    let mi: Option<u64> = .None
+    if message_id is .Some(id) {
+        mi = d.state.threads[ti].messages.find_index { m => m.id == id }
+    }
+    if mi is .Some(i) {
+        if d.state.threads[ti].messages[i].widget is .Some(mint.model.Widget.Questions { questions: qs, answers: done, skipped }) {
+            if done.is_some() || skipped.is_some() {
+                error(mut s, "These questions are already answered.")
+                return
+            }
+            questions = qs.clone()
+        }
+    }
+    let picked: Map<str, Vec<str>> = Map.new()
+    if !skip {
+        for q in questions {
+            let chosen: Vec<str> = []
+            if answers.get_view(q.id) is .Some(list) {
+                for k in 0..list.len() {
+                    let label = squash(list[k], 300)
+                    let room: u64 = if q.multi_select { 6 } else { 1 }
+                    if !label.is_empty() && chosen.len() < room {
+                        chosen.push(label)
+                    }
+                }
+            }
+            if !chosen.is_empty() {
+                picked.insert(q.id.clone(), chosen)
+            }
+        }
+    }
+    let note = if skip { "" } else { squash(note_text, 2000) }
+    let first = ""
+    for m in d.state.threads[ti].messages {
+        if m.role == .User {
+            first = m.text.clone()
+            break
+        }
+    }
+    if mi is .Some(i) {
+        d.state.threads[ti].messages[i].widget = .Some(mint.model.Widget.Questions {
+            questions: questions.clone(),
+            answers: .Some(picked.clone()),
+            skipped: if skip { .Some(true) } else { .None },
+        })
+    }
+    // The answered card shows the picked options; only typed words become a message.
+    if !note.is_empty() {
+        d.state.threads[ti].messages.push(user_message(mut s, note))
+    }
+    d.state.threads[ti].updated_at = mint.model.iso(s.now)
+    save_state(mut s, d, .Threads)
+    record_intake(mut s, mut d, first, questions, picked, note)
+    if d.import.is_some() {
+        d.waiting.push(.PlanAfterIntake { class_id: d.meta.id.clone(), thread_id: thread_id.clone() })
+        return
+    }
+    plan_after_intake(mut s, mut d, thread_id)
+}
+
+/// The question that asks what the learner already knows, if any.
+priv fn background_question(questions: [mint.model.ChoiceQuestion]) -> Option<str> {
+    for q in questions {
+        let text = std.text.lower("${q.header} ${q.question}")
+        if text.contains("background") || text.contains("experience") || text.contains("level") || text.contains("know") {
+            return .Some(q.id.clone())
+        }
+    }
+    .None
+}
+
+priv fn record_intake(mut s: State, mut d: ClassData, first: str, questions: Vec<mint.model.ChoiceQuestion>, picked: Map<str, Vec<str>>, note: str) {
+    let lines: Vec<str> = []
+    for q in questions {
+        if picked.get_view(q.id) is .Some(list) {
+            lines.push("${q.question} ${std.text.join(list, ", ")}")
+        }
+    }
+    let said: Vec<str> = []
+    for part in [first.clone(), note.clone()] {
+        if !part.is_empty() {
+            said.push(part.clone())
+        }
+    }
+    let why = squash(std.text.join(said, " "), 2000)
+    if !why.is_empty() {
+        d.meta.mission.why = why
+    }
+    if background_question(questions) is .Some(id) && picked.get_view(id) is .Some(list) {
+        d.meta.intake.prior_experience = std.text.join(list, ", ")
+    }
+    let prefs = lines.clone()
+    if !note.is_empty() {
+        prefs.push("In their words: $note")
+    }
+    d.meta.intake.preferences = squash(std.text.join(prefs, "\n"), 2000)
+    touch(mut d, s.now)
+    save_meta(mut s, d)
+    d.state.diagnostic = .Some(mint.jobs.intake_diagnostic(questions, picked, note))
+    save_state(mut s, d, .Diagnostic)
+}
+
+priv fn plan_after_intake(mut s: State, mut d: ClassData, thread_id: str) {
+    if d.materials.is_empty() {
+        tutor_note(mut s, mut d, thread_id, NO_MATERIALS_MESSAGE, false)
+        return
+    }
+    tutor_note(mut s, mut d, thread_id, PLANNING_MESSAGE, false)
+    start_plan(mut s, mut d, .Some(thread_id.clone()), mint.jobs.FIRST_PLAN_REASON)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Planning
+// ---------------------------------------------------------------------------------------------
+
+/// Asks for a plan, or a revised one. Fails with the message to show.
+priv fn start_plan(mut s: State, mut d: ClassData, thread_id: Option<str>, reason: str) {
+    let first = d.state.curriculum.is_none()
+    if s.jobs.any({ j => j.class_id == d.meta.id && j.purpose is .Plan { .. } }) {
+        plan_refused(mut s, mut d, thread_id, "The plan is already being written.")
+        return
+    }
+    if d.materials.is_empty() {
+        plan_refused(mut s, mut d, thread_id, "Add materials before planning.")
+        return
+    }
+    // A plan is drafted from the intake; without one it starts from the foundations.
+    if d.state.diagnostic.is_none() {
+        d.state.diagnostic = .Some(mint.model.Diagnostic {
+            questions: [],
+            answers: [],
+            result: .Some(mint.model.DiagnosticResult { summary: "Diagnostic skipped. The plan starts from the foundations and adapts as you go.", starting_level: "unknown", records: [] }),
+        })
+        save_state(mut s, d, .Diagnostic)
+    }
+    let request = mint.jobs.build_plan_curriculum(context(d), d.state.diagnostic, reason)
+    let label = if first { "Planning your curriculum" } else { "Revising your curriculum" }
+    start_job(mut s, d, label, .Plan { thread_id: thread_id.clone(), first, reason: reason.clone() }, move request)
+}
+
+priv fn plan_refused(mut s: State, mut d: ClassData, thread_id: Option<str>, message: str) {
+    if thread_id is .Some(t) {
+        tutor_note(mut s, mut d, t, "Sorry, that did not work: $message", true)
+    } else {
+        error(mut s, message)
+    }
+}
+
+priv fn make_plan(mut s: State) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    start_plan(mut s, mut d, .None, if d.state.curriculum.is_none() { mint.jobs.FIRST_PLAN_REASON } else { mint.jobs.REVISE_PLAN_REASON })
+    put_class(mut s, move d)
+}
+
+/// The chat a plan is announced in: the one asked in, else the intake chat, else the latest main chat.
+priv fn announce_thread(d: ClassData, asked: Option<str>) -> Option<str> {
+    if asked is .Some(id) && thread_index(d, id).is_some() {
+        return .Some(id.clone())
+    }
+    for t in d.state.threads {
+        if t.messages.any({ m => is_questions(m.widget) }) {
+            return .Some(t.id.clone())
+        }
+    }
+    latest_thread(d)
+}
+
+/// The model's plan, validated and repaired by code, becomes the class's curriculum.
+priv fn plan_answered(mut s: State, mut d: ClassData, thread_id: Option<str>, first: bool, reason: str, move draft: mint.jobs.CurriculumDraft) fails { mint.jobs.JobError } {
+    let milestones: Vec<mint.learning.RawMilestone> = []
+    for ms in draft.milestones {
+        let topics: Vec<mint.learning.RawTopic> = []
+        for t in ms.topics {
+            topics.push(mint.learning.RawTopic {
+                id: if t.id.trim().is_empty() { .None } else { .Some(t.id.clone()) },
+                title: t.title.clone(),
+                objective: t.objective.clone(),
+                prerequisites: t.prerequisites.clone(),
+                sources: t.sources.clone(),
+                practice: t.practice.clone(),
+                gate: t.gate.clone(),
+            })
+        }
+        milestones.push(mint.learning.RawMilestone { title: ms.title.clone(), deliverable: ms.deliverable.clone(), topics })
+    }
+    let raw = mint.learning.RawCurriculum { summary: draft.summary.clone(), project: draft.project.clone(), assumptions: draft.assumptions.clone(), cadence: draft.cadence.clone(), milestones }
+    let indexes: Vec<mint.learning.SourceIndex> = []
+    for m in d.materials {
+        let labels: Vec<str> = []
+        for sec in m.doc.sections {
+            labels.push(sec.label.clone())
+        }
+        indexes.push(mint.learning.SourceIndex { source_id: m.doc.meta.id.clone(), title: m.doc.meta.title.clone(), section_labels: labels })
+    }
+    let check = mint.learning.validate_curriculum(raw, indexes, d.state.curriculum, s.now)
+    if check.curriculum.milestones.is_empty() {
+        fail unusable(mint.learning.EMPTY_PLAN)
+    }
+    let curriculum = check.curriculum.clone()
+    for p in mut d.state.curriculum_proposals {
+        if p.status == .Pending {
+            p.status = .Rejected
+        }
+    }
+    d.state.curriculum_proposals.push(mint.model.CurriculumProposal {
+        id: s.ids.next_id("plan"),
+        created_at: mint.model.iso(s.now),
+        reason: reason.clone(),
+        curriculum: curriculum.clone(),
+        status: .Accepted,
+        repairs: check.repairs.clone(),
+    })
+    d.state.curriculum = .Some(curriculum.clone())
+    d.state.progress = mint.learning.refresh_progress(d.state.curriculum, std.mem.replace(mut d.state.progress, Map.new()))
+    d.meta.stage = .Active
+    touch(mut d, s.now)
+    save_state(mut s, d, .CurriculumProposals)
+    save_state(mut s, d, .Curriculum)
+    save_state(mut s, d, .Progress)
+    save_meta(mut s, d)
+    let .Some(target) = announce_thread(d, thread_id) else {
+        return
+    }
+    let n = mint.learning.all_topics(d.state.curriculum).len()
+    let m = curriculum.milestones.len()
+    let lead = if first { "Your plan is ready." } else { "Updated plan:" }
+    let text = "$lead $n lesson${plural(n)} in $m part${plural(m)}. ${curriculum.summary}".trim()
+    let widget = mint.model.Widget.Plan { version: curriculum.version }
+    append_messages(mut s, mut d, target, [tutor_message(mut s, text, .Some(widget))])
+}
+
+priv fn plural(n: u64) -> str {
+    if n == 1 { "" } else { "s" }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tools
+// ---------------------------------------------------------------------------------------------
+
+priv fn command_label(command: mint.model.ChatCommand) -> str {
+    match command {
+        .Quiz => "Quiz",
+        .Lesson => "Lesson",
+        .Plan => "Plan",
+        .Explain => "Explain",
+    }
+}
+
+priv fn command_name(command: mint.model.ChatCommand) -> str {
+    std.text.lower(command_label(command))
+}
+
+priv fn run_command(mut s: State, command: mint.model.ChatCommand, arg_text: str) {
+    let arg = squash(arg_text, MAX_ARG)
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    match command {
+        .Lesson => start_lesson(mut s, mut d, s.open_thread_id.clone(), arg),
+        .Explain => explain(mut s, mut d, arg),
+        _ => tool(mut s, mut d, command, arg),
+    }
+    put_class(mut s, move d)
+}
+
+/// What the learner is working on: the open lesson's topic, else the latest unfinished one, else
+/// the next one.
+priv fn current_topic(d: ClassData) -> Option<mint.model.Topic> {
+    let open: Option<str> = .None
+    for session in d.state.sessions {
+        if session.ended_at.is_none() {
+            if holds(d.meta.open_lesson_id, session.id) {
+                open = .Some(session.topic_id.clone())
+                break
+            }
+            open = .Some(session.topic_id.clone())
+        }
+    }
+    if open is .Some(id) {
+        return mint.learning.find_topic(d.state.curriculum, id)
+    }
+    let next = d.reviews_due.get_cloned(0) ?? (d.next_topic_id.clone() ?? "")
+    mint.learning.find_topic(d.state.curriculum, next)
+}
+
+priv fn tool(mut s: State, mut d: ClassData, command: mint.model.ChatCommand, arg: str) {
+    let focus = if !arg.is_empty() {
+        arg.clone()
+    } else if current_topic(d) is .Some(t) {
+        "${t.title}: ${t.objective}"
+    } else if !d.meta.mission.topic.is_empty() {
+        d.meta.mission.topic.clone()
+    } else {
+        d.meta.title.clone()
+    }
+    let call = if arg.is_empty() { "/${command_name(command)}" } else { "/${command_name(command)} $arg" }
+    let thread_id = post_user_message(mut s, mut d, call, "${command_label(command)}: $focus")
+    if command == .Plan {
+        start_plan(mut s, mut d, .Some(thread_id), if arg.is_empty() { mint.jobs.CHAT_PLAN_REASON } else { arg.clone() })
+        return
+    }
+    let request = mint.jobs.build_quiz(context(d), focus)
+    start_job(mut s, d, "Writing a quiz", .Quiz { thread_id, focus }, move request)
+}
+
+/// The topic `arg` names: its id, its title, or a title containing it (ignoring case).
+priv fn find_topic_by_name(d: ClassData, arg: str) -> Option<mint.model.Topic> {
+    if mint.learning.find_topic(d.state.curriculum, arg) is .Some(t) {
+        return .Some(t)
+    }
+    let wanted = std.text.lower(arg)
+    let topics = mint.learning.all_topics(d.state.curriculum)
+    for t in topics {
+        if std.text.lower(t.title) == wanted {
+            return .Some(t.clone())
+        }
+    }
+    for t in topics {
+        if std.text.lower(t.title).contains(wanted) {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+/// `/explain <topic>`: one chat per topic, where the tutor explains it in full.
+priv fn explain(mut s: State, mut d: ClassData, arg: str) {
+    let found = if arg.is_empty() { current_topic(d) } else { find_topic_by_name(d, arg) }
+    let .Some(topic) = found else {
+        error(mut s, if arg.is_empty() { "There is no plan yet. Answer the intake questions first." } else { "No lesson matches \"$arg\"." })
+        return
+    }
+    for t in d.state.threads {
+        if holds(t.item_id, topic.id) {
+            s.open_thread_id = .Some(t.id.clone())
+            return
+        }
+    }
+    let about = (topic.id.clone(), mint.jobs.explain_context(context(d), topic))
+    let messages: Vec<mint.model.ThreadMessage> = [user_message(mut s, mint.jobs.explain_request(topic.title))]
+    let thread_id = create_chat(mut s, mut d, topic.title, messages, .None, .Some(about))
+    s.open_thread_id = .Some(thread_id.clone())
+    reply(mut s, d, thread_id)
+}

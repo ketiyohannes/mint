@@ -1,0 +1,162 @@
+namespace mint.app
+
+// What flows through the app: `Msg` is every learner action and every worker result, `Request` is
+// every piece of work `update` asks the workers to do. Neither derives `Show`: a key being saved
+// travels in both.
+
+/// Every learner action of the course journey, every worker result, and the few steps `update`
+/// queues for itself.
+@derive(std.Eq)
+pub enum Msg {
+    // Settings.
+    SetProvider(mint.model.Provider),
+    /// A Claude model id; blank means the default model.
+    SetModel(str),
+    SetStudyDepth(mint.model.StudyDepth),
+    SetTheme(mint.model.ThemePref),
+    /// Saves the Anthropic API key; a blank value removes it.
+    SaveKey(str),
+    RemoveKey,
+    /// Asks the selected provider whether it can answer (the Settings "Test" button).
+    TestProvider,
+
+    // Classes.
+    /// A course class built on the materials in a folder.
+    NewCourseFromFolder(str),
+    OpenClass(str),
+    /// Back to the welcome screen.
+    CloseClass,
+    DeleteClass(str),
+
+    // Chats of the open class.
+    /// Shows the empty chat (the hero); the next message starts a new chat.
+    NewChat,
+    OpenChat(str),
+    DeleteChat(str),
+    /// The unsent text of the open chat's composer.
+    SetDraft(str),
+    /// Sends a message in the open chat, or starts a chat. `/quiz`, `/lesson`, `/plan` and
+    /// `/explain` run their tool.
+    Send(str),
+    /// A tool from the actions menu or a tutor's offer chip.
+    RunCommand { command: mint.model.ChatCommand, arg: str },
+    /// Stops what the open chat is waiting for (the composer's stop button).
+    Stop,
+    /// The learner answered a questions card or a quiz.
+    AnswerWidget { thread_id: str, message_id: str, answer: mint.model.WidgetAnswer },
+
+    // Lessons of the open class.
+    /// Plans the course again when the first plan failed (the Lessons tab's retry).
+    MakePlan,
+    /// Start, Continue or Review on a topic row: the lesson starts in the open chat.
+    StartTopic(str),
+    /// Opens an unfinished lesson in the study dock.
+    ResumeLesson(str),
+    /// Closes the study dock; the lesson stays where it is.
+    CloseLesson,
+    /// Moves the open lesson to a step: "Start reading", "I'm ready to explain", "Wrap up".
+    LessonStep(mint.model.Phase),
+    /// The step after the open lesson's current one at the study depth in Settings.
+    LessonNext,
+    /// The unsent answer in the study dock.
+    SetCheckDraft { kind: mint.model.CheckKind, text: str },
+    SubmitCheck { kind: mint.model.CheckKind, answer: str },
+    /// Ends the open lesson, keeping the wrap's records and terms at these indexes.
+    FinishLesson { records: Vec<u64>, terms: Vec<u64> },
+    /// Ends the open lesson now; checks already passed are kept.
+    EndLessonEarly,
+    RemoveTopic(str),
+
+    // The panel beside the chat.
+    SetPanelTab(PanelTab),
+    /// Opens a source in the Sources tab, at a section when one is given (a cite chip or a reading).
+    OpenSource { source_id: str, section: Option<str> },
+    CloseSource,
+    DismissToast(u64),
+
+    // Worker results.
+    Booted(Boot),
+    ClassLoaded { class_id: str, meta: Option<mint.model.ClassMeta>, state: mint.store.ClassState, materials: Vec<mint.jobs.Material> },
+    LoadFailed { class_id: str, message: str },
+    FolderExpanded { class_id: str, files: Vec<str>, truncated: bool },
+    FileImported { class_id: str, material: mint.jobs.Material },
+    ImportFailed { class_id: str, file: str, message: str },
+    StreamDelta { job_id: str, text: str },
+    StreamReset { job_id: str },
+    JobDone { job_id: str, text: str },
+    JobFailed { job_id: str, error: mint.agent.AgentError },
+    ProviderChecked(mint.agent.ProviderCheck),
+    SettingsSaved(mint.model.Settings),
+    KeySaved { has_key: bool },
+    Saved,
+    /// A write failed. `class_id` is set for a class's files; a class deleted meanwhile is not news.
+    SaveFailed { class_id: Option<str>, message: str },
+
+    // Steps `update` queues for itself until a class's materials are imported.
+    StartIntake { class_id: str, thread_id: str, message: str },
+    PlanAfterIntake { class_id: str, thread_id: str },
+}
+
+/// One class as the class list needs it at startup.
+@derive(std.Eq, Show)
+pub struct ClassListing {
+    pub meta: mint.model.ClassMeta,
+    pub curriculum: Option<mint.model.Curriculum>,
+    pub progress: Map<str, mint.model.TopicProgress>,
+}
+
+/// What `boot` read.
+@derive(std.Eq, Show)
+pub struct Boot {
+    pub settings: mint.model.Settings,
+    pub has_key: bool,
+    pub classes: Vec<ClassListing>,
+    /// Seeds `State.ids`.
+    pub seed: u64,
+    /// Set when the data folder could not be read; the app starts empty.
+    pub error: Option<str>,
+}
+
+/// Work for a worker. File work goes to the IO worker, which runs it in order; model work to the
+/// model workers; `Cancel` stops a model job.
+pub enum Request {
+    Io(IoRequest),
+    Model(ModelRequest),
+    /// Stops the model job with this id, if it is still running.
+    Cancel(str),
+}
+
+/// File work, run by `run_io` in the order `update` asked for it.
+pub enum IoRequest {
+    /// Reads settings, the key's presence and the class list.
+    Boot,
+    SaveSettings(mint.model.Settings),
+    /// A blank key removes the saved one.
+    SaveKey(str),
+    LoadClass(str),
+    CreateClass(mint.model.ClassMeta),
+    WriteClass(mint.model.ClassMeta),
+    DeleteClass(str),
+    WriteState { class_id: str, file: mint.store.StateFile },
+    /// Lists the importable files in the picked folders.
+    ExpandFolder { class_id: str, paths: Vec<str> },
+    ImportFile { class_id: str, path: str, source: mint.sources.NewSource },
+}
+
+/// Model work, run by `run_model`.
+pub enum ModelRequest {
+    Job(ModelJob),
+    /// Whether the provider can answer, for Settings.
+    Check { provider: mint.model.Provider, model: str },
+}
+
+/// One model job: the request `mint.jobs` built, and where to run it.
+pub struct ModelJob {
+    pub id: str,
+    pub provider: mint.model.Provider,
+    pub model: str,
+    pub request: mint.agent.JobRequest,
+    /// The class's materials, for the `read_section` and `search_sources` tools. Empty when the
+    /// request offers no tools.
+    pub materials: Vec<mint.jobs.Material>,
+}
