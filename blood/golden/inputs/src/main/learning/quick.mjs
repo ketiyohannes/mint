@@ -40,6 +40,7 @@ export default {
     ['``a`<function_calls>```'],
     ['```a`<function_calls>`'],
     ['`<function_calls>'],
+    ['``x`<function_calls>`'],
     [fence(call)],
     [fence(call, '~~~~')],
     ['````\n' + call + '\n```\n'],

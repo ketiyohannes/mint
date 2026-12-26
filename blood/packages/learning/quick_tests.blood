@@ -1,0 +1,98 @@
+namespace learning.quick_tests
+
+priv const QUICK: str = "src/main/learning/quick.ts"
+
+/// The recorder's fixed clock (blood/golden/clock.mjs).
+priv const FIXED_MS: i64 = 1_767_603_600_000
+
+priv fn text_or_null(v: Option<str>) -> std.json.Value {
+    if v is .Some(s) { return .Str { value: s.clone() } }
+    .Null
+}
+
+test "hasToolCallMarkup and cleanSectionBody: every recorded answer" {
+    provide { std.sys.Host } {
+        let marked = replay.cases(QUICK, "hasToolCallMarkup")
+        assert marked.len() == 181
+        for c in marked {
+            let mint = learning.has_tool_call_markup(c.args[0].as_str() ?? "")
+            std.r#test.assert_msg(c.returns == .Some(std.json.Value.Bool { value: mint }), "hasToolCallMarkup(${std.json.encode(c.args[0])}) says $mint")
+        }
+        let bodies = replay.cases(QUICK, "cleanSectionBody")
+        assert bodies.len() == 13
+        for c in bodies {
+            let mint = learning.clean_section_body(c.args[0].as_str() ?? "")
+            std.r#test.assert_msg(c.returns == .Some(std.json.Value.Str { value: mint.clone() }), "cleanSectionBody(${std.json.encode(c.args[0])}) gives ${std.json.encode(mint)}")
+        }
+    }
+}
+
+test "earlierPartsContext: every recorded answer" {
+    provide { std.sys.Host } {
+        let cases = replay.cases(QUICK, "earlierPartsContext")
+        assert cases.len() == 21
+        for c in cases {
+            let sections = std.json.decode<Vec<model.QuickSection>>(std.json.encode(learning.curriculum_tests.defined(c.args[0])))?
+            let index = c.args[1].as_u64() ?? 0
+            let max = if c.args.len() > 2 && replay.tag(c.args[2]) != .Some("undefined") { c.args[2].as_u64() ?? 0 } else { learning.MAX_PRIOR_CONTEXT }
+            let mint = learning.earlier_parts_context(sections, index, max)
+            std.r#test.assert_msg(c.returns == .Some(std.json.Value.Str { value: mint.clone() }), "earlierPartsContext(.., $index, $max) gives ${std.json.encode(mint)}")
+        }
+    }
+}
+
+test "cleanMinutes and validateQuickPlan: every recorded answer" {
+    provide { std.sys.Host } {
+        let minutes = replay.cases(QUICK, "cleanMinutes")
+        assert minutes.len() == 17
+        for c in minutes {
+            let mint = learning.clean_minutes(model.js_number(c.args[0]))
+            let got: std.json.Value = if mint is .Some(m) { std.json.Value.parse("${std.json.encode(m)}") ?? .Null } else { .Null }
+            let want: Option<f64> = if c.returns == .Some(.Null) { .None } else { .Some(model.js_number(c.returns ?? .Null)) }
+            std.r#test.assert_msg(mint == want, "cleanMinutes(${std.json.encode(c.args[0])}) gives ${std.json.encode(got)}")
+        }
+        let plans = replay.cases(QUICK, "validateQuickPlan")
+        assert plans.len() == 16
+        for c in plans {
+            let raw = std.json.decode<learning.RawQuickPlan>(std.json.encode(c.args[0]))?
+            let asked: Option<f64> = if c.args[2] == .Null { .None } else { .Some(model.js_number(c.args[2])) }
+            let mint = learning.validate_quick_plan(raw, c.args[1].as_str() ?? "", asked, FIXED_MS)
+            let back = learning.curriculum_tests.defined(c.returns ?? .Null)
+            let want: Option<model.QuickCourse> = if back == .Null { .None } else { .Some(std.json.decode<model.QuickCourse>(std.json.encode(back))?) }
+            std.r#test.assert_msg(mint == want, "validateQuickPlan: mint gives ${std.json.encode(mint)}")
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33
+}
+
+test "every quick course has 1 to 14 parts of 1 to 25 minutes that add up to its minutes" (seed: u64) {
+    let state = seed + 1
+    let made: u64 = 0
+    for _i in 0..300u64 {
+        let parts: Vec<learning.RawQuickPart> = []
+        for j in 0..next(mut state) % 20 {
+            let m = (next(mut state) % 4000).to_f64() / 10.0 - 50.0
+            let title = if next(mut state) % 5 == 0 { " " } else { "Part $j" }
+            parts.push(learning.RawQuickPart { title, covers: "c", minutes: m })
+        }
+        let asked: Option<f64> = if next(mut state) % 2 == 0 { .None } else { learning.clean_minutes((next(mut state) % 300).to_f64()) }
+        let raw = learning.RawQuickPlan { title: "T", summary: "", minutes: (next(mut state) % 500).to_f64() - 100.0, sections: parts }
+        let .Some(course) = learning.validate_quick_plan(raw, "r", asked, 0) else { continue }
+        made += 1
+        assert course.sections.len() >= 1 && course.sections.len() <= 14
+        let sum: f64 = 0.0
+        for k in 0..course.sections.len() {
+            let s = course.sections[k]
+            assert s.minutes >= 1.0 && s.minutes <= 25.0 && s.minutes == s.minutes.floor()
+            assert s.id.text() == "p${k + 1}"
+            sum += s.minutes
+        }
+        assert course.minutes == sum
+    }
+    assert made > 0
+}
