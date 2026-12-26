@@ -1,0 +1,269 @@
+/// The macOS Keychain, narrowed to what mint keeps there: secrets as generic passwords, each
+/// under a service name and an account. `Keychain.Live` talks to Security.framework through
+/// `native/macos/keychain.m`; `Keychain.Fake` keeps them in memory for tests. Items are never
+/// synced to iCloud.
+namespace store
+
+/// Why the Keychain did not answer with what was asked.
+@derive(Copy, Eq, Show)
+pub enum KeychainError {
+    /// No item under that service and account.
+    NotFound
+    /// The Keychain is locked, or the learner or macOS refused access.
+    Locked
+    /// Anything else: a bad name, a secret too large, an error macOS gives no reason for.
+    Failed
+}
+
+/// The Keychain items kept under one service name. `read`, `write` and `delete` may wait
+/// for the learner to answer a macOS prompt, which can take minutes, so run them off the state
+/// thread. `exists` and `accounts` ask for attributes only, never the data, so they raise no
+/// prompt about the item, though a locked Keychain may still ask to be unlocked.
+pub shareable service Keychain {
+    /// The secret kept under `service` and `account`.
+    fn read(service: str, account: str) -> model.Secret fails { store.KeychainError }
+    /// Keeps `secret` under `service` and `account`, replacing what was there.
+    fn write(service: str, account: str, secret: [u8]) fails { store.KeychainError }
+    fn delete(service: str, account: str) fails { store.KeychainError }
+    /// Whether an item is kept under `service` and `account`, without reading it.
+    fn exists(service: str, account: str) -> bool fails { store.KeychainError }
+    /// The accounts kept under `service`, without reading their secrets.
+    fn accounts(service: str) -> Vec<str> fails { store.KeychainError }
+}
+
+/// The largest secret mint keeps or reads back.
+pub const KEYCHAIN_MAX_SECRET: u64 = 16_384
+
+/// The most bytes of account names, each ended by a NUL, `accounts` reads back.
+priv const KEYCHAIN_MAX_ACCOUNTS: u64 = 65_536
+
+/// What `native/macos/keychain.m` answers.
+priv const KEYCHAIN_OK: i32 = 0
+priv const KEYCHAIN_NOT_FOUND: i32 = 1
+priv const KEYCHAIN_LOCKED: i32 = 2
+
+/// Security.framework's generic passwords, through `native/macos/keychain.m`. Names are UTF-8
+/// without NUL; an empty or invalid one is refused before Security.framework is asked.
+pub shareable extern service KeychainSys {
+    fn read(service: [u8], account: [u8], mut out: [u8], mut len: u64) -> i32 = "mint_store_keychain_read"
+    fn write(service: [u8], account: [u8], secret: [u8]) -> i32 = "mint_store_keychain_write"
+    fn delete(service: [u8], account: [u8]) -> i32 = "mint_store_keychain_delete"
+    fn exists(service: [u8], account: [u8]) -> i32 = "mint_store_keychain_exists"
+    fn accounts(service: [u8], mut out: [u8], mut len: u64) -> i32 = "mint_store_keychain_accounts"
+}
+
+priv fn keychain_error(code: i32) -> store.KeychainError {
+    if code == KEYCHAIN_NOT_FOUND { return .NotFound }
+    if code == KEYCHAIN_LOCKED { return .Locked }
+    .Failed
+}
+
+/// The login Keychain of the user running mint.
+pub layer Keychain.Live: store.Keychain needs { store.KeychainSys } {
+    fn read(service: str, account: str) -> model.Secret fails { store.KeychainError } {
+        let out: Vec<u8> = zeros(KEYCHAIN_MAX_SECRET)
+        let len: u64 = 0
+        let code = store.KeychainSys.read(service, account, mut out, mut len)
+        if code != KEYCHAIN_OK || len > out.len() {
+            std.crypto.Wipe.wipe_in_place(mut out)
+            fail keychain_error(code)
+        }
+        let exact = copy_of(out, len)
+        std.crypto.Wipe.wipe_in_place(mut out)
+        model.Secret.take(mut exact)
+    }
+    fn write(service: str, account: str, secret: [u8]) fails { store.KeychainError } {
+        let code = store.KeychainSys.write(service, account, secret)
+        if code != KEYCHAIN_OK { fail keychain_error(code) }
+    }
+    fn delete(service: str, account: str) fails { store.KeychainError } {
+        let code = store.KeychainSys.delete(service, account)
+        if code != KEYCHAIN_OK { fail keychain_error(code) }
+    }
+    fn exists(service: str, account: str) -> bool fails { store.KeychainError } {
+        let code = store.KeychainSys.exists(service, account)
+        if code == KEYCHAIN_NOT_FOUND { return false }
+        if code != KEYCHAIN_OK { fail keychain_error(code) }
+        true
+    }
+    fn accounts(service: str) -> Vec<str> fails { store.KeychainError } {
+        let out: Vec<u8> = zeros(KEYCHAIN_MAX_ACCOUNTS)
+        let len: u64 = 0
+        let code = store.KeychainSys.accounts(service, mut out, mut len)
+        if code == KEYCHAIN_NOT_FOUND { return [] }
+        if code != KEYCHAIN_OK || len > out.len() { fail keychain_error(code) }
+        names_in(out.slice(0, len))
+    }
+}
+
+/// `n` zero bytes, in a buffer exactly that large.
+priv fn zeros(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0) }
+    v
+}
+
+/// A copy of the first `n` bytes of `b` in a buffer exactly as large, so it has no spare
+/// capacity a wipe could miss.
+priv fn copy_of(b: [u8], n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for i in 0..n { v.push(b[i]) }
+    v
+}
+
+/// Overwrites every byte of `bytes` with zero, in place and keeping its length, so a test can
+/// see the zeros before the buffer is freed. Buffers mint keeps secrets in are exactly as large
+/// as the secret, so this covers all of their memory.
+priv fn wipe(mut bytes: Vec<u8>) {
+    let n = bytes.len()
+    let all: [u8] = bytes.items.slice_mut(0, n)
+    std.mem.volatile_zero(mut all)
+}
+
+/// The names in `b`, each ended by a NUL. A name that is not UTF-8 is left out: mint never
+/// made it.
+priv fn names_in(b: [u8]) -> Vec<str> {
+    let names: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == 0 {
+            let name = try std.text.from_utf8_slice(b[start..i])
+            if move name is .Ok(n) { names.push(n) }
+            start = i + 1
+        }
+    }
+    names
+}
+
+priv struct FakeItem {
+    service: str
+    account: str
+    bytes: Vec<u8>
+}
+
+priv struct FakeState {
+    items: Vec<store.FakeItem> = []
+    refusing: Option<store.KeychainError> = .None
+    reads: u64 = 0
+}
+
+/// A Keychain in memory for `Keychain.Fake`. Every handle shares one; a test refuses its calls
+/// as a locked Keychain would and counts its reads.
+pub struct FakeKeychain { priv state: std.sync.Shared<std.sync.Mutex<store.FakeState>> }
+
+pub fn FakeKeychain.new() -> store.FakeKeychain { store.FakeKeychain { state: std.sync.Shared.new_mutex(store.FakeState {}) } }
+
+pub fn FakeKeychain.share(k: store.FakeKeychain) -> store.FakeKeychain { store.FakeKeychain { state: k.state.share() } }
+
+/// Lets go of this handle; the last one wipes every secret the fake keeps.
+pub fn FakeKeychain.close(move k: store.FakeKeychain) {
+    let store.FakeKeychain { state } = move k
+    std.sync.Shared.release_mutex_with(move state) { move s => { let _ = fake_end(move s) } }
+}
+
+/// Every later call fails with `e`, or none with `.None`.
+pub fn FakeKeychain.refuse(k: store.FakeKeychain, e: Option<store.KeychainError>) {
+    std.sync.Shared.with_mutex(k.state) { mut s => s.refusing = e }
+}
+
+/// How many reads have asked for a secret.
+pub fn FakeKeychain.reads(k: store.FakeKeychain) -> u64 { std.sync.Shared.with_mutex(k.state) { mut s => s.reads } }
+
+/// Keeps `text` under `service` and `account`, as another copy of mint would have.
+pub fn FakeKeychain.put(k: store.FakeKeychain, service: str, account: str, text: str) {
+    let b = std.bytes.of_str(text)
+    std.sync.Shared.with_mutex(k.state) { mut s => { let _ = fake_keep(mut s, service, account, move b) } }
+}
+
+/// What is kept under `service` and `account`, as text.
+pub fn FakeKeychain.text(k: store.FakeKeychain, service: str, account: str) -> Option<str> {
+    std.sync.Shared.with_mutex(k.state) { mut s =>
+        let found: Option<str> = .None
+        for i in s.items { if i.service == service && i.account == account { found = (try std.text.from_utf8_slice(i.bytes)).ok() } }
+        found
+    }
+}
+
+/// How many items the fake keeps, under every service.
+pub fn FakeKeychain.count(k: store.FakeKeychain) -> u64 { std.sync.Shared.with_mutex(k.state) { mut s => s.items.len() } }
+
+/// Keeps `bytes` under `service` and `account`, and answers the buffer it replaced, wiped.
+priv fn fake_keep(mut s: store.FakeState, service: str, account: str, move bytes: Vec<u8>) -> Vec<u8> {
+    for i in mut s.items {
+        if i.service == service && i.account == account {
+            let old = std.mem.replace(mut i.bytes, move bytes)
+            wipe(mut old)
+            return old
+        }
+    }
+    s.items.push(store.FakeItem { service: service.clone(), account: account.clone(), bytes: move bytes })
+    []
+}
+
+/// Drops the item under `service` and `account`, answering its buffer, wiped; `.None` when
+/// there was none.
+priv fn fake_delete(mut s: store.FakeState, service: str, account: str) -> Option<Vec<u8>> {
+    for at in 0..s.items.len() {
+        if s.items[at].service == service && s.items[at].account == account {
+            let gone = s.items.swap_remove(at) ?? store.FakeItem { service: "", account: "", bytes: [] }
+            wipe(mut gone.bytes)
+            return .Some(move gone.bytes)
+        }
+    }
+    .None
+}
+
+/// Every buffer the fake keeps, wiped, as it ends.
+priv fn fake_end(move s: store.FakeState) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for i in mut s.items {
+        wipe(mut i.bytes)
+        out.push(std.mem.replace(mut i.bytes, []))
+    }
+    out
+}
+
+/// What the fake answers before doing anything: a refusal a test asked for, else nothing.
+priv fn fake_refusal(k: store.FakeKeychain) -> Option<store.KeychainError> {
+    std.sync.Shared.with_mutex(k.state) { mut s => s.refusing }
+}
+
+/// The Keychain in memory, behind `kc`. Its calls fail as a test asks.
+pub layer Keychain.Fake(move kc: store.FakeKeychain): store.Keychain {
+    defer store.FakeKeychain.close(move kc)
+    fn read(service: str, account: str) -> model.Secret fails { store.KeychainError } {
+        let (refused, copy) = std.sync.Shared.with_mutex(kc.state) { mut s =>
+            s.reads += 1
+            let found: Option<Vec<u8>> = .None
+            if s.refusing.is_none() {
+                for i in s.items { if i.service == service && i.account == account { found = .Some(copy_of(i.bytes, i.bytes.len())) } }
+            }
+            (s.refusing, move found)
+        }
+        if refused is .Some(e) { fail e }
+        let .Some(bytes) = move copy else { fail .NotFound }
+        model.Secret.take(mut bytes)
+    }
+    fn write(service: str, account: str, secret: [u8]) fails { store.KeychainError } {
+        if fake_refusal(kc) is .Some(e) { fail e }
+        let bytes = copy_of(secret, secret.len())
+        let _ = std.sync.Shared.with_mutex(kc.state) { mut s => fake_keep(mut s, service, account, move bytes) }
+    }
+    fn delete(service: str, account: str) fails { store.KeychainError } {
+        if fake_refusal(kc) is .Some(e) { fail e }
+        let gone = std.sync.Shared.with_mutex(kc.state) { mut s => fake_delete(mut s, service, account) }
+        if gone.is_none() { fail .NotFound }
+    }
+    fn exists(service: str, account: str) -> bool fails { store.KeychainError } {
+        if fake_refusal(kc) is .Some(e) { fail e }
+        std.sync.Shared.with_mutex(kc.state) { mut s => s.items.any({ i => i.service == service && i.account == account }) }
+    }
+    fn accounts(service: str) -> Vec<str> fails { store.KeychainError } {
+        if fake_refusal(kc) is .Some(e) { fail e }
+        std.sync.Shared.with_mutex(kc.state) { mut s =>
+            let out: Vec<str> = []
+            for i in s.items { if i.service == service { out.push(i.account.clone()) } }
+            out
+        }
+    }
+}
