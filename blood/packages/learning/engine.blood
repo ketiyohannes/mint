@@ -1,8 +1,7 @@
 /// mint's learning rules, decided by code: a model judges each answer, and these functions decide
 /// what the evidence means for progress, so a learner can always be told why something changed.
 /// Ported from Electron's \`src/main/learning/engine.ts\`; services (S08) calls them when a check
-/// is judged, a lesson starts or a review ends. S04 adds the curriculum rules, reviews due and
-/// independence.
+/// is judged, a lesson starts or a review ends, and to read the learner's independence.
 namespace learning
 
 /// The spaced-review ladder, in days.
@@ -71,4 +70,274 @@ pub fn apply_review_outcome(p: model.TopicProgress, all_passed: bool, now_ms: i6
     next.last_studied_at = .Some(model.Stamp.from_unix_ms(now_ms))
     next.next_review_at = .Some(model.Stamp.from_unix_ms(now_ms + REVIEW_DAYS[stage].to_i64() * DAY_MS))
     next
+}
+
+/// Every topic's status from the plan and the evidence: mastered once its checks pass, available
+/// once every prerequisite is mastered, in progress once studied. Keys come out in the order
+/// JavaScript gives an object's keys, whole numbers first, so the file reads as Electron writes it.
+pub fn recompute_progress(curriculum: Option<model.Curriculum>, existing: model.IdMap<model.id.Topic, model.TopicProgress>) -> model.IdMap<model.id.Topic, model.TopicProgress> {
+    let topics = model.all_topics(curriculum)
+    let order: Vec<u64> = []
+    for i in 0..topics.len() { order.push(i) }
+    order.sort_by { a, b => js_key_order(topics[a].id.text(), a, topics[b].id.text(), b) }
+    let out = model.IdMap.new<model.id.Topic, model.TopicProgress>()
+    for i in order {
+        let id = topics[i].id.clone()
+        let p = learning.empty_progress(id)
+        if existing.get_view(id) is .Some(e) { p = e.to_owned() }
+        out.insert(id, p)
+    }
+    for t in topics {
+        let .Some(p) = out.get_view(t.id) else { continue }
+        let studied = p.last_studied_at.is_some()
+        let status: model.TopicStatus = if learning.is_mastered(p) {
+            .Mastered
+        } else if !prerequisites_mastered(t, out) {
+            if studied { .InProgress } else { .Locked }
+        } else if studied || p.checks.explain.passed || p.checks.apply.passed || p.checks.distinguish.passed {
+            .InProgress
+        } else {
+            .Available
+        }
+        let next = p.to_owned()
+        next.status = status
+        out.insert(t.id.clone(), next)
+    }
+    out
+}
+
+priv fn prerequisites_mastered(t: model.Topic, progress: model.IdMap<model.id.Topic, model.TopicProgress>) -> bool {
+    for pre in t.prerequisites {
+        let .Some(p) = progress.get_view(pre) else { return false }
+        if !learning.is_mastered(p) { return false }
+    }
+    true
+}
+
+/// The order JavaScript lists two keys of an object in: keys that are array indices first, by
+/// value, then the rest as they were first set (`ia` and `ib` say when).
+priv fn js_key_order(a: str, ia: u64, b: str, ib: u64) -> Ordering {
+    let na = array_index(a)
+    let nb = array_index(b)
+    if na is .Some(x) {
+        if nb is .Some(y) { return if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+        return .Less
+    }
+    if nb.is_some() { return .Greater }
+    if ia < ib { .Less } else if ia > ib { .Greater } else { .Equal }
+}
+
+/// The value of a key JavaScript treats as an array index: `0`, or digits with no leading zero
+/// below 2^32 - 1.
+priv fn array_index(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 10 || (s.len() > 1 && s.byte(0) == '0') { return .None }
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n < 4_294_967_295 { .Some(n) } else { .None }
+}
+
+/// The lesson to study next: the first one in progress whose prerequisites are mastered, else
+/// the first available one.
+pub fn next_topic_id(curriculum: Option<model.Curriculum>, progress: model.IdMap<model.id.Topic, model.TopicProgress>) -> Option<model.Id<model.id.Topic>> {
+    let topics = model.all_topics(curriculum)
+    for t in topics {
+        if progress.get_view(t.id) is .Some(p) && p.status == .InProgress && prerequisites_mastered(t, progress) { return .Some(t.id.clone()) }
+    }
+    for t in topics {
+        if progress.get_view(t.id) is .Some(p) && p.status == .Available { return .Some(t.id.clone()) }
+    }
+    .None
+}
+
+/// Mastered topics whose review is due at `now_ms`, soonest first; ties keep the order of the
+/// progress file's keys as JavaScript reads them.
+pub fn reviews_due(progress: model.IdMap<model.id.Topic, model.TopicProgress>, now_ms: i64) -> Vec<model.Id<model.id.Topic>> {
+    let keys = progress.keys()
+    let due: Vec<(u64, str)> = []
+    for i in 0..keys.len() {
+        let .Some(p) = progress.get_view(keys[i]) else { continue }
+        if p.status != .Mastered { continue }
+        if p.next_review_at is .Some(t) && t.unix_ms() <= now_ms { due.push((i, "${t.text()}")) }
+    }
+    due.sort_by { a, b =>
+        let by_time = locale_order(a.1, b.1)
+        if by_time != .Equal { by_time } else { js_key_order(keys[a.0].text(), a.0, keys[b.0].text(), b.0) }
+    }
+    let out: Vec<model.Id<model.id.Topic>> = []
+    for d in due {
+        if progress.get_view(keys[d.0]) is .Some(p) { out.push(p.topic_id.clone()) }
+    }
+    out
+}
+
+/// `a.localeCompare(b)` for timestamps, whose characters ICU's root collation orders
+/// `-` `:` `.` `+`, then digits, then letters: not the order of their bytes.
+priv fn locale_order(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let x = collation_rank(a.byte(i))
+        let y = collation_rank(b.byte(i))
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+priv fn collation_rank(c: u8) -> u64 {
+    match c {
+        '-' => 1
+        ':' => 2
+        '.' => 3
+        '+' => 4
+        _ => 16 + c.to_u64()
+    }
+}
+
+/// The rung the tutor starts at for each level: a hint for a new learner, a pointer to the
+/// passage once they work on their own.
+pub fn default_rung(level: model.IndependenceLevel) -> model.Rung {
+    match level {
+        .Guided => .Hint
+        .Emerging => .Question
+        .Capable => .Pointer
+        .Independent => .Pointer
+    }
+}
+
+priv fn rung_start(r: model.Rung) -> str {
+    match r {
+        .Pointer => "a pointer to the passage"
+        .Question => "a guiding question"
+        .Hint => "a hint"
+        .Explanation => "a full explanation"
+    }
+}
+
+priv const LAST_ASKS: u64 = 20
+priv const LAST_CHECKS: u64 = 12
+priv const MIN_EVIDENCE: u64 = 5
+
+/// How independently the learner works, from the final rung of each of their last 20 questions
+/// against the rung it started at, and how many of their last 12 judged checks passed. Levels
+/// move only after 5 pieces of evidence, and the top level needs checks and 10 of them.
+pub fn compute_independence(help_events: [model.HelpEvent], sessions: [model.Session], history: [model.ScorePoint]) -> model.IndependenceState {
+    let asks = final_asks(help_events)
+    let attempts: Vec<bool> = []
+    for s in sessions {
+        for a in s.attempts {
+            if a.verdict is .Some(v) { attempts.push(v.result == .Pass) }
+        }
+    }
+    let checks = attempts.slice(attempts.len() - std.num.min(attempts.len(), LAST_CHECKS), attempts.len())
+    let help_sum: f64 = 0.0
+    let escalated: u64 = 0
+    for i in asks {
+        let e = help_events[i]
+        if e.escalated {
+            escalated += 1
+            let extra = std.num.max(1, e.rung.number().to_i64() - e.default_rung.number().to_i64())
+            help_sum += std.num.max(0.0, 1.0 - extra.to_f64() / 2.0)
+        } else {
+            help_sum += 1.0
+        }
+    }
+    let n_asks = asks.len()
+    let n_checks = checks.len()
+    let help_score = if n_asks > 0 { help_sum / n_asks.to_f64() } else { 0.0 }
+    let passed: u64 = 0
+    for ok in checks { if ok { passed += 1 } }
+    let check_score = if n_checks > 0 { passed.to_f64() / n_checks.to_f64() } else { 0.0 }
+    let evidence = n_asks + n_checks
+    let score = if n_asks > 0 && n_checks > 0 { 0.5 * help_score + 0.5 * check_score } else if n_asks > 0 { 0.7 * help_score } else { 0.8 * check_score }
+    let n: u64 = if evidence < MIN_EVIDENCE { 0 } else if score >= 0.75 { 3 } else if score >= 0.55 { 2 } else if score >= 0.35 { 1 } else { 0 }
+    if n > 2 && (evidence < 10 || n_checks == 0) { n = 2 }
+    let level = model.IndependenceLevel.from_number(n) ?? .Guided
+    let rung = learning.default_rung(level)
+    let reason: str = ""
+    if evidence < MIN_EVIDENCE {
+        reason.push("Not enough evidence yet ($evidence of 5 questions or checks). Support stays generous until mint knows you better.")
+    } else {
+        if n_asks > 0 {
+            let plural = if n_asks == 1 { "" } else { "s" }
+            reason.push("You asked for more help on $escalated of your last $n_asks question$plural")
+        } else {
+            reason.push("You have not asked questions recently")
+        }
+        if n_checks > 0 { reason.push(", and passed ${model.js_round(check_score * 100.0).to_u64()}% of $n_checks recent checks") }
+        reason.push(". So the tutor now starts with ${rung_start(rung)}.")
+    }
+    model.IndependenceState { level, score: model.js_round(score * 100.0) / 100.0, default_rung: rung, reason, history: history.to_vec(), asks: n_asks }
+}
+
+/// The help events that count, oldest first, at most the last 20: one per question, the last
+/// event recorded for it. An escalation belongs to the latest-recorded plain ask on its thread
+/// made no later than it; one with no such ask stands alone. Found per thread by binary search
+/// over its asks in time order, where Electron scans every event for each escalation.
+priv fn final_asks(events: [model.HelpEvent]) -> Vec<u64> {
+    let by_thread: Map<str, Vec<u64>> = Map.new()
+    for i in 0..events.len() {
+        let e = events[i]
+        if e.escalated { continue }
+        let key = "${e.thread_id.text()}"
+        let list = by_thread.lookup(key) ?? []
+        list.push(i)
+        by_thread.insert(key, list)
+    }
+    let threads: Vec<str> = []
+    for k in by_thread.keys_view() { threads.push(k.clone()) }
+    let latest: Map<str, Vec<u64>> = Map.new()
+    for k in threads {
+        let list = by_thread.lookup(k) ?? []
+        list.sort_by { a, b => events[a].at.text().cmp(events[b].at.text()) }
+        let best: Vec<u64> = []
+        for j in 0..list.len() {
+            let i = list[j]
+            best.push(if j > 0 && best[j - 1] > i { best[j - 1] } else { i })
+        }
+        latest.insert(k.clone(), best)
+        by_thread.insert(k.clone(), list)
+    }
+    let slot_of: Map<str, u64> = Map.new()
+    let slots: Vec<u64> = []
+    for i in 0..events.len() {
+        let e = events[i]
+        let thread = e.thread_id.text()
+        let ask = "${e.id.text()}"
+        if e.escalated {
+            let list = by_thread.lookup(thread) ?? []
+            let best = latest.lookup(thread) ?? []
+            let lo: u64 = 0
+            let hi = list.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if events[list[mid]].at.text() <= e.at.text() { lo = mid + 1 } else { hi = mid }
+            }
+            if lo > 0 { ask = "${events[best[lo - 1]].id.text()}" }
+        }
+        let key = "$thread:$ask"
+        if slot_of.lookup(key) is .Some(s) {
+            slots[s] = i
+        } else {
+            slot_of.insert(key, slots.len())
+            slots.push(i)
+        }
+    }
+    slots.sort_by { a, b => locale_order(events[a].at.text(), events[b].at.text()) }
+    slots.slice(slots.len() - std.num.min(slots.len(), LAST_ASKS), slots.len())
+}
+
+/// The independence trend with `score` added at `now_ms`, unless the last point has the same
+/// score and is less than an hour old; at most the last 120 points.
+pub fn append_history(history: [model.ScorePoint], score: f64, now_ms: i64) -> Vec<model.ScorePoint> {
+    if history.len() > 0 {
+        let last = history[history.len() - 1]
+        if last.score == score && now_ms - last.at.unix_ms() < 3_600_000 { return history.to_vec() }
+    }
+    let out = history.to_vec()
+    out.push(model.ScorePoint { at: model.Stamp.from_unix_ms(now_ms), score })
+    if out.len() > 120 { return out.slice(out.len() - 120, out.len()) }
+    out
 }

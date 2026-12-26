@@ -96,3 +96,141 @@ test "mastery schedules the first review once, and a lighter depth can master on
     let review = learning.apply_check(learning.empty_progress(model.Id.of<model.id.Topic>("u")), .Explain, true, s, .Review, 7)
     assert !review.checks.explain.passed && review.last_studied_at == .Some(model.Stamp.from_unix_ms(7))
 }
+
+priv fn progress_map(v: std.json.Value) -> model.IdMap<model.id.Topic, model.TopicProgress> fails { std.json.Bad } {
+    std.json.decode<model.IdMap<model.id.Topic, model.TopicProgress>>(std.json.encode(v))?
+}
+
+priv fn curriculum(v: std.json.Value) -> Option<model.Curriculum> fails { std.json.Bad } {
+    if v == .Null { return .None }
+    .Some(std.json.decode<model.Curriculum>(std.json.encode(v))?)
+}
+
+test "[F-193.1] a topic is mastered when its required checks pass, as Electron decides" {
+    provide { std.sys.Host } {
+        let mastered = replay.cases(ENGINE, "isMastered")
+        for c in mastered {
+            if replay.tag(c.args[0]) == .Some("undefined") { continue }
+            let mint = learning.is_mastered(progress(c.args[0])?)
+            std.r#test.assert_msg(c.returns == .Some(std.json.Value.Bool { value: mint }), "isMastered: mint says $mint")
+        }
+        let recomputed = replay.cases(ENGINE, "recomputeProgress")
+        assert recomputed.len() == 48
+        for c in recomputed {
+            let mint = learning.recompute_progress(curriculum(c.args[0])?, progress_map(c.args[1])?)
+            let want = progress_map(c.returns ?? .Null)?
+            std.r#test.assert_msg(std.json.encode(mint) == std.json.encode(want), "recomputeProgress: mint gives ${std.json.encode(mint)}")
+        }
+        let next = replay.cases(ENGINE, "nextTopicId")
+        assert next.len() == 24
+        for c in next {
+            let mint = learning.next_topic_id(curriculum(c.args[0])?, progress_map(c.args[1])?)
+            let got: std.json.Value = if mint is .Some(id) { .Str { value: "${id.text()}" } } else { .Null }
+            std.r#test.assert_msg(c.returns == .Some(got.clone()), "nextTopicId: mint gives ${std.json.encode(got)}")
+        }
+    }
+}
+
+test "[F-193.2] reviews come after 1, 3, 7, 14, 30 and 60 days, and a failed review resets the stage" {
+    provide { std.sys.Host } {
+        let days = replay.constant(ENGINE, "REVIEW_DAYS")
+        assert std.json.decode<Vec<u64>>(std.json.encode(days))? == learning.REVIEW_DAYS.to_vec()
+        let reviewed = replay.cases(ENGINE, "applyReviewOutcome")
+        for c in reviewed {
+            let mint = learning.apply_review_outcome(progress(c.args[0])?, c.args[1].as_bool() ?? false, now_arg(c, 2))
+            std.r#test.assert_msg(mint == progress(c.returns ?? .Null)?, "applyReviewOutcome: mint gives ${std.json.encode(mint)}")
+        }
+        let due = replay.cases(ENGINE, "reviewsDue")
+        assert due.len() == 20
+        for c in due {
+            let mint = learning.reviews_due(progress_map(c.args[0])?, now_arg(c, 1))
+            let want = std.json.decode<Vec<model.Id<model.id.Topic>>>(std.json.encode(c.returns ?? .Null))?
+            std.r#test.assert_msg(mint == want, "reviewsDue: mint gives ${std.json.encode(mint)}")
+        }
+    }
+    let day: i64 = 86_400_000
+    let p = learning.empty_progress(model.Id.of<model.id.Topic>("t"))
+    let waits: Vec<i64> = []
+    for _ in 0..7u64 {
+        p = learning.apply_review_outcome(p, true, 0)
+        waits.push(p.next_review_at.clone().map { move t => t.unix_ms() } ?? 0)
+    }
+    assert waits == [3 * day, 7 * day, 14 * day, 30 * day, 60 * day, 60 * day, 60 * day]
+    p = learning.apply_review_outcome(p, false, 5 * day)
+    assert p.review_stage == 0 && p.next_review_at == .Some(model.Stamp.from_unix_ms(6 * day))
+}
+
+test "[F-193.3] a mastered topic stays mastered at a deeper setting" {
+    let s = model.Id.of<model.id.Session>("s1")
+    let id = model.Id.of<model.id.Topic>("t")
+    let p = learning.require_checks(learning.empty_progress(id), [.Explain], 0)
+    p = learning.apply_check(p, .Explain, true, s, .Learn, 1000)
+    assert learning.is_mastered(p)
+    let deeper = learning.require_checks(p, [.Explain, .Apply, .Distinguish], 2000)
+    assert learning.is_mastered(deeper) && deeper == p
+    let plan = plan_of([("t", [])])
+    let map = model.IdMap.new<model.id.Topic, model.TopicProgress>()
+    map.insert(id.clone(), deeper)
+    let after = learning.recompute_progress(.Some(plan), map)
+    assert after.get_view(id) is .Some(q) && q.status == .Mastered
+}
+
+/// A one-milestone plan of topics with their prerequisites.
+priv fn plan_of(topics: [(str, [str])]) -> model.Curriculum {
+    let ts: Vec<model.Topic> = []
+    for t in topics {
+        let pre: Vec<model.Id<model.id.Topic>> = []
+        for x in t.1 { pre.push(model.Id.of<model.id.Topic>(x)) }
+        ts.push(model.Topic { id: model.Id.of<model.id.Topic>(t.0), title: t.0.clone(), objective: "", prerequisites: pre, sources: [], practice: "", gate: "" })
+    }
+    let m = model.Milestone { id: model.Id.of<model.id.Milestone>("m1-m"), title: "M", deliverable: "", topics: ts }
+    model.Curriculum { version: 1, updated_at: model.Stamp.from_unix_ms(0), summary: "", project: .None, assumptions: [], cadence: "", milestones: [m] }
+}
+
+/// The unit tests give sessions and attempts empty times, which no stored session has and
+/// \`model.Session\` refuses; independence never reads them, so they are given one.
+priv fn stamped(json: str) -> str {
+    json.replace("\"startedAt\":\"\"", "\"startedAt\":\"1970-01-01T00:00:00.000Z\"").replace("\"at\":\"\"", "\"at\":\"1970-01-01T00:00:00.000Z\"")
+}
+
+test "[F-194.1] levels 0 to 3 come from the last 20 asks and 12 checks, after 5 pieces of evidence, as Electron computes them" {
+    provide { std.sys.Host } {
+        let cases = replay.cases(ENGINE, "computeIndependence")
+        assert cases.len() == 62
+        for c in cases {
+            let help = std.json.decode<Vec<model.HelpEvent>>(std.json.encode(c.args[0]))?
+            let sessions = std.json.decode<Vec<model.Session>>(stamped(std.json.encode(c.args[1])))?
+            let history = std.json.decode<Vec<model.ScorePoint>>(std.json.encode(c.args[2]))?
+            let mint = learning.compute_independence(help, sessions, history)
+            let want = std.json.decode<model.IndependenceState>(std.json.encode(c.returns ?? .Null))?
+            std.r#test.assert_msg(mint == want, "computeIndependence: mint gives ${std.json.encode(mint)}, Electron ${std.json.encode(want)}")
+        }
+    }
+}
+
+test "[F-194.2] the level sets the default rung" {
+    provide { std.sys.Host } {
+        for c in replay.cases(ENGINE, "computeIndependence") {
+            let want = std.json.decode<model.IndependenceState>(std.json.encode(c.returns ?? .Null))?
+            assert learning.default_rung(want.level) == want.default_rung
+        }
+    }
+    assert learning.default_rung(.Guided) == .Hint
+    assert learning.default_rung(.Emerging) == .Question
+    assert learning.default_rung(.Capable) == .Pointer
+    assert learning.default_rung(.Independent) == .Pointer
+}
+
+test "appendHistory: every recorded answer" {
+    provide { std.sys.Host } {
+        let cases = replay.cases(ENGINE, "appendHistory")
+        assert cases.len() == 22
+        for c in cases {
+            let history = std.json.decode<Vec<model.ScorePoint>>(std.json.encode(c.args[0]))?
+            let score = model.js_number(c.args[1])
+            let mint = learning.append_history(history, score, now_arg(c, 2))
+            let want = std.json.decode<Vec<model.ScorePoint>>(std.json.encode(c.returns ?? .Null))?
+            std.r#test.assert_msg(mint == want, "appendHistory: mint gives ${std.json.encode(mint)}")
+        }
+    }
+}
