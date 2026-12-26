@@ -1,0 +1,170 @@
+namespace mint.ui
+
+priv fn blank() -> Screen {
+    let t = std.time.parse_rfc3339("2026-12-26T09:00:00.000Z") ?? std.time.Timestamp { ns: 0 }
+    Screen.new(mint.app.State.new(t), false, "/data")
+}
+
+priv fn step(mut s: Screen, move m: Msg) {
+    let c: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, move m, mut c)
+}
+
+priv fn question(id: str, multi: bool) -> mint.model.ChoiceQuestion {
+    mint.model.ChoiceQuestion {
+        id: id.clone(),
+        header: "Goal",
+        question: "Why?",
+        options: [mint.model.QuestionOption { label: "A", description: .None }, mint.model.QuestionOption { label: "B", description: .None }],
+        multi_select: multi,
+    }
+}
+
+test "a single-choice pick replaces the last one and unpicks when pressed again" {
+    let s = blank()
+    step(mut s, .Pick { message_id: "m", question_id: "q1", label: "A", multi: false })
+    step(mut s, .Pick { message_id: "m", question_id: "q1", label: "B", multi: false })
+    assert s.local.picks.get_cloned(pick_key("m", "q1")) == .Some(["B"])
+    step(mut s, .Pick { message_id: "m", question_id: "q1", label: "B", multi: false })
+    assert s.local.picks.get_cloned(pick_key("m", "q1")) == .Some([])
+}
+
+test "a multi-choice pick toggles each option" {
+    let s = blank()
+    step(mut s, .Pick { message_id: "m", question_id: "q1", label: "A", multi: true })
+    step(mut s, .Pick { message_id: "m", question_id: "q1", label: "B", multi: true })
+    assert s.local.picks.get_cloned(pick_key("m", "q1")) == .Some(["A", "B"])
+    step(mut s, .Pick { message_id: "m", question_id: "q1", label: "A", multi: true })
+    assert s.local.picks.get_cloned(pick_key("m", "q1")) == .Some(["B"])
+}
+
+test "a card sends picked options and the learner's own text, and skips unanswered questions" {
+    let s = blank()
+    step(mut s, .Pick { message_id: "m", question_id: "q1", label: "A", multi: true })
+    s.local.others.insert(pick_key("m", "q1"), "  my own  ")
+    let answers = card_answers(s.local, "m", [question("q1", true), question("q2", false)])
+    assert answers.len() == 1
+    assert answers.get_cloned("q1") == .Some(["A", "my own"])
+}
+
+test "typing your own answer to a single-choice question needs its card in the open chat" {
+    let s = blank()
+    step(mut s, .Pick { message_id: "m", question_id: "q1", label: "A", multi: false })
+    step(mut s, .SetOther { message_id: "m", question_id: "q1", text: "mine" })
+    // No open chat holds the card, so the question counts as single choice and the pick goes.
+    assert s.local.picks.get_cloned(pick_key("m", "q1")).is_none()
+    assert s.local.others.get_cloned(pick_key("m", "q1")) == .Some("mine")
+    step(mut s, .Pick { message_id: "m", question_id: "q1", label: "B", multi: false })
+    assert s.local.others.get_cloned(pick_key("m", "q1")).is_none()
+}
+
+test "a quiz is ready to check once every question has a pick" {
+    let s = blank()
+    step(mut s, .PickQuiz { message_id: "m", question: 0, option: 2 })
+    assert quiz_choices(s.local, "m", 2).is_none()
+    step(mut s, .PickQuiz { message_id: "m", question: 1, option: 0 })
+    step(mut s, .PickQuiz { message_id: "m", question: 0, option: 1 })
+    assert quiz_choices(s.local, "m", 2) == .Some([1, 0])
+}
+
+test "wrap-up items start ticked and toggle" {
+    let s = blank()
+    step(mut s, .ToggleWrap(wrap_key("s1", "r", 1)))
+    assert wrap_kept(s.local, "s1", "r", 3) == [0, 2]
+    assert wrap_kept(s.local, "s1", "t", 2) == [0, 1]
+    step(mut s, .ToggleWrap(wrap_key("s1", "r", 1)))
+    assert wrap_kept(s.local, "s1", "r", 3) == [0, 1, 2]
+}
+
+test "a confirmation runs its action only when confirmed" {
+    let s = blank()
+    step(mut s, .Ask(Confirm { text: "Delete?", yes: "Delete", action: .SetTheme(.Dark) }))
+    assert s.local.confirm.is_some()
+    step(mut s, .CancelAsk)
+    assert s.local.confirm.is_none()
+    assert s.app.settings.theme == .Light
+    step(mut s, .Ask(Confirm { text: "Delete?", yes: "Delete", action: .SetTheme(.Dark) }))
+    step(mut s, .ConfirmAsk)
+    assert s.local.confirm.is_none()
+    assert s.app.settings.theme == .Dark
+}
+
+test "the folder dialog's answer clears the request, and a picked folder starts a class" {
+    let s = blank()
+    step(mut s, .PickFolder)
+    assert s.local.picking_folder
+    step(mut s, .FolderPicked(.None))
+    assert !s.local.picking_folder
+    assert s.app.open_class_id.is_none()
+    step(mut s, .OpenSettings)
+    step(mut s, .PickFolder)
+    step(mut s, .FolderPicked(.Some("/materials/Linear Algebra")))
+    assert !s.local.settings_open
+    assert s.app.open_class_id.is_some()
+}
+
+test "opening a class or chat leaves Settings, and saving the key clears what was typed" {
+    let s = blank()
+    step(mut s, .OpenSettings)
+    step(mut s, .App(.NewChat))
+    assert !s.local.settings_open
+    step(mut s, .SetKeyDraft("sk-1"))
+    step(mut s, .App(.SaveKey("sk-1")))
+    assert s.local.key_draft == ""
+    step(mut s, .SetModelDraft("x"))
+    step(mut s, .App(.SetModel("x")))
+    assert s.local.model_draft.is_none()
+}
+
+test "app toasts keep their timed dismissal once wrapped" {
+    let s = blank()
+    let c: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, .App(.KeySaved { has_key: true }), mut c)
+    assert s.app.toasts.len() == 1
+    assert c.len() == 1
+    let .Some(e) = c.pop() else {
+        assert false
+        return
+    }
+    let .After { msg, .. } = e else {
+        assert false
+        return
+    }
+    assert msg == Msg.App(.DismissToast(s.app.toasts[0].id))
+}
+
+test "the key field shows dots and edits at the end of the key" {
+    assert masked("abc") == "•••"
+    assert unmask("abc", "•••d") == "abcd"
+    assert unmask("abc", "••") == "ab"
+    assert unmask("abc", "sk-new") == "sk-new"
+    assert unmask("", "sk-ant-1") == "sk-ant-1"
+}
+
+test "the slash menu lists commands that start with a lone word" {
+    let names = slash_matches("/qu").map({ c => c.name.clone() })
+    assert names == ["/quiz"]
+    assert slash_matches("/").len() == 4
+    assert slash_matches("/quiz").is_empty()
+    assert slash_matches("/quiz basis").is_empty()
+    assert slash_matches("hello").is_empty()
+}
+
+test "the dock names each step's button and each verdict" {
+    assert next_label(.Brief, .Read) == "Start reading"
+    assert next_label(.Read, .Explain) == "I'm ready to explain"
+    assert next_label(.Explain, .Apply) == "Next: Apply"
+    assert next_label(.Distinguish, .Wrap) == "Wrap up"
+    assert verdict_label(.Pass) == "Pass"
+    assert verdict_label(.Partial) == "Almost"
+    assert verdict_label(.Fail) == "Not yet"
+    assert check_help(.Explain) == "From memory, in your own words. No peeking."
+}
+
+test "Settings offers the default model first and reads a blank id as the default" {
+    assert claude_models()[0].0 == mint.agent.DEFAULT_MODEL
+    assert current_model(mint.model.Settings.defaults()) == mint.agent.DEFAULT_MODEL
+    assert current_model(mint.model.Settings { claude_model: "claude-haiku-5-5" }) == "claude-haiku-5-5"
+    assert depth_at(0) == .Quick && depth_at(1) == .Standard && depth_at(2) == .Thorough
+    assert theme_at(0) == .System && theme_at(1) == .Light && theme_at(2) == .Dark
+}

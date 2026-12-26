@@ -7,15 +7,32 @@ pinned in `package.blood`). The Electron app in the repository root stays the re
 
 Run these in `native/` with `~/.blood/bin` on `PATH`.
 
-| Command                             | What it does                                               |
-| ----------------------------------- | ---------------------------------------------------------- |
-| `blood test`                        | Unit tests (`*_tests.blood` beside each file).             |
-| `blood check`                       | Types, ownership and effects for the whole package.        |
-| `blood lint`                        | Style and dead-code lints.                                 |
-| `blood build mint.main -o out/mint` | Builds the app binary.                                     |
-| `out/mint --smoke`                  | Starts headless and exits; never opens a window.           |
+| Command                             | What it does                                                                |
+| ----------------------------------- | --------------------------------------------------------------------------- |
+| `blood test`                        | Unit tests (`*_tests.blood` beside each file).                              |
+| `blood check`                       | Types, ownership and effects for the whole package.                         |
+| `blood lint`                        | Style and dead-code lints.                                                  |
+| `blood build mint.main -o out/mint` | Builds the app binary.                                                      |
+| `out/mint --smoke [folder]`         | Runs a whole course headless on the Demo runtime. Never opens a window.     |
+| `out/mint --probe-api`              | Sends one Messages API request with `ANTHROPIC_API_KEY` and prints the result. |
+| `out/mint`                          | Opens the app window.                                                       |
 
-Do not run `blood run` or `out/mint` without `--smoke`: it opens a window on your screen.
+Do not run `blood run` or `out/mint` without a flag to check a change: both open a window on your screen.
+
+### Smoke run
+
+`--smoke` makes a fresh folder under `$TMPDIR` with its own data folder and, unless a folder is given, a Markdown
+fixture to study. It uses the real file system and workers, the Demo provider and an in-memory key store, so it never
+reads or writes the Keychain. It creates a course from the folder, answers the intake, gets a plan, a chat reply and a
+`/quiz`, then takes the first lesson through every phase to its wrap and closes it. Each step prints one line and waits
+at most 60 seconds for the workers. A passing run prints `smoke: ok`, removes its temp folder and exits 0. A failing run
+prints `smoke: failed at <step>`, keeps the folder for inspection and exits 1.
+
+### The API key in the window
+
+The Keychain binding is not thread-safe, so the workers use an in-memory copy of the key that the app fills from the
+Keychain at start. Saving or removing a key in Settings writes the Keychain on the window thread first. If the Keychain
+refuses, the change is dropped and a toast reports it.
 
 ## Modules
 
@@ -30,8 +47,8 @@ Root namespace `mint`, one folder per module:
 | `agent/`    | The `Runtime` service (`runtime.blood`) and its Live (Messages API) and Demo layers.              |
 | `jobs/`     | Prompts, JSON schemas, output checks and Demo answers for each model job.                         |
 | `app/`      | `State`, `Msg` and the pure `update`; the outbox the main loop hands to the IO and model workers. |
-| `ui/`       | Views drawn with `pkg/ui`.                                                                        |
-| `main.blood`| The window loop and the two workers.                                                              |
+| `ui/`       | Screens drawn with `pkg/ui`: sidebar, chat, study dock, sources and lessons panel, settings, the Markdown renderer (`rich.blood`), and `Screen`, which wraps `app.State` with view-only state. |
+| `main.blood`| The window loop, the IO and model workers, and the `--smoke` and `--probe-api` modes.             |
 
 Only `store/` and `agent/` reach the outside world, through services that tests replace (`std.sys.MemFs`,
 `http.Client.Stub`, `CredentialHost.Memory`, the Demo runtime). Model output changes state only after it decodes and
