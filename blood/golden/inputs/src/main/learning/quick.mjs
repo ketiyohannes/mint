@@ -16,7 +16,7 @@ export default {
     ['<INVOKE NAME="Read"><Parameter name="x">'],
     ['<invoke name="Read"><parameter name="x">'],
     ['<invoke name="Read" >tail</invoke>'],
-    ['<invoke name=\'Read\'>x</INVOKE>'],
+    ["<invoke name='Read'>x</INVOKE>"],
     ['<invoke name="">x</invoke>'],
     ['<invoke name="a"b">x</invoke>'],
     ['<invoke name="R>ead">x</invoke>'],
@@ -68,12 +68,65 @@ export default {
   ],
   cleanMinutes: [['12'], ['  7 '], [2.5], [239.5], [-1], ['Infinity'], [null], [true], [[5]], [2], [3.4], ['']],
   validateQuickPlan: [
-    [plan(' ', 0, [['A', 0], ['B', -2], ['  ', 5], ['C', 7]]), '  Learn   CSS grid  ', null],
-    [plan('T', 5, [['A', 1], ['B', 1], ['C', 1], ['D', 1], ['E', 1], ['F', 1], ['G', 1]]), 'r', null],
-    [plan('T', 100, Array.from({ length: 16 }, (_, i) => ['P' + i, 10 + i])), 'r', null],
-    [plan('T', 30, [['A', 10], ['B', 10], ['C', 10]]), 'r', 240],
-    [plan('T', 30, [['A', 1], ['B', 1], ['C', 98]]), 'r', 45],
-    [plan('T', 30, [['A', 3], ['B', 3], ['C', 3]]), 'r', 3],
+    [
+      plan(' ', 0, [
+        ['A', 0],
+        ['B', -2],
+        ['  ', 5],
+        ['C', 7]
+      ]),
+      '  Learn   CSS grid  ',
+      null
+    ],
+    [
+      plan('T', 5, [
+        ['A', 1],
+        ['B', 1],
+        ['C', 1],
+        ['D', 1],
+        ['E', 1],
+        ['F', 1],
+        ['G', 1]
+      ]),
+      'r',
+      null
+    ],
+    [
+      plan(
+        'T',
+        100,
+        Array.from({ length: 16 }, (_, i) => ['P' + i, 10 + i])
+      ),
+      'r',
+      null
+    ],
+    [
+      plan('T', 30, [
+        ['A', 10],
+        ['B', 10],
+        ['C', 10]
+      ]),
+      'r',
+      240
+    ],
+    [
+      plan('T', 30, [
+        ['A', 1],
+        ['B', 1],
+        ['C', 98]
+      ]),
+      'r',
+      45
+    ],
+    [
+      plan('T', 30, [
+        ['A', 3],
+        ['B', 3],
+        ['C', 3]
+      ]),
+      'r',
+      3
+    ],
     [plan('', 30, [['A', 30]]), '   ', null],
     [plan('x'.repeat(120), 30, [['A', 30]], 'y'.repeat(600)), 'z'.repeat(4100), null]
   ],

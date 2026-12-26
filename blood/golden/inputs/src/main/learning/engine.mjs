@@ -39,7 +39,16 @@ const outOfOrder = [
 ]
 const many = []
 for (let i = 0; i < 26; i++) many.push(help('q' + i, day(1 + (i % 9), i % 24), 't' + (i % 3), 1 + (i % 4), 3, i % 3 === 0))
-const checks = (results) => [session('s1', results.slice(0, 7).map((r, i) => attempt(i, r))), session('s2', results.slice(7).map((r, i) => attempt(i + 7, r)))]
+const checks = (results) => [
+  session(
+    's1',
+    results.slice(0, 7).map((r, i) => attempt(i, r))
+  ),
+  session(
+    's2',
+    results.slice(7).map((r, i) => attempt(i + 7, r))
+  )
+]
 const thirteen = ['pass', 'fail', 'pass', null, 'partial', 'pass', 'pass', 'fail', 'pass', 'pass', 'pass', null, 'pass', 'pass', 'fail']
 const emerging = [help('e1', day(1), 't', 4, 3, false), help('e2', day(2), 't', 4, 3, true), help('e3', day(3), 't', 4, 1, true)]
 
@@ -60,7 +69,10 @@ export default {
   ],
   reviewsDue: [
     [{ b: mastered('b', day(1)), 7: mastered('7', day(1)), a: mastered('a', day(1)), 3: mastered('3', day(1)), c: mastered('c', day(5)) }, new Date(day(2))],
-    [{ x: mastered('x', '2026-02-01T10:00:00+03:00'), y: mastered('y', '2026-02-01T10:00:00-03:00'), z: mastered('z', '2026-02-01T10:00Z'), w: mastered('w', '2026-02-01T10:00:00.5Z') }, new Date(day(3))],
+    [
+      { x: mastered('x', '2026-02-01T10:00:00+03:00'), y: mastered('y', '2026-02-01T10:00:00-03:00'), z: mastered('z', '2026-02-01T10:00Z'), w: mastered('w', '2026-02-01T10:00:00.5Z') },
+      new Date(day(3))
+    ],
     [{ a: mastered('a', day(2)), b: mastered('b', day(2, 1)), c: progress('c', { nextReviewAt: day(1) }) }, new Date(day(2))],
     [{ k: mastered('other', day(1)) }, new Date(day(1))]
   ],

@@ -78,21 +78,45 @@ function table() {
     `// ${rs.reduce((n, r) => n + r.last - r.first + 1, 0)} code points above ASCII keep something other than a dash, in ${rs.length} runs.`,
     'namespace model',
     '',
-    u32s('SLUG_FIRST', 'First code point of each run above ASCII whose slug is not a single dash.', rs.map((r) => r.first)),
-    u32s('SLUG_LAST', 'Last code point of each run.', rs.map((r) => r.last)),
+    u32s(
+      'SLUG_FIRST',
+      'First code point of each run above ASCII whose slug is not a single dash.',
+      rs.map((r) => r.first)
+    ),
+    u32s(
+      'SLUG_LAST',
+      'Last code point of each run.',
+      rs.map((r) => r.last)
+    ),
     u32s('SLUG_AT', "Where the run's text starts in SLUG_TEXT, times 256, plus its length times 2, plus 1 when it is one letter that counts up with the code point.", at),
     `/// The texts the runs point into.\npriv const SLUG_TEXT: str = "${text}"\n`,
-    u32s('CASED_FIRST', 'First code point of each range with the Unicode property Cased.', cased.map((r) => r[0])),
-    u32s('CASED_LAST', 'Last code point of each Cased range.', cased.map((r) => r[1])),
-    u32s('IGNORABLE_FIRST', 'First code point of each range with the Unicode property Case_Ignorable.', ignorable.map((r) => r[0])),
-    u32s('IGNORABLE_LAST', 'Last code point of each Case_Ignorable range.', ignorable.map((r) => r[1]))
+    u32s(
+      'CASED_FIRST',
+      'First code point of each range with the Unicode property Cased.',
+      cased.map((r) => r[0])
+    ),
+    u32s(
+      'CASED_LAST',
+      'Last code point of each Cased range.',
+      cased.map((r) => r[1])
+    ),
+    u32s(
+      'IGNORABLE_FIRST',
+      'First code point of each range with the Unicode property Case_Ignorable.',
+      ignorable.map((r) => r[0])
+    ),
+    u32s(
+      'IGNORABLE_LAST',
+      'Last code point of each Case_Ignorable range.',
+      ignorable.map((r) => r[1])
+    )
   ].join('\n')
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
   const arg = process.argv[2]
   if (arg === '--help' || arg === '-h' || (arg && arg !== '--check')) {
-    console.log('usage: node slug_table.mjs [--check]\n\nWrites slug_table.blood beside it from this Node\'s Unicode data; --check only compares.')
+    console.log("usage: node slug_table.mjs [--check]\n\nWrites slug_table.blood beside it from this Node's Unicode data; --check only compares.")
     process.exit(arg === '--help' || arg === '-h' ? 0 : 2)
   }
   const want = table()

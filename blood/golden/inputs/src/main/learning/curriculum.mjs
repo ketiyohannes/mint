@@ -21,41 +21,47 @@ const previous = {
   removed: ['Determinants', 'vectors ', 'Old idea']
 }
 
-const collide = raw([
-  ms('Part: One!', [
-    topic('Vectors'),
-    topic('vectors'),
-    topic('Vectors!', { id: 'vectors' }),
-    topic('  ', { id: '../../etc/passwd' }),
-    topic('Long one'),
-    topic('Long one again', { id: 'x'.repeat(126) }),
-    topic('Emoji 🙂', { id: '🙂' }),
-    topic('Item', { id: '' })
-  ]),
-  ms('Empty', []),
-  ms('Second part', [
-    topic('Matrices', { prerequisites: ['VECTORS', 'vectors-2', 'Long One', ' item ', 'Matrices', 'later topic', 'nothing', 'vectors', '🙂'] }),
-    topic('Later topic', { id: 'Later', prerequisites: ['../../etc/passwd', 'Untitled topic', 'matrices', 'MATRICES'] })
-  ])
-], { project: { title: '  ', deliverable: 'x' } })
+const collide = raw(
+  [
+    ms('Part: One!', [
+      topic('Vectors'),
+      topic('vectors'),
+      topic('Vectors!', { id: 'vectors' }),
+      topic('  ', { id: '../../etc/passwd' }),
+      topic('Long one'),
+      topic('Long one again', { id: 'x'.repeat(126) }),
+      topic('Emoji 🙂', { id: '🙂' }),
+      topic('Item', { id: '' })
+    ]),
+    ms('Empty', []),
+    ms('Second part', [
+      topic('Matrices', { prerequisites: ['VECTORS', 'vectors-2', 'Long One', ' item ', 'Matrices', 'later topic', 'nothing', 'vectors', '🙂'] }),
+      topic('Later topic', { id: 'Later', prerequisites: ['../../etc/passwd', 'Untitled topic', 'matrices', 'MATRICES'] })
+    ])
+  ],
+  { project: { title: '  ', deliverable: 'x' } }
+)
 
-const refs = raw([
-  ms('Reading', [
-    topic('Pages', {
-      sources: [
-        { sourceId: 's1', section: 'page 12' },
-        { sourceId: 's1', section: 'P.2', note: 'Look' },
-        { sourceId: 's1', section: 'eigen' },
-        { sourceId: 's1', section: 'p. 25-27' },
-        { sourceId: 's1', section: 'chapter 3 vectors' },
-        { sourceId: 's2', section: 'anything' },
-        { sourceId: 's9', section: 'p. 1' },
-        { sourceId: 'S1', section: 'p. 1' },
-        { sourceId: 's1', section: '' }
-      ]
-    })
-  ])
-], { project: { title: ' Build ', deliverable: ' A thing ' } })
+const refs = raw(
+  [
+    ms('Reading', [
+      topic('Pages', {
+        sources: [
+          { sourceId: 's1', section: 'page 12' },
+          { sourceId: 's1', section: 'P.2', note: 'Look' },
+          { sourceId: 's1', section: 'eigen' },
+          { sourceId: 's1', section: 'p. 25-27' },
+          { sourceId: 's1', section: 'chapter 3 vectors' },
+          { sourceId: 's2', section: 'anything' },
+          { sourceId: 's9', section: 'p. 1' },
+          { sourceId: 'S1', section: 'p. 1' },
+          { sourceId: 's1', section: '' }
+        ]
+      })
+    ])
+  ],
+  { project: { title: ' Build ', deliverable: ' A thing ' } }
+)
 
 const loop = raw([ms('Loop', [topic('A', { prerequisites: ['B', 'C'] }), topic('B', { prerequisites: ['A'] }), topic('C', { prerequisites: ['B', 'A', 'a', 'b'] })])])
 
@@ -73,7 +79,31 @@ const plan = {
 }
 const many = Array.from({ length: 40 }, (_, i) => 'Gone ' + i)
 
-const labels = ['Intro', 'p. 1', 'p. 12', 'Page 3', 'Eigenvalues', 'Chapter 3: Vectors', 'हिन्दी व्याकरण', 'का', 'ภาษาไทย', 'Ελληνικά', 'Русский язык', '日本語の本', '한국어', 'עִבְרִית', 'العَرَبِيَّة', 'x²', 'Ⅻ', 'ｆｕｌｌ', 'café', 'cafe\u0301', '…', '§ 2.1', 'Straße']
+const labels = [
+  'Intro',
+  'p. 1',
+  'p. 12',
+  'Page 3',
+  'Eigenvalues',
+  'Chapter 3: Vectors',
+  'हिन्दी व्याकरण',
+  'का',
+  'ภาษาไทย',
+  'Ελληνικά',
+  'Русский язык',
+  '日本語の本',
+  '한국어',
+  'עִבְרִית',
+  'العَرَبِيَّة',
+  'x²',
+  'Ⅻ',
+  'ｆｕｌｌ',
+  'café',
+  'cafe\u0301',
+  '…',
+  '§ 2.1',
+  'Straße'
+]
 
 export default {
   validateCurriculum: [
