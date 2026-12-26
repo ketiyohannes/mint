@@ -33,7 +33,11 @@ pub fn data_root() -> Option<str> needs { std.sys.Env } {
 
 /// Every layer the app runs on. The test host provides this same bundle, so what it drives is
 /// what ships.
-pub bundle Layers = { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks, mint.Pipe, services.Signal, store.Disk.Live, services.Provider.Demo, store.SecretStore.Unavailable, host.Native.Unavailable, host.Sound.Silent }
+pub bundle Layers = { std.sys.Host, std.os.Libc, ui.WindowHost, std.tasks.PoolTasks, mint.Pipe, services.Signal, store.Disk.Live, services.Provider.Demo, store.SecretStore.Unavailable, host.WebSys, host.Native.Live, host.SoundSys, host.Sound.Live }
+
+/// The chords the app takes even while a web view has the keyboard. The app has none of its own
+/// yet; the welcome tour's arrows are plain keys, which a web view keeps.
+pub const SHORTCUTS: [host.Chord; 0] = []
 
 pub fn main() -> u8 { provide { mint.Layers } { start() } }
 
@@ -42,13 +46,25 @@ pub fn main() -> u8 { provide { mint.Layers } { start() } }
 /// quit could not confirm that everything was saved. Exit 4, before anything opens, without a
 /// HOME.
 pub fn start() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ui.WindowHost, std.tasks.Tasks, mint.Pipe, services.Signal, store.Disk, store.SecretStore, services.Provider, host.Native, host.Sound } {
+    start_from(State {})
+}
+
+/// `start` on the study screen with the chat on the class `class`, as if the learner had picked
+/// it. The test host starts here to drive what only a class shows, until the class list (S08)
+/// lets a test pick one; exit 64 when `class` is not a class id.
+pub fn start_in_class(class: str) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ui.WindowHost, std.tasks.Tasks, mint.Pipe, services.Signal, store.Disk, store.SecretStore, services.Provider, host.Native, host.Sound } {
+    let .Some(id) = model.Id.parse<model.id.Class>(class) else { return 64u8 }
+    start_from(State { screen: .Study, chat: chat.State { class: .Some(id) } })
+}
+
+priv fn start_from(move s: State) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, ui.WindowHost, std.tasks.Tasks, mint.Pipe, services.Signal, store.Disk, store.SecretStore, services.Provider, host.Native, host.Sound } {
     let .Some(root) = data_root() else {
         std.sys.Stdio.eprintln("mint: HOME is not set, so there is no folder to keep your classes in")
         return NO_HOME
     }
     let rt = mint.Runtime.open()
     if !rt.is_open() { rt.close(); return 1u8 }
-    rt.serve(root) { mut link => run_ui(rt, mut link) }
+    rt.serve(root) { mut link => run_ui(rt, mut link, move s) }
     rt.close()
     0u8
 }
@@ -76,20 +92,23 @@ pub fn update_now(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { s
     update(mut s, move msg, mut cmds)
 }
 
-/// The UI thread: the window loop, the events the state thread sends, the host's side of each
+/// The UI thread, from state `s`: the window loop (`host.next`, which also places the views and
+/// wakes for the host's events), the events the state thread sends, the host's side of each
 /// feature, and quit. Never returns while the process lives: quit ends in `Process.exit`.
-pub fn run_ui(rt: mint.Runtime, mut link: mint.Link) needs { ui.WindowHost, mint.Pipe, services.Signal, std.sys.Clock, std.sys.Process, host.Native, host.Sound } {
+pub fn run_ui(rt: mint.Runtime, mut link: mint.Link, move s: State) needs { ui.WindowHost, mint.Pipe, services.Signal, std.sys.Clock, std.sys.Process, host.Native, host.Sound } {
     let r = ui.app.Runner.open<WindowId, Msg>()
-    let s = State {}
     let views = mint.Views.new()
     let wake = rt.wake_fd()
     let events: Vec<model.Event> = []
+    let chords: Vec<host.Chord> = []
+    for c in SHORTCUTS { chords.push(c) }
+    host.Native.shortcuts(chords)
     r.wake_now()
-    let running = r.next(mut s, { st, mut sh => { windows(st, mut sh); sh.fd(wake, .Wake) } }, draw_window, { st, move m, mut c => update_now(mut st, move m, mut c) })
+    let running = host.next(mut r, mut s, .Wake, { st, mut sh => { windows(st, mut sh); sh.fd(wake, .Wake) } }, draw_window, { st, move m, mut c => update_now(mut st, move m, mut c) })
     let code: u8 = if r.has_open_error(.Main) { 2u8 } else { 0u8 }
     while running && code == 0u8 {
         let _ = mint.serve_turn(mut s, mut views, mut link, rt) { st, move m => { let _ = r.send(mut st, .Main, move m, { st2, move m2, mut c => update_now(mut st2, move m2, mut c) }) } }
-        running = r.next(mut s, { st, mut sh => { windows(st, mut sh); sh.fd(wake, .Wake) } }, draw_window, { st, move m, mut c => update_now(mut st, move m, mut c) })
+        running = host.next(mut r, mut s, .Wake, { st, mut sh => { windows(st, mut sh); sh.fd(wake, .Wake) } }, draw_window, { st, move m, mut c => update_now(mut st, move m, mut c) })
     }
     r.close()
     views.close()

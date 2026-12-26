@@ -1,8 +1,8 @@
 /// The root's native side, on the UI thread: each turn it empties every feature's seam into
 /// `host`, keeps one view for each place, message or class a feature holds, and turns what the
-/// host reports into feature messages. The features never touch the host. Until S02 writes the
-/// live layers the app runs on `host.Native.Unavailable` and `host.Sound.Silent`, and a feature
-/// that needs one is told to the learner as a `Missing`.
+/// host reports into feature messages. The features never touch the host. What the host cannot
+/// show (`host.Native.can`), such as the secure field until it is built, is told to the learner
+/// as a `Missing`.
 namespace mint
 
 /// What a feature asked of the host that this build cannot do.
@@ -31,11 +31,19 @@ pub const HOST_EVENTS_PER_TURN: u64 = 64
 /// How many rounds one turn may take before it leaves the rest for the next, with a wake.
 pub const SETTLE_ROUNDS: u64 = 8
 
+/// A view whose page process ended is opened again at most this many times a minute for one
+/// place; after that the place stays closed while its feature holds it, so a page that crashes
+/// as it loads cannot keep the UI thread busy.
+pub const REOPENS_PER_MINUTE: u64 = 2
+
 /// One open view, the place it shows, and the checks of its messages.
 priv linear struct Held<K> {
     place: host.Place
     view: host.WebView<K>
     inbox: host.Inbox<K>
+    /// Its page said it is ready since it loaded. An editor sends a document again when its
+    /// page says so, so one sent before then would arrive twice.
+    ready: bool
 }
 
 /// The views the root has open, one per place. What decides a view's life is the feature that
@@ -50,12 +58,21 @@ priv linear struct Held<K> {
 /// - the secure field lives while settings shows its slot.
 ///
 /// So the views open at once are at most one Browser view, one per editor place held, one per
-/// diagram kept and one secure field, and none after `close`.
+/// diagram kept and one secure field, and none after `close`. Each place is claimed before its
+/// view opens, so two places that hash to one slot never share a view.
+///
+/// When a view's page process ends, its view is opened again on the same place, at most
+/// `REOPENS_PER_MINUTE` times a minute; after that the place stays closed while it is held.
 pub linear struct Views {
     priv browsers: Vec<mint.Held<host.kind.Browser>>
     priv editors: Vec<mint.Held<host.kind.Editor>>
     priv diagrams: Vec<mint.Held<host.kind.Diagram>>
     priv secure: Option<host.SecureField>
+    priv places: host.Places
+    /// When a view of each place was last opened again, on the UI thread's clock (ms).
+    priv reopened: Vec<(host.Place, f64)>
+    /// Places whose view ended too often.
+    priv closed: Vec<host.Place>
 }
 
 pub fn Views.new() -> mint.Views {
@@ -64,6 +81,9 @@ pub fn Views.new() -> mint.Views {
         editors: Vec.new_linear<mint.Held<host.kind.Editor>>()
         diagrams: Vec.new_linear<mint.Held<host.kind.Diagram>>()
         secure: .None
+        places: host.Places.new()
+        reopened: []
+        closed: []
     }
 }
 
@@ -76,11 +96,17 @@ priv fn destroy_all<K>(move held: Vec<mint.Held<K>>) needs { host.Native } {
 
 /// Destroys every view still open.
 pub fn Views.close(move v: mint.Views) needs { host.Native } {
-    let mint.Views { browsers, editors, diagrams, secure } = move v
+    let mint.Views { browsers, editors, diagrams, secure, places: _, reopened: _, closed: _ } = move v
     destroy_all(move browsers)
     destroy_all(move editors)
     destroy_all(move diagrams)
     if move secure is .Some(f) { f.destroy() }
+}
+
+/// Whether `place` may have a view now: claimed for it, and not closed for ending too often.
+priv fn may_open(mut v: mint.Views, place: host.Place) -> bool {
+    if v.closed.contains(place) { return false }
+    (try v.places.claim(place)).is_ok()
 }
 
 priv fn index_of<K>(held: Vec<mint.Held<K>>, place: host.Place) -> Option<u64> {
@@ -94,40 +120,46 @@ priv fn index_of_view<K>(held: Vec<mint.Held<K>>, view: u64) -> Option<u64> {
     .None
 }
 
+/// Destroys the view at `i` and gives up its place's claim.
+priv fn drop_at<K>(mut held: Vec<mint.Held<K>>, mut places: host.Places, i: u64) needs { host.Native } {
+    let gone = held.swap_remove(i) catch { NotFound {} => return }
+    let mint.Held { place, view, .. } = move gone
+    places.release(host.Slot.of(place))
+    view.destroy()
+}
+
 /// Destroys every view whose place is not in `keep`.
-priv fn prune<K>(mut held: Vec<mint.Held<K>>, keep: Vec<host.Place>) needs { host.Native } {
+priv fn prune<K>(mut held: Vec<mint.Held<K>>, mut places: host.Places, keep: Vec<host.Place>) needs { host.Native } {
     let i = held.len_linear()
     while i > 0 {
         i -= 1
         if keep.contains(held[i].place) { continue }
-        let gone = held.swap_remove(i) catch { NotFound {} => return }
-        let mint.Held { view, .. } = move gone
-        view.destroy()
+        drop_at(mut held, mut places, i)
     }
 }
 
-priv fn open_browser(mut held: Vec<mint.Held<host.kind.Browser>>, class: model.Id<model.id.Class>) needs { host.Native } {
+priv fn open_browser(mut v: mint.Views, class: model.Id<model.id.Class>) needs { host.Native } {
     let place = host.Place.Browser { class: class.clone() }
-    if index_of(held, place).is_some() { return }
+    if index_of(v.browsers, place).is_some() || !may_open(mut v, place) { return }
     let view = host.WebView.browser(class)
     let inbox = host.Inbox.of(view)
-    held.push_linear(mint.Held { place, view, inbox })
+    v.browsers.push_linear(mint.Held { place, view, inbox, ready: false })
 }
 
-priv fn open_editor(mut held: Vec<mint.Held<host.kind.Editor>>, at: host.EditorPlace) needs { host.Native } {
+priv fn open_editor(mut v: mint.Views, at: host.EditorPlace) needs { host.Native } {
     let place = host.Place.Editor(at.clone())
-    if index_of(held, place).is_some() { return }
+    if index_of(v.editors, place).is_some() || !may_open(mut v, place) { return }
     let view = host.WebView.editor(at)
     let inbox = host.Inbox.of(view)
-    held.push_linear(mint.Held { place, view, inbox })
+    v.editors.push_linear(mint.Held { place, view, inbox, ready: false })
 }
 
-priv fn open_diagram(mut held: Vec<mint.Held<host.kind.Diagram>>, message: model.Id<model.id.Message>) needs { host.Native } {
+priv fn open_diagram(mut v: mint.Views, message: model.Id<model.id.Message>) needs { host.Native } {
     let place = host.Place.Diagram { message: message.clone() }
-    if index_of(held, place).is_some() { return }
+    if index_of(v.diagrams, place).is_some() || !may_open(mut v, place) { return }
     let view = host.WebView.diagram(message)
     let inbox = host.Inbox.of(view)
-    held.push_linear(mint.Held { place, view, inbox })
+    v.diagrams.push_linear(mint.Held { place, view, inbox, ready: false })
 }
 
 /// The editor places some editor state holds; a note's only while its class is open.
@@ -149,21 +181,23 @@ priv fn key_field_shown(s: mint.State) -> bool {
     s.screen == .Study && shell.regions(s.shell).contains(shell.Region.Side) && s.shell.pane == .Settings && s.settings.entering_key
 }
 
-/// Opens and destroys views to match what the features hold now.
+/// Opens and destroys views to match what the features hold now. A place no feature holds any
+/// more may open again later, however often its view ended before.
 priv fn match_views(s: mint.State, mut v: mint.Views) needs { host.Native } {
     let class = s.desk.class_id()
     let browsers: Vec<host.Place> = []
     if class is .Some(c) { browsers.push(.Browser { class: c.clone() }) }
-    prune(mut v.browsers, browsers)
+    prune(mut v.browsers, mut v.places, browsers)
     let places = editor_places(s)
     let editors: Vec<host.Place> = []
     for p in places { editors.push(.Editor(p.clone())) }
-    prune(mut v.editors, editors)
-    for p in places { open_editor(mut v.editors, p) }
+    prune(mut v.editors, mut v.places, editors)
+    for p in places { open_editor(mut v, p) }
     let diagrams: Vec<host.Place> = []
     for d in s.sandbox.diagrams { diagrams.push(.Diagram { message: d.message.clone() }) }
-    prune(mut v.diagrams, diagrams)
-    for d in s.sandbox.diagrams { open_diagram(mut v.diagrams, d.message) }
+    prune(mut v.diagrams, mut v.places, diagrams)
+    for d in s.sandbox.diagrams { open_diagram(mut v, d.message) }
+    v.closed.retain { p => browsers.contains(p) || editors.contains(p) || diagrams.contains(p) }
 }
 
 /// Tells the learner what this build cannot do, unless they were told already. A view a feature
@@ -177,15 +211,18 @@ priv fn say_missing(s: mint.State, mut out: Vec<mint.Msg>, what: mint.Missing) {
 /// when settings stops showing it.
 priv fn match_field(s: mint.State, mut v: mint.Views, mut out: Vec<mint.Msg>) needs { host.Native } {
     let shown = key_field_shown(s)
+    let place = host.Place.Secret { name: .Anthropic }
     if shown && v.secure.is_none() {
-        if !host.Native.available() {
+        if !host.Native.can(.SecureField) {
             say_missing(s, mut out, .SecureField)
             return
         }
+        if !may_open(mut v, place) { return }
         let field = host.SecureField.open(.Anthropic)
         if move std.mem.replace(mut v.secure, .Some(field)) is .Some(old) { old.destroy() }
     }
     if !shown && v.secure.is_some() {
+        v.places.release(host.Slot.of(place))
         if move std.mem.replace(mut v.secure, .None) is .Some(f) { f.destroy() }
     }
 }
@@ -195,16 +232,20 @@ priv fn match_field(s: mint.State, mut v: mint.Views, mut out: Vec<mint.Msg>) ne
 /// later: what the host cannot do is dropped and said once, so no queue grows. Answers whether it
 /// stopped at `HOST_EVENTS_PER_TURN` with events left.
 pub fn serve_host(mut s: mint.State, mut v: mint.Views, mut out: Vec<mint.Msg>) -> bool needs { host.Native, host.Sound } {
-    let web = host.Native.available()
+    let web = host.Native.can(.WebPages)
     let actions = s.browser.take_actions()
     let editing = s.editor.take_outgoing()
     for o in move s.notes.editor.take_outgoing() { editing.push(o) }
     let drawing = s.sandbox.take_outgoing()
+    if web { match_views(s, mut v) }
+    // What the host reported is taken before anything is sent, so it goes to the page each view
+    // shows now: a view that loaded a new page, or ended and opened again, waits for its new
+    // page's ready. It is taken again after, for what the sending itself made.
+    let taken = take_events(s, mut v, mut out, 0)
     if web {
-        match_views(s, mut v)
         if s.desk.class_id() is .Some(class) {
             for a in actions {
-                open_browser(mut v.browsers, class)
+                open_browser(mut v, class)
                 let .Some(i) = index_of(v.browsers, .Browser { class: class.clone() }) else { continue }
                 match a {
                     .Navigate { url } => v.browsers[i].view.navigate(url)
@@ -214,7 +255,10 @@ pub fn serve_host(mut s: mint.State, mut v: mint.Views, mut out: Vec<mint.Msg>) 
             }
         }
         for (place, to) in editing {
-            if index_of(v.editors, .Editor(place.clone())) is .Some(i) { v.editors[i].view.send(.None, to.encode()) }
+            let .Some(i) = index_of(v.editors, .Editor(place.clone())) else { continue }
+            // The page's ready makes the editor open its document again.
+            if to is .Open { .. } && !v.editors[i].ready { continue }
+            v.editors[i].view.send(.None, to.encode())
         }
         for (message, to) in drawing {
             if index_of(v.diagrams, .Diagram { message: message.clone() }) is .Some(i) { v.diagrams[i].view.send(.None, to.encode()) }
@@ -232,18 +276,25 @@ pub fn serve_host(mut s: mint.State, mut v: mint.Views, mut out: Vec<mint.Msg>) 
             if host.Sound.available() { host.Sound.chime() } else { say_missing(s, mut out, .Sound) }
         }
     }
-    let n: u64 = 0
+    take_events(s, mut v, mut out, taken) == HOST_EVENTS_PER_TURN
+}
+
+/// Takes host events until none waits or this turn has taken `HOST_EVENTS_PER_TURN`, counting
+/// on from `taken`; answers how many this turn has taken.
+priv fn take_events(s: mint.State, mut v: mint.Views, mut out: Vec<mint.Msg>, taken: u64) -> u64 needs { host.Native } {
+    let n = taken
     while n < HOST_EVENTS_PER_TURN {
-        let .Some(e) = host.Native.next() else { return false }
+        let .Some(e) = host.Native.next() else { return n }
         n += 1
         if move from_host(s, mut v, move e) is .Some(m) { out.push(m) }
     }
-    true
+    n
 }
 
 /// The feature message a host event makes: an event from a view the root does not hold, or a
-/// message its inbox refuses, makes none.
-priv fn from_host(s: mint.State, mut v: mint.Views, move e: host.Event) -> Option<mint.Msg> {
+/// message its inbox refuses, makes none. A view whose page process ended makes none either: it
+/// is opened again here (see `ended`).
+priv fn from_host(s: mint.State, mut v: mint.Views, move e: host.Event) -> Option<mint.Msg> needs { host.Native } {
     match move e {
         .Navigated { view, url, title, loading, back, forward } => {
             if index_of_view(v.browsers, view).is_none() { return .None }
@@ -254,14 +305,22 @@ priv fn from_host(s: mint.State, mut v: mint.Views, move e: host.Event) -> Optio
             .Some(.Browser { m: .PageRead { html } })
         }
         .Loaded { view, page } => {
-            if index_of_view(v.editors, view) is .Some(i) { v.editors[i].inbox.navigated(page) }
+            if index_of_view(v.editors, view) is .Some(i) {
+                v.editors[i].inbox.navigated(page)
+                v.editors[i].ready = false
+            }
             if index_of_view(v.diagrams, view) is .Some(i) { v.diagrams[i].inbox.navigated(page) }
+            .None
+        }
+        .Ended { view } => {
+            ended(s, mut v, view)
             .None
         }
         .Message(a) => {
             let view = a.view()
             if index_of_view(v.editors, view) is .Some(i) {
                 let .Some(c) = v.editors[i].inbox.check(move a) else { return .None }
+                if editor.FromView.read(c.body()) is .Some(.Ready) { v.editors[i].ready = true }
                 let .Editor(place) = v.editors[i].place.clone() else { return .None }
                 let arrived = editor.Msg.Arrived { place: place.clone(), body: c.body().to_owned() }
                 if s.notes.editor.holds(place) { return .Some(.Notes { m: .Editor(arrived) }) }
@@ -275,7 +334,48 @@ priv fn from_host(s: mint.State, mut v: mint.Views, move e: host.Event) -> Optio
             }
             .None
         }
-        .Ended { .. } | .PdfPage { .. } | .Dropped { .. } => .None
+        .PdfPage { .. } | .Dropped { .. } => .None
+    }
+}
+
+/// Whether `place`'s view may be opened again now, and if so counts it.
+priv fn may_reopen(mut v: mint.Views, place: host.Place, now_ms: f64) -> bool {
+    v.reopened.retain { e => now_ms - e.1 < 60_000.0 }
+    let n: u64 = 0
+    for e in v.reopened { if e.0 == place { n += 1 } }
+    if n >= REOPENS_PER_MINUTE {
+        v.closed.push(place.clone())
+        return false
+    }
+    v.reopened.push((place.clone(), now_ms))
+    true
+}
+
+/// A view's page process ended: its view goes, and a new one opens on its place, as long as
+/// that place's views have not ended too often. The page's feature sends it what it needs when
+/// the new page says it is ready, as for any new view; the Browser tab loads its address again.
+priv fn ended(s: mint.State, mut v: mint.Views, view: u64) needs { host.Native } {
+    if index_of_view(v.browsers, view) is .Some(i) {
+        let place = v.browsers[i].place.clone()
+        drop_at(mut v.browsers, mut v.places, i)
+        let .Browser { class } = place.clone() else { return }
+        if !may_reopen(mut v, place, s.now_ms) { return }
+        open_browser(mut v, class)
+        if !s.browser.url.is_empty() && index_of(v.browsers, place) is .Some(j) { v.browsers[j].view.navigate(s.browser.url) }
+        return
+    }
+    if index_of_view(v.editors, view) is .Some(i) {
+        let place = v.editors[i].place.clone()
+        drop_at(mut v.editors, mut v.places, i)
+        let .Editor(at) = place.clone() else { return }
+        if may_reopen(mut v, place, s.now_ms) { open_editor(mut v, at) }
+        return
+    }
+    if index_of_view(v.diagrams, view) is .Some(i) {
+        let place = v.diagrams[i].place.clone()
+        drop_at(mut v.diagrams, mut v.places, i)
+        let .Diagram { message } = place.clone() else { return }
+        if may_reopen(mut v, place, s.now_ms) { open_diagram(mut v, message) }
     }
 }
 

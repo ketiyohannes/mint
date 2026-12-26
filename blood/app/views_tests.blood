@@ -75,6 +75,9 @@ test "two editors and two diagrams used in turn keep their own views, and close 
         let _ = serve(mut s, mut v)
         let ids: Vec<u64> = [view_on(note_place()), view_on(larger()), view_on(diagram("m1")), view_on(diagram("m2"))]
         assert !ids.contains(0u64) && host.Native.open_count() == 4
+        says(ids[0], 0, READY)
+        says(ids[1], 0, READY)
+        let _ = serve(mut s, mut v)
         for _ in 0..3u64 {
             deliver(mut s, .Notes { m: .Open { note: note_id("n1") } })
             let _ = serve(mut s, mut v)
@@ -88,6 +91,7 @@ test "two editors and two diagrams used in turn keep their own views, and close 
         assert [view_on(note_place()), view_on(larger()), view_on(diagram("m1")), view_on(diagram("m2"))] == ids
         assert host.Native.open_count() == 4
         // Each view was sent only its own document's messages.
+        assert !host.Native.MemoryControl.sent_to(ids[0]).is_empty() && !host.Native.MemoryControl.sent_to(ids[1]).is_empty()
         assert host.Native.MemoryControl.sent_to(ids[0]).all({ b => b.contains("note/algebra/n1") })
         assert host.Native.MemoryControl.sent_to(ids[1]).all({ b => b.contains("note/algebra/n2") })
         assert host.Native.MemoryControl.sent_to(ids[2]).len() == 4 && host.Native.MemoryControl.sent_to(ids[3]).len() == 4
@@ -174,6 +178,108 @@ test "a page's message reaches the feature whose document it shows, and one from
         // A view id nothing opened.
         says(9_999, 0, "{\"type\":\"ready\"}")
         assert serve(mut s, mut v) == 0
+        v.close()
+    }
+}
+
+priv const READY: str = "{\"type\":\"ready\"}"
+
+priv fn opens(view: u64) -> u64 needs { host.Native.MemoryControl } {
+    let n: u64 = 0
+    for b in host.Native.MemoryControl.sent_to(view) { if b.contains("\"type\":\"open\"") { n += 1 } }
+    n
+}
+
+test "an editor's document reaches its page once for each time the page says it is ready, never before" {
+    provide { host.Native.Memory, host.Sound.Count() } {
+        let s = loaded()
+        let v = mint.Views.new()
+        deliver(mut s, .Editor { m: .Show { place: .Larger, doc: notes.document(note("n2", "<p>two</p>")) } })
+        let _ = serve(mut s, mut v)
+        let view = view_on(larger())
+        assert view != 0 && opens(view) == 0
+        says(view, 0, READY)
+        let _ = serve(mut s, mut v)
+        let _ = serve(mut s, mut v)
+        assert opens(view) == 1
+        // The view loads a new page: the old page's ready opens nothing, the new page's does.
+        host.Native.MemoryControl.report(.Loaded { view, page: 2 })
+        deliver(mut s, .Editor { m: .Show { place: .Larger, doc: notes.document(note("n2", "<p>two</p>")) } })
+        let _ = serve(mut s, mut v)
+        says(view, 0, READY)
+        let _ = serve(mut s, mut v)
+        assert opens(view) == 1
+        says(view, 2, READY)
+        let _ = serve(mut s, mut v)
+        let _ = serve(mut s, mut v)
+        assert opens(view) == 2 && host.Native.MemoryControl.sent_to(view).len() == 2
+        v.close()
+    }
+}
+
+/// Reports that `view`'s page process ended, at `at_ms` on the UI thread's clock.
+priv fn end_view(mut s: mint.State, mut v: mint.Views, view: u64, at_ms: f64) needs { host.Native, host.Native.MemoryControl, host.Sound } {
+    s.stamp(at_ms, "2026-12-26")
+    host.Native.MemoryControl.report(.Ended { view })
+    let _ = serve(mut s, mut v)
+}
+
+test "a view whose page process ended opens again, at most twice a minute for one place, then stays closed while held" {
+    provide { host.Native.Memory, host.Sound.Count() } {
+        let s = loaded()
+        let v = mint.Views.new()
+        deliver(mut s, .Sandbox { m: .Show { message: message("m1"), spec: spec() } })
+        deliver(mut s, .Sandbox { m: .Show { message: message("m2"), spec: spec() } })
+        let _ = serve(mut s, mut v)
+        let first = view_on(diagram("m1"))
+        let other = view_on(diagram("m2"))
+        assert first != 0 && other != 0 && host.Native.open_count() == 2
+        end_view(mut s, mut v, first, 1_000.0)
+        let second = view_on(diagram("m1"))
+        assert second != 0 && second != first && host.Native.open_count() == 2
+        end_view(mut s, mut v, second, 30_000.0)
+        let third = view_on(diagram("m1"))
+        assert third != 0 && third != second && host.Native.open_count() == 2
+        // A third end within a minute of the first: the place stays closed while sandbox keeps it.
+        end_view(mut s, mut v, third, 59_000.0)
+        assert view_on(diagram("m1")) == 0 && host.Native.open_count() == 1
+        s.stamp(200_000.0, "2026-12-26")
+        deliver(mut s, .Sandbox { m: .Set { message: message("m1"), id: "angle", value: 10.0 } })
+        let _ = serve(mut s, mut v)
+        let _ = serve(mut s, mut v)
+        assert view_on(diagram("m1")) == 0
+        // Another place counts its own ends, and a view that ended long ago counts no more.
+        end_view(mut s, mut v, other, 200_000.0)
+        let other2 = view_on(diagram("m2"))
+        end_view(mut s, mut v, other2, 300_000.0)
+        let other3 = view_on(diagram("m2"))
+        end_view(mut s, mut v, other3, 400_000.0)
+        assert view_on(diagram("m2")) != 0 && view_on(diagram("m2")) != other3
+        // An end from a view no one holds changes nothing.
+        end_view(mut s, mut v, 9_999, 400_500.0)
+        assert host.Native.open_count() == 1
+        v.close()
+        assert host.Native.open_count() == 0
+    }
+}
+
+test "two places that share a slot never share a view: the second waits while the first holds it" {
+    provide { host.Native.Memory, host.Sound.Count() } {
+        let s = loaded()
+        let v = mint.Views.new()
+        // These two messages' places hash to one slot.
+        assert host.Slot.of(diagram("d18324")) == host.Slot.of(diagram("d59640"))
+        deliver(mut s, .Sandbox { m: .Show { message: message("d18324"), spec: spec() } })
+        deliver(mut s, .Sandbox { m: .Show { message: message("d59640"), spec: spec() } })
+        let _ = serve(mut s, mut v)
+        let _ = serve(mut s, mut v)
+        assert host.Native.open_count() == 1
+        let held = view_on(diagram("d18324"))
+        // The first goes; the second gets the slot.
+        for i in 0..sandbox.MAX_DIAGRAMS - 1 { deliver(mut s, .Sandbox { m: .Show { message: message("x$i"), spec: spec() } }) }
+        let _ = serve(mut s, mut v)
+        assert host.Native.open_count() == sandbox.MAX_DIAGRAMS
+        assert view_on(diagram("d59640")) != 0 && view_on(diagram("d59640")) != held
         v.close()
     }
 }
