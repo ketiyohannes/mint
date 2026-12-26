@@ -1,0 +1,110 @@
+namespace mint.sources
+
+/// The `kind:` value content.md shows, as the JSON files spell it.
+priv fn kind_name(kind: mint.model.SourceKind) -> str {
+    match kind {
+        .Pdf => "pdf",
+        .Markdown => "markdown",
+        .Text => "text",
+    }
+}
+
+/// A fence longer than any backtick run inside the code, so the code cannot close it early.
+priv fn fence_for(code: str) -> str {
+    let longest: u64 = 0
+    let run: u64 = 0
+    for i in 0..code.len() {
+        if code.byte(i) == '`' {
+            run += 1
+            longest = std.num.max(longest, run)
+        } else {
+            run = 0
+        }
+    }
+    std.text.repeat("`", std.num.max(3, longest + 1))
+}
+
+/// One block as content.md writes it; every block ends with its `^id`.
+priv fn block_md(b: mint.model.SourceBlock) -> str {
+    let id = b.id.clone()
+    match b.kind {
+        .Heading => "### ${b.text}  ^$id",
+        .ListItem => "- ${b.text}  ^$id",
+        .Quote => "> ${b.text}  ^$id",
+        .Code => {
+            let fence = fence_for(b.text)
+            "$fence\n${b.text}\n$fence\n^$id"
+        },
+        .Cue => if b.t is .Some(t) { "[${format_timestamp(t)}] ${b.text}  ^$id" } else { "${b.text}  ^$id" },
+        .Paragraph => "${b.text}  ^$id",
+    }
+}
+
+/// The `## [label]` line, with the title after it when the title says more than the label.
+priv fn section_heading(section: mint.model.SourceSection) -> str {
+    if section.title is .Some(title) {
+        if title != section.label { return "## [${section.label}] $title" }
+    }
+    "## [${section.label}]"
+}
+
+/// One section as it appears inside content.md: its heading line, then one line per block.
+/// The `read_section` tool answers with this text.
+pub fn section_md(section: mint.model.SourceSection) -> str {
+    let lines: Vec<str> = [section_heading(section)]
+    for b in section.blocks { lines.push(block_md(b)) }
+    std.text.join(lines, "\n")
+}
+
+/// The model-readable rendering of a source (`sources/<sid>/content.md`). Every block ends with
+/// `^blockId` so the model can cite exact blocks, and sits on its own line so a search hit always
+/// carries its id. Section labels are exactly the `## [label]` text.
+pub fn content_md(doc: mint.model.SourceDoc) -> str {
+    let meta = "source-id: ${doc.meta.id} · kind: ${kind_name(doc.meta.kind)}"
+    if doc.meta.url is .Some(url) { meta.push(" · url: $url") }
+    let parts: Vec<str> = ["# ${collapse_whitespace(doc.meta.title)}\n$meta"]
+    for section in doc.sections { parts.push(section_md(section)) }
+    "${std.text.join(parts, "\n\n")}\n"
+}
+
+/// One line of a source that matches a search.
+@derive(std.Eq, Show)
+pub struct SearchHit {
+    pub source_id: str,
+    /// The label of the section the line is in, exactly as in its `## [label]` line.
+    pub section: str,
+    /// The matching content.md line, ending with `^blockId`.
+    pub line: str,
+}
+
+priv fn matches(text: str, pattern: str) -> bool {
+    (try std.text.find_fold_from(text, pattern, 0)).is_ok()
+}
+
+/// Lines of the sources' content.md that contain `pattern`, ignoring case, in source order and
+/// at most `max_hits` of them; answers the `search_sources` tool. A code block matches line by
+/// line, and each matching code line carries the block's id.
+pub fn search(docs: [mint.model.SourceDoc], pattern: str, max_hits: u64) -> Vec<SearchHit> {
+    let hits: Vec<SearchHit> = []
+    let needle = pattern.trim()
+    if needle.is_empty() { return hits }
+    for doc in docs {
+        for section in doc.sections {
+            for b in section.blocks {
+                let lines: Vec<str> = []
+                if b.kind == mint.model.BlockType.Code {
+                    for line in b.text.split("\n") {
+                        if matches(line, needle) { lines.push("$line  ^${b.id}") }
+                    }
+                } else if matches(b.text, needle) {
+                    lines.push(block_md(b))
+                }
+                for line in move lines {
+                    if hits.len() >= max_hits { return hits }
+                    hits.push(SearchHit { source_id: doc.meta.id.clone(), section: section.label.clone(), line })
+                }
+            }
+        }
+    }
+    hits
+}

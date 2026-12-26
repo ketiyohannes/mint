@@ -1,0 +1,130 @@
+namespace mint.sources
+
+priv fn paragraph(text: str) -> RawBlock {
+    RawBlock { kind: .Paragraph, text: text.clone() }
+}
+
+priv fn labels_of(sections: [mint.model.SourceSection]) -> Vec<str> {
+    [s.label.clone() for s in sections]
+}
+
+test "a repeated label gets a number, so a citation names one section only" {
+    let sections = normalize_sections([
+        RawSection { label: "Exercises", blocks: [paragraph("one")] },
+        RawSection { label: "Summary", blocks: [paragraph("two")] },
+        RawSection { label: " Exercises ", blocks: [paragraph("three")] },
+        RawSection { label: "Exercises (2)", blocks: [paragraph("four")] },
+        RawSection { label: "Exercises", blocks: [paragraph("five")] },
+    ])
+    let want: Vec<str> = ["Exercises", "Summary", "Exercises (2)", "Exercises (2) (2)", "Exercises (3)"]
+    assert labels_of(sections) == want
+}
+
+test "ids are contiguous after empty blocks and sections are dropped" {
+    let sections = normalize_sections([
+        RawSection { label: "Empty", blocks: [paragraph("   ")] },
+        RawSection {
+            label: "  Intro  ",
+            blocks: [
+                paragraph("  Hello\n\n   world\t again "),
+                paragraph(""),
+                RawBlock { kind: .Heading, text: "Sub", level: .Some(9) },
+            ],
+        },
+        RawSection { label: "Code", title: .Some("Code"), blocks: [RawBlock { kind: .Code, text: "\n\ndef f():\r\n    return 1   \n\n" }] },
+    ])
+    assert sections.len() == 2
+    assert sections[0] == mint.model.SourceSection {
+        id: "s0",
+        label: "Intro",
+        title: .None,
+        t: .None,
+        blocks: [
+            mint.model.SourceBlock { id: "s0b0", kind: .Paragraph, text: "Hello world again", level: .None, t: .None },
+            mint.model.SourceBlock { id: "s0b1", kind: .Heading, text: "Sub", level: .Some(6), t: .None },
+        ],
+    }
+    assert sections[1].id == "s1"
+    assert sections[1].title == .Some("Code")
+    assert sections[1].blocks[0] == mint.model.SourceBlock { id: "s1b0", kind: .Code, text: "def f():\n    return 1", level: .None, t: .None }
+}
+
+test "a heading without a level is level 3 and a blank label becomes Section N" {
+    let sections = normalize_sections([
+        RawSection { label: "A", blocks: [paragraph("first")] },
+        RawSection { label: "  ", blocks: [RawBlock { kind: .Heading, text: "Sub" }] },
+    ])
+    assert sections[1].label == "Section 2"
+    assert sections[1].blocks[0].level == .Some(3)
+}
+
+test "overlong paragraphs split at sentence boundaries" {
+    let long = std.text.repeat("This sentence is about forty-five characters. ", 60)
+    let sections = normalize_sections([RawSection { label: "L", blocks: [paragraph(long)] }])
+    let blocks = sections[0].blocks.clone()
+    assert blocks.len() >= 3
+    let texts: Vec<str> = []
+    for b in blocks {
+        assert b.kind == mint.model.BlockType.Paragraph
+        assert b.text.len() <= 1200
+        assert b.text.ends_with("characters.")
+        texts.push(b.text.clone())
+    }
+    assert std.text.join(texts, " ") == long.trim()
+}
+
+test "a sentence longer than the limit breaks between words" {
+    let long = std.text.repeat("word ", 400)
+    let pieces = split_long_text(long.trim(), 1200)
+    assert pieces.len() == 2
+    for p in pieces { assert p.len() <= 1200 }
+    assert std.text.join(pieces, " ") == long.trim()
+}
+
+test "a period before a lowercase word does not end a sentence" {
+    let text = std.text.repeat("See e.g. this case here. ", 60)
+    for p in split_long_text(text.trim(), 600) { assert p.ends_with("here.") }
+}
+
+test "list items and quotes are never split" {
+    let long = std.text.repeat("word ", 400)
+    let sections = normalize_sections([RawSection { label: "L", blocks: [RawBlock { kind: .Quote, text: long }] }])
+    assert sections[0].blocks.len() == 1
+}
+
+test "words are counted across blocks" {
+    let sections = normalize_sections([
+        RawSection { label: "A", blocks: [paragraph("one two  three"), RawBlock { kind: .ListItem, text: "four" }] },
+    ])
+    assert word_count(sections) == 4
+}
+
+test "a long label is cut at a word boundary and ends with an ellipsis" {
+    let heading = "A very long heading that keeps going and going well past the sixty character limit"
+    let label = truncate_label(heading)
+    assert label == "A very long heading that keeps going and going well past…"
+    assert truncate_label("  Short   heading ") == "Short heading"
+    let unbroken = std.text.repeat("x", 80)
+    assert truncate_label(unbroken) == "${std.text.repeat("x", 59)}…"
+}
+
+test "plain text is grouped into parts of a fixed size" {
+    let blocks: Vec<RawBlock> = [paragraph("a"), paragraph("b"), paragraph("c")]
+    let parts = chunk_into_parts(blocks, 2)
+    assert parts.len() == 2
+    assert parts[0].label == "Part 1" && parts[0].blocks.len() == 2
+    assert parts[1].label == "Part 2" && parts[1].blocks.len() == 1
+}
+
+test "a title falls back to the file name without its extension" {
+    assert title_from_file_name("lecture_notes.pdf") == "lecture notes"
+    assert title_from_file_name("/Users/me/My  Notes.md") == "My Notes"
+    assert title_from_file_name("archive.tar.gz") == "archive.tar"
+    assert title_from_file_name(".bashrc") == ".bashrc"
+    assert title_from_file_name("___.txt") == "___.txt"
+}
+
+test "whitespace collapses to single spaces, including non-breaking spaces" {
+    assert collapse_whitespace("  a \u{a0} b\t\nc  ") == "a b c"
+    assert collapse_whitespace(" \n ") == ""
+}

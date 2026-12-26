@@ -1,0 +1,271 @@
+namespace mint.sources
+
+/// Paragraphs longer than this many characters are split between sentences.
+priv const MAX_PARAGRAPH_CHARS: u64 = 1200
+
+/// Section labels are cut to this many characters; the full heading becomes the title.
+priv const MAX_LABEL_CHARS: u64 = 60
+
+/// A block as an importer produces it: no id yet, white space not cleaned, possibly empty.
+@derive(std.Eq, Show)
+priv struct RawBlock {
+    pub kind: mint.model.BlockType,
+    pub text: str,
+    /// Heading level; headings without one become level 3.
+    pub level: Option<u8> = .None,
+}
+
+/// A section as an importer produces it; `normalize_sections` turns it into a `SourceSection`.
+@derive(std.Eq, Show)
+priv struct RawSection {
+    pub label: str,
+    pub title: Option<str> = .None,
+    pub blocks: Vec<RawBlock>,
+}
+
+/// Code keeps its lines and indentation; only line ends, trailing spaces and edge blank lines go.
+priv fn clean_code(text: str) -> str {
+    let lines = unify_newlines(text).split("\n")
+    let trimmed: Vec<str> = [trim_end_space(line) for line in lines]
+    let joined = std.text.join(trimmed, "\n")
+    let start: u64 = 0
+    let end = joined.len()
+    while start < end && joined.byte(start) == '\n' { start += 1 }
+    while end > start && joined.byte(end - 1) == '\n' { end -= 1 }
+    joined[start..end].clone()
+}
+
+/// A heading cut to a short citation label, at a word boundary when one is near the end.
+priv fn truncate_label(text: str) -> str {
+    let clean = collapse_whitespace(text)
+    if char_count(clean) <= MAX_LABEL_CHARS { return clean }
+    let cut = take_chars(clean, MAX_LABEL_CHARS - 1)
+    let kept = cut.clone()
+    if (try cut.rfind(" ")) is .Ok(space) {
+        // Mirrors `lastSpace > max * 0.6` with max = 60.
+        if char_count(cut[0..space]) * 10 > MAX_LABEL_CHARS * 6 { kept = cut[0..space].clone() }
+    }
+    "${trim_end_space(kept)}…"
+}
+
+/// Seconds as `mm:ss`, or `h:mm:ss` from one hour on.
+priv fn format_timestamp(seconds: f64) -> str {
+    let total = if seconds > 0.0 { seconds.to_u64() } else { 0 }
+    let h = total / 3600
+    let m = (total % 3600) / 60
+    let s = total % 60
+    let mm = if m < 10 { "0$m" } else { "$m" }
+    let ss = if s < 10 { "0$s" } else { "$s" }
+    if h > 0 { "$h:$mm:$ss" } else { "$mm:$ss" }
+}
+
+priv fn is_terminator(b: u8) -> bool {
+    b == '.' || b == '!' || b == '?'
+}
+
+/// Quotes and brackets that may close a sentence after its terminator.
+priv fn is_closer(c: u32) -> bool {
+    c == '"' || c == '\'' || c == ')' || c == ']' || c == 0x201d || c == 0x2019
+}
+
+priv fn skip_spaces(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let (c, len) = char_at(s, at)
+        if !is_space(c) { break }
+        at += len
+    }
+    at
+}
+
+/// Trimmed sentences of `text`, split as `Intl.Segmenter` splits English prose: after `.`, `!`
+/// or `?` and any closing quotes, where white space follows, except a period before a word
+/// that starts in lower case ("e.g. this").
+priv fn sentences(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    let n = text.len()
+    while at < n {
+        if !is_terminator(text.byte(at)) {
+            at += 1
+            continue
+        }
+        let period_only = true
+        while at < n && is_terminator(text.byte(at)) {
+            if text.byte(at) != '.' { period_only = false }
+            at += 1
+        }
+        while at < n {
+            let (c, len) = char_at(text, at)
+            if !is_closer(c) { break }
+            at += len
+        }
+        if at >= n || !is_space_at(text, at) { continue }
+        let next = skip_spaces(text, at)
+        if period_only && next < n && std.text.is_ascii_lower(text.byte(next)) {
+            at = next
+            continue
+        }
+        let sentence = text[start..next].trim()
+        if !sentence.is_empty() { out.push(sentence) }
+        start = next
+        at = next
+    }
+    let last = text[start..n].trim()
+    if !last.is_empty() { out.push(last) }
+    out
+}
+
+/// Splits a paragraph into chunks of at most `max` characters between sentences, aiming for
+/// even sizes so the last chunk is not a tiny remainder. A sentence longer than `max` breaks
+/// between words.
+priv fn split_long_text(text: str, max: u64) -> Vec<str> {
+    let total = char_count(text)
+    if total <= max { return [text.clone()] }
+
+    let pieces: Vec<str> = []
+    for sentence in move sentences(text) {
+        if char_count(sentence) <= max {
+            pieces.push(sentence)
+            continue
+        }
+        // A run-on "sentence" with no punctuation falls back to words.
+        let current = ""
+        for word in sentence.split(" ") {
+            if !current.is_empty() && char_count(current) + 1 + char_count(word) > max {
+                pieces.push(current.clone())
+                current = word.clone()
+            } else if current.is_empty() {
+                current = word.clone()
+            } else {
+                current.push(" ")
+                current.push(word)
+            }
+        }
+        if !current.is_empty() { pieces.push(current) }
+    }
+
+    let target_chunks = (total + max - 1) / max
+    let target = std.num.min(max, (total + target_chunks - 1) / target_chunks)
+    let chunks: Vec<str> = []
+    let current = ""
+    for piece in pieces {
+        if current.is_empty() {
+            current = piece.clone()
+        } else if char_count(current) + 1 + char_count(piece) > max || char_count(current) >= target {
+            chunks.push(current.clone())
+            current = piece.clone()
+        } else {
+            current.push(" ")
+            current.push(piece)
+        }
+    }
+    if !current.is_empty() { chunks.push(current) }
+    chunks
+}
+
+priv fn block(kind: mint.model.BlockType, text: str, level: Option<u8>) -> mint.model.SourceBlock {
+    mint.model.SourceBlock { id: "", kind, text: text.clone(), level, t: .None }
+}
+
+/// Appends the cleaned blocks `raw` becomes: none when it is empty, several for a long paragraph.
+priv fn normalize_block(raw: RawBlock, mut out: Vec<mint.model.SourceBlock>) {
+    if raw.kind == mint.model.BlockType.Code {
+        let code = clean_code(raw.text)
+        if !code.trim().is_empty() { out.push(block(.Code, code, .None)) }
+        return
+    }
+    let text = collapse_whitespace(raw.text)
+    if text.is_empty() { return }
+    if raw.kind == mint.model.BlockType.Paragraph {
+        for chunk in move split_long_text(text, MAX_PARAGRAPH_CHARS) { out.push(block(.Paragraph, chunk, .None)) }
+        return
+    }
+    let level: Option<u8> = if raw.kind == mint.model.BlockType.Heading { .Some(std.num.clamp(raw.level ?? 3, 1, 6)) } else { .None }
+    out.push(block(raw.kind, text, level))
+}
+
+/// Canonical sections from importer output: ids `s{i}` and `s{i}b{j}`, clean white space, long
+/// paragraphs split, empty blocks and sections dropped. Ids are given after dropping, so they
+/// are contiguous. Citations point at labels, so a repeated label gets a number: "Exercises (2)".
+priv fn normalize_sections(sections: [RawSection]) -> Vec<mint.model.SourceSection> {
+    let out: Vec<mint.model.SourceSection> = []
+    let taken: Set<str> = []
+    for raw in sections {
+        let blocks: Vec<mint.model.SourceBlock> = []
+        for b in raw.blocks { normalize_block(b, mut blocks) }
+        if blocks.is_empty() { continue }
+
+        let i = out.len()
+        let heading = collapse_whitespace(raw.label)
+        if heading.is_empty() { heading = "Section ${i + 1}" }
+        let label = heading.clone()
+        let n: u64 = 2
+        while taken.contains(label) {
+            label = "$heading ($n)"
+            n += 1
+        }
+        taken.insert(label.clone())
+
+        for j in 0..blocks.len() { blocks[j].id = "s${i}b$j" }
+        let title_text = collapse_whitespace(raw.title ?? "")
+        let title: Option<str> = if title_text.is_empty() { .None } else { .Some(title_text) }
+        out.push(mint.model.SourceSection { id: "s$i", label, title, t: .None, blocks })
+    }
+    out
+}
+
+/// Splits blocks into sections of `size` blocks labeled "Part 1", "Part 2", and so on, for
+/// documents without structural headings.
+priv fn chunk_into_parts(blocks: [RawBlock], size: u64) -> Vec<RawSection> {
+    let out: Vec<RawSection> = []
+    let at: u64 = 0
+    while at < blocks.len() {
+        let end = std.num.min(at + size, blocks.len())
+        let part: Vec<RawBlock> = [b.clone() for b in blocks[at..end]]
+        out.push(RawSection { label: "Part ${out.len() + 1}", blocks: part })
+        at = end
+    }
+    out
+}
+
+/// Words in every block: runs of characters that are not white space.
+priv fn word_count(sections: [mint.model.SourceSection]) -> u64 {
+    let count: u64 = 0
+    for section in sections {
+        for b in section.blocks {
+            let in_word = false
+            let at: u64 = 0
+            while at < b.text.len() {
+                let (c, len) = char_at(b.text, at)
+                let space = is_space(c)
+                if !space && !in_word { count += 1 }
+                in_word = !space
+                at += len
+            }
+        }
+    }
+    count
+}
+
+/// The file name without folders or extension, underscores read as spaces; the fallback title.
+priv fn title_from_file_name(file_name: str) -> str {
+    let base = base_name(file_name)
+    let stem = base.clone()
+    if (try base.rfind(".")) is .Ok(dot) {
+        if dot + 1 < base.len() { stem = base[0..dot].clone() }
+    }
+    let title = collapse_whitespace(stem.replace("_", " "))
+    if title.is_empty() { base } else { title }
+}
+
+/// The last segment of a path, split on `/` or `\`.
+priv fn base_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' { start = i + 1 }
+    }
+    path[start..path.len()].clone()
+}

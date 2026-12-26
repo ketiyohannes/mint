@@ -1,0 +1,138 @@
+namespace mint.sources
+
+/// Local files larger than this are refused before they are read into memory.
+priv const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024
+
+/// Paragraphs per "Part N" section for text without headings.
+priv const PARAGRAPHS_PER_PART: u64 = 30
+
+priv const SUPPORTED_FILES: str = "PDF (.pdf), Markdown (.md), and plain text (.txt)"
+
+/// An import that failed, with a message to show the learner as it is.
+@derive(std.Eq, Show)
+pub struct ImportError {
+    pub message: str,
+}
+
+/// What every importer produces; `to_doc` adds the ids, class, origin and counts.
+@derive(std.Eq, Show)
+pub struct Parsed {
+    pub kind: mint.model.SourceKind,
+    pub title: str,
+    pub author: Option<str> = .None,
+    pub sections: Vec<mint.model.SourceSection>,
+}
+
+/// What the caller decides for a new source: its id, its class and when it was added.
+@derive(std.Eq, Show)
+pub struct NewSource {
+    pub id: str,
+    pub class_id: str,
+    /// ISO time, as `mint.model.now_iso` writes it.
+    pub added_at: str,
+}
+
+/// An imported file: the source doc for `doc.json`, and the bytes to keep as
+/// `sources/<id>/original.<ext>`.
+@derive(std.Eq, Show)
+pub struct Imported {
+    pub doc: mint.model.SourceDoc,
+    pub original: Vec<u8>,
+    /// The file's extension in lower case, as in `doc.meta.original_file`.
+    pub ext: str,
+}
+
+priv fn import_error(message: str) -> ImportError {
+    ImportError { message: message.clone() }
+}
+
+/// The extension of a path's last segment in lower case, without the dot; empty for none.
+/// A leading dot names a hidden file, not an extension.
+priv fn extension_of(path: str) -> str {
+    let base = base_name(path)
+    let dot = (try base.rfind(".")).ok() ?? 0
+    if dot == 0 { return "" }
+    std.text.ascii_lower_str(base[dot + 1..base.len()].clone())
+}
+
+/// Whether mint can import files with this extension (lower case, no dot).
+priv fn is_supported_extension(ext: str) -> bool {
+    ext == "pdf" || ext == "md" || ext == "markdown" || ext == "txt"
+}
+
+/// A full source doc for `parsed`. The original file sits at `sources/<id>/original.<ext>`
+/// relative to the class folder.
+priv fn to_doc(move parsed: Parsed, source: NewSource, ext: str) -> mint.model.SourceDoc {
+    let id = source.id.clone()
+    let meta = mint.model.SourceMeta {
+        id: id.clone(),
+        class_id: source.class_id.clone(),
+        kind: parsed.kind,
+        title: parsed.title.clone(),
+        origin: .User,
+        url: .None,
+        domain: .None,
+        author: parsed.author.clone(),
+        why: .None,
+        added_at: source.added_at.clone(),
+        word_count: word_count(parsed.sections),
+        section_count: parsed.sections.len(),
+        original_file: .Some("sources/$id/original.$ext"),
+    }
+    mint.model.SourceDoc { meta, sections: parsed.sections }
+}
+
+/// Parses file bytes with the importer for `ext` (lower case, no dot). Text is read as UTF-8,
+/// with invalid bytes replaced rather than refused.
+priv fn parse_bytes(data: [u8], file_name: str, ext: str) -> Parsed fails { ImportError } {
+    if ext == "pdf" { return parse_pdf(data, file_name)? }
+    let text = std.text.from_utf8_lossy(data)
+    if ext == "md" || ext == "markdown" { return parse_markdown(text, file_name)? }
+    if ext == "txt" { return parse_text(text, file_name)? }
+    fail import_error("mint can't import \"$file_name\". Supported files: $SUPPORTED_FILES.")
+}
+
+/// Imports one local file into a source doc, choosing the importer by extension. The IO worker
+/// calls this; every failure carries a message for the learner.
+pub fn import_file(path: str, source: NewSource) -> Imported needs { std.sys.Fs } fails { ImportError } {
+    let file_name = base_name(path)
+    let ext = extension_of(path)
+    if !is_supported_extension(ext) {
+        fail import_error("mint can't import \"$file_name\". Supported files: $SUPPORTED_FILES.")
+    }
+    let unreadable = "\"$file_name\" could not be read."
+    let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail import_error(unreadable) }
+    if info.len > MAX_FILE_BYTES {
+        fail import_error("\"$file_name\" is larger than ${MAX_FILE_BYTES / (1024 * 1024)} MB.")
+    }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => fail import_error(unreadable) }
+    let parsed = parse_bytes(data, file_name, ext)?
+    let doc = to_doc(move parsed, source, ext)
+    Imported { doc, original: data, ext }
+}
+
+/// Imports plain text: paragraphs split on blank lines, grouped into "Part N" sections.
+/// The title is the file name.
+pub fn parse_text(text: str, file_name: str) -> Parsed fails { ImportError } {
+    let blocks: Vec<RawBlock> = []
+    let paragraph = ""
+    for line in clean_text(text).split("\n") {
+        if line.trim().is_empty() {
+            if !paragraph.trim().is_empty() { blocks.push(RawBlock { kind: .Paragraph, text: paragraph.clone() }) }
+            paragraph = ""
+        } else {
+            if !paragraph.is_empty() { paragraph.push("\n") }
+            paragraph.push(line)
+        }
+    }
+    if !paragraph.trim().is_empty() { blocks.push(RawBlock { kind: .Paragraph, text: paragraph }) }
+    let sections = normalize_sections(chunk_into_parts(blocks, PARAGRAPHS_PER_PART))
+    if sections.is_empty() { fail import_error("This file has no text.") }
+    Parsed { kind: .Text, title: title_from_file_name(file_name), sections }
+}
+
+/// Text with a leading byte order mark removed and every line ending as `\n`.
+priv fn clean_text(text: str) -> str {
+    let body = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() }
+    unify_newlines(body)
+}
