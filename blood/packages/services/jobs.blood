@@ -42,6 +42,8 @@ pub enum JobOutput {
     Text { text: str }
     /// Forget the text so far: the job is retrying a malformed turn.
     Reset
+    /// How far an import has got.
+    Importing { progress: model.ImportProgress }
     /// The runtime adds `Done` or `Failed` when the job returns.
     Done
     Failed { failure: model.Failure }
@@ -136,7 +138,8 @@ priv fn Children.admit(mut c: services.Children, cancelled: bool) -> bool {
 }
 
 /// Finishes an admitted spawn. If the registry closed or the job was cancelled meanwhile, the
-/// child is killed here, under the lock, before the spawn stops counting, and is not registered.
+/// child's group is first killed here, under the lock, before the spawn stops counting, and is
+/// not registered; `spawn` then ends the group.
 priv fn Children.register(mut c: services.Children, job: u64, move key: services.JobKey, pgid: u32, cancelled: bool) -> bool needs { services.Signal } {
     c.starting -= 1
     if c.closed || cancelled {
@@ -183,6 +186,46 @@ pub fn Children.groups_of(c: services.Children, key: services.JobKey) -> Vec<u32
         if c.keys[i] == key { out.push(c.entries[i].pgid) }
     }
     out
+}
+
+/// Sends `sig` to each of `groups` that `key`'s job still has registered, and answers how many
+/// it signalled. The registry is borrowed, so this runs under its lock: a group leaves the
+/// registry before it is reaped, so a group found here has not been reaped and its id cannot
+/// yet name another process.
+pub fn Children.signal_held(c: services.Children, key: services.JobKey, groups: Vec<u32>, sig: i32) -> u64 needs { services.Signal } {
+    let held: Vec<u32> = []
+    for i in 0..c.entries.len() {
+        if c.keys[i] == key && groups.contains(c.entries[i].pgid) { held.push(c.entries[i].pgid) }
+    }
+    let n = held.len()
+    signal_groups(held, sig)
+    n
+}
+
+/// How long ending a process group may go on signalling it.
+pub const END_GROUP_NS: u64 = 1_000_000_000
+
+/// Ends process groups: SIGKILL to each, again and again until nothing in it is alive or
+/// `limit_ns` has passed. One SIGKILL is not enough: a member starting a process as its group is
+/// signalled can leave that process alive in the group. `kill` signals the groups still alive
+/// and answers how many it reached, so a caller can signal only groups still registered; 0 ends
+/// the work, as their owner ends them. Members that are dead and not yet reaped count as gone.
+/// Answers whether nothing is left alive. Every place that ends a group goes through here.
+pub fn end_groups(groups: Vec<u32>, limit_ns: u64, kill: |Vec<u32>| -> u64) -> bool needs { services.Signal, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        let alive: Vec<u32> = []
+        for g in groups { if group_alive(g) { alive.push(g) } }
+        if alive.is_empty() { return true }
+        if kill(alive) == 0 { return true }
+        if std.sys.Clock.now() - start >= limit_ns { return !groups.any({ g => group_alive(g) }) }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+/// [[end_groups]] for groups the caller holds, each signalled directly.
+pub fn kill_groups(groups: Vec<u32>, limit_ns: u64) -> bool needs { services.Signal, std.sys.Clock } {
+    end_groups(groups, limit_ns) { left => { signal_groups(left, SIGKILL); left.len() } }
 }
 
 /// Sends `sig` to each process group.
@@ -238,19 +281,84 @@ pub fn JobCtx.pause(c: services.JobCtx, ns: u64) -> bool needs { std.tasks.Tasks
 }
 
 /// A child process a job started, in a process group of its own. The group stays registered,
-/// so Stop and quit can signal it while the job is blocked on it, until `JobCtx.end_child`
-/// unregisters it and then reaps it. That is the only way to end one, so nothing signals a
-/// group after its id is free for the system to reuse.
+/// so Stop and quit can signal it while the job is blocked on it, until `JobCtx.end_child` has
+/// reaped it and nothing in its group is alive. That is the only way to end one, so nothing
+/// signals a group after its id is free for the system to reuse.
 pub linear struct Child {
     priv io: std.sys.IoChild
     priv pgid: u32
+    /// The end of what it wrote to stderr: a ring of [[STDERR_TAIL]] bytes.
+    priv err: std.bytes.Bytes
+    /// How many bytes it wrote to stderr in all.
+    priv err_seen: u64 = 0
+    priv err_open: bool = true
+    /// Where each read of stderr lands before it goes into the ring.
+    priv scratch: std.bytes.Bytes
 }
 
 pub fn Child.pid(c: services.Child) -> u32 { c.pgid }
 
+/// How much of a child's stderr is kept: its last part, enough for an error message.
+pub const STDERR_TAIL: u64 = 65_536
+
+/// While stdout is quiet, how long mint waits on stderr before it looks at stdout again.
+pub const STDERR_WAIT_NS: u64 = 5_000_000
+
 /// Reads what the child wrote to stdout, waiting until something arrives; 0 once it closed it.
+/// Blood collects stderr while a read waits on stdout, in a buffer it caps only at 128 MiB, and
+/// past that it fails the read. So while stderr is open each look at stdout polls once, and the
+/// wait happens on stderr, whose every read goes into the tail: at most a few reads' worth of
+/// stderr is held at any time.
 pub fn Child.read_stdout_some(mut c: services.Child, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
-    c.io.read_stdout_some(mut into)?
+    loop {
+        if !c.err_open { return c.io.read_stdout_some(mut into)? }
+        let r = try { c.io.read_stdout_within(mut into, 0)? }
+        take_stderr(mut c, 0)
+        match move r {
+            .Ok(n) => {
+                if n == 0 { finish_stderr(mut c) }
+                return n
+            }
+            .Err(e) => if !(e.kind is .TimedOut) { fail e }
+        }
+        take_stderr(mut c, STDERR_WAIT_NS)
+    }
+}
+
+/// Reads stderr once, waiting at most `wait_ns`, into the tail. A stderr that closed, or that
+/// cannot be read, is not read again.
+priv fn take_stderr(mut c: services.Child, wait_ns: u64) {
+    c.scratch.clear()
+    let r = try { c.io.read_stderr_within(mut c.scratch, wait_ns)? }
+    let n = c.scratch.len()
+    for i in 0..n {
+        c.err.set((c.err_seen + i) % STDERR_TAIL, c.scratch.byte(i))
+    }
+    c.err_seen += n
+    match move r {
+        .Ok(got) => if got == 0 && n == 0 { c.err_open = false }
+        .Err(e) => if !(e.kind is .TimedOut) { c.err_open = false }
+    }
+}
+
+/// How long, once stdout has closed, mint goes on reading stderr for the child's last words.
+pub const STDERR_LAST_NS: u64 = 100_000_000
+
+/// Reads what is left of stderr into the tail, until it closes or [[STDERR_LAST_NS]] passes: a
+/// process the child started may keep it open.
+priv fn finish_stderr(mut c: services.Child) {
+    let start = std.perf.now_ns()
+    while c.err_open && std.perf.now_ns() - start < STDERR_LAST_NS { take_stderr(mut c, STDERR_WAIT_NS) }
+}
+
+/// The last [[STDERR_TAIL]] bytes the child wrote to stderr while its stdout was read, as text,
+/// for an error message.
+pub fn Child.stderr_tail(c: services.Child) -> str {
+    let n = std.num.min(c.err_seen, STDERR_TAIL)
+    let from = (c.err_seen - n) % STDERR_TAIL
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { out.push_byte(c.err.byte((from + i) % STDERR_TAIL)) }
+    out.into_str_lossy()
 }
 
 /// Starts a child process in its own process group and registers it, in folder `cwd` with
@@ -261,7 +369,7 @@ pub fn Child.read_stdout_some(mut c: services.Child, mut into: std.bytes.Bytes) 
 /// Stop cancels the job before it reads the registry, and both steps here read the cancel under
 /// the registry's lock, so either Stop finds the child registered or this step finds the job
 /// cancelled. Quit closes the registry and waits for `starting` to reach 0 the same way.
-pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>, env: services.ChildEnv, cwd: str) -> services.Child needs { services.Spawner, services.Signal, std.sys.Process } fails { std.sys.IoError, services.SpawnRefused } {
+pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>, env: services.ChildEnv, cwd: str) -> services.Child needs { services.Spawner, services.Signal, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, services.SpawnRefused } {
     let admitted = std.sync.Shared.with_mutex(c.children) { mut reg => reg.admit(c.cancel.is_cancelled()) }
     if !admitted { fail services.SpawnRefused {} }
     let started = try { services.Spawner.spawn(argv, env, cwd)? }
@@ -276,31 +384,34 @@ pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>, env: services.ChildEnv, 
     let kept = std.sync.Shared.with_mutex(c.children) { mut reg => reg.register(c.id, c.key.clone(), pgid, c.cancel.is_cancelled()) }
     if !kept {
         std.sys.IoChild.abort(move io)
+        let _ = kill_groups([pgid], END_GROUP_NS)
         fail services.SpawnRefused {}
     }
-    services.Child { io, pgid }
+    services.Child { io, pgid, err: std.bytes.Bytes.zeroed(STDERR_TAIL), scratch: std.bytes.Bytes.new() }
 }
 
 /// A job may not start a child: it was stopped, or the app is quitting.
 @derive(Copy, Eq, Show)
 pub struct SpawnRefused {}
 
-/// Ends a child, whether it exited or not: unregisters its group, then kills what is left of the
-/// group and reaps it. Until the reap the group id cannot be reused, so unregistering first
-/// leaves no moment when a registered id could name another process.
-pub fn JobCtx.end_child(c: services.JobCtx, move child: services.Child) needs { std.sys.Process } {
-    let services.Child { io, pgid } = move child
-    std.sync.Shared.with_mutex(c.children) { mut reg => reg.remove(pgid) }
+/// Ends a child, whether it exited or not: kills its group and reaps it, kills the group until
+/// nothing in it is alive, then unregisters it. Reaping frees the child's pid, but the group's
+/// number stays taken while any member lives, so while the group is registered its number names
+/// no other process. Takes at most [[END_GROUP_NS]] more than the reap.
+pub fn JobCtx.end_child(c: services.JobCtx, move child: services.Child) needs { std.sys.Process, services.Signal, std.sys.Clock } {
+    let services.Child { io, pgid, .. } = move child
     std.sys.IoChild.abort(move io)
+    let _ = kill_groups([pgid], END_GROUP_NS)
+    std.sync.Shared.with_mutex(c.children) { mut reg => reg.remove(pgid) }
 }
 
 /// Ends the job: kills any child it left running, unregisters its children and frees its
 /// handles. The runtime calls this after the job returns, with how it failed if it did, and
 /// this reports `Done` or `Failed`.
-pub fn JobCtx.close(move c: services.JobCtx, move failure: Option<model.Failure>) needs { services.Signal } {
+pub fn JobCtx.close(move c: services.JobCtx, move failure: Option<model.Failure>) needs { services.Signal, std.sys.Clock } {
     let services.JobCtx { id, key, cancel, reports, bell, children } = move c
     let left = std.sync.Shared.with_mutex(children) { mut reg => reg.groups(.Some(id)) }
-    signal_groups(left.clone(), SIGKILL)
+    let _ = kill_groups(left.clone(), END_GROUP_NS)
     std.sync.Shared.with_mutex(children) { mut reg => { for g in left { reg.remove(g) } } }
     let output: services.JobOutput = match move failure {
         .Some(f) => .Failed { failure: f }
