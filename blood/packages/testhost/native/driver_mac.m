@@ -28,6 +28,7 @@ static const double INPUT_LIMIT_S = 10.0;
 // A child the app starts must never hold the driver's descriptors open, or the runner would wait
 // on a pipe that no longer belongs to the test host.
 __attribute__((constructor)) static void driver_close_on_exec(void) {
+    mint_testhost_measure_after_guard();
     for (int fd = IN_FD; fd <= OUT_FD; fd++) {
         int flags = fcntl(fd, F_GETFD);
         if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
@@ -604,7 +605,7 @@ static void cmd_js(id rid, NSDictionary *d) {
 
 static NSDictionary *memory(void) {
     pid_t pids[64];
-    int n = mint_testhost_tree(pids, 64);
+    int n = mint_testhost_measured_tree(pids, 64);
     NSMutableArray *list = [NSMutableArray array];
     uint64_t foot = 0, rss = 0;
     for (int i = 0; i < n; i++) {
@@ -623,7 +624,7 @@ static NSDictionary *polls(void) {
     return @{ @"polls": @(atomic_load(&g_polls)), @"waits": @(atomic_load(&g_waits)), @"waiting": @((bool)(atomic_load(&g_waiting) > 0)) };
 }
 
-static NSString *const COMMANDS = @"ping, windows, views, tree, click, right_click, key, type, scroll, drag, js, polls, blocked, clipboard, memory, quit";
+static NSString *const COMMANDS = @"ping, windows, views, tree, click, right_click, key, type, scroll, drag, js, polls, blocked, clipboard, memory, startup, quit";
 
 static void on_main(id rid, NSString *cmd, NSDictionary *d) {
     @try {
@@ -656,6 +657,7 @@ static void handle(NSData *line) {
         if ([cmd isEqual:@"ping"]) answer(rid, @{ @"pid": @(getpid()) });
         else if ([cmd isEqual:@"polls"]) answer(rid, polls());
         else if ([cmd isEqual:@"memory"]) answer(rid, memory());
+        else if ([cmd isEqual:@"startup"]) answer(rid, mint_testhost_startup());
         else if ([cmd isEqual:@"blocked"]) answer(rid, mint_testhost_blocked());
         else if ([[COMMANDS componentsSeparatedByString:@", "] containsObject:cmd]) dispatch_async(dispatch_get_main_queue(), ^{ on_main(rid, cmd, d); });
         else refuse(rid, [NSString stringWithFormat:@"unknown command %@; known: %@", cmd, COMMANDS]);
@@ -702,6 +704,7 @@ int32_t mint_testhost_driver_start(void) {
     fcntl(OUT_FD, F_SETNOSIGPIPE, 1);
     @autoreleasepool {
         [NSApplication sharedApplication];
+        mint_testhost_measure_start();
         g_next_orig = swap([NSApplication class], @selector(nextEventMatchingMask:untilDate:inMode:dequeue:), (IMP)next_event);
         g_app_send_orig = swap([NSApplication class], @selector(sendEvent:), (IMP)app_send);
         g_window_send_orig = swap([NSWindow class], @selector(sendEvent:), (IMP)window_send);
