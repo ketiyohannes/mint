@@ -6,23 +6,21 @@ namespace store
 /// The app id. Never Electron mint's: the new app does not open Electron's data or keys.
 pub const APP_ID: str = "com.ketiyohannes.mint.blood"
 
-/// The file in the profile folder whose lock a running copy holds.
+/// The file in the data folder whose lock a running copy holds.
 pub const LOCK_FILE: str = "mint.lock"
 
-/// The profile folder and the data folder in it, both absolute, and the name the profile's
-/// Keychain items are kept under.
+/// The data folder, absolute, and the name the profile's Keychain items are kept under.
 @derive(Eq, Show)
 pub struct Profile {
-    priv folder: str
     priv data: str
     priv keychain: str
 }
 
-/// The profile this process uses, as Electron's `index.ts` picks it. The shipped app uses
-/// `~/Library/Application Support/mint-blood`, a source build `mint-blood-dev` beside it, and
-/// `MINT_DEV_PROFILE=0` gives a source build the shipped one. `MINT_USER_DATA` names the profile
-/// folder and `MINT_DATA_DIR` the data folder, which wins; each is made absolute, so two
-/// spellings of one folder are one profile. `.None` with no HOME and no `MINT_USER_DATA`: a
+/// The profile this process uses, as Electron's `index.ts` picks it. The shipped app keeps its
+/// data in `~/Library/Application Support/mint-blood/data`, a source build in `mint-blood-dev`
+/// beside it, and `MINT_DEV_PROFILE=0` gives a source build the shipped one. `MINT_USER_DATA`
+/// names the profile folder and `MINT_DATA_DIR` the data folder, which wins; each is made
+/// absolute, so two spellings of one folder are one profile. With neither and no HOME, `.None`: a
 /// shared folder such as /tmp would let anyone on the machine read or replace a learner's classes.
 pub fn Profile.pick(packaged: bool) -> Option<store.Profile> needs { std.sys.Env, std.sys.Fs } {
     let user_data = std.sys.Env.var_non_empty("MINT_USER_DATA")
@@ -31,6 +29,7 @@ pub fn Profile.pick(packaged: bool) -> Option<store.Profile> needs { std.sys.Env
     let folder = match user_data {
         .Some(u) => absolute(u)
         .None => {
+            if data_dir is .Some(d) { return .Some(overridden(move absolute(d))) }
             let home = std.sys.Env.var_non_empty("HOME") ?? ""
             if home.is_empty() { return .None }
             let support = std.path.join(home, "Library/Application Support")
@@ -41,17 +40,17 @@ pub fn Profile.pick(packaged: bool) -> Option<store.Profile> needs { std.sys.Env
         .Some(d) => absolute(d)
         .None => std.path.join(folder, "data")
     }
-    let keychain = if user_data.is_some() || data_dir.is_some() { "$APP_ID:$data" } else if dev { "$APP_ID.dev" } else { APP_ID }
-    .Some(store.Profile { folder, data, keychain })
+    if user_data.is_some() || data_dir.is_some() { return .Some(overridden(move data)) }
+    .Some(store.Profile { data, keychain: if dev { "$APP_ID.dev" } else { APP_ID } })
 }
+
+/// A data folder named in the environment, whose Keychain items carry its path.
+priv fn overridden(move data: str) -> store.Profile { store.Profile { keychain: "$APP_ID:$data", data } }
 
 /// `path` from the root, with `.`, `..` and symbolic links folded away.
 priv fn absolute(path: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.resolve(path) ?? std.path.normalize(path)
 }
-
-/// The profile folder, which holds the lock.
-pub fn Profile.folder(p: store.Profile) -> str { p.folder.clone() }
 
 /// Where the classes, the settings and the interface state are kept.
 pub fn Profile.data(p: store.Profile) -> str { p.data.clone() }
@@ -61,27 +60,22 @@ pub fn Profile.data(p: store.Profile) -> str { p.data.clone() }
 /// named in the environment, so no two profiles ever read each other's key.
 pub fn Profile.keychain(p: store.Profile) -> str { p.keychain.clone() }
 
-/// Another copy of mint holds the profile's lock.
+/// Another copy of mint holds the data folder's lock.
 @derive(Eq, Show)
 pub struct InUse { pub path: str }
 
-/// The profile's lock, held until `release` or the end of the process. It has to be released:
+/// The data folder's lock, held until `release` or the end of the process. It has to be released:
 /// a lock dropped by mistake would not compile.
 pub linear struct Lock { priv fd: std.os.Fd }
 
-/// Makes the profile folder, readable by the learner alone when it is new, and takes the lock
-/// before anything else is written there. Fails `InUse` at once when another copy holds it, and
-/// `DiskError` when the folder cannot be made or a symbolic link stands where the lock file
-/// goes. The lock is not inherited by the processes mint starts.
+/// Makes the data folder and any folder missing above it, readable by the learner alone, and
+/// takes the lock before anything else is written there. Two profiles naming one data folder
+/// keep each other out of it. Fails `InUse` at once when another copy holds it, and `DiskError`
+/// when the folder cannot be made or a symbolic link stands where the lock file goes. The lock
+/// is not inherited by the processes mint starts.
 pub fn Profile.lock(p: store.Profile) -> store.Lock needs { std.sys.Fs } fails { store.InUse, store.DiskError } {
-    if !(std.sys.Fs.exists(p.folder) ?? true) {
-        let made = try {
-            std.sys.Fs.make_dir_all(std.path.parent(p.folder) ?? "/")?
-            std.sys.Fs.create_dir_mode(p.folder, 0o700)?
-        }
-        if made.is_err() && !(std.sys.Fs.exists(p.folder) ?? true) { fail store.DiskError { path: p.folder.clone() } }
-    }
-    let path = std.path.join(p.folder, LOCK_FILE)
+    make_private(p.data)?
+    let path = std.path.join(p.data, LOCK_FILE)
     let opened: Option<std.os.Fd> = try std.sys.Fs.open(path, .ReadWriteCreateNoFollow)
     let .Some(fd) = move opened else { fail store.DiskError { path } }
     let taken = try {
@@ -97,6 +91,16 @@ pub fn Profile.lock(p: store.Profile) -> store.Lock needs { std.sys.Fs } fails {
             fail store.DiskError { path }
         }
     }
+}
+
+/// Makes `folder` and each folder missing above it with mode 0700, leaving folders that exist
+/// as they are.
+priv fn make_private(folder: str) needs { std.sys.Fs } fails { store.DiskError } {
+    if std.sys.Fs.exists(folder) ?? true { return }
+    let up = std.path.parent(folder) ?? folder.clone()
+    if up != folder { make_private(up)? }
+    let made = try std.sys.Fs.create_dir_mode(folder, 0o700)
+    if made.is_err() && !(std.sys.Fs.exists(folder) ?? false) { fail store.DiskError { path: folder.clone() } }
 }
 
 /// Gives the lock back by closing the one descriptor that holds it. The lock file stays.
