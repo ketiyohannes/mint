@@ -1,0 +1,112 @@
+namespace model.slug_tests
+
+priv const FSUTIL: str = "src/main/store/fsutil.ts"
+
+test "slugify: every recorded answer" {
+    provide { std.sys.Host } {
+        let cases = replay.cases(FSUTIL, "slugify")
+        assert cases.len() == 159
+        for c in cases {
+            let text = c.args[0].as_str() ?? ""
+            let max: u64 = if c.args.len() > 1 { c.args[1].as_u64() ?? 0 } else { 48 }
+            let want = c.returns ?? .Null
+            let mint = model.slugify(text, max)
+            std.r#test.assert_msg(want.as_str() == .Some(mint.clone()), "slugify(${std.json.encode(c.args)}) gives $mint")
+        }
+    }
+}
+
+test "slugify lowers, drops accents and joins the rest with single dashes" {
+    assert model.slugify("Linear Algebra: Part 1", 48) == "linear-algebra-part-1"
+    assert model.slugify("Crème Brûlée", 48) == "creme-brulee"
+    assert model.slugify("  --Ünïcode--  ", 48) == "unicode"
+    assert model.slugify("ﬁve ½", 48) == "five-1-2"
+    assert model.slugify("?!", 48) == "item"
+    assert model.slugify("", 48) == "item"
+}
+
+test "slugify cuts at its length and never ends on a dash" {
+    assert model.slugify("Linear Algebra", 7) == "linear"
+    assert model.slugify("Linear Algebra", 6) == "linear"
+    assert model.slugify("Linear Algebra", 8) == "linear-a"
+    assert model.slugify("Linear Algebra", 0) == "item"
+}
+
+@overflow(wrap)
+priv fn next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33
+}
+
+/// A code point from the ranges where slugs are made: ASCII, Latin, Greek and Cyrillic, letterlike
+/// and enclosed forms, full-width forms, mathematical letters, or anywhere at all.
+priv fn scalar(mut state: u64) -> u32 {
+    let spans: [u64; 14] = [0, 0x80, 0x80, 0x500, 0x1D00, 0x2500, 0x3200, 0x3400, 0xFB00, 0x10000, 0x1D400, 0x1D800, 0, 0x110000]
+    let k = next(mut state) % 7
+    let lo = spans[k * 2]
+    let c = (lo + next(mut state) % (spans[k * 2 + 1] - lo)).to_u32()
+    if c >= 0xD800 && c <= 0xDFFF { 0x78 } else { c }
+}
+
+priv fn random_text(mut state: u64) -> str {
+    let out: str = ""
+    let n = next(mut state) % 24
+    for _i in 0..n { std.text.push_scalar(mut out, scalar(mut state)) }
+    out
+}
+
+/// The slug's own rules: one lowercase letter, digit or dash after another, no dash at either
+/// end or twice in a row, at most `max` long, or `item`.
+priv fn broken(slug: str, max: u64) -> bool {
+    if slug == "item" { return false }
+    if slug.is_empty() || slug.len() > max || slug.starts_with("-") || slug.ends_with("-") || slug.contains("--") { return true }
+    for i in 0..slug.len() {
+        let b = slug.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { return true }
+    }
+    false
+}
+
+test "every slug is lowercase letters, digits and single dashes within its length, and a cut of the whole" (seed: u64) {
+    let state = seed + 1
+    for _i in 0..500u64 {
+        let text = random_text(mut state)
+        let max = next(mut state) % 50
+        let slug = model.slugify(text, max)
+        let whole = model.slugify(text, 1_000_000)
+        std.r#test.assert_msg(!broken(slug, max), "slugify(${std.json.encode(text)}, $max) gives $slug")
+        std.r#test.assert_msg(model.slugify(whole, 1_000_000) == whole, "${std.json.encode(text)}: $whole is not its own slug")
+        let cut = if whole == "item" { "" } else { whole[..std.num.min(max, whole.len())].clone() }
+        while cut.ends_with("-") { cut = cut[..cut.len() - 1].clone() }
+        let want = if cut.is_empty() { "item" } else { cut }
+        std.r#test.assert_msg(slug == want, "slugify(${std.json.encode(text)}, $max) gives $slug, the whole cut gives $want")
+    }
+}
+
+test "js_lower lowers a final sigma and a dotted capital I as JavaScript does" {
+    assert model.js_lower("ÄBC Ω") == "äbc ω"
+    assert model.js_lower("İstanbul") == "i\u{307}stanbul"
+    assert model.js_lower("ΣΑΣ σας") == "σας σας"
+    assert model.js_lower("AΣ") == "aς"
+    assert model.js_lower("Σ") == "σ"
+    assert model.js_lower("ΣΣ") == "σς"
+    assert model.js_lower("AΣΣ") == "aσς"
+    assert model.js_lower("AΣ'") == "aς'"
+    assert model.js_lower("A'Σ") == "a'ς"
+    assert model.js_lower("AΣ'B") == "aσ'b"
+    assert model.js_lower("AΣ\u{345}") == "aς\u{345}"
+    assert model.js_lower("A\u{345}Σ") == "a\u{345}ς"
+    assert model.js_lower("\u{345}Σ") == "\u{345}σ"
+    assert model.js_lower("AΣ\u{345}B") == "aσ\u{345}b"
+    assert model.js_lower("\u{2B0}Σ") == "\u{2B0}σ"
+    assert model.js_lower("AΣ\u{2B0}") == "aς\u{2B0}"
+}
+
+test "js_lower of ASCII is ASCII lowercase" (seed: u64) {
+    let state = seed + 1
+    for _i in 0..200u64 {
+        let s: str = ""
+        for _j in 0..next(mut state) % 20 { std.text.push_byte(mut s, (next(mut state) % 128).to_u8()) }
+        assert model.js_lower(s) == std.text.ascii_lower_str(s)
+    }
+}

@@ -1,0 +1,122 @@
+/// Electron's `slugify` and the `toLowerCase` it and the learning rules call, so ids made from
+/// titles and titles compared without case come out as Electron makes them. Both read
+/// slug_table.blood, generated from Node's Unicode data by slug_table.mjs.
+namespace model
+
+/// Electron's `slugify(text, max)` (src/main/store/fsutil.ts): lowercased, decomposed, accents
+/// dropped, every run of anything but a-z and 0-9 made one dash, dashes trimmed, cut to `max`
+/// and trimmed again, or `item` when nothing is left.
+pub fn slugify(text: str, max: u64) -> str {
+    let out: str = ""
+    let dash = false
+    for c in text.chars() {
+        if out.len() >= max { break }
+        if c < 0x80 {
+            let b = std.text.ascii_lower(c.to_u8())
+            if is_slug_byte(b) { keep(mut out, mut dash, b) } else { dash = true }
+            continue
+        }
+        let .Some(r) = slug_run(c) else {
+            dash = true
+            continue
+        }
+        let at = SLUG_AT[r]
+        let from = (at >> 8).to_u64()
+        if at & 1 == 1 {
+            keep(mut out, mut dash, SLUG_TEXT.byte(from) + (c - SLUG_FIRST[r]).to_u8())
+            continue
+        }
+        for i in from..from + ((at >> 1) & 127).to_u64() {
+            let b = SLUG_TEXT.byte(i)
+            if b == '-' { dash = true } else { keep(mut out, mut dash, b) }
+        }
+    }
+    let end = std.num.min(out.len(), max)
+    while end > 0 && out.byte(end - 1) == '-' { end -= 1 }
+    if end == 0 { return "item" }
+    out[..end].clone()
+}
+
+priv fn is_slug_byte(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') }
+
+/// Adds a kept letter or digit, after the one dash standing for whatever came between it and
+/// the last one.
+priv fn keep(mut out: str, mut dash: bool, b: u8) {
+    if dash && !out.is_empty() { std.text.push_byte(mut out, '-') }
+    dash = false
+    std.text.push_byte(mut out, b & 127)
+}
+
+/// The run of SLUG_FIRST holding `c`, if any.
+priv fn slug_run(c: u32) -> Option<u64> {
+    let i = last_at_most(SLUG_FIRST, c)
+    if i is .Some(r) && c <= SLUG_LAST[r] { return i }
+    .None
+}
+
+/// The index of the last element of the sorted `xs` that is at most `c`.
+priv fn last_at_most(xs: [u32], c: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid] <= c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { .None } else { .Some(lo - 1) }
+}
+
+priv fn in_ranges(c: u32, firsts: [u32], lasts: [u32]) -> bool {
+    let .Some(i) = last_at_most(firsts, c) else { return false }
+    c <= lasts[i]
+}
+
+/// JavaScript's `text.toLowerCase()`: each character's lowercase form, except a capital sigma
+/// that ends a word, which becomes a final sigma, and a dotted capital I, which becomes `i` and
+/// a combining dot.
+pub fn js_lower(text: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if d.c < 0x80 {
+            std.text.push_byte(mut out, std.text.ascii_lower(d.c.to_u8()) & 127)
+        } else if d.c == 0x130 {
+            out.push("i\u{307}")
+        } else if d.c == 0x3A3 {
+            out.push(if ends_word(text, i, i + d.len) { "ς" } else { "σ" })
+        } else {
+            std.text.push_char(mut out, std.text.lower_char(d.c))
+        }
+        i += d.len
+    }
+    out
+}
+
+priv fn is_cased(c: u32) -> bool { in_ranges(c, CASED_FIRST, CASED_LAST) }
+
+priv fn is_case_ignorable(c: u32) -> bool { in_ranges(c, IGNORABLE_FIRST, IGNORABLE_LAST) }
+
+/// Unicode's Final_Sigma, as ICU reads it: past any case-ignorable characters, a cased one comes
+/// before the sigma at `from` and none after it at `to`. A character both case-ignorable and
+/// cased is passed over, as ICU passes it.
+priv fn ends_word(text: str, from: u64, to: u64) -> bool {
+    let before = false
+    let i = from
+    while i > 0 {
+        let at = text.floor_char_boundary(i - 1)
+        let c = std.text.decode_char(text, at).c
+        i = at
+        if is_case_ignorable(c) { continue }
+        before = is_cased(c)
+        break
+    }
+    if !before { return false }
+    let j = to
+    while j < text.len() {
+        let d = std.text.decode_char(text, j)
+        j += d.len
+        if is_case_ignorable(d.c) { continue }
+        return !is_cased(d.c)
+    }
+    true
+}

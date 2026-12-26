@@ -15,6 +15,7 @@ export const MODULES = [
     fns: ['collapseWhitespace', 'truncateLabel', 'formatTimestamp', 'splitLongText', 'normalizeSections', 'chunkIntoParts', 'wordCount', 'toAgentMarkdown', 'titleFromFileName']
   },
   { path: 'src/main/sources/expand.ts', consts: ['READABLE_EXTENSIONS'] },
+  { path: 'src/main/store/fsutil.ts', fns: ['slugify'] },
   {
     path: 'src/main/learning/engine.ts',
     fns: ['emptyProgress', 'isMastered', 'requireChecks', 'recomputeProgress', 'nextTopicId', 'reviewsDue', 'applyCheck', 'applyReviewOutcome', 'computeIndependence', 'appendHistory'],
