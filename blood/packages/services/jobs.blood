@@ -287,13 +287,78 @@ pub fn JobCtx.pause(c: services.JobCtx, ns: u64) -> bool needs { std.tasks.Tasks
 pub linear struct Child {
     priv io: std.sys.IoChild
     priv pgid: u32
+    /// The end of what it wrote to stderr: a ring of [[STDERR_TAIL]] bytes.
+    priv err: std.bytes.Bytes
+    /// How many bytes it wrote to stderr in all.
+    priv err_seen: u64 = 0
+    priv err_open: bool = true
+    /// Where each read of stderr lands before it goes into the ring.
+    priv scratch: std.bytes.Bytes
 }
 
 pub fn Child.pid(c: services.Child) -> u32 { c.pgid }
 
+/// How much of a child's stderr is kept: its last part, enough for an error message.
+pub const STDERR_TAIL: u64 = 65_536
+
+/// While stdout is quiet, how long mint waits on stderr before it looks at stdout again.
+pub const STDERR_WAIT_NS: u64 = 5_000_000
+
 /// Reads what the child wrote to stdout, waiting until something arrives; 0 once it closed it.
+/// Blood collects stderr while a read waits on stdout, in a buffer it caps only at 128 MiB, and
+/// past that it fails the read. So while stderr is open each look at stdout polls once, and the
+/// wait happens on stderr, whose every read goes into the tail: at most a few reads' worth of
+/// stderr is held at any time.
 pub fn Child.read_stdout_some(mut c: services.Child, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
-    c.io.read_stdout_some(mut into)?
+    loop {
+        if !c.err_open { return c.io.read_stdout_some(mut into)? }
+        let r = try { c.io.read_stdout_within(mut into, 0)? }
+        take_stderr(mut c, 0)
+        match move r {
+            .Ok(n) => {
+                if n == 0 { finish_stderr(mut c) }
+                return n
+            }
+            .Err(e) => if !(e.kind is .TimedOut) { fail e }
+        }
+        take_stderr(mut c, STDERR_WAIT_NS)
+    }
+}
+
+/// Reads stderr once, waiting at most `wait_ns`, into the tail. A stderr that closed, or that
+/// cannot be read, is not read again.
+priv fn take_stderr(mut c: services.Child, wait_ns: u64) {
+    c.scratch.clear()
+    let r = try { c.io.read_stderr_within(mut c.scratch, wait_ns)? }
+    let n = c.scratch.len()
+    for i in 0..n {
+        c.err.set((c.err_seen + i) % STDERR_TAIL, c.scratch.byte(i))
+    }
+    c.err_seen += n
+    match move r {
+        .Ok(got) => if got == 0 && n == 0 { c.err_open = false }
+        .Err(e) => if !(e.kind is .TimedOut) { c.err_open = false }
+    }
+}
+
+/// How long, once stdout has closed, mint goes on reading stderr for the child's last words.
+pub const STDERR_LAST_NS: u64 = 100_000_000
+
+/// Reads what is left of stderr into the tail, until it closes or [[STDERR_LAST_NS]] passes: a
+/// process the child started may keep it open.
+priv fn finish_stderr(mut c: services.Child) {
+    let start = std.perf.now_ns()
+    while c.err_open && std.perf.now_ns() - start < STDERR_LAST_NS { take_stderr(mut c, STDERR_WAIT_NS) }
+}
+
+/// The last [[STDERR_TAIL]] bytes the child wrote to stderr while its stdout was read, as text,
+/// for an error message.
+pub fn Child.stderr_tail(c: services.Child) -> str {
+    let n = std.num.min(c.err_seen, STDERR_TAIL)
+    let from = (c.err_seen - n) % STDERR_TAIL
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n { out.push_byte(c.err.byte((from + i) % STDERR_TAIL)) }
+    out.into_str_lossy()
 }
 
 /// Starts a child process in its own process group and registers it, in folder `cwd` with
@@ -322,7 +387,7 @@ pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>, env: services.ChildEnv, 
         let _ = kill_groups([pgid], END_GROUP_NS)
         fail services.SpawnRefused {}
     }
-    services.Child { io, pgid }
+    services.Child { io, pgid, err: std.bytes.Bytes.zeroed(STDERR_TAIL), scratch: std.bytes.Bytes.new() }
 }
 
 /// A job may not start a child: it was stopped, or the app is quitting.
@@ -334,7 +399,7 @@ pub struct SpawnRefused {}
 /// number stays taken while any member lives, so while the group is registered its number names
 /// no other process. Takes at most [[END_GROUP_NS]] more than the reap.
 pub fn JobCtx.end_child(c: services.JobCtx, move child: services.Child) needs { std.sys.Process, services.Signal, std.sys.Clock } {
-    let services.Child { io, pgid } = move child
+    let services.Child { io, pgid, .. } = move child
     std.sys.IoChild.abort(move io)
     let _ = kill_groups([pgid], END_GROUP_NS)
     std.sync.Shared.with_mutex(c.children) { mut reg => reg.remove(pgid) }
