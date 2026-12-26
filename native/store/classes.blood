@@ -1,0 +1,189 @@
+namespace mint.store
+
+// Layout of one class, as the Electron app keeps it:
+//   classes/<id>/class.json               ClassMeta
+//   classes/<id>/state/<key>.json         one file per StateKey
+//   classes/<id>/sources/<sid>/doc.json   SourceDoc
+//   classes/<id>/sources/<sid>/content.md the source as the model reads it
+//   classes/<id>/sources/<sid>/original.<ext>
+
+/// The bytes of an imported file and its extension, kept beside the parsed source.
+pub struct OriginalFile {
+    pub bytes: Vec<u8>,
+    /// As the file had it (`pdf`, `md`, `.TXT`); `write_source` keeps only letters and digits.
+    pub ext: str,
+}
+
+/// Every readable class, most recently updated first. A folder whose name is not a valid id, or
+/// whose `class.json` is missing or unreadable, is not a class.
+pub fn DataDir.list_classes(dir: DataDir) -> Vec<mint.model.ClassMeta> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let entries = try { std.sys.Fs.list(dir.classes_path())? } catch {
+        std.sys.IoError { kind, .. } if kind == .NotFound => [],
+        e => fail e,
+    }
+    let metas: Vec<mint.model.ClassMeta> = []
+    for entry in entries {
+        if entry.kind != .Dir || !is_valid_id(entry.name) {
+            continue
+        }
+        let path = std.path.join(std.path.join(dir.classes_path(), entry.name), "class.json")
+        if read_json<Option<mint.model.ClassMeta>>(path, .None)? is .Some(meta) {
+            metas.push(meta)
+        }
+    }
+    // ISO timestamps sort as text.
+    metas.sort_by { a, b => b.updated_at.cmp(a.updated_at) }
+    metas
+}
+
+pub fn DataDir.read_class(dir: DataDir, class_id: str) -> Option<mint.model.ClassMeta> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
+    read_json(meta_path(dir, class_id)?, .None)?
+}
+
+/// Writes a new class's `class.json`, making its folder.
+pub fn DataDir.create_class(dir: DataDir, move meta: mint.model.ClassMeta) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Error } {
+    let path = meta_path(dir, meta.id)?
+    meta.schema_version = mint.model.SCHEMA_VERSION
+    write_json(path, meta)?
+}
+
+/// Replaces an existing class's `class.json`. Refuses `ClassGone` once the class is deleted.
+pub fn DataDir.write_class(dir: DataDir, move meta: mint.model.ClassMeta) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Error } {
+    require_class(dir, meta.id)?
+    meta.schema_version = mint.model.SCHEMA_VERSION
+    write_json(meta_path(dir, meta.id)?, meta)?
+}
+
+/// Removes the class folder and everything in it. A class already gone is fine.
+pub fn DataDir.delete_class(dir: DataDir, class_id: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    std.sys.Fs.remove_tree(dir.class_path(class_id)?)?
+}
+
+/// Every state file of the class; a missing one reads as its `ClassState.empty()` value.
+pub fn DataDir.read_state(dir: DataDir, class_id: str) -> ClassState needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let state = ClassState.empty()
+    for key in StateKey.all() {
+        match dir.read_state_file(class_id, key)? {
+            .Sources(v) => state.sources = v,
+            .Diagnostic(v) => state.diagnostic = v,
+            .Curriculum(v) => state.curriculum = v,
+            .CurriculumProposals(v) => state.curriculum_proposals = v,
+            .Progress(v) => state.progress = v,
+            .Sessions(v) => state.sessions = v,
+            .Threads(v) => state.threads = v,
+            .HelpEvents(v) => state.help_events = v,
+            .Records(v) => state.records = v,
+            .Glossary(v) => state.glossary = v,
+            .IndependenceHistory(v) => state.independence_history = v,
+        }
+    }
+    state
+}
+
+/// One state file. List files skip elements that do not decode (records of kinds the port
+/// dropped); any other file that does not decode is set aside and reads as its default.
+pub fn DataDir.read_state_file(dir: DataDir, class_id: str, key: StateKey) -> StateFile needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let path = state_path(dir, class_id, key)?
+    match key {
+        .Sources => .Sources(read_json_list(path)?),
+        .Diagnostic => .Diagnostic(read_json(path, .None)?),
+        .Curriculum => .Curriculum(read_json(path, .None)?),
+        .CurriculumProposals => .CurriculumProposals(read_json_list(path)?),
+        .Progress => .Progress(read_json(path, Map.new())?),
+        .Sessions => .Sessions(read_json_list(path)?),
+        .Threads => .Threads(read_json_list(path)?),
+        .HelpEvents => .HelpEvents(read_json_list(path)?),
+        .Records => .Records(read_json_list(path)?),
+        .Glossary => .Glossary(read_json_list(path)?),
+        .IndependenceHistory => .IndependenceHistory(read_json_list(path)?),
+    }
+}
+
+/// Replaces one state file. Refuses `ClassGone` once the class is deleted, so work that outlives
+/// its class never brings the folder back.
+pub fn DataDir.write_state_file(dir: DataDir, class_id: str, move file: StateFile) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Error } {
+    require_class(dir, class_id)?
+    let path = state_path(dir, class_id, file.key())?
+    match move file {
+        .Sources(v) => write_json(path, v)?,
+        .Diagnostic(v) => write_json(path, v)?,
+        .Curriculum(v) => write_json(path, v)?,
+        .CurriculumProposals(v) => write_json(path, v)?,
+        .Progress(v) => write_json(path, v)?,
+        .Sessions(v) => write_json(path, v)?,
+        .Threads(v) => write_json(path, v)?,
+        .HelpEvents(v) => write_json(path, v)?,
+        .Records(v) => write_json(path, v)?,
+        .Glossary(v) => write_json(path, v)?,
+        .IndependenceHistory(v) => write_json(path, v)?,
+    }
+}
+
+/// The parsed source, or `None` when it is missing (or was unreadable and has been set aside).
+pub fn DataDir.read_source(dir: DataDir, class_id: str, source_id: str) -> Option<mint.model.SourceDoc> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
+    read_json(std.path.join(source_path(dir, class_id, source_id)?, "doc.json"), .None)?
+}
+
+/// The source as the model reads it (`content.md`), or `None` when it is missing.
+pub fn DataDir.read_source_content(dir: DataDir, class_id: str, source_id: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let path = std.path.join(source_path(dir, class_id, source_id)?, "content.md")
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { kind, .. } if kind == .NotFound => .None,
+        std.Malformed { .. } => .None,
+        e => fail e,
+    }
+}
+
+/// Stores a source: the original first (when given, as `original.<ext>`), then `doc.json` with
+/// `original_file` pointing at it, then `content_md`. Answers the doc as stored. Refuses
+/// `ClassGone` once the class is deleted.
+pub fn DataDir.write_source(dir: DataDir, move doc: mint.model.SourceDoc, content_md: str, move original: Option<OriginalFile>) -> mint.model.SourceDoc needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Error } {
+    require_class(dir, doc.meta.class_id)?
+    let folder = source_path(dir, doc.meta.class_id, doc.meta.id)?
+    if original is .Some(file) {
+        let name = "original.${clean_ext(file.ext)}"
+        write_atomic(std.path.join(folder, name), file.bytes)?
+        doc.meta.original_file = .Some("sources/${doc.meta.id}/$name")
+    }
+    write_json(std.path.join(folder, "doc.json"), doc)?
+    write_atomic(std.path.join(folder, "content.md"), content_md)?
+    doc
+}
+
+/// Removes a source's folder. A source already gone is fine.
+pub fn DataDir.remove_source(dir: DataDir, class_id: str, source_id: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    std.sys.Fs.remove_tree(source_path(dir, class_id, source_id)?)?
+}
+
+priv fn meta_path(dir: DataDir, class_id: str) -> str fails { Error } {
+    std.path.join(dir.class_path(class_id)?, "class.json")
+}
+
+priv fn state_path(dir: DataDir, class_id: str, key: StateKey) -> str fails { Error } {
+    std.path.join(std.path.join(dir.class_path(class_id)?, "state"), "${key.file_stem()}.json")
+}
+
+priv fn source_path(dir: DataDir, class_id: str, source_id: str) -> str fails { Error } {
+    if !is_valid_id(source_id) {
+        fail .InvalidId { id: source_id.clone() }
+    }
+    std.path.join(std.path.join(dir.class_path(class_id)?, "sources"), source_id)
+}
+
+priv fn require_class(dir: DataDir, class_id: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if !std.sys.Fs.exists(meta_path(dir, class_id)?)? {
+        fail .ClassGone { class_id: class_id.clone() }
+    }
+}
+
+/// `ext` with everything but ASCII letters and digits removed; `bin` when nothing is left.
+priv fn clean_ext(ext: str) -> str {
+    let kept = ""
+    for i in 0..ext.len() {
+        let c = ext.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+            kept.push(ext[i..i + 1])
+        }
+    }
+    if kept.is_empty() { "bin" } else { kept }
+}

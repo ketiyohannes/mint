@@ -1,0 +1,218 @@
+namespace mint.store
+
+priv fn sample_meta(id: str, updated_at: str) -> mint.model.ClassMeta {
+    mint.model.ClassMeta {
+        id: id.clone(),
+        title: "Linear algebra",
+        created_at: "2026-01-01T00:00:00.000Z",
+        updated_at: updated_at.clone(),
+        stage: .Active,
+        mode: .None,
+        mission: mint.model.Mission { topic: "Vectors", why: "Graphics", success_looks_like: [], constraints: [], out_of_scope: [] },
+        intake: mint.model.Intake {
+            timeline: "",
+            time_per_week: "",
+            session_length: "",
+            prior_experience: "",
+            preferences: "",
+            materials_mode: .Own,
+        },
+        hue: 212,
+        open_lesson_id: .None,
+        schema_version: 0,
+    }
+}
+
+priv fn sample_source(class_id: str, id: str) -> mint.model.SourceMeta {
+    mint.model.SourceMeta {
+        id: id.clone(),
+        class_id: class_id.clone(),
+        kind: .Markdown,
+        title: "Notes",
+        origin: .User,
+        url: .None,
+        domain: .None,
+        author: .None,
+        why: .None,
+        added_at: "2026-01-01T00:00:00.000Z",
+        word_count: 2,
+        section_count: 1,
+        original_file: .None,
+    }
+}
+
+priv fn sample_doc(class_id: str, id: str) -> mint.model.SourceDoc {
+    mint.model.SourceDoc {
+        meta: sample_source(class_id, id),
+        sections: [
+            mint.model.SourceSection {
+                id: "s0",
+                label: "Intro",
+                title: .None,
+                t: .None,
+                blocks: [mint.model.SourceBlock { id: "s0b0", kind: .Paragraph, text: "one two", level: .None, t: .None }],
+            },
+        ],
+    }
+}
+
+
+test "classes are listed newest first, skipping folders that are not readable classes" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let dir = DataDir { root: "/data" }
+        assert dir.list_classes()? == []
+        dir.create_class(sample_meta("class_old", "2026-01-01T00:00:00.000Z"))?
+        dir.create_class(sample_meta("class_new", "2026-03-01T00:00:00.000Z"))?
+        std.sys.Fs.make_dir_all("/data/classes/empty_folder")?
+        put_file("/data/classes/bad.name/class.json", std.bytes.of_str(std.json.encode(sample_meta("bad.name", "2026-04-01T00:00:00.000Z"))))?
+        put_file("/data/classes/class_torn/class.json", b"{\"id\":")?
+        let listed = [meta.id.clone() for meta in dir.list_classes()?]
+        assert listed == ["class_new", "class_old"]
+        // The unreadable class.json was set aside on the way.
+        assert names_in("/data/classes/class_torn")? == ["class.json.corrupt-0"]
+    }
+}
+
+test "a class is written with the current schema version and read back" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let dir = DataDir { root: "/data" }
+        assert dir.read_class("class_1")? == .None
+        dir.create_class(sample_meta("class_1", "2026-01-01T00:00:00.000Z"))?
+        let .Some(meta) = dir.read_class("class_1")? else {
+            assert false
+            return
+        }
+        assert meta.schema_version == mint.model.SCHEMA_VERSION && meta.title == "Linear algebra"
+        meta.title = "Vectors"
+        dir.write_class(meta)?
+        assert dir.read_class("class_1")? is .Some(m) && m.title == "Vectors"
+        assert std.sys.Fs.read_text("/data/classes/class_1/class.json")?.contains("\"schemaVersion\": 1")
+    }
+}
+
+test "missing state files read as their defaults" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let dir = DataDir { root: "/data" }
+        dir.create_class(sample_meta("class_1", "2026-01-01T00:00:00.000Z"))?
+        let state = dir.read_state("class_1")?
+        assert state == ClassState.empty()
+        assert state.sources == [] && state.diagnostic == .None && state.curriculum == .None
+        assert state.progress.len() == 0 && state.threads == [] && state.independence_history == []
+        assert StateKey.all().len() == 11
+    }
+}
+
+test "each state file is written to state/<key>.json and read back" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let dir = DataDir { root: "/data" }
+        dir.create_class(sample_meta("class_1", "2026-01-01T00:00:00.000Z"))?
+        let history: Vec<mint.model.ScorePoint> = [mint.model.ScorePoint { at: "2026-01-02T00:00:00.000Z", score: 0.5 }]
+        dir.write_state_file("class_1", StateFile.IndependenceHistory(history.clone()))?
+        dir.write_state_file("class_1", StateFile.Sources([sample_source("class_1", "src_1")]))?
+        let progress: Map<str, mint.model.TopicProgress> = Map.new()
+        progress.insert("vectors", mint.model.TopicProgress {
+            topic_id: "vectors",
+            status: .Available,
+            checks: mint.model.CheckStates.unpassed(),
+            required: .None,
+            review_stage: 0,
+            next_review_at: .None,
+            last_studied_at: .None,
+        })
+        dir.write_state_file("class_1", StateFile.Progress(progress))?
+        dir.write_state_file("class_1", StateFile.Diagnostic(.Some(mint.model.Diagnostic { questions: ["Why?"], answers: ["Work"], result: .None })))?
+        assert names_in("/data/classes/class_1/state")? == ["diagnostic.json", "independenceHistory.json", "progress.json", "sources.json"]
+        let state = dir.read_state("class_1")?
+        assert state.independence_history == history
+        assert state.sources[0].id == "src_1"
+        assert state.progress.get("vectors")?.status == .Available
+        assert state.diagnostic is .Some(d) && d.answers == ["Work"]
+        assert dir.read_state_file("class_1", .Sources)? is StateFile.Sources(sources) && sources.len() == 1
+        assert StateFile.Threads([]).key() == StateKey.Threads
+        assert StateKey.CurriculumProposals.file_stem() == "curriculumProposals"
+        assert StateKey.HelpEvents.file_stem() == "helpEvents"
+    }
+}
+
+test "a deleted class refuses writes, so background work never brings it back" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let dir = DataDir { root: "/data" }
+        dir.create_class(sample_meta("class_1", "2026-01-01T00:00:00.000Z"))?
+        dir.write_state_file("class_1", StateFile.Threads([]))?
+        dir.delete_class("class_1")?
+        assert !std.sys.Fs.exists("/data/classes/class_1")?
+        assert try { dir.write_state_file("class_1", StateFile.Threads([]))?; false } catch { Error.ClassGone { class_id } => class_id == "class_1", e => fail e }
+        assert try { dir.write_class(sample_meta("class_1", "2026-01-02T00:00:00.000Z"))?; false } catch { Error.ClassGone { .. } => true, e => fail e }
+        assert try { let _ = dir.write_source(sample_doc("class_1", "src_1"), "# Notes", .None)?; false } catch { Error.ClassGone { .. } => true, e => fail e }
+        assert !std.sys.Fs.exists("/data/classes/class_1")?
+        // Deleting what is already gone is fine.
+        dir.delete_class("class_1")?
+    }
+}
+
+test "a bad class or source id is refused before any path is built" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let dir = DataDir { root: "/data" }
+        assert try { let _ = dir.read_state("../x")?; false } catch { Error.InvalidId { .. } => true, e => fail e }
+        assert try { dir.delete_class("")?; false } catch { Error.InvalidId { .. } => true, e => fail e }
+        dir.create_class(sample_meta("class_1", "2026-01-01T00:00:00.000Z"))?
+        assert try { let _ = dir.read_source("class_1", "../../settings")?; false } catch { Error.InvalidId { .. } => true, e => fail e }
+        assert try { dir.remove_source("class_1", "a/b")?; false } catch { Error.InvalidId { .. } => true, e => fail e }
+        assert try { dir.create_class(sample_meta("a b", "2026-01-01T00:00:00.000Z"))?; false } catch { Error.InvalidId { .. } => true, e => fail e }
+    }
+}
+
+test "list state files skip records of dropped kinds instead of setting the whole file aside" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let dir = DataDir { root: "/data" }
+        dir.create_class(sample_meta("class_1", "2026-01-01T00:00:00.000Z"))?
+        let message = r#"{"id":"msg_1","role":"tutor","text":"Run this.","at":"2026-01-02T10:00:00.000Z"}"#
+        let code_message = r#"{"id":"msg_2","role":"tutor","text":"Run this.","at":"2026-01-02T10:00:00.000Z","widget":{"kind":"code","language":"python","code":"print(1)"}}"#
+        let thread_head = r#""classId":"class_1","anchor":{"kind":"general"},"title":"Chat","rung":2,"pinned":false,"createdAt":"2026-01-02T10:00:00.000Z","updatedAt":"2026-01-02T10:00:00.000Z""#
+        let threads = "[{\"id\":\"thr_code\",$thread_head,\"messages\":[$code_message]},{\"id\":\"thr_ok\",$thread_head,\"messages\":[$message]},{\"id\":\"thr_diagram\",\"classId\":\"class_1\",\"anchor\":{\"kind\":\"diagram\",\"diagramId\":\"d1\"},\"title\":\"D\",\"messages\":[],\"rung\":2,\"pinned\":false,\"createdAt\":\"a\",\"updatedAt\":\"b\"}]"
+        put_file("/data/classes/class_1/state/threads.json", std.bytes.of_str(threads))?
+        let source_tail = r#""classId":"class_1","title":"Page","origin":"user","addedAt":"2026-01-01T00:00:00.000Z","wordCount":5,"sectionCount":1"#
+        let sources = "[{\"id\":\"src_web\",\"kind\":\"web\",\"url\":\"https://example.com\",$source_tail},{\"id\":\"src_pdf\",\"kind\":\"pdf\",$source_tail},{\"id\":\"src_yt\",\"kind\":\"youtube\",\"videoId\":\"x\",$source_tail}]"
+        put_file("/data/classes/class_1/state/sources.json", std.bytes.of_str(sources))?
+        let state = dir.read_state("class_1")?
+        assert [t.id.clone() for t in state.threads] == ["thr_ok"]
+        assert [s.id.clone() for s in state.sources] == ["src_pdf"]
+        assert names_in("/data/classes/class_1/state")? == ["sources.json", "threads.json"]
+    }
+}
+
+test "a corrupt state file is set aside and reads as its default" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let dir = DataDir { root: "/data" }
+        dir.create_class(sample_meta("class_1", "2026-01-01T00:00:00.000Z"))?
+        put_file("/data/classes/class_1/state/curriculum.json", b"{\"version\": 1,")?
+        put_file("/data/classes/class_1/state/progress.json", b"[]")?
+        let state = dir.read_state("class_1")?
+        assert state.curriculum == .None && state.progress.len() == 0
+        assert names_in("/data/classes/class_1/state")? == ["curriculum.json.corrupt-0", "progress.json.corrupt-0"]
+    }
+}
+
+test "a source is stored as doc.json, content.md and its original, and can be removed" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let dir = DataDir { root: "/data" }
+        dir.create_class(sample_meta("class_1", "2026-01-01T00:00:00.000Z"))?
+        assert dir.read_source("class_1", "src_1")? == .None
+        assert dir.read_source_content("class_1", "src_1")? == .None
+        let stored = dir.write_source(sample_doc("class_1", "src_1"), "# Notes\n", .Some(OriginalFile { bytes: [0x23, 0x20], ext: ".M d!" }))?
+        assert stored.meta.original_file == .Some("sources/src_1/original.Md")
+        assert names_in("/data/classes/class_1/sources/src_1")? == ["content.md", "doc.json", "original.Md"]
+        assert std.sys.Fs.read("/data/classes/class_1/sources/src_1/original.Md")? == [0x23, 0x20]
+        assert dir.read_source("class_1", "src_1")? == .Some(stored)
+        assert dir.read_source_content("class_1", "src_1")? == .Some("# Notes\n")
+
+        let plain = dir.write_source(sample_doc("class_1", "src_2"), "", .Some(OriginalFile { bytes: [0x41], ext: "?" }))?
+        assert plain.meta.original_file == .Some("sources/src_2/original.bin")
+        let bare = dir.write_source(sample_doc("class_1", "src_3"), "", .None)?
+        assert bare.meta.original_file == .None
+
+        dir.remove_source("class_1", "src_1")?
+        assert dir.read_source("class_1", "src_1")? == .None
+        assert names_in("/data/classes/class_1/sources")? == ["src_2", "src_3"]
+    }
+}
