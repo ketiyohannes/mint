@@ -1,7 +1,7 @@
 namespace mint.agent
 
 priv const MESSAGES_URL: str = "https://api.anthropic.com/v1/messages"
-priv const MODELS_URL: str = "https://api.anthropic.com/v1/models/"
+priv const MODELS_URL: str = "https://api.anthropic.com/v1/models"
 /// Bytes asked of each streamed body read. Small enough that text reaches the UI as it arrives.
 priv const STREAM_READ_BYTES: u64 = 4096
 /// The most of an error body kept for its message.
@@ -48,7 +48,7 @@ pub layer Runtime.Live(config: LiveConfig): Runtime needs { http.Client } {
     }
 
     fn list_models() -> Vec<mint.model.ModelOption> fails { AgentError } {
-        claude_models()
+        live_models(config)?
     }
 }
 
@@ -59,6 +59,63 @@ pub fn claude_models() -> Vec<mint.model.ModelOption> {
         mint.model.ModelOption { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", description: "Fast and capable", is_default: .None },
         mint.model.ModelOption { id: "claude-haiku-5-5", label: "Claude Haiku 5.5", description: "Fastest", is_default: .None },
     ]
+}
+
+/// Pages of `/v1/models` read at most, should the API keep answering `has_more`.
+priv const MODEL_PAGES: u64 = 10
+
+/// The models the key may use, from the models endpoint. It gives ids and names but no
+/// descriptions, so the id is shown under the name. Without a key there is nothing to ask: the
+/// known models are offered.
+priv fn live_models(config: LiveConfig) -> Vec<mint.model.ModelOption> needs { http.Client } fails { AgentError } {
+    if !has_key(config) {
+        return claude_models()
+    }
+    let models: Vec<mint.model.ModelOption> = []
+    let after: Option<str> = .None
+    for _ in 0..MODEL_PAGES {
+        let url = "${MODELS_URL}?limit=100"
+        if after is .Some(id) {
+            url.push("&after_id=")
+            std.url.encode_component(mut url, id)
+        }
+        let req = signed(config, http.ClientRequest.get(url).with_timeout(CHECK_TIMEOUT))?
+        let reply = try { http.Client.execute(req)? } catch { e => fail transport_error(e, false) }
+        if reply.status < 200 || reply.status > 299 {
+            fail api_error(reply.status, reply.body)
+        }
+        let next = try { read_models_page(reply.body, mut models)? } catch {
+            std.json.Bad { .. } => fail unreadable(),
+        }
+        let .Some(last) = next else { break }
+        after = .Some(last)
+    }
+    models
+}
+
+/// Adds one page of the models endpoint to `models`; answers the id to continue after.
+priv fn read_models_page(body: [u8], mut models: Vec<mint.model.ModelOption>) -> Option<str> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(body)
+    let found = root.field("data")?
+    let data = found
+    loop {
+        let .Some(m) = data.next_elem()? else { break }
+        let id = m.str_or("id", "")?
+        if id.is_empty() {
+            continue
+        }
+        let name = m.str_or("display_name", "")?
+        models.push(mint.model.ModelOption {
+            id: id.clone(),
+            label: if name.is_empty() { id.clone() } else { name },
+            description: id.clone(),
+            is_default: if id == DEFAULT_MODEL { .Some(true) } else { .None },
+        })
+    }
+    if !root.bool_or("has_more", false)? {
+        return .None
+    }
+    root.opt_str("last_id")?
 }
 
 priv fn model_id(config: LiveConfig) -> str {
@@ -211,7 +268,7 @@ priv fn live_check(config: LiveConfig) -> ProviderCheck needs { http.Client } {
         return ProviderCheck { ok: false, message: AUTH_MESSAGE }
     }
     let model = model_id(config)
-    let url = MODELS_URL.clone()
+    let url = "$MODELS_URL/"
     std.url.encode_component(mut url, model)
     let outcome = try {
         let req = signed(config, http.ClientRequest.get(url).with_timeout(CHECK_TIMEOUT))?

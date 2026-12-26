@@ -1,0 +1,52 @@
+namespace mint.app
+
+priv fn models_state() -> State {
+    let s = State.new(std.time.Timestamp { ns: 0 })
+    s.outbox.clear()
+    s
+}
+
+priv fn codex_job(id: str) -> ModelJob {
+    let request = mint.agent.JobRequest { purpose: "test", system: [], prompt: "hi", demo: "" }
+    ModelJob { id: id.clone(), provider: .Codex, model: "", request, materials: [] }
+}
+
+test "refreshing a provider asks the model worker for its models" {
+    let s = models_state()
+    update_models(mut s, .Refresh(.Codex))
+    assert s.outbox.len() == 1 && s.outbox[0] is .Model(.ListModels(.Codex))
+}
+
+test "listed models are kept per provider and clear the last error" {
+    let s = models_state()
+    update_models(mut s, .ListFailed { provider: .Codex, message: "Codex is not logged in." })
+    assert s.models.error == .Some("Codex is not logged in.")
+    let codex: Vec<mint.model.ModelOption> = [mint.model.ModelOption { id: "gpt-test", label: "GPT Test", description: "Fast", is_default: .Some(true) }]
+    update_models(mut s, .Listed { provider: .Codex, models: codex.clone() })
+    assert s.models.codex == codex && s.models.claude == [] && s.models.error == .None
+}
+
+test "a Codex job stopped before it starts ends as stopped without starting Codex" {
+    provide { std.sys.Process.Test } {
+        let cancel = std.tasks.CancelSource.new()
+        cancel.cancel()
+        let msg = run_codex(codex_job("job_1"), cancel, { move _m => () })
+        std.tasks.CancelSource.close(move cancel)
+        assert msg == stopped_job("job_1")
+    }
+}
+
+test "a build that cannot start processes says so for Codex" {
+    provide { std.sys.Process.Test } {
+        let cancel = std.tasks.CancelSource.new()
+        let msg = run_codex(codex_job("job_2"), cancel, { move _m => () })
+        std.tasks.CancelSource.close(move cancel)
+        assert msg is .JobFailed { error, .. } && error == mint.agent.AgentError { kind: .Unavailable, message: CODEX_NO_SPAWN_MESSAGE }
+        assert check_codex("") == mint.agent.ProviderCheck { ok: false, message: CODEX_NO_SPAWN_MESSAGE }
+    }
+}
+
+test "the Codex config passes the model and mint's version, and finds the binary itself" {
+    let config = codex_config("  gpt-test ")
+    assert config.model == "gpt-test" && config.client_version == "0.1.0" && config.binary == ""
+}

@@ -298,3 +298,34 @@ test "cancelling during a tool turn sends no further request and runs no further
         assert http.ClientStubCtrl.request_count() == 1
     }
 }
+
+test "the Claude model list comes from the models endpoint, page by page" {
+    provide { http.Client.Stub(.empty()), Runtime.Live(live_config()) } {
+        http.ClientStubCtrl.on(.Get, .Target { target: "/v1/models?limit=100" }, 200, r#"{"data":[{"type":"model","id":"claude-sonnet-5-6","display_name":"Claude Sonnet 5.6","created_at":"2026-11-01T00:00:00Z"},{"type":"model","id":"claude-opus-5-6","display_name":"Claude Opus 5.6","created_at":"2026-11-01T00:00:00Z"}],"has_more":true,"first_id":"claude-sonnet-5-6","last_id":"claude-opus-5-6"}"#)
+        http.ClientStubCtrl.on(.Get, .Target { target: "/v1/models?limit=100&after_id=claude-opus-5-6" }, 200, r#"{"data":[{"type":"model","id":"claude-haiku-5-5","display_name":""}],"has_more":false,"first_id":"claude-haiku-5-5","last_id":"claude-haiku-5-5"}"#)
+        let models = Runtime.list_models()?
+        assert models == [
+            mint.model.ModelOption { id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6", description: "claude-sonnet-5-6", is_default: .None },
+            mint.model.ModelOption { id: "claude-opus-5-6", label: "Claude Opus 5.6", description: "claude-opus-5-6", is_default: .Some(true) },
+            mint.model.ModelOption { id: "claude-haiku-5-5", label: "claude-haiku-5-5", description: "claude-haiku-5-5", is_default: .None },
+        ]
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        assert sent[0].headers.get("x-api-key") == .Some("sk-test")
+    }
+}
+
+test "without a key the model list offers the known Claude models" {
+    provide { http.Client.Stub(.empty()), Runtime.Live(LiveConfig { api_key: "" }) } {
+        assert Runtime.list_models()? == claude_models()
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "a refused key fails the model list with the sign-in message" {
+    provide { http.Client.Stub(.empty()), Runtime.Live(live_config()) } {
+        http.ClientStubCtrl.on(.Get, .Prefix { prefix: "/v1/models" }, 401, r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#)
+        let failed = try Runtime.list_models()
+        assert failed is .Err(e) && e == AgentError { kind: .Auth, message: AUTH_MESSAGE }
+    }
+}

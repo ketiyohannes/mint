@@ -65,6 +65,9 @@ pub struct RpcClient {
     priv done: Vec<std.Result<str, RpcError>>,
     /// Set once the child has gone; every later call fails with it.
     priv exited: Option<RpcError>,
+    /// Time spent in reads that ended with nothing to read. Deadlines are counted in it: a model
+    /// worker holds no clock, and time the child spends answering is time it is alive.
+    priv waited_ns: u64,
 }
 
 /// Starts `cmd` with piped stdio. A program that cannot be run fails `Process`.
@@ -86,7 +89,13 @@ pub fn RpcClient.start(cmd: std.sys.Command) -> RpcClient needs { std.sys.Proces
         done_ids: [],
         done: [],
         exited: .None,
+        waited_ns: 0,
     }
+}
+
+/// Time spent waiting for the child with nothing arriving, since it started.
+pub fn RpcClient.waited_ns(c: RpcClient) -> u64 {
+    c.waited_ns
 }
 
 /// Whether the child is still running.
@@ -149,7 +158,8 @@ pub fn RpcClient.forget(mut c: RpcClient, id: u64) {
     }
 }
 
-/// Waits for the reply to `id`, up to `timeout_ns` (0 waits as long as it takes) and until
+/// Waits for the reply to `id`, for up to `timeout_ns` of silence from the child (0 waits as
+/// long as it takes) and until
 /// `cancel` fires. Messages that come first go to `on_message`: notifications, other replies'
 /// arrival, and the child's requests, whose answer it returns. Fails with the peer's error, a
 /// timeout, `Stopped`, or the child's exit.
@@ -159,8 +169,8 @@ pub fn RpcClient.wait(
     timeout_ns: u64,
     cancel: std.tasks.CancelSource,
     on_message: (RpcMessage) -> RpcAnswer,
-) -> str needs { std.sys.Process, std.sys.Clock } fails { RpcError } {
-    let started = std.sys.Clock.now()
+) -> str needs { std.sys.Process } fails { RpcError } {
+    let started = c.waited_ns
     loop {
         if c.done_ids.find_index({ d => d == id }) is .Some(i) {
             let _ = try c.done_ids.swap_remove(i)
@@ -177,7 +187,7 @@ pub fn RpcClient.wait(
             drop_pending(mut c, id)
             fail RpcError.Stopped
         }
-        if timeout_ns > 0 && std.sys.Clock.now() - started >= timeout_ns {
+        if timeout_ns > 0 && c.waited_ns - started >= timeout_ns {
             let method = pending_method(c, id)
             drop_pending(mut c, id)
             fail RpcError.Timeout { method, ms: timeout_ns / 1_000_000 }
@@ -232,7 +242,10 @@ priv fn pump(mut c: RpcClient, slice_ns: u64, on_message: (RpcMessage) -> RpcAns
     read_stderr(mut c)
     let ended = match read {
         .Ok(n) => n == 0,
-        .Err(std.sys.IoError { kind: .TimedOut, .. }) => false,
+        .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
+            c.waited_ns += slice_ns
+            false
+        },
         // A cancelled task scope interrupts the read; the caller sees its cancel next.
         .Err(_) => !std.tasks.scope_cancelled(),
     }
