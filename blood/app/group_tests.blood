@@ -49,3 +49,49 @@ test "a child a job ends takes its whole group with it, even while a member keep
         std.r#test.assert_msg(left == 0, "a member outlived its group's end in $left of $GROUP_RUNS runs")
     }
 }
+
+/// How long `reap_order` watches a dead child's leader while it holds the registry.
+priv const REAP_WATCH_NS: u64 = 2_000_000_000
+
+/// Whether the process `pid` exists, even as a zombie: true until it is reaped.
+priv fn unreaped(pid: u32) -> bool needs { services.Signal } { services.Signal.kill(pid.to_i32(), 0i32) == 0i32 }
+
+/// Ends a job's child while the test holds the registry's lock, so the job stops where it
+/// unregisters the group. Answers whether its leader was reaped while the group was registered.
+priv fn reap_order(mut link: mint.Link, rt: mint.Runtime, root: str) -> bool needs { mint.Pipe, std.sys.Clock, std.sys.Fs, services.Signal, std.tasks.Tasks } {
+    make_class(root, "algebra")
+    let seen: Vec<model.Event> = []
+    assert load(mut link, rt, mut seen, "algebra")
+    let k = key("algebra", 1)
+    let _ = link.send(rt, ask(k, "ordinary"))
+    assert await_event(mut link, rt, mut seen, delta(k, fixtures.CHILD_READY), 10_000_000_000)
+    let groups = rt.child_groups()
+    assert groups.len() == 1
+    let g = groups[0]
+    let reaped = std.sync.Shared.with_mutex(rt.children) { reg =>
+        assert reg.groups(.None) == [g]
+        // SIGTERM ends the child; the job reads the end of its output and ends it.
+        services.signal_groups([g], services.SIGTERM)
+        let until = now() + REAP_WATCH_NS
+        while unreaped(g) && now() < until {
+            let _ = std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled {} => break }
+        }
+        !unreaped(g)
+    }
+    assert await_event(mut link, rt, mut seen, done(k), 10_000_000_000)
+    assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
+    assert rt.child_count() == 0
+    reaped
+}
+
+test "a child's leader is reaped only after its group leaves the registry, so a registered group's number names no other process" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Spawner.Live, fixtures.ScriptProvider, fixtures.Raw } {
+        let dir = std.r#test.TempDir.with_prefix("mint-reap")?
+        let rt = mint.Runtime.open()
+        let reaped = false
+        rt.serve(dir.path()) { mut link => reaped = reap_order(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+        std.r#test.assert_msg(!reaped, "the leader was reaped while its group was still registered")
+    }
+}
