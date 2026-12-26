@@ -1,0 +1,127 @@
+namespace mint.store
+
+// Ported from tests/unit/fsutil.test.ts. The Windows rename retries are not ported: the port is macOS only.
+
+@derive(std.Json, std.Eq, Show, Copy)
+priv struct Pair {
+    priv a: u64,
+}
+
+/// Writes a file as another program would, making its folder first.
+priv fn put_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError, NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+priv fn fallback() -> Vec<str> {
+    ["fallback"]
+}
+
+/// The names in `dir`, sorted: `std.sys.MemFs` lists in creation order.
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [entry.name.clone() for entry in std.sys.Fs.list(dir)?]
+    names.sort()
+    names
+}
+
+priv fn leftover_tmp_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    [name.clone() for name in names_in(dir)? if name.ends_with(".tmp")]
+}
+
+test "an atomic write replaces the file and leaves no temp file" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        write_json("/data/plain/state.json", Pair { a: 1 })?
+        write_json("/data/plain/state.json", Pair { a: 2 })?
+        assert std.json.decode<Pair>(std.sys.Fs.read_text("/data/plain/state.json")?)? == Pair { a: 2 }
+        assert names_in("/data/plain")? == ["state.json"]
+    }
+}
+
+test "an atomic write makes missing folders and writes the bytes as given" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        write_atomic("/data/a/b/c/original.pdf", [0x25, 0x50, 0x44, 0x46, 0xff])?
+        assert std.sys.Fs.read("/data/a/b/c/original.pdf")? == [0x25, 0x50, 0x44, 0x46, 0xff]
+    }
+}
+
+test "a write that cannot replace its target fails and removes its temp file" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        // A non-empty folder where the file should go.
+        std.sys.Fs.make_dir_all("/data/blocked/state.json/child")?
+        let failed = try { write_atomic("/data/blocked/state.json", "x")?; false } catch { std.sys.IoError { .. } => true }
+        assert failed
+        assert leftover_tmp_files("/data/blocked")? == []
+        assert names_in("/data/blocked")? == ["state.json"]
+    }
+}
+
+test "state files are written as indented JSON" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        write_json("/data/pretty.json", Pair { a: 7 })?
+        assert std.sys.Fs.read_text("/data/pretty.json")? == "{\n  \"a\": 7\n}"
+    }
+}
+
+test "a missing file reads as the fallback and is not set aside" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        assert read_json("/data/threads.json", fallback())? == fallback()
+        assert names_in("/data")? == []
+    }
+}
+
+test "a corrupt file is set aside with the time in its name and the fallback is returned" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        put_file("/data/threads.json", b"{ not json")?
+        std.sys.Clock.Test.advance(std.time.millis(1_798_275_907_123))
+        assert read_json("/data/threads.json", fallback())? == fallback()
+        assert names_in("/data")? == ["threads.json.corrupt-1798275907123"]
+        assert std.sys.Fs.read_text("/data/threads.json.corrupt-1798275907123")? == "{ not json"
+        // Now the file is missing, which is not corruption.
+        assert read_json("/data/threads.json", fallback())? == fallback()
+        assert names_in("/data")? == ["threads.json.corrupt-1798275907123"]
+    }
+}
+
+test "JSON of the wrong shape and bytes that are not UTF-8 are set aside too" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        put_file("/data/shape/pair.json", b"[1, 2]")?
+        assert read_json("/data/shape/pair.json", Pair { a: 9 })? == Pair { a: 9 }
+        assert names_in("/data/shape")? == ["pair.json.corrupt-0"]
+
+        put_file("/data/bytes/pair.json", [0x7b, 0xff, 0x7d])?
+        assert read_json("/data/bytes/pair.json", Pair { a: 9 })? == Pair { a: 9 }
+        assert names_in("/data/bytes")? == ["pair.json.corrupt-0"]
+    }
+}
+
+test "a valid file reads as its value" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        put_file("/data/pair.json", b"{\"a\": 3}")?
+        assert read_json("/data/pair.json", Pair { a: 9 })? == Pair { a: 3 }
+    }
+}
+
+test "a list file skips elements that do not decode and keeps the rest in order" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        put_file("/data/pairs.json", b"[{\"a\": 1}, {\"a\": \"web\"}, 5, {\"a\": 2}]")?
+        assert read_json_list<Pair>("/data/pairs.json")? == [Pair { a: 1 }, Pair { a: 2 }]
+        // Skipping is not corruption: the file stays where it is.
+        assert names_in("/data")? == ["pairs.json"]
+    }
+}
+
+test "a list file that is missing reads as empty, and one that is not a list is set aside" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/data")?
+        assert read_json_list<Pair>("/data/pairs.json")? == []
+        put_file("/data/pairs.json", b"{\"a\": 1}")?
+        assert read_json_list<Pair>("/data/pairs.json")? == []
+        assert names_in("/data")? == ["pairs.json.corrupt-0"]
+        put_file("/data/torn.json", b"[{\"a\": 1}, {\"a\":")?
+        assert read_json_list<Pair>("/data/torn.json")? == []
+        put_file("/data/tail.json", b"[{\"a\": 1}] x")?
+        assert read_json_list<Pair>("/data/tail.json")? == []
+        assert names_in("/data")? == ["pairs.json.corrupt-0", "tail.json.corrupt-0", "torn.json.corrupt-0"]
+    }
+}

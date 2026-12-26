@@ -1,0 +1,67 @@
+namespace mint.store
+
+/// `settings.json`, sanitized field by field: a value that is missing, of the wrong type or outside
+/// the port's set (`"provider": "codex"`) reads as that field's default, and the model id is
+/// trimmed. Never saved reads as `Settings.defaults()` without writing. A file from before
+/// `SCHEMA_VERSION` is rewritten in the current form; one that is not a JSON object is set aside.
+pub fn DataDir.read_settings(dir: DataDir) -> mint.model.Settings needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let path = dir.settings_path()
+    let .Some(text) = read_existing(path)? else {
+        return mint.model.Settings.defaults()
+    }
+    let .Some(stored) = sanitize(text) else {
+        set_aside(path)?
+        return mint.model.Settings.defaults()
+    }
+    if stored.schema_version >= mint.model.SCHEMA_VERSION {
+        return stored
+    }
+    dir.write_settings(stored)?
+}
+
+/// Saves `settings` sanitized and stamped with `SCHEMA_VERSION`, and answers what was saved.
+pub fn DataDir.write_settings(dir: DataDir, move settings: mint.model.Settings) -> mint.model.Settings needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    settings.claude_model = settings.claude_model.trim()
+    settings.schema_version = mint.model.SCHEMA_VERSION
+    write_json(dir.settings_path(), settings)?
+    settings
+}
+
+/// `None` when `text` is not a JSON object.
+priv fn sanitize(text: str) -> Option<mint.model.Settings> {
+    let defaults = mint.model.Settings {}
+    try {
+        let root = std.json.Cursor.new(text)
+        if root.kind()? != .Object {
+            return .None
+        }
+        // `get_field` stops at the end of the object; anything after it is not one JSON value.
+        let after = std.json.Cursor.new(text)
+        after.skip_value()?
+        if !after.at_end() {
+            return .None
+        }
+        .Some(mint.model.Settings {
+            provider: field_or(root, "provider", defaults.provider),
+            claude_model: field_or(root, "claudeModel", defaults.claude_model).trim(),
+            study_depth: field_or(root, "studyDepth", defaults.study_depth),
+            tutor_style: field_or(root, "tutorStyle", defaults.tutor_style),
+            theme: field_or(root, "theme", defaults.theme),
+            schema_version: field_or(root, "schemaVersion", defaults.schema_version),
+        })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// The value of `key` in the object at `object`, or `fallback` when it is absent or not a `T`.
+priv fn field_or<T: std.Json>(object: std.json.Cursor, key: str, move fallback: T) -> T {
+    try {
+        let .Some(value) = object.get_field(key)? else {
+            return fallback
+        }
+        value.decode<T>()?
+    } catch {
+        std.json.Bad { .. } => fallback,
+    }
+}

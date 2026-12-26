@@ -1,0 +1,115 @@
+namespace mint.store
+
+/// Random bytes in a temp file's name: 16 hex characters, enough that two writes never pick the same one.
+priv const TMP_RANDOM_BYTES: u64 = 8
+
+/// Replaces `path` with `bytes` so a crash never leaves half a file: makes the folder, writes
+/// `<path>.<random>.tmp`, flushes it to disk, renames it over `path` and flushes the folder. A
+/// write that fails removes its temp file and leaves any old file at `path` as it was.
+pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let folder = std.path.parent(path) ?? ""
+    if !folder.is_empty() {
+        std.sys.Fs.make_dir_all(folder)?
+    }
+    let suffix = try { std.enc.hex_str(std.sys.Random.bytes(TMP_RANDOM_BYTES)?) } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, path),
+    }
+    let tmp = "$path.$suffix.tmp"
+    let fd = std.sys.Fs.open(tmp, .CreateNew)?
+    errdefer {
+        let _ = try std.sys.Fs.remove(tmp)
+    }
+    // Ordered keeps the data ahead of the rename at a fraction of a full flush's cost.
+    let written = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    let closed = try std.sys.Fs.close(move fd)
+    if written is .Err(e) {
+        fail e
+    }
+    if closed is .Err(e) {
+        fail e
+    }
+    std.sys.Fs.rename(tmp, path)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+}
+
+/// `value` as indented JSON (two spaces, as the Electron app writes it), written atomically.
+pub fn write_json<T: std.Json>(path: str, value: T) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let text = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(value, std.json.PrettyOptions {}, mut text)
+    write_atomic(path, text.view_of())?
+}
+
+/// The value in the JSON file at `path`. A missing file is `fallback`. A file that does not decode
+/// as `T` is renamed to `<path>.corrupt-<millis>` and reads as `fallback`, so one bad file never
+/// stops the app and its content is kept for the learner.
+pub fn read_json<T: std.Json>(path: str, move fallback: T) -> T needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(text) = read_existing(path)? else {
+        return fallback
+    }
+    try { std.json.decode<T>(text)? } catch {
+        std.json.Bad { .. } => {
+            set_aside(path)?
+            fallback
+        },
+    }
+}
+
+/// The elements of the JSON list at `path`, skipping each one that does not decode as `T`: a
+/// record of a kind the port dropped (a web source, a thread with a code widget) costs only itself.
+/// A missing file is empty; a file that is not a JSON list is set aside as `read_json` does.
+pub fn read_json_list<T: std.Json>(path: str) -> Vec<T> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(text) = read_existing(path)? else {
+        return []
+    }
+    let .Some(items) = decode_known<T>(text) else {
+        set_aside(path)?
+        return []
+    }
+    items
+}
+
+/// `None` when `text` is not one JSON list; otherwise the elements that decode as `T`.
+priv fn decode_known<T: std.Json>(text: str) -> Option<Vec<T>> {
+    try {
+        let list = std.json.Cursor.new(text)
+        let kept: Vec<T> = []
+        loop {
+            let .Some(item) = list.next_elem()? else {
+                break
+            }
+            let decoded: Option<T> = try item.decode<T>()
+            if decoded is .Some(value) {
+                kept.push(move value)
+            }
+        }
+        if !list.at_end() {
+            return .None
+        }
+        .Some(kept)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// The text of `path`, or `None` when there is no such file. Bytes that are not UTF-8 are set aside
+/// as corrupt and read as no file.
+priv fn read_existing(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.Malformed { .. } => {
+            set_aside(path)?
+            .None
+        },
+        std.sys.IoError { kind, .. } if kind == .NotFound => .None,
+        e => fail e,
+    }
+}
+
+/// Keeps a corrupt file as `<path>.corrupt-<millis>`. A rename that fails is reported rather than
+/// ignored as the Electron app does: the next write would otherwise replace the bytes unseen.
+priv fn set_aside(path: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let millis = std.sys.Clock.wall().ns / 1_000_000
+    std.sys.Fs.rename(path, "$path.corrupt-$millis")?
+}
