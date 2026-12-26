@@ -112,8 +112,9 @@ Directories later slices will add, none of which exist yet:
 - **Durable saves.** Every write of a class file, the settings or an interface document goes
   through `store.Disk`. `Disk.Live` writes a temporary file beside the old one, flushes it through
   the drive's own cache (`F_FULLFSYNC`), renames it over the old one and flushes the folder, so a
-  crash at any step leaves the old file or the new one, whole. Each save waits for the drive, which
-  costs far more than a plain write, so the store writes only what changed.
+  crash at any step leaves the old file or the new one, whole. Each save waits for the drive, about
+  8 ms on KT's Mac (provisional), so the store writes only what changed. The /teach exports, which
+  are made again from the state, use `Disk.save_rebuilt`: the same atomic rename with no flush.
 - **Damaged files.** A file that is not JSON is set aside as `<file>.corrupt-<unix ms>` and mint
   starts it afresh, as Electron does; a `class.json` set aside makes the class missing. A file that
   is valid JSON in a shape mint does not know, perhaps from a newer mint, is reported as
@@ -129,8 +130,10 @@ Directories later slices will add, none of which exist yet:
 - **The /teach exports.** `ClassStore.write_exports(class)` writes MISSION, RESOURCES, GLOSSARY,
   CURRICULUM, CONTENTS, COURSE, `learning-records/`, `notes/` and `reference/` from the class's
   state, byte for byte as Electron writes them. A file whose text is unchanged is not written
-  again, and what no longer belongs in the three folders is removed. A crash part way leaves some
-  exports old or missing, never `class.json` or `state/`, and the next call repairs them. The
+  again, and what no longer belongs in the three folders is removed. A link there is unlinked and
+  never followed, so nothing outside the class folder is touched. A crash part way, or a power cut,
+  leaves some exports old, empty or missing, never `class.json` or `state/`, and the next call
+  repairs them. The
   glossary is sorted as Node's `localeCompare` sorts Latin text, from a table derived from ICU;
   other scripts sort by code point.
 
@@ -169,7 +172,7 @@ provides it.
 | `packages/store/classes_tests.blood` | class folders in Electron's layout, files set aside or reported, late writes that never revive a class, unreadable folders |
 | `packages/store/crash_tests.blood` | a crash at every step of a save leaves the old file or the new; a save that does not flush is caught |
 | `packages/store/electron_tests.blood` | class folders Electron wrote open, are edited, and keep their meaning and unknown keys |
-| `packages/store/exports_tests.blood` | the /teach exports against Electron's recorded answers, unchanged files left alone, nothing left behind, a crash at every step repaired, no name leaving the class folder |
+| `packages/store/exports_tests.blood` | the /teach exports against Electron's recorded answers, unchanged files left alone, nothing left behind, a crash at every step and an empty export repaired, no name leaving the class folder, links unlinked and never followed |
 | `packages/store/settings_tests.blood` | settings cleaned and patched as Electron's `SettingsStore.update` answers, in order |
 | `packages/store/profile_tests.blood` | the profile folders, the lock, links where the lock goes, the lock across processes |
 | `packages/store/secrets_tests.blood` | keys read once and held, refusals, retired keys, one key per profile, wiped bytes |

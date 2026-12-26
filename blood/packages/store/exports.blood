@@ -25,12 +25,16 @@ priv const EXPORT_FOLDERS: [str; 3] = ["learning-records", "notes", "reference"]
 /// file whose text is unchanged is not written again, and what no longer belongs in the three
 /// export folders is removed, so a renamed note leaves nothing behind. A record whose file name
 /// would hold `..` or a NUL is left out, so no name leaves the class folder (Electron refuses
-/// it and stops part way). Every file that can be written is; the first that cannot fails the
-/// call with `DiskError` once the rest are done.
+/// it and stops part way). A link in the export folders, or at an export, is unlinked and never
+/// followed, so nothing outside the class folder is written, listed or removed. Every file that
+/// can be written is; the first that cannot fails the call with `DiskError` once the rest are
+/// done.
 ///
-/// Nothing here writes `class.json` or `state/`. A crash part way leaves some exports old,
-/// missing or stale, never half written; the next call starts again from the state and repairs
-/// them all. Fails `NoClass`, writing nothing, for a class that is gone.
+/// Exports are saved with `Disk.save_rebuilt`, atomic but not flushed, since they are made again
+/// from the state; nothing here writes `class.json` or `state/`. A crash part way leaves some
+/// exports old, missing or stale, and a power cut may leave one empty; the next call starts
+/// again from the state and repairs them all. Fails `NoClass`, writing nothing, for a class that
+/// is gone.
 pub fn ClassStore.write_exports(cs: store.ClassStore, class: model.Id<model.id.Class>) needs { store.Disk } fails {
     store.DiskError, store.Corrupt, store.NoClass
 } {
@@ -63,16 +67,9 @@ pub fn ClassStore.write_exports(cs: store.ClassStore, class: model.Id<model.id.C
     let first: Option<store.DiskError> = .None
     for f in files {
         if f.path.contains("/") && !cs.has(class) { fail store.NoClass { class: class.clone() } }
-        let r = try write_export(dir, f)
-        if move r is .Err(e) { if first.is_none() { first = .Some(e) } }
+        keep_first(mut first, try write_export(dir, f))
     }
-    for name in gone {
-        let path = std.path.join(dir, name)
-        if store.Disk.exists(path) {
-            let r = try { store.Disk.remove_tree(path)? }
-            if move r is .Err(e) { if first.is_none() { first = .Some(e) } }
-        }
-    }
+    for name in gone { keep_first(mut first, try remove_file(std.path.join(dir, name))) }
     let keep: Set<str> = Set.new()
     let folders: Set<str> = Set.new()
     for f in files {
@@ -85,43 +82,105 @@ pub fn ClassStore.write_exports(cs: store.ClassStore, class: model.Id<model.id.C
             let _ = folders.insert(std.text.lower(at))
         }
     }
-    for name in EXPORT_FOLDERS {
-        let r = try sweep(dir, name, keep, folders)
-        if move r is .Err(e) { if first.is_none() { first = .Some(e) } }
-    }
+    for name in EXPORT_FOLDERS { sweep(dir, name, keep, folders, mut first) }
     if move first is .Some(e) { fail e }
 }
 
-/// Writes one export unless the file holds its text already, making its folder when it has one.
-/// The caller checks first that the class still has its `class.json`, so a late write never
-/// brings a deleted class back.
-priv fn write_export(dir: str, f: store.Export) needs { store.Disk } fails { store.DiskError } {
-    let path = std.path.join(dir, f.path)
-    if store.Disk.lookup_text(path)? is .Some(old) {
-        if old == f.text && !old.contains("\u{FFFD}") { return }
-    }
-    if f.path.contains("/") { store.Disk.make_dir(std.path.parent(path) ?? dir)? }
-    store.Disk.save(path, std.bytes.of_str(f.text))?
+priv fn keep_first(mut first: Option<store.DiskError>, move r: Result<(), store.DiskError>) {
+    if move r is .Err(e) { keep_error(mut first, move e) }
 }
 
-/// Removes what in the export folder `rel` is neither an export nor a folder holding one, and
-/// the folder itself when it holds none. Names are compared without case, as macOS's disks do.
-priv fn sweep(dir: str, rel: str, keep: Set<str>, folders: Set<str>) needs { store.Disk } fails { store.DiskError } {
+priv fn keep_error(mut first: Option<store.DiskError>, move e: store.DiskError) {
+    if first.is_none() { first = .Some(e) }
+}
+
+/// Writes one export unless the file holds its text already. Inside the export folders, every
+/// folder on the way must be a real one: a link, a file or anything else standing there is
+/// removed first, a link by unlinking it, and so is a folder where the file goes. Nothing is
+/// written, read or removed through a link. At the top of the class folder, which is not
+/// mint's alone, a folder where the file goes fails the write. The caller checks first that the
+/// class still has its `class.json`, so a late write never brings a deleted class back.
+priv fn write_export(dir: str, f: store.Export) needs { store.Disk } fails { store.DiskError } {
+    let parts = f.path.split("/")
+    let at = dir.clone()
+    for i in 0..parts.len() - 1 {
+        at = std.path.join(at, parts[i])
+        match store.Disk.entry(at)? {
+            .Folder => {}
+            .Missing => store.Disk.make_dir(at)?
+            _ => {
+                store.Disk.remove_tree(at)?
+                store.Disk.make_dir(at)?
+            }
+        }
+    }
+    let path = std.path.join(dir, f.path)
+    match store.Disk.entry(path)? {
+        .File => {
+            if store.Disk.lookup_text(path)? is .Some(old) {
+                if old == f.text && !old.contains("\u{FFFD}") { return }
+            }
+        }
+        .Missing => {}
+        .Link => {}
+        _ => {
+            if parts.len() == 1 { fail store.DiskError { path } }
+            store.Disk.remove_tree(path)?
+        }
+    }
+    store.Disk.save_rebuilt(path, std.bytes.of_str(f.text))?
+}
+
+/// Removes a file or a link at `path`, a link by unlinking it; anything else there is the
+/// learner's and stays.
+priv fn remove_file(path: str) needs { store.Disk } fails { store.DiskError } {
+    let kind = store.Disk.entry(path)?
+    if kind == .File || kind == .Link { store.Disk.remove_tree(path)? }
+}
+
+/// Removes what in the export folder `rel` is neither an export file nor a real folder holding
+/// one, and the folder itself when it holds none. A link is unlinked, never followed, so nothing
+/// outside the class folder is listed or removed. An entry the disk cannot describe is left as
+/// it is, and its `DiskError` kept in `first`. Names are compared without case, as macOS's disks
+/// compare them.
+priv fn sweep(dir: str, rel: str, keep: Set<str>, folders: Set<str>, mut first: Option<store.DiskError>) needs { store.Disk } {
     let path = std.path.join(dir, rel)
-    if !store.Disk.exists(path) { return }
-    if !folders.contains(std.text.lower(rel)) {
-        store.Disk.remove_tree(path)?
+    let k = match try store.Disk.entry(path) {
+        .Ok(k) => k
+        .Err(e) => {
+            keep_error(mut first, move e)
+            return
+        }
+    }
+    if k == .Missing { return }
+    if k != .Folder || !folders.contains(std.text.lower(rel)) {
+        keep_first(mut first, try store.Disk.remove_tree(path))
         return
     }
-    for name in store.Disk.list(path)? {
+    let list = match try store.Disk.list(path) {
+        .Ok(l) => l
+        .Err(e) => {
+            keep_error(mut first, move e)
+            return
+        }
+    }
+    for name in list {
         let child = "$rel/$name"
         let low = std.text.lower(child)
-        if keep.contains(low) { continue }
-        if folders.contains(low) {
-            sweep(dir, child, keep, folders)?
+        let at = std.path.join(dir, child)
+        let c = match try store.Disk.entry(at) {
+            .Ok(c) => c
+            .Err(e) => {
+                keep_error(mut first, move e)
+                continue
+            }
+        }
+        if c == .File && keep.contains(low) { continue }
+        if c == .Folder && folders.contains(low) {
+            sweep(dir, child, keep, folders, mut first)
             continue
         }
-        store.Disk.remove_tree(std.path.join(dir, child))?
+        keep_first(mut first, try store.Disk.remove_tree(at))
     }
 }
 

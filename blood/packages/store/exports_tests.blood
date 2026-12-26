@@ -336,10 +336,14 @@ test "[F-021.2] CONTENTS for a simple class and COURSE for a quick course are wr
     }
 }
 
-/// The real disk, writing down the path of every save.
+/// The real disk, writing down the path of every save, flushed or not.
 priv layer Saves(move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): store.Disk needs { store.Disk } {
     fn save(path: str, bytes: [u8]) fails { store.DiskError } {
         store.Disk.save(path, bytes)?
+        std.sync.Shared.with_mutex(log) { mut l => l.push(path.clone()) }
+    }
+    fn save_rebuilt(path: str, bytes: [u8]) fails { store.DiskError } {
+        store.Disk.save_rebuilt(path, bytes)?
         std.sync.Shared.with_mutex(log) { mut l => l.push(path.clone()) }
     }
     ..
@@ -439,6 +443,10 @@ priv layer CrashAfter(move left: std.sync.Shared<std.sync.Mutex<u64>>): store.Di
         if !step(left) { fail store.DiskError { path: path.clone() } }
         store.Disk.save(path, bytes)?
     }
+    fn save_rebuilt(path: str, bytes: [u8]) fails { store.DiskError } {
+        if !step(left) { fail store.DiskError { path: path.clone() } }
+        store.Disk.save_rebuilt(path, bytes)?
+    }
     fn make_dir(path: str) fails { store.DiskError } {
         if !step(left) { fail store.DiskError { path: path.clone() } }
         store.Disk.make_dir(path)?
@@ -502,13 +510,19 @@ priv fn crashes(root: str) -> u64 needs { std.sys.Fs, store.Disk, std.test.Asser
     let id = stale(clean)
     let want = exports_of(clean, id)?
     assert want.get_view("COURSE.md").is_some() && under(want, "learning-records/").is_empty()
+    // After a power cut an export may be empty, as it is not flushed: the next write fills it.
+    let dir = store.ClassStore.open(clean).dir(id)
+    let empty: Vec<str> = []
+    want.for_each { k, _ => if k.ends_with(".md") { empty.push(k.clone()) } }
+    for k in empty { write(std.path.join(dir, k), "") }
+    assert exports_of(clean, id)? == want
     loop (k: u64 = 0) {
         if crash_at(root, k, want) || k > 64 { return k }
         continue(k + 1)
     }
 }
 
-test "a crash part way through the exports never touches class.json or state, and the next write repairs every export" {
+test "a crash part way through the exports never touches class.json or state, and the next write repairs every export, also one left empty" {
     provide { std.sys.Host, store.Disk.Live } {
         let dir = std.r#test.TempDir.with_prefix("mint-store-exports-crash")?
         let r: Option<u64> = try crashes(dir.path())
@@ -541,5 +555,146 @@ test "a record whose file name would leave its folder is left out, and the other
         let r: Option<()> = try escapes(dir.path())
         dir.close()?
         assert r.is_some()
+    }
+}
+
+/// Every file under `dir`, by path, read through no link: what a learner keeps outside the class.
+priv fn tree(dir: str) -> std.OrderedMap<str, str> needs { std.sys.Fs } {
+    let out: std.OrderedMap<str, str> = std.OrderedMap.new()
+    tree_into(dir, "", mut out)
+    out
+}
+
+priv fn tree_into(dir: str, rel: str, mut out: std.OrderedMap<str, str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(if rel.is_empty() { dir.clone() } else { std.path.join(dir, rel) }) ?? []
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        let path = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        match e.kind {
+            .Dir => tree_into(dir, path, mut out)
+            .Symlink => out.insert(path.clone(), "<link>")
+            _ => out.insert(path.clone(), read(std.path.join(dir, path)))
+        }
+    }
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    st is .Some(s) && s.kind is .Symlink
+}
+
+/// No link stands anywhere under `dir`.
+priv fn no_links(dir: str) -> bool needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Symlink { return false }
+        if e.kind is .Dir && !no_links(path) { return false }
+    }
+    true
+}
+
+/// A class with a note, a reference note and three records, one of them in a folder of its own.
+priv fn linked_class(at: str) -> model.Id<model.id.Class> needs { std.sys.Fs } {
+    let id = folder(at, fixture())
+    let rec = "{\"id\":\"lr_N\",\"number\":N,\"slug\":\"SLUG\",\"title\":\"t\",\"body\":\"b\",\"evidence\":\"\",\"kind\":\"understanding\",\"createdAt\":\"2026-01-05T09:00:00.000Z\"}"
+    let list: Vec<str> = []
+    let slugs = ["x", "y", "kept/in-a-folder"]
+    for i in 0..slugs.len() { list.push(rec.replace("N", "${i + 1}").replace("SLUG", slugs[i])) }
+    put(at, id, "records", parse("[${std.text.join(list, ",")}]"))
+    let note = "{\"id\":\"note_ID\",\"classId\":\"class_fixture\",\"kind\":\"KIND\",\"title\":\"TITLE\",\"body\":\"Mine.\",\"authoredBy\":\"learner\",\"createdAt\":\"2026-01-05T09:00:00.000Z\",\"updatedAt\":\"2026-01-05T09:00:00.000Z\"}"
+    let a = note.replace("ID", "aaaaaa").replace("KIND", "note").replace("TITLE", "Summary")
+    let b = note.replace("ID", "bbbbbb").replace("KIND", "reference").replace("TITLE", "Paper")
+    put(at, id, "notes", parse("[$a,$b]"))
+    id
+}
+
+priv fn links(root: str) needs { std.sys.Fs, store.Disk, std.test.Asserts } fails { store.DiskError, store.Corrupt, store.NoClass, std.sys.IoError } {
+    let clean = std.path.join(root, "clean")
+    let want = exports_of(clean, linked_class(clean))?
+
+    let outside = std.path.join(root, "outside")
+    write(std.path.join(outside, "vault/mine.md"), "a learner's own note")
+    write(std.path.join(outside, "vault/summary-aaaaaa.md"), "the learner's version, named like an export")
+    write(std.path.join(outside, "vault/inner/deep.md"), "deeper")
+    write(std.path.join(outside, "deep/in-a-folder.md"), "named like the record in a folder")
+    write(std.path.join(outside, "deep/other.md"), "beside it")
+    write(std.path.join(outside, "record.md"), "a file an export's name links to")
+    write(std.path.join(outside, "stray.md"), "a file a stray link points to")
+    write(std.path.join(outside, "course.md"), "a file COURSE.md links to")
+    write(std.path.join(outside, "mission.md"), "a file MISSION.md links to")
+    let before = tree(outside)
+
+    let at = std.path.join(root, "class")
+    let id = linked_class(at)
+    let dir = store.ClassStore.open(at).dir(id)
+    std.sys.Fs.make_dir_all(std.path.join(dir, "learning-records/0002-y.md"))?
+    write(std.path.join(dir, "learning-records/0002-y.md/inner.txt"), "a folder where an export goes")
+    std.sys.Fs.symlink(std.path.join(outside, "vault"), std.path.join(dir, "notes"))?
+    std.sys.Fs.symlink(std.path.join(outside, "nothing-here"), std.path.join(dir, "reference"))?
+    std.sys.Fs.symlink(std.path.join(outside, "deep"), std.path.join(dir, "learning-records/0003-kept"))?
+    std.sys.Fs.symlink(std.path.join(outside, "record.md"), std.path.join(dir, "learning-records/0001-x.md"))?
+    std.sys.Fs.symlink(std.path.join(outside, "stray.md"), std.path.join(dir, "learning-records/stray.md"))?
+    std.sys.Fs.symlink(std.path.join(outside, "course.md"), std.path.join(dir, "COURSE.md"))?
+    std.sys.Fs.symlink(std.path.join(outside, "mission.md"), std.path.join(dir, "MISSION.md"))?
+
+    let got = exports_of(at, id)?
+    std.r#test.assert_msg(tree(outside) == before, "a file outside the class folder changed")
+    assert got == want
+    assert no_links(dir) && !is_link(std.path.join(dir, "COURSE.md")) && !exists(std.path.join(dir, "COURSE.md"))
+    assert read(std.path.join(outside, "course.md")) == "a file COURSE.md links to"
+}
+
+test "a link in the export folders or at an export is unlinked and never followed, so nothing outside the class folder changes" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-exports-links")?
+        let r: Option<()> = try links(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+/// The real disk, which cannot say what stands at a path holding `blind`.
+priv layer Blind(blind: str): store.Disk needs { store.Disk } {
+    fn entry(path: str) -> store.EntryKind fails { store.DiskError } {
+        if path.contains(blind) { fail store.DiskError { path: path.clone() } }
+        store.Disk.entry(path)?
+    }
+    ..
+}
+
+priv fn refused(cs: store.ClassStore, id: model.Id<model.id.Class>) -> Option<str> needs { store.Disk } {
+    try {
+        cs.write_exports(id)?
+        .None
+    } catch {
+        store.DiskError { path } => .Some(path)
+        store.NoClass { .. } => .None
+        store.Corrupt { .. } => .None
+    }
+}
+
+priv fn unsure(root: str) -> bool needs { std.sys.Fs, store.Disk, std.test.Asserts } {
+    let id = linked_class(root)
+    let cs = store.ClassStore.open(root)
+    let dir = cs.dir(id)
+    write(std.path.join(dir, "notes/unknown.md"), "the disk cannot say what this is")
+    write(std.path.join(dir, "CONTENTS.md/mine.txt"), "a folder named like an export, at the top")
+    let failed = provide { Blind("unknown") } { refused(cs, id) }
+    std.r#test.assert_msg(failed is .Some(p) && p.ends_with("notes/unknown.md"), "an entry the disk cannot describe fails the call")
+    assert read(std.path.join(dir, "notes/unknown.md")) == "the disk cannot say what this is"
+    assert read(std.path.join(dir, "CONTENTS.md/mine.txt")) == "a folder named like an export, at the top"
+    assert exists(std.path.join(dir, "notes/summary-aaaaaa.md")) && exists(std.path.join(dir, "MISSION.md"))
+    let _ = try { std.sys.Fs.remove(std.path.join(dir, "MISSION.md"))? }
+    write(std.path.join(dir, "MISSION.md/mine.txt"), "a folder where MISSION.md goes")
+    let blocked = refused(cs, id)
+    blocked is .Some(p) && p.ends_with("MISSION.md") && read(std.path.join(dir, "MISSION.md/mine.txt")) == "a folder where MISSION.md goes"
+}
+
+test "an entry the disk cannot describe, or a folder at the top of the class where an export goes, is left alone and fails the call" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-exports-unsure")?
+        let ok = unsure(dir.path())
+        dir.close()?
+        assert ok
     }
 }
