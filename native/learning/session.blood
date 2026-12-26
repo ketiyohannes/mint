@@ -1,0 +1,294 @@
+namespace mint.learning
+
+// The lesson state machine (`src/main/services/sessions.ts`): brief, read, the checks the study
+// depth asks for, wrap. The app runs the model jobs (brief, check prompt, judge, wrap) and the
+// writes; these functions decide what is allowed and what each step does to the session and to
+// the topic's progress.
+
+/// The longest answer a check takes, in JavaScript string length: room for a few paragraphs and a
+/// few dozen lines of code. Longer answers are refused, never cut, since half a code block would
+/// be judged as prose.
+pub const MAX_ANSWER: u64 = 12_000
+/// Questions a brief keeps.
+pub const MAX_BRIEF_QUESTIONS: u64 = 4
+/// Records a wrap proposes.
+pub const MAX_WRAP_RECORDS: u64 = 4
+/// Glossary terms a wrap proposes.
+pub const MAX_WRAP_TERMS: u64 = 5
+
+/// Why a lesson step or answer was refused. `message` is the text the learner sees.
+@derive(std.Eq, Copy, Show)
+pub enum LessonError {
+    Ended,
+    MissingStep,
+    EmptyAnswer,
+    AnswerTooLong,
+    CheckNotOpen,
+}
+
+pub fn LessonError.message(e: LessonError) -> str {
+    match e {
+        .Ended => "This session has ended.",
+        .MissingStep => "This lesson does not have that step at the study depth set in Settings.",
+        .EmptyAnswer => "Write your answer first. \"I don't know\" is a fine answer too.",
+        .AnswerTooLong => "That answer is too long to check. Keep it to the part that answers the question.",
+        .CheckNotOpen => "Open this check first.",
+    }
+}
+
+priv fn has_ended(session: mint.model.Session) -> bool {
+    session.ended_at is .Some(at) && !at.is_empty()
+}
+
+/// A mastered topic gets a review; anything else a lesson.
+pub fn lesson_type(progress: Map<str, mint.model.TopicProgress>, topic_id: str) -> mint.model.SessionType {
+    if progress.get_view(topic_id) is .Some(p) && p.status == .Mastered { .Review } else { .Learn }
+}
+
+/// The first unfinished session of the topic and type. Starting a lesson again picks it up when it
+/// has a brief, and otherwise writes its brief into it.
+pub fn open_session_index(sessions: [mint.model.Session], topic_id: str, kind: mint.model.SessionType) -> Option<u64> {
+    for i in 0..sessions.len() {
+        let s = sessions[i].clone()
+        if s.topic_id == topic_id && !has_ended(s) && s.kind == kind {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// A new session on its brief step. The brief is written into it before it is saved.
+pub fn new_session(id: str, class_id: str, topic_id: str, kind: mint.model.SessionType, now: std.time.Timestamp) -> mint.model.Session {
+    mint.model.Session {
+        id: id.clone(),
+        class_id: class_id.clone(),
+        topic_id: topic_id.clone(),
+        kind,
+        phase: .Brief,
+        started_at: mint.model.iso(now),
+        ended_at: .None,
+        brief: .None,
+        prompts: mint.model.CheckTexts.empty(),
+        code_checks: .None,
+        attempts: [],
+        wrap: .None,
+    }
+}
+
+priv fn lists(items: [str], wanted: str) -> bool {
+    for item in items {
+        if item == wanted {
+            return true
+        }
+    }
+    false
+}
+
+/// The model's brief as stored: trimmed, readings only of sources that exist (the topic's own
+/// when none is left), at most four non-empty questions.
+pub fn clean_brief(brief: mint.model.Brief, topic: mint.model.Topic, source_ids: [str]) -> mint.model.Brief {
+    let readings: Vec<mint.model.SourceRef> = []
+    for r in brief.readings {
+        if !lists(source_ids, r.source_id) {
+            continue
+        }
+        let note: Option<str> = if r.note is .Some(n) && !n.is_empty() { .Some(n.clone()) } else { .None }
+        readings.push(mint.model.SourceRef { source_id: r.source_id.clone(), section: r.section.clone(), note })
+    }
+    let questions: Vec<str> = []
+    for q in brief.questions {
+        let trimmed = q.trim()
+        if !trimmed.is_empty() && questions.len() < MAX_BRIEF_QUESTIONS {
+            questions.push(trimmed)
+        }
+    }
+    mint.model.Brief {
+        win: brief.win.trim(),
+        why_it_matters: brief.why_it_matters.trim(),
+        readings: if readings.is_empty() { topic.sources.clone() } else { readings },
+        questions,
+    }
+}
+
+/// Whether the lesson can move to `phase` at `depth`: it must not have ended, and the step must be
+/// one of the lesson's at that depth.
+pub fn check_step(session: mint.model.Session, phase: mint.model.Phase, depth: mint.model.StudyDepth) fails { LessonError } {
+    if has_ended(session) {
+        fail .Ended
+    }
+    if !session_phases(session, depth).contains(phase) {
+        fail .MissingStep
+    }
+}
+
+/// The check whose prompt must be written before the lesson enters `phase`, if any.
+pub fn missing_prompt(session: mint.model.Session, phase: mint.model.Phase) -> Option<mint.model.CheckKind> {
+    let .Some(kind) = phase_check(phase) else {
+        return .None
+    }
+    match check_prompt(session.prompts, kind) {
+        .Some(prompt) if !prompt.is_empty() => .None,
+        _ => .Some(kind),
+    }
+}
+
+/// Whether the lesson needs its wrap written before it enters `phase`.
+pub fn needs_wrap(session: mint.model.Session, phase: mint.model.Phase) -> bool {
+    phase == .Wrap && session.wrap.is_none()
+}
+
+/// The session with a check's prompt, and the language when the check asks for code.
+pub fn set_prompt(move session: mint.model.Session, kind: mint.model.CheckKind, prompt: str, language: Option<str>) -> mint.model.Session {
+    let text: Option<str> = .Some(prompt.clone())
+    match kind {
+        .Explain => {
+            session.prompts.explain = text
+        },
+        .Apply => {
+            session.prompts.apply = text
+        },
+        .Distinguish => {
+            session.prompts.distinguish = text
+        },
+    }
+    if language is .Some(lang) {
+        let codes = session.code_checks.clone() ?? mint.model.CheckTexts.empty()
+        let code: Option<str> = .Some(lang.clone())
+        match kind {
+            .Explain => {
+                codes.explain = code
+            },
+            .Apply => {
+                codes.apply = code
+            },
+            .Distinguish => {
+                codes.distinguish = code
+            },
+        }
+        session.code_checks = .Some(codes)
+    }
+    session
+}
+
+/// The model's wrap as stored: summary trimmed, at most four records tagged with the lesson's
+/// topic, at most five terms that have a name and are not in the glossary yet.
+pub fn clean_wrap(wrap: mint.model.SessionWrap, topic_id: str, glossary: [mint.model.GlossaryTerm]) -> mint.model.SessionWrap {
+    let known: Set<str> = Set.new()
+    for g in glossary {
+        known.insert(std.text.lower(g.term))
+    }
+    let records: Vec<mint.model.RecordProposal> = []
+    for r in wrap.records {
+        if records.len() < MAX_WRAP_RECORDS {
+            records.push(mint.model.RecordProposal { topic_id: .Some(topic_id.clone()), ..r.clone() })
+        }
+    }
+    let terms: Vec<mint.model.GlossaryProposal> = []
+    for t in wrap.terms {
+        let name = t.term.trim()
+        if !name.is_empty() && !known.contains(std.text.lower(name)) && terms.len() < MAX_WRAP_TERMS {
+            terms.push(t.clone())
+        }
+    }
+    mint.model.SessionWrap { records, terms, summary: wrap.summary.trim() }
+}
+
+/// The session on `phase`, once `check_step` allows it and any prompt or wrap it needs is written.
+pub fn enter_phase(move session: mint.model.Session, phase: mint.model.Phase, depth: mint.model.StudyDepth) -> mint.model.Session fails { LessonError } {
+    check_step(session, phase, depth)?
+    session.phase = phase
+    session
+}
+
+/// The answer to judge, trimmed, or why it cannot be judged.
+pub fn checked_answer(session: mint.model.Session, kind: mint.model.CheckKind, answer: str) -> str fails { LessonError } {
+    let text = answer.trim()
+    if text.is_empty() {
+        fail .EmptyAnswer
+    }
+    if js_length(text) > MAX_ANSWER {
+        fail .AnswerTooLong
+    }
+    if has_ended(session) {
+        fail .Ended
+    }
+    match check_prompt(session.prompts, kind) {
+        .Some(prompt) if !prompt.is_empty() => text,
+        _ => fail .CheckNotOpen,
+    }
+}
+
+/// A topic must pass the checks its lesson has; a review tests what was mastered and changes
+/// nothing here. Called whenever the lesson's steps may have changed with the study depth.
+pub fn required_progress(p: Option<mint.model.TopicProgress>, session: mint.model.Session, depth: mint.model.StudyDepth, now: std.time.Timestamp) -> mint.model.TopicProgress {
+    let progress = p.clone() ?? empty_progress(session.topic_id)
+    if session.kind == .Learn {
+        return require_checks(move progress, session_checks(session, depth), now)
+    }
+    progress
+}
+
+/// The topic's progress when a lesson starts: what it requires, and studied now.
+pub fn start_progress(p: Option<mint.model.TopicProgress>, session: mint.model.Session, depth: mint.model.StudyDepth, now: std.time.Timestamp) -> mint.model.TopicProgress {
+    let required = required_progress(p, session, depth, now)
+    mint.model.TopicProgress { last_studied_at: .Some(mint.model.iso(now)), ..required }
+}
+
+/// The topic's progress after a judged check. Only a pass counts; partial and fail change nothing
+/// but the evidence.
+pub fn progress_after_check(p: Option<mint.model.TopicProgress>, session: mint.model.Session, kind: mint.model.CheckKind, result: mint.model.VerdictResult, depth: mint.model.StudyDepth, now: std.time.Timestamp) -> mint.model.TopicProgress {
+    apply_check(required_progress(p, session, depth, now), kind, result == .Pass, session, now)
+}
+
+/// Whether a review passed: the latest attempt at each of its checks passed. Checks with no
+/// attempt are left out, and a review with no attempts did not pass.
+pub fn review_passed(session: mint.model.Session, depth: mint.model.StudyDepth) -> bool {
+    let tried: u64 = 0
+    for kind in session_checks(session, depth) {
+        let latest: Option<mint.model.VerdictResult> = .None
+        let seen = false
+        for a in session.attempts {
+            if a.kind == kind {
+                seen = true
+                latest = match a.verdict {
+                    .Some(v) => .Some(v.result),
+                    .None => .None,
+                }
+            }
+        }
+        if !seen {
+            continue
+        }
+        tried += 1
+        if latest != .Some(mint.model.VerdictResult.Pass) {
+            return false
+        }
+    }
+    tried > 0
+}
+
+/// The topic's progress when a lesson finishes: a review moves the ladder (and leaves a topic with
+/// no stored progress alone); a lesson requires the checks it ended with.
+pub fn progress_after_finish(p: Option<mint.model.TopicProgress>, session: mint.model.Session, depth: mint.model.StudyDepth, now: std.time.Timestamp) -> Option<mint.model.TopicProgress> {
+    if session.kind == .Review {
+        return match p {
+            .Some(progress) => .Some(apply_review_outcome(progress.clone(), review_passed(session, depth), now)),
+            .None => .None,
+        }
+    }
+    .Some(required_progress(p, session, depth, now))
+}
+
+/// The session finished: on its wrap step and ended now.
+pub fn finish_session(move session: mint.model.Session, now: std.time.Timestamp) -> mint.model.Session {
+    mint.model.Session { phase: .Wrap, ended_at: .Some(mint.model.iso(now)), ..session }
+}
+
+/// Ending a lesson early: one with answers is kept, ended now, and the checks it passed stay
+/// passed; one without is deleted (`.None`).
+pub fn abandon_session(move session: mint.model.Session, now: std.time.Timestamp) -> Option<mint.model.Session> {
+    if session.attempts.is_empty() {
+        return .None
+    }
+    .Some(mint.model.Session { ended_at: .Some(mint.model.iso(now)), ..session })
+}

@@ -1,0 +1,192 @@
+namespace mint.learning
+
+// Ported from the independence cases in `tests/unit/core-logic.test.ts`. Scores and reason texts
+// beyond the TS assertions were produced by running the TS `computeIndependence` and
+// `appendHistory` under Node on the same input.
+
+priv fn ev(i: u64, rung: u8, escalated: bool, default_rung: u8) -> mint.model.HelpEvent {
+    let pad = if i < 10 { "0" } else { "" }
+    mint.model.HelpEvent { id: "h$i", at: "2026-01-01T00:00:${pad}${i}Z", thread_id: "t$i", rung, default_rung, escalated }
+}
+
+priv fn asks(n: u64, rung: u8, escalated: bool, default_rung: u8) -> Vec<mint.model.HelpEvent> {
+    let out: Vec<mint.model.HelpEvent> = []
+    for i in 0..n {
+        out.push(ev(i, rung, escalated, default_rung))
+    }
+    out
+}
+
+/// A finished session with one judged Explain attempt per result; `.None` is an unjudged attempt.
+priv fn judged(results: Vec<Option<mint.model.VerdictResult>>) -> mint.model.Session {
+    let attempts: Vec<mint.model.CheckAttempt> = []
+    for i in 0..results.len() {
+        let verdict: Option<mint.model.Verdict> = match results[i] {
+            .Some(r) => .Some(mint.model.Verdict { result: r, feedback: "", misconceptions: [] }),
+            .None => .None,
+        }
+        attempts.push(mint.model.CheckAttempt { id: "a$i", kind: .Explain, prompt: "", answer: "", at: "", verdict })
+    }
+    mint.model.Session {
+        id: "s",
+        class_id: "c",
+        topic_id: "a",
+        kind: .Learn,
+        phase: .Wrap,
+        started_at: "",
+        ended_at: .None,
+        brief: .None,
+        prompts: mint.model.CheckTexts.empty(),
+        code_checks: .None,
+        attempts,
+        wrap: .None,
+    }
+}
+
+priv fn passes(n: u64) -> Vec<Option<mint.model.VerdictResult>> {
+    let out: Vec<Option<mint.model.VerdictResult>> = []
+    for _ in 0..n {
+        out.push(.Some(.Pass))
+    }
+    out
+}
+
+test "independence rises as the learner needs less help, and needs evidence first" {
+    let few = compute_independence([ev(1, 3, false, 3), ev(2, 3, false, 3)], [], [])
+    assert few.level == 0
+    assert few.default_rung == 3
+    // A Guided learner (hint by default) who never needs more help moves up.
+    let self_sufficient = compute_independence(asks(12, 3, false, 3), [], [])
+    assert self_sufficient.level == 2
+    assert self_sufficient.default_rung == 1
+    // ...but full independence also needs passed checks.
+    assert compute_independence(asks(12, 3, false, 3), [judged(passes(6))], []).level == 3
+    // Escalating two rungs to a full explanation every time keeps support high.
+    assert compute_independence(asks(12, 4, true, 2), [], []).level == 0
+    // One extra rung each time costs half the credit.
+    assert compute_independence(asks(12, 4, true, 3), [], []).level == 1
+}
+
+test "counts only the final rung of an escalated ask" {
+    let events = [
+        mint.model.HelpEvent { id: "h1", at: "2026-01-01T00:00:01Z", thread_id: "t", rung: 2, default_rung: 2, escalated: false },
+        mint.model.HelpEvent { id: "h2", at: "2026-01-01T00:00:02Z", thread_id: "t", rung: 3, default_rung: 2, escalated: true },
+        mint.model.HelpEvent { id: "h3", at: "2026-01-01T00:00:03Z", thread_id: "t", rung: 4, default_rung: 2, escalated: true },
+    ]
+    assert compute_independence(events, [], []).asks == 1
+}
+
+test "scores, levels and reasons match the TS engine" {
+    let mixed: Vec<Option<mint.model.VerdictResult>> = [.Some(.Pass), .Some(.Partial), .Some(.Fail), .Some(.Pass), .None, .Some(.Pass), .Some(.Pass)]
+    let mostly_failed: Vec<Option<mint.model.VerdictResult>> = []
+    for _ in 0..13 {
+        mostly_failed.push(.Some(.Fail))
+    }
+    mostly_failed.push(.Some(.Pass))
+    let later: Vec<Option<mint.model.VerdictResult>> = [.Some(.Fail)]
+    for _ in 0..11 {
+        later.push(.Some(.Pass))
+    }
+    let window: Vec<mint.model.HelpEvent> = asks(25, 3, false, 3)
+    window.push(mint.model.HelpEvent { id: "x1", at: "2026-01-01T00:00:30Z", thread_id: "t24", rung: 4, default_rung: 3, escalated: true })
+    window.push(mint.model.HelpEvent { id: "x2", at: "2026-01-01T00:00:31Z", thread_id: "tz", rung: 2, default_rung: 1, escalated: true })
+    let cases: Vec<(Vec<mint.model.HelpEvent>, Vec<mint.model.Session>, u8, f64, u8, u64, str)> = [
+        ([ev(1, 3, false, 3), ev(2, 3, false, 3)], [], 0, 0.7, 3, 2, "Not enough evidence yet (2 of 5 questions or checks). Support stays generous until mint knows you better."),
+        (asks(12, 3, false, 3), [], 2, 0.7, 1, 12, "You asked for more help on 0 of your last 12 questions. So the tutor now starts with a pointer to the passage."),
+        (
+            asks(12, 3, false, 3),
+            [judged(passes(6))],
+            3,
+            1.0,
+            1,
+            12,
+            "You asked for more help on 0 of your last 12 questions, and passed 100% of 6 recent checks. So the tutor now starts with a pointer to the passage.",
+        ),
+        (asks(12, 4, true, 2), [], 0, 0.0, 3, 12, "You asked for more help on 12 of your last 12 questions. So the tutor now starts with a hint."),
+        (asks(12, 4, true, 3), [], 1, 0.35, 2, 12, "You asked for more help on 12 of your last 12 questions. So the tutor now starts with a guiding question."),
+        ([], [judged(mixed)], 1, 0.53, 2, 0, "You have not asked questions recently, and passed 67% of 6 recent checks. So the tutor now starts with a guiding question."),
+        ([], [judged(passes(5))], 2, 0.8, 1, 0, "You have not asked questions recently, and passed 100% of 5 recent checks. So the tutor now starts with a pointer to the passage."),
+        (
+            [mint.model.HelpEvent { id: "h1", at: "2026-01-01T00:00:01Z", thread_id: "t", rung: 2, default_rung: 2, escalated: false }],
+            [judged([.Some(.Pass), .Some(.Fail), .Some(.Pass), .Some(.Pass)])],
+            2,
+            0.88,
+            1,
+            1,
+            "You asked for more help on 0 of your last 1 question, and passed 75% of 4 recent checks. So the tutor now starts with a pointer to the passage.",
+        ),
+        ([], [judged(mostly_failed)], 0, 0.07, 3, 0, "You have not asked questions recently, and passed 8% of 12 recent checks. So the tutor now starts with a hint."),
+        ([], [judged(passes(3)), judged(later)], 2, 0.73, 1, 0, "You have not asked questions recently, and passed 92% of 12 recent checks. So the tutor now starts with a pointer to the passage."),
+        (window, [], 2, 0.66, 1, 20, "You asked for more help on 2 of your last 20 questions. So the tutor now starts with a pointer to the passage."),
+        ([], [], 0, 0.0, 3, 0, "Not enough evidence yet (0 of 5 questions or checks). Support stays generous until mint knows you better."),
+    ]
+    for (events, sessions, level, score, rung, ask_count, reason) in cases {
+        let state = compute_independence(events, sessions, [])
+        assert state.level == level
+        assert state.score == score
+        assert state.default_rung == rung
+        assert state.asks == ask_count
+        assert state.reason == reason
+    }
+}
+
+test "the history keeps the score trend, one point per change or hour" {
+    let point = mint.model.ScorePoint { at: "2026-01-01T00:00:00.000Z", score: 0.5 }
+    assert append_history([point.clone()], 0.5, stamp("2026-01-01T00:59:59.999Z")) == [point.clone()]
+    assert append_history([point.clone()], 0.5, stamp("2026-01-01T01:00:00.000Z")) == [point.clone(), mint.model.ScorePoint { at: "2026-01-01T01:00:00.000Z", score: 0.5 }]
+    assert append_history([point.clone()], 0.6, stamp("2026-01-01T00:10:00.000Z")) == [point.clone(), mint.model.ScorePoint { at: "2026-01-01T00:10:00.000Z", score: 0.6 }]
+    assert append_history([], 0.0, stamp("2026-01-01T00:10:00.000Z")) == [mint.model.ScorePoint { at: "2026-01-01T00:10:00.000Z", score: 0.0 }]
+    let long: Vec<mint.model.ScorePoint> = []
+    for i in 0..120 {
+        long.push(mint.model.ScorePoint { at: "p$i", score: i.to_f64() / 1000.0 })
+    }
+    let capped = append_history(long, 0.9, stamp("2026-01-01T00:00:00Z"))
+    assert capped.len() == MAX_HISTORY && capped[0].at == "p1" && capped[119].at == "2026-01-01T00:00:00.000Z"
+    // The history comes back with the state unchanged.
+    assert compute_independence([], [], [point.clone()]).history == [point]
+}
+
+test "help events keep the last two thousand" {
+    let events: Vec<mint.model.HelpEvent> = []
+    for i in 0..MAX_HELP_EVENTS {
+        events.push(mint.model.HelpEvent { id: "h$i", at: "", thread_id: "t", rung: 4, default_rung: 4, escalated: false })
+    }
+    let kept = append_help_event(events, mint.model.HelpEvent { id: "new", at: "", thread_id: "t", rung: 4, default_rung: 4, escalated: false })
+    assert kept.len() == MAX_HELP_EVENTS && kept[0].id == "h1" && kept[MAX_HELP_EVENTS - 1].id == "new"
+    assert append_help_event([], ev(1, 3, false, 3)).len() == 1
+}
+
+test "levels have names and starting rungs" {
+    let names = ["Guided", "Supported", "Coached", "Independent"]
+    let rungs: Vec<u8> = [mint.model.RUNG_HINT, mint.model.RUNG_GUIDING_QUESTION, mint.model.RUNG_POINTER, mint.model.RUNG_POINTER]
+    for level in 0..4 {
+        assert level_name(level.to_u8()) == names[level]
+        assert level_default_rung(level.to_u8()) == rungs[level]
+    }
+}
+
+test "the score stays in [0, 1] and the level in 0..3" (seed: u64, mut t: std.Tape) {
+    let events: Vec<mint.model.HelpEvent> = []
+    for i in 0..t.uint_span(0, 30) {
+        let rung = t.uint_span(1, 4).to_u8()
+        let default_rung = t.uint_span(1, 4).to_u8()
+        let thread = "t${t.uint_span(0, 3)}"
+        let at = "2026-01-01T00:00:${std.num.min(i, 59) + 10}Z"
+        events.push(mint.model.HelpEvent { id: "h$i", at, thread_id: thread, rung, default_rung, escalated: t.bool() })
+    }
+    let results: Vec<Option<mint.model.VerdictResult>> = []
+    for _ in 0..t.uint_span(0, 30) {
+        let r: Option<mint.model.VerdictResult> = match t.pick(4) {
+            0 => .Some(.Pass),
+            1 => .Some(.Partial),
+            2 => .Some(.Fail),
+            _ => .None,
+        }
+        results.push(r)
+    }
+    let state = compute_independence(events, [judged(results)], [])
+    assert state.score >= 0.0 && state.score <= 1.0
+    assert state.level <= 3
+    assert state.asks <= RECENT_ASKS
+    assert state.default_rung == level_default_rung(state.level)
+}

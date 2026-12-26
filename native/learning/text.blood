@@ -1,0 +1,262 @@
+namespace mint.learning
+
+// Text rules shared by the curriculum and the records: slugs, section matching and clipping, each
+// matching what the Electron app computes so ids and matches stay the same.
+
+/// The default `max` of `slugify`.
+priv const SLUG_MAX: u64 = 48
+
+/// ASCII fold of U+00A0..U+023F, one byte per code point, 32 per row: the letter or digit NFKD
+/// leaves once combining marks are stripped, `*` for a code point that leaves several, `.` for
+/// none. Generated from Unicode's NFKD, as the TS `slugify` applies it.
+priv const LATIN_FOLD: [str; 13] = [
+    "..........a.......23.....1o.***.",
+    "aaaaaa.ceeeeiiii.nooooo..uuuuy..",
+    "aaaaaa.ceeeeiiii.nooooo..uuuuy.y",
+    "aaaaaaccccccccdd..eeeeeeeeeegggg",
+    "gggghh..iiiiiiiii.**jjkk.llllll*",
+    "*..nnnnnn*..oooooo..rrrrrrssssss",
+    "sstttt..uuuuuuuuuuuuwwyyyzzzzzzs",
+    "................................",
+    "oo.............uu...............",
+    "....*********aaiioouuuuuuuuuu.aa",
+    "aa....ggkkoooo..j***gg..nnaa....",
+    "aaaaeeeeiiiioooorrrruuuusstt..hh",
+    "......aaeeooooooooyy............",
+]
+
+/// The same fold for Latin Extended Additional, U+1E00..U+1EFF (Vietnamese and others).
+priv const LATIN_ADDITIONAL_FOLD: [str; 8] = [
+    "aabbbbbbccddddddddddeeeeeeeeeeff",
+    "gghhhhhhhhhhiiiikkkkkkllllllllmm",
+    "mmmmnnnnnnnnoooooooopppprrrrrrrr",
+    "ssssssssssttttttttuuuuuuuuuuvvvv",
+    "wwwwwwwwwwxxxxyyzzzzzzhtwy*s....",
+    "aaaaaaaaaaaaaaaaaaaaaaaaeeeeeeee",
+    "eeeeeeeeiiiioooooooooooooooooooo",
+    "oooouuuuuuuuuuuuuuyyyyyyyy......",
+]
+
+priv fn fold_row(rows: [str], at: u64) -> u8 {
+    rows[at / 32].byte(at % 32)
+}
+
+/// What NFKD and mark stripping turn a lowercased scalar into, as text whose ASCII letters and
+/// digits are all `slugify` keeps. Scripts with no Latin decomposition give the empty string.
+priv fn ascii_fold(c: u32) -> str {
+    if c < 0x80 {
+        return std.text.from_scalar(c)
+    }
+    let mark: u8 = '*'
+    let none: u8 = '.'
+    let byte: u8 = none
+    if c >= 0xA0 && c < 0x240 {
+        byte = fold_row(LATIN_FOLD, (c - 0xA0).to_u64())
+    } else if c >= 0x1E00 && c < 0x1F00 {
+        byte = fold_row(LATIN_ADDITIONAL_FOLD, (c - 0x1E00).to_u64())
+    } else if c >= 0xFF01 && c <= 0xFF5E {
+        // Fullwidth forms decompose to ASCII.
+        return std.text.ascii_lower_str(std.text.from_scalar(c - 0xFEE0))
+    } else if c >= 0xFB00 && c <= 0xFB06 {
+        return ligature_fold(c)
+    }
+    if byte == mark {
+        return several_fold(c)
+    }
+    if byte == none {
+        return ""
+    }
+    std.text.from_scalar(byte.to_u32())
+}
+
+priv fn ligature_fold(c: u32) -> str {
+    match c {
+        0xFB00 => "ff",
+        0xFB01 => "fi",
+        0xFB02 => "fl",
+        0xFB03 => "ffi",
+        0xFB04 => "ffl",
+        _ => "st",
+    }
+}
+
+/// The code points marked `*` in the fold tables.
+priv fn several_fold(c: u32) -> str {
+    match c {
+        0xBC => "1-4",
+        0xBD => "1-2",
+        0xBE => "3-4",
+        0x132 | 0x133 => "ij",
+        0x13F | 0x140 => "l-",
+        0x149 => "-n",
+        0x1C4 | 0x1C5 | 0x1C6 | 0x1F1 | 0x1F2 | 0x1F3 => "dz",
+        0x1C7 | 0x1C8 | 0x1C9 => "lj",
+        0x1CA | 0x1CB | 0x1CC => "nj",
+        0x1E9A => "a-",
+        _ => "",
+    }
+}
+
+priv fn is_slug_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+/// A URL- and file-safe id from `text`: lowercase ASCII letters and digits joined by single
+/// hyphens, at most `max` bytes, `item` when nothing is left (TS `slugify`). Accented Latin letters
+/// lose their marks; other scripts drop out.
+priv fn slugify(text: str, max: u64) -> str {
+    let out = ""
+    let gap = false
+    let lowered = std.text.lower(text)
+    let at: u64 = 0
+    while at < lowered.len() {
+        let d = std.text.decode_char(lowered, at)
+        at += d.len
+        let folded = ascii_fold(d.c)
+        if folded.is_empty() {
+            gap = true
+        }
+        for i in 0..folded.len() {
+            let b = folded.byte(i)
+            if is_slug_byte(b) {
+                if gap && !out.is_empty() {
+                    out.push("-")
+                }
+                gap = false
+                out.push(std.text.from_scalar(b.to_u32()))
+            } else {
+                gap = true
+            }
+        }
+    }
+    let cut = std.num.min(out.len(), max)
+    let end = cut
+    while end > 0 && out.byte(end - 1) == '-' {
+        end -= 1
+    }
+    if end == 0 {
+        return "item"
+    }
+    out[0..end].clone()
+}
+
+/// `slugify` with the TS default length.
+priv fn slugify_default(text: str) -> str {
+    slugify(text, SLUG_MAX)
+}
+
+/// The length JavaScript reports for `s`: UTF-16 code units.
+priv fn js_length(s: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        n += if d.len == 4 { 2 } else { 1 }
+        at += d.len
+    }
+    n
+}
+
+/// `s` cut to at most `max` UTF-16 units, as `slice(0, max)` limits it, without splitting a
+/// character.
+pub fn clip(s: str, max: u64) -> str {
+    let units: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        // A four-byte UTF-8 sequence is an astral character: two UTF-16 units.
+        let d = std.text.decode_char(s, at)
+        let w: u64 = if d.len == 4 { 2 } else { 1 }
+        if units + w > max {
+            return s[0..at].clone()
+        }
+        units += w
+        at += d.len
+    }
+    s.clone()
+}
+
+/// Page locators the section matcher reads as "p": `page 12`, `pp. 12`, `p.12`.
+priv const PAGE_WORDS: [str; 6] = ["pages", "page", "pp.", "pp", "p.", "p"]
+
+/// `s` with a leading page word before a digit spelled `p ` (TS
+/// `/^(?:pages?|pp?\.?)\s*(?=\d)/`).
+priv fn page_prefix(s: str) -> str {
+    for word in PAGE_WORDS {
+        if !s.starts_with(word) {
+            continue
+        }
+        let at = word.len()
+        while at < s.len() {
+            let d = std.text.decode_char(s, at)
+            if !std.text.is_whitespace(d.c) {
+                break
+            }
+            at += d.len
+        }
+        if at < s.len() && std.text.is_ascii_digit(s.byte(at)) {
+            return "p ${s[at..]}"
+        }
+    }
+    s.clone()
+}
+
+/// The form section labels are compared in: lowercase, page words as `p`, runs of anything but
+/// letters, digits and `:` as one space, trimmed.
+priv fn section_key(s: str) -> str {
+    let lowered = page_prefix(std.text.lower(s))
+    let out = ""
+    let gap = false
+    let at: u64 = 0
+    while at < lowered.len() {
+        let d = std.text.decode_char(lowered, at)
+        if std.text.is_alphanumeric(d.c) || d.c == ':' {
+            if gap && !out.is_empty() {
+                out.push(" ")
+            }
+            gap = false
+            out.push(lowered[at..at + d.len])
+        } else {
+            gap = true
+        }
+        at += d.len
+    }
+    out
+}
+
+/// The section label a reference means, tolerating `p.12` for `p. 12`, case and punctuation in any
+/// script (TS `matchSection`): an exact match, else the first label containing the reference
+/// (`eigen` means `Eigenvalues`), else the longest label the reference contains (`p. 25-27` means
+/// `p. 25`, not `p. 2`).
+pub fn match_section(wanted: str, labels: [str]) -> Option<str> {
+    let w = section_key(wanted)
+    if w.is_empty() {
+        return .None
+    }
+    let keys: Vec<str> = []
+    for label in labels {
+        keys.push(section_key(label))
+    }
+    for i in 0..labels.len() {
+        if !keys[i].is_empty() && keys[i] == w {
+            return .Some(labels[i].clone())
+        }
+    }
+    for i in 0..labels.len() {
+        if !keys[i].is_empty() && keys[i].contains(w) {
+            return .Some(labels[i].clone())
+        }
+    }
+    let best: Option<u64> = .None
+    let best_len: u64 = 0
+    for i in 0..labels.len() {
+        let n = js_length(keys[i])
+        if n > 0 && w.contains(keys[i]) && (best.is_none() || n > best_len) {
+            best = .Some(i)
+            best_len = n
+        }
+    }
+    match best {
+        .Some(i) => .Some(labels[i].clone()),
+        .None => .None,
+    }
+}

@@ -1,0 +1,296 @@
+namespace mint.learning
+
+// Deterministic learning rules (`src/main/learning/engine.ts`). Models judge single answers; these
+// functions decide what that evidence means for progress, so the learner can always be told why
+// something changed.
+
+/// The spaced-review ladder in days: storage strength over fluency. `TopicProgress.review_stage`
+/// indexes it.
+pub const REVIEW_DAYS: [u64; 6] = [1, 3, 7, 14, 30, 60]
+
+/// Milliseconds in a day.
+pub const DAY_MS: i64 = 86_400_000
+
+priv const NS_PER_MS: i64 = 1_000_000
+
+/// `t` in milliseconds since the epoch.
+priv fn epoch_ms(t: std.time.Timestamp) -> i64 {
+    t.ns / NS_PER_MS
+}
+
+/// A stored ISO timestamp in milliseconds, or `.None` when it does not parse (where JavaScript's
+/// `Date` would give `NaN`, which every comparison treats as false).
+priv fn iso_ms(iso: str) -> Option<i64> {
+    match try std.time.parse_rfc3339(iso) {
+        .Ok(t) => .Some(epoch_ms(t)),
+        .Err(_) => .None,
+    }
+}
+
+priv fn days_after(now: std.time.Timestamp, days: u64) -> str {
+    mint.model.iso(std.time.Timestamp { ns: now.ns + days.to_i64() * DAY_MS * NS_PER_MS })
+}
+
+/// JavaScript truthiness of an optional string: present and not empty.
+priv fn is_set(s: Option<str>) -> bool {
+    s is .Some(v) && !v.is_empty()
+}
+
+/// Every topic of a plan, in plan order.
+pub fn all_topics(curriculum: Option<mint.model.Curriculum>) -> Vec<mint.model.Topic> {
+    let out: Vec<mint.model.Topic> = []
+    if curriculum is .Some(plan) {
+        for m in plan.milestones {
+            for t in m.topics {
+                out.push(t.clone())
+            }
+        }
+    }
+    out
+}
+
+/// The topic with `topic_id`, if the plan has it.
+pub fn find_topic(curriculum: Option<mint.model.Curriculum>, topic_id: str) -> Option<mint.model.Topic> {
+    if curriculum is .Some(plan) {
+        for m in plan.milestones {
+            for t in m.topics {
+                if t.id == topic_id {
+                    return .Some(t.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Progress for a topic nothing has happened to yet.
+pub fn empty_progress(topic_id: str) -> mint.model.TopicProgress {
+    mint.model.TopicProgress {
+        topic_id: topic_id.clone(),
+        status: .Locked,
+        checks: mint.model.CheckStates.unpassed(),
+        required: .None,
+        review_stage: 0,
+        next_review_at: .None,
+        last_studied_at: .None,
+    }
+}
+
+/// The state of one check.
+pub fn check_state(checks: mint.model.CheckStates, kind: mint.model.CheckKind) -> mint.model.CheckState {
+    match kind {
+        .Explain => checks.explain.clone(),
+        .Apply => checks.apply.clone(),
+        .Distinguish => checks.distinguish.clone(),
+    }
+}
+
+priv fn set_check_state(mut checks: mint.model.CheckStates, kind: mint.model.CheckKind, move state: mint.model.CheckState) {
+    match kind {
+        .Explain => {
+            checks.explain = state
+        },
+        .Apply => {
+            checks.apply = state
+        },
+        .Distinguish => {
+            checks.distinguish = state
+        },
+    }
+}
+
+priv fn all_passed(checks: mint.model.CheckStates, kinds: [mint.model.CheckKind]) -> bool {
+    for kind in kinds {
+        if !check_state(checks, kind).passed {
+            return false
+        }
+    }
+    true
+}
+
+/// Mastered: every check the topic's lessons asked for has passed (all three, unless a lighter
+/// study depth set fewer).
+pub fn is_mastered(p: mint.model.TopicProgress) -> bool {
+    match p.required {
+        .Some(kinds) => all_passed(p.checks, kinds),
+        .None => all_passed(p.checks, mint.model.CheckKind.all()),
+    }
+}
+
+priv fn mastered_in(progress: Map<str, mint.model.TopicProgress>, topic_id: str) -> bool {
+    progress.get_view(topic_id) is .Some(p) && is_mastered(p)
+}
+
+priv fn prerequisites_mastered(topic: mint.model.Topic, progress: Map<str, mint.model.TopicProgress>) -> bool {
+    for pre in topic.prerequisites {
+        if !mastered_in(progress, pre) {
+            return false
+        }
+    }
+    true
+}
+
+/// Mastery starts the review ladder, once.
+priv fn schedule_first_review(move p: mint.model.TopicProgress, now: std.time.Timestamp) -> mint.model.TopicProgress {
+    if !is_mastered(p) || is_set(p.next_review_at) {
+        return p
+    }
+    mint.model.TopicProgress { review_stage: 0, next_review_at: .Some(days_after(now, REVIEW_DAYS[0])), ..p }
+}
+
+/// A lesson sets the checks its topic must pass (the study depth's, plus any the lesson already
+/// reached). Fewer checks can master a topic on the spot; a mastered topic stays mastered when a
+/// later setting asks for more.
+pub fn require_checks(move p: mint.model.TopicProgress, checks: [mint.model.CheckKind], now: std.time.Timestamp) -> mint.model.TopicProgress {
+    if is_mastered(p) || checks.is_empty() {
+        return p
+    }
+    schedule_first_review(mint.model.TopicProgress { required: .Some(checks.to_vec()), ..p }, now)
+}
+
+priv fn derived_status(topic: mint.model.Topic, p: mint.model.TopicProgress, progress: Map<str, mint.model.TopicProgress>) -> mint.model.TopicStatus {
+    if is_mastered(p) {
+        return .Mastered
+    }
+    if !prerequisites_mastered(topic, progress) {
+        return if is_set(p.last_studied_at) { .InProgress } else { .Locked }
+    }
+    let any_passed = p.checks.explain.passed || p.checks.apply.passed || p.checks.distinguish.passed
+    if is_set(p.last_studied_at) || any_passed { .InProgress } else { .Available }
+}
+
+/// Every topic's progress with its status derived from the plan and the recorded evidence; a
+/// topic is available once its prerequisites are mastered. Only the plan's topics are returned.
+pub fn recompute_progress(curriculum: Option<mint.model.Curriculum>, existing: Map<str, mint.model.TopicProgress>) -> Map<str, mint.model.TopicProgress> {
+    let topics = all_topics(curriculum)
+    let out: Map<str, mint.model.TopicProgress> = Map.new()
+    for t in topics {
+        out.insert(t.id.clone(), existing.lookup(t.id) ?? empty_progress(t.id))
+    }
+    // Mastery reads only checks, so every status can come from the copies before any is set.
+    let statuses: Vec<mint.model.TopicStatus> = []
+    for t in topics {
+        let status: mint.model.TopicStatus = match out.get_view(t.id) {
+            .Some(p) => derived_status(t, p, out),
+            .None => .Locked,
+        }
+        statuses.push(status)
+    }
+    for i in 0..topics.len() {
+        let id = topics[i].id.clone()
+        if out.lookup(id) is .Some(p) {
+            out.insert(id, mint.model.TopicProgress { status: statuses[i], ..p })
+        }
+    }
+    out
+}
+
+/// Stored progress after a plan change: recomputed for the plan's topics, kept as stored for
+/// topics the plan dropped, so a topic that returns later is still mastered and on schedule.
+pub fn refresh_progress(curriculum: Option<mint.model.Curriculum>, move stored: Map<str, mint.model.TopicProgress>) -> Map<str, mint.model.TopicProgress> {
+    let fresh = recompute_progress(curriculum, stored)
+    for id in fresh.keys_view() {
+        if fresh.lookup(id) is .Some(p) {
+            stored.insert(id.clone(), p)
+        }
+    }
+    stored
+}
+
+/// The first unmastered topic whose prerequisites are all mastered, preferring one in progress.
+pub fn next_topic_id(curriculum: Option<mint.model.Curriculum>, progress: Map<str, mint.model.TopicProgress>) -> Option<str> {
+    let topics = all_topics(curriculum)
+    for t in topics {
+        if progress.get_view(t.id) is .Some(p) && p.status == .InProgress && prerequisites_mastered(t, progress) {
+            return .Some(t.id.clone())
+        }
+    }
+    for t in topics {
+        if progress.get_view(t.id) is .Some(p) && p.status == .Available {
+            return .Some(t.id.clone())
+        }
+    }
+    .None
+}
+
+/// Mastered topics whose review date has come, soonest first.
+pub fn reviews_due(progress: Map<str, mint.model.TopicProgress>, now: std.time.Timestamp) -> Vec<str> {
+    let now_ms = epoch_ms(now)
+    let due: Vec<(str, str)> = []
+    for p in progress.values_view() {
+        if p.status != .Mastered {
+            continue
+        }
+        let .Some(at) = p.next_review_at else {
+            continue
+        }
+        if iso_ms(at) is .Some(ms) && ms <= now_ms {
+            due.push((at.clone(), p.topic_id.clone()))
+        }
+    }
+    due.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<str> = []
+    for d in due {
+        out.push(d.1.clone())
+    }
+    out
+}
+
+/// What `/lesson` with no argument opens: the first review due, else the next topic.
+pub fn next_lesson(curriculum: Option<mint.model.Curriculum>, progress: Map<str, mint.model.TopicProgress>, now: std.time.Timestamp) -> Option<str> {
+    let due = reviews_due(progress, now)
+    if due.get_cloned(0) is .Some(id) {
+        return .Some(id)
+    }
+    next_topic_id(curriculum, progress)
+}
+
+/// One judged check applied to a topic. In a learn session a pass marks the check, and passing
+/// every required check masters the topic and schedules its first review. A review session only
+/// marks the topic studied: its outcome is applied when it finishes.
+pub fn apply_check(move p: mint.model.TopicProgress, kind: mint.model.CheckKind, passed: bool, session: mint.model.Session, now: std.time.Timestamp) -> mint.model.TopicProgress {
+    let at = mint.model.iso(now)
+    let next = mint.model.TopicProgress { last_studied_at: .Some(at.clone()), ..p }
+    if session.kind == .Learn {
+        if passed {
+            set_check_state(mut next.checks, kind, mint.model.CheckState { passed: true, at: .Some(at), session_id: .Some(session.id.clone()) })
+        }
+        return schedule_first_review(move next, now)
+    }
+    next
+}
+
+/// A finished review: passing every check climbs one stage of the ladder; anything else restarts
+/// it at one day but keeps mastery, since the learner once showed it.
+pub fn apply_review_outcome(move p: mint.model.TopicProgress, all_passed: bool, now: std.time.Timestamp) -> mint.model.TopicProgress {
+    let stage = if all_passed { std.num.min(p.review_stage + 1, REVIEW_DAYS.len() - 1) } else { 0 }
+    mint.model.TopicProgress {
+        review_stage: stage,
+        last_studied_at: .Some(mint.model.iso(now)),
+        next_review_at: .Some(days_after(now, REVIEW_DAYS[stage])),
+        ..p
+    }
+}
+
+/// When a review is due, as the lesson list says it: "due now", "due today", "due tomorrow",
+/// "due in N days"; empty with no date or one that does not parse.
+pub fn due_label(at: Option<str>, now: std.time.Timestamp) -> str {
+    let .Some(iso) = at else {
+        return ""
+    }
+    let .Some(ms) = iso_ms(iso) else {
+        return ""
+    }
+    let diff = ms - epoch_ms(now)
+    if diff <= 0 {
+        return "due now"
+    }
+    let days = std.f64.round(diff.to_f64() / DAY_MS.to_f64()).to_i64()
+    if days <= 0 {
+        return "due today"
+    }
+    if days == 1 {
+        return "due tomorrow"
+    }
+    "due in $days days"
+}

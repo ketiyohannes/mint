@@ -1,0 +1,329 @@
+namespace mint.learning
+
+// Turning a model-proposed plan into a valid curriculum (`src/main/learning/curriculum.ts`). Code,
+// not the model, guarantees what the rest of the app relies on: unique, stable topic ids;
+// prerequisites that exist and form a DAG; source references that point at real sources and
+// sections. Every repair is reported so the learner sees what changed.
+
+/// How many removed lessons a plan remembers.
+pub const MAX_REMOVED: u64 = 40
+
+/// Shown when validation leaves no lessons.
+pub const EMPTY_PLAN: str = "The plan came back empty. Try again."
+
+priv const UNTITLED_TOPIC: str = "Untitled topic"
+priv const TOPIC_ID_MAX: u64 = 40
+priv const MILESTONE_SLUG_MAX: u64 = 24
+
+/// A topic as the model proposed it (already schema-valid). `id` is the model's own handle, which
+/// prerequisites may use.
+@derive(std.Json, std.Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct RawTopic {
+    @std.Json(omit_empty: true)
+    pub id: Option<str>,
+    pub title: str,
+    pub objective: str,
+    pub prerequisites: Vec<str>,
+    pub sources: Vec<mint.model.SourceRef>,
+    pub practice: str,
+    pub gate: str,
+}
+
+@derive(std.Json, std.Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct RawMilestone {
+    pub title: str,
+    pub deliverable: str,
+    pub topics: Vec<RawTopic>,
+}
+
+/// A plan as the model proposed it (already schema-valid).
+@derive(std.Json, std.Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct RawCurriculum {
+    pub summary: str,
+    pub project: Option<mint.model.Project>,
+    pub assumptions: Vec<str>,
+    pub cadence: str,
+    pub milestones: Vec<RawMilestone>,
+}
+
+/// What validation needs to know about one of the class's sources.
+@derive(std.Eq, Show)
+pub struct SourceIndex {
+    pub source_id: str,
+    pub title: str,
+    /// Section labels in source order; the first is "the start".
+    pub section_labels: Vec<str>,
+}
+
+/// A validated plan and the plain-language repairs code made to it.
+@derive(std.Eq, Show)
+pub struct PlanCheck {
+    pub curriculum: mint.model.Curriculum,
+    pub repairs: Vec<str>,
+}
+
+priv fn title_key(title: str) -> str {
+    std.text.lower(title.trim())
+}
+
+priv fn add_alias(mut alias: Map<str, str>, key: str, id: str) {
+    // First definition wins: a reused id or title must not hijack earlier references.
+    if !key.is_empty() && !alias.contains(key) {
+        alias.insert(key.clone(), id.clone())
+    }
+}
+
+priv fn unique_id(used: Set<str>, base: str) -> str {
+    if !used.contains(base) {
+        return base.clone()
+    }
+    loop (n: u64 = 2) {
+        let candidate = "$base-$n"
+        if !used.contains(candidate) {
+            break candidate
+        }
+        continue(n + 1)
+    }
+}
+
+/// Topic ids the plan already used, by lowercased trimmed title; a later duplicate title wins.
+priv fn previous_ids(previous: Option<mint.model.Curriculum>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for t in all_topics(previous) {
+        out.insert(title_key(t.title), t.id.clone())
+    }
+    out
+}
+
+priv fn resolve_prerequisites(topic: mint.model.Topic, position: u64, topics: [mint.model.Topic], alias: Map<str, str>, order: Map<str, u64>, mut repairs: Vec<str>) -> Vec<str> {
+    let resolved: Vec<str> = []
+    for p in topic.prerequisites {
+        let target: Option<str> = match alias.lookup(title_key(p)) {
+            .Some(id) => .Some(id),
+            .None => alias.lookup(slugify(p, TOPIC_ID_MAX)),
+        }
+        let .Some(id) = target else {
+            repairs.push("\"${topic.title}\": removed unknown prerequisite \"$p\".")
+            continue
+        }
+        if id == topic.id {
+            continue
+        }
+        let at = order.lookup(id) ?? 0
+        if at > position {
+            repairs.push("\"${topic.title}\": removed prerequisite \"${topics[at].title}\" because it comes later (it would create a loop).")
+            continue
+        }
+        if !resolved.contains(id) {
+            resolved.push(id)
+        }
+    }
+    resolved
+}
+
+priv fn resolve_sources(topic: mint.model.Topic, sources: [SourceIndex], by_id: Map<str, u64>, mut repairs: Vec<str>) -> Vec<mint.model.SourceRef> {
+    let valid: Vec<mint.model.SourceRef> = []
+    for r in topic.sources {
+        let .Some(at) = by_id.lookup(r.source_id) else {
+            repairs.push("\"${topic.title}\": removed a reference to a source that does not exist.")
+            continue
+        }
+        let src = sources[at].clone()
+        let found = match_section(r.section, src.section_labels)
+        let section = match found {
+            .Some(label) => label,
+            .None => {
+                repairs.push("\"${topic.title}\": section \"${r.section}\" not found in \"${src.title}\"; pointed to the start instead.")
+                src.section_labels.get_cloned(0) ?? ""
+            },
+        }
+        // The model writes "" for no note; the plan stores none.
+        let note: Option<str> = if r.note is .Some(n) && !n.is_empty() { .Some(n.clone()) } else { .None }
+        valid.push(mint.model.SourceRef { source_id: r.source_id.clone(), section, note })
+    }
+    valid
+}
+
+/// The removed lessons a new plan still remembers: all but those it plans again (the learner
+/// asked for them back).
+priv fn removed_after(previous: Option<mint.model.Curriculum>, topics: [mint.model.Topic]) -> Vec<str> {
+    let planned: Set<str> = Set.new()
+    for t in topics {
+        planned.insert(title_key(t.title))
+    }
+    let out: Vec<str> = []
+    if previous is .Some(plan) {
+        for title in plan.removed {
+            if !planned.contains(title_key(title)) {
+                out.push(title.clone())
+            }
+        }
+    }
+    out
+}
+
+/// A model-proposed plan made valid, with the repairs that took (TS `validateCurriculum`). Topic
+/// ids stay those of `previous` for the same title, so progress carries over; `version` is one past
+/// `previous`. A plan with no milestones left is the caller's `EMPTY_PLAN` error.
+pub fn validate_curriculum(raw: RawCurriculum, sources: [SourceIndex], previous: Option<mint.model.Curriculum>, now: std.time.Timestamp) -> PlanCheck {
+    let repairs: Vec<str> = []
+    let used: Set<str> = Set.new()
+    // Any handle the model used (its id, the title, the title's slug) to the final id.
+    let alias: Map<str, str> = Map.new()
+    let previous_by_title = previous_ids(previous)
+
+    let flat: Vec<mint.model.Topic> = []
+    let shells: Vec<(mint.model.Milestone, u64)> = []
+    for mi in 0..raw.milestones.len() {
+        let rm = raw.milestones[mi].clone()
+        let count: u64 = 0
+        for rt in rm.topics {
+            let trimmed = rt.title.trim()
+            let title = if trimmed.is_empty() { UNTITLED_TOPIC } else { trimmed }
+            let handle = if rt.id is .Some(id) && !id.is_empty() { id.clone() } else { title.clone() }
+            let base = previous_by_title.lookup(std.text.lower(title)) ?? slugify(handle, TOPIC_ID_MAX)
+            let id = unique_id(used, base)
+            used.insert(id.clone())
+            if rt.id is .Some(own) && !own.is_empty() {
+                add_alias(mut alias, title_key(own), id)
+            }
+            add_alias(mut alias, std.text.lower(title), id)
+            add_alias(mut alias, slugify(title, TOPIC_ID_MAX), id)
+            flat.push(mint.model.Topic {
+                id,
+                title,
+                objective: rt.objective.trim(),
+                prerequisites: rt.prerequisites.clone(),
+                sources: rt.sources.clone(),
+                practice: rt.practice.trim(),
+                gate: rt.gate.trim(),
+            })
+            count += 1
+        }
+        if count == 0 {
+            repairs.push("Dropped empty milestone \"${rm.title}\".")
+            continue
+        }
+        let shell = mint.model.Milestone {
+            id: "m${mi + 1}-${slugify(rm.title, MILESTONE_SLUG_MAX)}",
+            title: rm.title.trim(),
+            deliverable: rm.deliverable.trim(),
+            topics: [],
+        }
+        shells.push((shell, count))
+    }
+
+    let order: Map<str, u64> = Map.new()
+    for i in 0..flat.len() {
+        order.insert(flat[i].id.clone(), i)
+    }
+    // Only earlier topics stay as prerequisites, so the graph is a DAG by construction.
+    let resolved: Vec<Vec<str>> = []
+    for i in 0..flat.len() {
+        resolved.push(resolve_prerequisites(flat[i], i, flat, alias, order, mut repairs))
+    }
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..sources.len() {
+        by_id.insert(sources[i].source_id.clone(), i)
+    }
+    let refs: Vec<Vec<mint.model.SourceRef>> = []
+    for t in flat {
+        refs.push(resolve_sources(t, sources, by_id, mut repairs))
+    }
+
+    let removed = removed_after(previous, flat)
+    let milestones: Vec<mint.model.Milestone> = []
+    let next: u64 = 0
+    for (shell, count) in shells {
+        let topics: Vec<mint.model.Topic> = []
+        for i in next..next + count {
+            topics.push(mint.model.Topic { prerequisites: resolved[i].clone(), sources: refs[i].clone(), ..flat[i].clone() })
+        }
+        next += count
+        milestones.push(mint.model.Milestone { topics, ..shell.clone() })
+    }
+
+    let project: Option<mint.model.Project> = match raw.project {
+        .Some(p) if !p.title.trim().is_empty() => .Some(mint.model.Project { title: p.title.trim(), deliverable: p.deliverable.trim() }),
+        _ => .None,
+    }
+    let assumptions: Vec<str> = []
+    for a in raw.assumptions {
+        let trimmed = a.trim()
+        if !trimmed.is_empty() {
+            assumptions.push(trimmed)
+        }
+    }
+    let version = match previous {
+        .Some(plan) => plan.version + 1,
+        .None => 1,
+    }
+    let curriculum = mint.model.Curriculum {
+        version,
+        updated_at: mint.model.iso(now),
+        summary: raw.summary.trim(),
+        project,
+        assumptions,
+        cadence: raw.cadence.trim(),
+        milestones,
+        removed,
+    }
+    PlanCheck { curriculum, repairs }
+}
+
+/// The plan without one lesson, or `.None` when it does not have it (TS `withoutTopic`). Lessons
+/// that needed it now need what it needed, so the order of the rest holds; a part left with no
+/// lessons goes too. The plan remembers the title, so a later revision does not plan it again.
+pub fn without_topic(curriculum: mint.model.Curriculum, topic_id: str, now: std.time.Timestamp) -> Option<mint.model.Curriculum> {
+    let .Some(gone) = find_topic(.Some(curriculum.clone()), topic_id) else {
+        return .None
+    }
+    let milestones: Vec<mint.model.Milestone> = []
+    for m in curriculum.milestones {
+        let topics: Vec<mint.model.Topic> = []
+        for t in m.topics {
+            if t.id == topic_id {
+                continue
+            }
+            if !t.prerequisites.contains(topic_id) {
+                topics.push(t.clone())
+                continue
+            }
+            let prerequisites: Vec<str> = []
+            for p in t.prerequisites {
+                if p != topic_id {
+                    if !prerequisites.contains(p) {
+                        prerequisites.push(p.clone())
+                    }
+                    continue
+                }
+                for q in gone.prerequisites {
+                    if !prerequisites.contains(q) {
+                        prerequisites.push(q.clone())
+                    }
+                }
+            }
+            topics.push(mint.model.Topic { prerequisites, ..t.clone() })
+        }
+        if !topics.is_empty() {
+            milestones.push(mint.model.Milestone { topics, ..m.clone() })
+        }
+    }
+    let removed: Vec<str> = []
+    for title in curriculum.removed {
+        if title != gone.title {
+            removed.push(title.clone())
+        }
+    }
+    removed.push(gone.title.clone())
+    let keep_from = if removed.len() > MAX_REMOVED { removed.len() - MAX_REMOVED } else { 0 }
+    .Some(mint.model.Curriculum {
+        updated_at: mint.model.iso(now),
+        milestones,
+        removed: removed.slice(keep_from, removed.len()),
+        ..curriculum.clone()
+    })
+}
