@@ -1,0 +1,208 @@
+namespace learning.curriculum_tests
+
+priv const CURRICULUM: str = "src/main/learning/curriculum.ts"
+
+/// The recorder's fixed clock (blood/golden/clock.mjs).
+priv const FIXED_MS: i64 = 1_767_603_600_000
+
+/// A recorded `{ meta: { id, title }, sectionLabels }`.
+pub fn source_index(v: std.json.Value) -> learning.SourceIndex fails { std.json.Bad } {
+    let meta = v.get_view("meta").map { move m => m.to_owned() } ?? .Null
+    let id = std.json.decode<model.Id<model.id.Source>>(std.json.encode(meta.get_view("id").map { move x => x.to_owned() } ?? .Null))?
+    let title = meta.get_view("title").map { move x => x.as_str() ?? "" } ?? ""
+    let labels = std.json.decode<Vec<str>>(std.json.encode(v.get_view("sectionLabels").map { move x => x.to_owned() } ?? .Null))?
+    learning.SourceIndex { id, title, section_labels: labels }
+}
+
+pub fn source_indexes(v: std.json.Value) -> Vec<learning.SourceIndex> fails { std.json.Bad } {
+    let out: Vec<learning.SourceIndex> = []
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(x) { out.push(source_index(x.to_owned())?) }
+    }
+    out
+}
+
+/// \`v\` without the members JavaScript left undefined, which \`JSON.stringify\` drops and the
+/// recorder keeps as \`{"$":"undefined"}\`.
+pub fn defined(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Object { keys, values } => {
+            let o = std.json.object()
+            for i in 0..keys.len() {
+                if replay.tag(values[i]) == .Some("undefined") { continue }
+                o.push(keys[i], defined(values[i]))
+            }
+            o.finish()
+        }
+        .List { items } => {
+            let parts: Vec<str> = []
+            for i in 0..items.len() { parts.push(std.json.encode(defined(items[i]))) }
+            std.json.Value.parse("[${std.text.join(parts, ",")}]") ?? .Null
+        }
+        _ => v.clone()
+    }
+}
+
+priv fn plan(v: std.json.Value) -> Option<model.Curriculum> fails { std.json.Bad } {
+    if v == .Null { return .None }
+    .Some(std.json.decode<model.Curriculum>(std.json.encode(v))?)
+}
+
+test "validateCurriculum: every recorded answer, repairs word for word" {
+    provide { std.sys.Host } {
+        let cases = replay.cases(CURRICULUM, "validateCurriculum")
+        assert cases.len() == 19
+        for c in cases {
+            let raw = std.json.decode<learning.RawCurriculum>(std.json.encode(defined(c.args[0])))?
+            let mint = learning.validate_curriculum(raw, source_indexes(c.args[1])?, plan(defined(c.args[2]))?, FIXED_MS)
+            let back = defined(c.returns ?? .Null)
+            let want = std.json.decode<model.Curriculum>(std.json.encode(back.get_view("curriculum").map { move x => x.to_owned() } ?? .Null))?
+            let repairs = std.json.decode<Vec<str>>(std.json.encode(back.get_view("repairs").map { move x => x.to_owned() } ?? .Null))?
+            std.r#test.assert_msg(mint.curriculum == want, "validateCurriculum: mint gives ${std.json.encode(mint.curriculum)}")
+            std.r#test.assert_msg(mint.repairs == repairs, "validateCurriculum: mint repairs ${std.json.encode(mint.repairs)}")
+        }
+    }
+}
+
+test "withoutTopic: every recorded answer" {
+    provide { std.sys.Host } {
+        let cases = replay.cases(CURRICULUM, "withoutTopic")
+        assert cases.len() == 12
+        for c in cases {
+            let cur = std.json.decode<model.Curriculum>(std.json.encode(defined(c.args[0])))?
+            let id = model.Id.parse<model.id.Topic>(c.args[1].as_str() ?? "") ?? model.Id.of<model.id.Topic>("none")
+            let mint = learning.without_topic(cur, id, FIXED_MS)
+            let want = plan(defined(c.returns ?? .Null))?
+            std.r#test.assert_msg(mint == want, "withoutTopic: mint gives ${std.json.encode(mint)}")
+        }
+    }
+}
+
+test "matchSection: every recorded answer, in every script" {
+    provide { std.sys.Host } {
+        let cases = replay.cases(CURRICULUM, "matchSection")
+        assert cases.len() == 68
+        for c in cases {
+            let labels = std.json.decode<Vec<str>>(std.json.encode(c.args[1]))?
+            let mint = learning.match_section(c.args[0].as_str() ?? "", labels)
+            let got: std.json.Value = if mint is .Some(l) { .Str { value: l.clone() } } else { .Null }
+            std.r#test.assert_msg(c.returns == .Some(got.clone()), "matchSection(${std.json.encode(c.args)}) gives ${std.json.encode(got)}")
+        }
+    }
+}
+
+test "a vowel sign is not a letter to matchSection, as in JavaScript" {
+    assert learning.match_section("कि", ["का"]) == .Some("का")
+    assert learning.match_section("x²", ["x2"]) == .None
+}
+
+priv fn topic(title: str, id: Option<str>, prerequisites: Vec<str>) -> learning.RawTopic {
+    learning.RawTopic { id: id.clone(), title: title.clone(), objective: "", prerequisites: prerequisites.clone(), sources: [], practice: "", gate: "" }
+}
+
+priv fn one_milestone(topics: Vec<learning.RawTopic>) -> learning.RawCurriculum {
+    learning.RawCurriculum { summary: "", project: .None, assumptions: [], cadence: "", milestones: [learning.RawMilestone { title: "M", deliverable: "", topics: topics.clone() }] }
+}
+
+test "an id kept from the last plan stays a valid id when a twin needs a suffix" {
+    let long: str = ""
+    for _i in 0..127u64 { long.push("x") }
+    let t = model.Topic { id: model.Id.of<model.id.Topic>(long), title: "Long", objective: "", prerequisites: [], sources: [], practice: "", gate: "" }
+    let m = model.Milestone { id: model.Id.of<model.id.Milestone>("m1-m"), title: "M", deliverable: "", topics: [t] }
+    let previous = model.Curriculum { version: 1, updated_at: model.Stamp.from_unix_ms(0), summary: "", project: .None, assumptions: [], cadence: "", milestones: [m] }
+    let out = learning.validate_curriculum(one_milestone([topic("Long", .None, []), topic("long", .None, [])]), [], .Some(previous), 0)
+    let ts = out.curriculum.milestones[0].topics
+    assert ts[0].id.text() == long
+    assert ts[1].id.text().len() == model.MAX_ID && ts[1].id.text().ends_with("-2")
+}
+
+@overflow(wrap)
+priv fn next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33
+}
+
+priv fn pick(mut state: u64, xs: [str]) -> str { xs[next(mut state) % xs.len()].clone() }
+
+priv fn random_plan(mut state: u64) -> learning.RawCurriculum {
+    let titles = ["Vectors", "vectors", "Matrices", "  ", "Ünïcode", "日本", "🙂", "Item", "item", "A: b", "a-b", "../x", "Long yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy"]
+    let ids = ["", "vectors", "VECTORS", "x", "../../etc", "🙂", "item-2", "a b", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"]
+    let milestones: Vec<learning.RawMilestone> = []
+    for _m in 0..1 + next(mut state) % 4 {
+        let topics: Vec<learning.RawTopic> = []
+        for _t in 0..next(mut state) % 5 {
+            let pre: Vec<str> = []
+            for _p in 0..next(mut state) % 4 { pre.push(if next(mut state) % 2 == 0 { pick(mut state, titles) } else { pick(mut state, ids) }) }
+            let refs: Vec<learning.RawSourceRef> = []
+            for _r in 0..next(mut state) % 3 { refs.push(learning.RawSourceRef { source_id: pick(mut state, ["s1", "s2", "s9", ""]), section: pick(mut state, ["p. 1", "intro", "", "nowhere", "P.2"]), note: .None }) }
+            let id: Option<str> = if next(mut state) % 3 == 0 { .None } else { .Some(pick(mut state, ids)) }
+            topics.push(learning.RawTopic { id, title: pick(mut state, titles), objective: " o ", prerequisites: pre, sources: refs, practice: "", gate: "" })
+        }
+        milestones.push(learning.RawMilestone { title: pick(mut state, titles), deliverable: "", topics })
+    }
+    learning.RawCurriculum { summary: "", project: .None, assumptions: [" a ", ""], cadence: "", milestones }
+}
+
+priv fn sources() -> Vec<learning.SourceIndex> {
+    [
+        learning.SourceIndex { id: model.Id.of<model.id.Source>("s1"), title: "One", section_labels: ["p. 1", "p. 2", "Intro"] },
+        learning.SourceIndex { id: model.Id.of<model.id.Source>("s2"), title: "Two", section_labels: [] }
+    ]
+}
+
+/// What a plan promises the rest of mint: no empty part, unique lesson ids, prerequisites that
+/// are earlier lessons of the plan and never the lesson itself, and references to real sections.
+priv fn broken(c: model.Curriculum, srcs: [learning.SourceIndex]) -> str {
+    let seen: Set<str> = Set.new()
+    for m in c.milestones {
+        if m.topics.is_empty() { return "empty milestone ${m.id.text()}" }
+        for t in m.topics {
+            for p in t.prerequisites {
+                if !seen.contains(p.text()) { return "${t.id.text()} needs ${p.text()}, which is not earlier" }
+            }
+            let pres: Set<str> = Set.new()
+            for p in t.prerequisites {
+                if !pres.insert("${p.text()}") { return "${t.id.text()} lists ${p.text()} twice" }
+            }
+            for r in t.sources {
+                let ok = false
+                for s in srcs {
+                    if s.id == r.source_id && (s.section_labels.contains(r.section) || (s.section_labels.is_empty() && r.section.is_empty())) { ok = true }
+                }
+                if !ok { return "${t.id.text()} points at ${r.section} in ${r.source_id.text()}" }
+            }
+            if !seen.insert("${t.id.text()}") { return "id ${t.id.text()} twice" }
+        }
+    }
+    ""
+}
+
+/// Electron keeps ids by title, so only lessons with titles of their own keep them for sure.
+test "every validated plan keeps its promises, and a revision keeps the id of each lesson whose title is its own" (seed: u64) {
+    let state = seed + 1
+    let srcs = sources()
+    for _i in 0..200u64 {
+        let raw = random_plan(mut state)
+        let out = learning.validate_curriculum(raw, srcs, .None, 0)
+        let why = broken(out.curriculum, srcs)
+        std.r#test.assert_msg(why.is_empty(), why)
+        let again = learning.validate_curriculum(raw, srcs, .Some(out.curriculum.clone()), 0)
+        let before = model.all_topics(.Some(out.curriculum.clone()))
+        let after = model.all_topics(.Some(again.curriculum.clone()))
+        assert before.len() == after.len()
+        let titles: Set<str> = Set.new()
+        let unique = true
+        for t in before { unique = titles.insert(model.js_lower(t.title)) && unique }
+        if unique {
+            for j in 0..before.len() { assert before[j].id == after[j].id }
+        }
+        let all = model.all_topics(.Some(out.curriculum.clone()))
+        if all.len() > 0 {
+            let gone = all[next(mut state) % all.len()].id.clone()
+            let .Some(less) = learning.without_topic(out.curriculum, gone, 0) else { assert false; return }
+            let still = broken(less, srcs)
+            std.r#test.assert_msg(still.is_empty(), still)
+            assert model.find_topic(.Some(less.clone()), gone) == .None
+        }
+    }
+}

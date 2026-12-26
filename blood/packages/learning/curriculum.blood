@@ -1,0 +1,359 @@
+/// Turning a plan a model proposed into one mint can rely on, and taking a lesson out of it.
+/// Ported from Electron's `src/main/learning/curriculum.ts`: code, not the model, guarantees
+/// unique and stable lesson ids, prerequisites that come earlier in the plan, and references to
+/// real sources and sections, and every repair is worded as Electron words it.
+namespace learning
+
+/// A plan as the model wrote it, already checked against its schema by `agents`.
+@derive(Eq, Show, std.Json)
+pub struct RawCurriculum {
+    pub summary: str
+    pub project: Option<learning.RawProject>
+    pub assumptions: Vec<str>
+    pub cadence: str
+    pub milestones: Vec<learning.RawMilestone>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RawProject {
+    pub title: str
+    pub deliverable: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RawMilestone {
+    pub title: str
+    pub deliverable: str
+    pub topics: Vec<learning.RawTopic>
+}
+
+/// A lesson as the model wrote it. `id` and the prerequisites can hold any text: they are only
+/// names for lessons, matched to ids here.
+@derive(Eq, Show, std.Json)
+pub struct RawTopic {
+    @std.Json(omit_empty: true) pub id: Option<str> = .None
+    pub title: str
+    pub objective: str
+    pub prerequisites: Vec<str>
+    pub sources: Vec<learning.RawSourceRef>
+    pub practice: str
+    pub gate: str
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RawSourceRef {
+    pub source_id: str
+    pub section: str
+    @std.Json(omit_empty: true) pub note: Option<str> = .None
+}
+
+/// A source of the class with the labels of its sections, which references are matched to.
+@derive(Eq, Show)
+pub struct SourceIndex {
+    pub id: model.Id<model.id.Source>
+    pub title: str
+    pub section_labels: Vec<str>
+}
+
+/// A plan made valid, and what was changed to make it so, in sentences for the learner.
+@derive(Eq, Show)
+pub struct RepairedPlan {
+    pub curriculum: model.Curriculum
+    pub repairs: Vec<str>
+}
+
+priv const TOPIC_SLUG: u64 = 40
+priv const MILESTONE_SLUG: u64 = 24
+/// How many removed lessons a plan remembers.
+priv const MAX_REMOVED: u64 = 40
+
+/// `base`, or `base-2`, `base-3` and so on, whichever is not taken yet, marked taken. A suffix
+/// that would make it longer than an id may be cuts the base instead, so the id stays valid.
+priv fn unique_id(base: str, mut used: Set<str>) -> str {
+    let id = base.clone()
+    if used.contains(id) {
+        let n: u64 = 2
+        loop {
+            let suffix = "-$n"
+            let room = model.MAX_ID - suffix.len()
+            let stem = base[..std.num.min(base.len(), room)]
+            id = "$stem$suffix"
+            if !used.contains(id) { break }
+            n += 1
+        }
+    }
+    used.insert(id.clone())
+    id
+}
+
+/// The source index by id; a later entry with the same id wins, as in a JavaScript `Map`.
+priv fn sources_by_id(sources: [learning.SourceIndex]) -> Map<str, u64> {
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..sources.len() { by_id.insert("${sources[i].id.text()}", i) }
+    by_id
+}
+
+/// Turns a proposed plan into a valid one at `now_ms`. Lessons keep the ids they had in
+/// `previous` while their titles stay, so progress carries over.
+pub fn validate_curriculum(raw: learning.RawCurriculum, sources: [learning.SourceIndex], previous: Option<model.Curriculum>, now_ms: i64) -> learning.RepairedPlan {
+    let repairs: Vec<str> = []
+    let used: Set<str> = Set.new()
+    let alias: Map<str, str> = Map.new()
+    let previous_ids: Map<str, str> = Map.new()
+    if previous is .Some(p) {
+        for m in p.milestones {
+            for t in m.topics { previous_ids.insert(model.js_lower(model.js_trim(t.title)), "${t.id.text()}") }
+        }
+    }
+    let milestones: Vec<model.Milestone> = []
+    let raw_prerequisites: Vec<Vec<str>> = []
+    let raw_sources: Vec<Vec<learning.RawSourceRef>> = []
+    for mi in 0..raw.milestones.len() {
+        let rm = raw.milestones[mi]
+        let topics: Vec<model.Topic> = []
+        for rt in rm.topics {
+            let trimmed = model.js_trim(rt.title)
+            let title = if trimmed.is_empty() { "Untitled topic" } else { trimmed }
+            let lower = model.js_lower(title)
+            let given = rt.id ?? ""
+            let base = previous_ids.lookup(lower) ?? model.slugify(if given.is_empty() { title } else { given }, TOPIC_SLUG)
+            let id = unique_id(base, mut used)
+            if !given.is_empty() { add_alias(mut alias, model.js_lower(model.js_trim(given)), id) }
+            add_alias(mut alias, lower, id)
+            add_alias(mut alias, model.slugify(title, TOPIC_SLUG), id)
+            raw_prerequisites.push(rt.prerequisites.clone())
+            raw_sources.push(rt.sources.clone())
+            topics.push(model.Topic {
+                id: model.Id.of<model.id.Topic>(id),
+                title,
+                objective: model.js_trim(rt.objective),
+                prerequisites: [],
+                sources: [],
+                practice: model.js_trim(rt.practice),
+                gate: model.js_trim(rt.gate)
+            })
+        }
+        if topics.is_empty() {
+            repairs.push("Dropped empty milestone \"${rm.title}\".")
+            continue
+        }
+        let mid = "m${mi + 1}-${model.slugify(rm.title, MILESTONE_SLUG)}"
+        milestones.push(model.Milestone { id: model.Id.of<model.id.Milestone>(mid), title: model.js_trim(rm.title), deliverable: model.js_trim(rm.deliverable), topics })
+    }
+
+    let titles: Vec<str> = []
+    let order: Map<str, u64> = Map.new()
+    for m in milestones {
+        for t in m.topics {
+            order.insert("${t.id.text()}", titles.len())
+            titles.push(t.title.clone())
+        }
+    }
+    let by_id = sources_by_id(sources)
+    let at: u64 = 0
+    for m in mut milestones {
+        for t in mut m.topics {
+            let me = order.lookup(t.id.text()) ?? 0
+            let resolved: Vec<model.Id<model.id.Topic>> = []
+            let taken: Set<str> = Set.new()
+            for p in raw_prerequisites[at] {
+                let target = alias.lookup(model.js_lower(model.js_trim(p))) ?? alias.lookup(model.slugify(p, TOPIC_SLUG)) ?? ""
+                if target.is_empty() {
+                    repairs.push("\"${t.title}\": removed unknown prerequisite \"$p\".")
+                    continue
+                }
+                if target == t.id.text() { continue }
+                let there = order.lookup(target) ?? 0
+                if there > me {
+                    repairs.push("\"${t.title}\": removed prerequisite \"${titles[there]}\" because it comes later (it would create a loop).")
+                    continue
+                }
+                if taken.insert(target.clone()) { resolved.push(model.Id.of<model.id.Topic>(target)) }
+            }
+            t.prerequisites = resolved
+            at += 1
+        }
+    }
+    at = 0
+    for m in mut milestones {
+        for t in mut m.topics {
+            let valid: Vec<model.SourceRef> = []
+            for r in raw_sources[at] {
+                let .Some(i) = by_id.lookup(r.source_id) else {
+                    repairs.push("\"${t.title}\": removed a reference to a source that does not exist.")
+                    continue
+                }
+                let s = sources[i]
+                let found = learning.match_section(r.section, s.section_labels)
+                if found.is_none() { repairs.push("\"${t.title}\": section \"${r.section}\" not found in \"${s.title}\"; pointed to the start instead.") }
+                let section = found ?? s.section_labels.get_cloned(0) ?? ""
+                valid.push(model.SourceRef { source_id: s.id.clone(), section, note: r.note.clone() })
+            }
+            t.sources = valid
+            at += 1
+        }
+    }
+
+    let project: Option<model.Project> = .None
+    if raw.project is .Some(p) {
+        let title = model.js_trim(p.title)
+        if !title.is_empty() { project = .Some(model.Project { title, deliverable: model.js_trim(p.deliverable) }) }
+    }
+    let assumptions: Vec<str> = []
+    for a in raw.assumptions {
+        let t = model.js_trim(a)
+        if !t.is_empty() { assumptions.push(t) }
+    }
+    let version = if previous is .Some(p) { p.version + 1 } else { 1 }
+    let removed = removed_after(previous, titles)
+    let curriculum = model.Curriculum {
+        version,
+        updated_at: model.Stamp.from_unix_ms(now_ms),
+        summary: model.js_trim(raw.summary),
+        project,
+        assumptions,
+        cadence: model.js_trim(raw.cadence),
+        milestones,
+        removed
+    }
+    learning.RepairedPlan { curriculum, repairs }
+}
+
+/// First definition wins: a reused id or title must not take over earlier references.
+priv fn add_alias(mut alias: Map<str, str>, key: str, id: str) {
+    if !key.is_empty() && !alias.contains(key) { alias.insert(key.clone(), id.clone()) }
+}
+
+/// The removed lessons a new plan still remembers: all but those it brought back.
+priv fn removed_after(previous: Option<model.Curriculum>, titles: [str]) -> Option<Vec<str>> {
+    let .Some(p) = previous else { return .None }
+    let planned: Set<str> = Set.new()
+    for t in titles { planned.insert(model.js_lower(model.js_trim(t))) }
+    let kept: Vec<str> = []
+    for r in p.removed ?? [] {
+        if !planned.contains(model.js_lower(model.js_trim(r))) { kept.push(r.clone()) }
+    }
+    if kept.is_empty() { .None } else { .Some(kept) }
+}
+
+/// The plan without one lesson at `now_ms`, or none when it has no such lesson. Lessons that
+/// needed it need what it needed, so the order of the rest holds; a part left with no lessons
+/// goes too; the plan remembers the title, so a revision does not plan it again.
+pub fn without_topic(curriculum: model.Curriculum, topic: model.Id<model.id.Topic>, now_ms: i64) -> Option<model.Curriculum> {
+    let .Some(gone) = model.find_topic(.Some(curriculum.clone()), topic) else { return .None }
+    let milestones: Vec<model.Milestone> = []
+    for m in curriculum.milestones {
+        let topics: Vec<model.Topic> = []
+        for t in m.topics {
+            if t.id == topic { continue }
+            let next = t.clone()
+            if t.prerequisites.contains(topic) {
+                let seen: Set<str> = Set.new()
+                let pres: Vec<model.Id<model.id.Topic>> = []
+                for p in t.prerequisites {
+                    if p == topic {
+                        for q in gone.prerequisites {
+                            if seen.insert("${q.text()}") { pres.push(q.clone()) }
+                        }
+                    } else if seen.insert("${p.text()}") {
+                        pres.push(p.clone())
+                    }
+                }
+                next.prerequisites = pres
+            }
+            topics.push(next)
+        }
+        if topics.is_empty() { continue }
+        milestones.push(model.Milestone { id: m.id.clone(), title: m.title.clone(), deliverable: m.deliverable.clone(), topics })
+    }
+    let removed: Vec<str> = []
+    for r in curriculum.removed ?? [] {
+        if r != gone.title { removed.push(r.clone()) }
+    }
+    removed.push(gone.title.clone())
+    if removed.len() > MAX_REMOVED { removed = removed.slice(removed.len() - MAX_REMOVED, removed.len()) }
+    let out = curriculum.clone()
+    out.updated_at = model.Stamp.from_unix_ms(now_ms)
+    out.milestones = milestones
+    out.removed = .Some(removed)
+    .Some(out)
+}
+
+/// The section label a reference means, tolerating `p.12` against `p. 12`, case and punctuation
+/// in any script: the label that reads the same, else the first that contains the reference,
+/// else the longest the reference contains.
+pub fn match_section(wanted: str, labels: [str]) -> Option<str> {
+    let w = section_key(wanted)
+    if w.is_empty() { return .None }
+    let keys: Vec<(u64, str)> = []
+    for i in 0..labels.len() {
+        let k = section_key(labels[i])
+        if !k.is_empty() { keys.push((i, k)) }
+    }
+    for k in keys { if k.1 == w { return .Some(labels[k.0].clone()) } }
+    for k in keys { if k.1.contains(w) { return .Some(labels[k.0].clone()) } }
+    let best: Option<u64> = .None
+    let best_len: u64 = 0
+    for k in keys {
+        if !w.contains(k.1) { continue }
+        let n = model.utf16_len(k.1)
+        if best.is_none() || n > best_len {
+            best = .Some(k.0)
+            best_len = n
+        }
+    }
+    best.map { move i => labels[i].clone() }
+}
+
+/// A label as matchSection compares it: lowercased, a leading `page`, `pages`, `pp` or `p`
+/// before a number written `p `, and every run of anything but letters, numbers and `:` one
+/// space, trimmed.
+priv fn section_key(s: str) -> str {
+    let lower = model.js_lower(s)
+    let text = page_locator(lower)
+    let out: str = ""
+    let gap = false
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if d.c == 0x3A || is_letter_or_number(d.c) {
+            if gap { out.push(" ") }
+            gap = false
+            out.push(text[i..i + d.len])
+        } else {
+            gap = true
+        }
+        i += d.len
+    }
+    if gap { out.push(" ") }
+    model.js_trim(out)
+}
+
+/// `s.replace(/^(?:pages?|pp?\.?)\s*(?=\d)/, 'p ')`, trying the prefixes in the order the
+/// regular expression backtracks through them.
+priv fn page_locator(s: str) -> str {
+    for p in ["pages", "page", "pp.", "pp", "p.", "p"] {
+        if !s.starts_with(p) { continue }
+        let i = p.len()
+        while i < s.len() {
+            let d = std.text.decode_char(s, i)
+            if !model.is_js_space(d.c) { break }
+            i += d.len
+        }
+        if i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { return "p ${s[i..]}" }
+    }
+    s.clone()
+}
+
+/// JavaScript's `/[\p{L}\p{N}]/u`, from letters_table.blood.
+priv fn is_letter_or_number(c: u32) -> bool {
+    if c < 0x80 { return (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) }
+    let lo: u64 = 0
+    let hi = LETTER_FIRST.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if LETTER_FIRST[mid] <= c { lo = mid + 1 } else { hi = mid }
+    }
+    lo > 0 && c <= LETTER_LAST[lo - 1]
+}
