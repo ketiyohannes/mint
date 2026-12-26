@@ -16,6 +16,12 @@ export const MODULES = [
   },
   { path: 'src/main/sources/expand.ts', consts: ['READABLE_EXTENSIONS'] },
   { path: 'src/main/store/fsutil.ts', fns: ['slugify'] },
+  // Written from a 400 ms timer, so the states the unit tests export depend on timing: only the
+  // fixed inputs in blood/golden/inputs/src/main/store/exports.mjs are replayed.
+  {
+    path: 'src/main/store/exports.ts',
+    fns: ['missionMd', 'curriculumMd', 'contentsMd', 'quickCourseMd', 'resourcesMd', 'glossaryMd', 'recordFileName', 'recordMd', 'noteFileName', 'noteMd'].map((name) => ({ name, from: 'tests' }))
+  },
   {
     path: 'src/main/learning/engine.ts',
     fns: ['emptyProgress', 'isMastered', 'requireChecks', 'recomputeProgress', 'nextTopicId', 'reviewsDue', 'applyCheck', 'applyReviewOutcome', 'computeIndependence', 'appendHistory'],
