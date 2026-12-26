@@ -1,11 +1,13 @@
 namespace mint.store
 
-/// `settings.json`, sanitized field by field: a value that is missing, of the wrong type or outside
-/// the port's set (`"provider": "codex"`) reads as that field's default, and the model id is
-/// trimmed. Never saved reads as `Settings.defaults()` without writing. A file of the port's own
-/// from before `SCHEMA_VERSION` is rewritten in the current form; one the Electron app wrote is
-/// read but never rewritten, as that would drop its keys. One that is not a JSON object is set aside.
-/// Also answers the copy it set aside, so the learner can be told where it is.
+/// `settings.json`, read field by field as the Electron app's `sanitize` does: a value that is
+/// missing, of the wrong type or outside its set reads as that field's default and the others stay;
+/// model ids are trimmed, trusted domains normalized (an empty list reads as the defaults) and focus
+/// numbers rounded into their ranges. Never saved reads as `Settings.defaults()` without writing.
+/// A file of the port's own from before `SCHEMA_VERSION` is rewritten in the current form; any
+/// other file is never rewritten by a read: one the Electron app wrote, or one holding keys that are
+/// not settings, keeps its bytes. One that is not a JSON object is set aside. Also answers the copy
+/// it set aside, so the learner can be told where it is.
 pub fn DataDir.read_settings_reported(dir: DataDir) -> (mint.model.Settings, Option<Recovery>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
     let path = dir.settings_path()
     let text = match read_existing(path)? {
@@ -17,7 +19,7 @@ pub fn DataDir.read_settings_reported(dir: DataDir) -> (mint.model.Settings, Opt
         let backup = set_aside(path)?
         return (mint.model.Settings.defaults(), .Some(Recovery { path: path.clone(), backup, skipped: 0 }))
     }
-    if stored.schema_version >= mint.model.SCHEMA_VERSION || is_electron_settings(text) {
+    if stored.schema_version >= mint.model.SCHEMA_VERSION || is_electron_settings(text) || !only_settings_keys(text) {
         return (stored, .None)
     }
     (dir.write_settings(stored)?, .None)
@@ -25,13 +27,26 @@ pub fn DataDir.read_settings_reported(dir: DataDir) -> (mint.model.Settings, Opt
 
 /// Saves `settings` sanitized and stamped with `SCHEMA_VERSION`, and answers what was saved.
 pub fn DataDir.write_settings(dir: DataDir, move settings: mint.model.Settings) -> mint.model.Settings needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let clean = cleaned(settings)
+    clean.schema_version = mint.model.SCHEMA_VERSION
+    write_json(dir.settings_path(), clean)?
+    clean
+}
+
+/// `settings` as a save keeps it: trimmed model ids, clean domains, focus numbers in range.
+pub fn cleaned(move settings: mint.model.Settings) -> mint.model.Settings {
     settings.claude_model = settings.claude_model.trim()
-    settings.schema_version = mint.model.SCHEMA_VERSION
-    write_json(dir.settings_path(), settings)?
+    settings.codex_model = settings.codex_model.trim()
+    settings.trusted_domains = mint.model.clean_domains(settings.trusted_domains)
+    settings.focus = settings.focus.sanitized()
     settings
 }
 
-/// Keys only the Electron app writes. It saves every key on each write and never `schemaVersion`.
+/// Every key `settings.json` may hold.
+priv const SETTINGS_KEYS: [str; 13] = ["provider", "claudeModel", "codexModel", "trustedDomains", "theme", "font", "monoFont", "fontSize", "lessonView", "studyDepth", "tutorStyle", "focus", "schemaVersion"]
+
+/// Keys the Electron app writes that the port's first builds did not. That app saves every key on
+/// each write and never `schemaVersion`, so a file with one of them and no `schemaVersion` is its.
 priv const ELECTRON_ONLY_KEYS: [str; 7] = ["codexModel", "trustedDomains", "font", "monoFont", "fontSize", "lessonView", "focus"]
 
 /// Whether `text` is settings the Electron app wrote: an object with no `schemaVersion` and at
@@ -53,7 +68,30 @@ priv fn is_electron_settings(text: str) -> bool {
     }
 }
 
-/// `None` when `text` is not a JSON object.
+/// Whether `text` is one JSON object whose every key is a settings key. A file named
+/// `settings.json` that holds anything else (an editor's settings, say) is not mint's.
+priv fn only_settings_keys(text: str) -> bool {
+    try {
+        let root = std.json.Cursor.new(text)
+        if root.kind()? != .Object {
+            return false
+        }
+        loop {
+            let .Some(field) = root.next_field()? else {
+                break
+            }
+            let key = std.json.key_str(field.key_raw)?
+            if !SETTINGS_KEYS.any({ k => k == key }) {
+                return false
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// `None` when `text` is not one JSON object.
 priv fn sanitize(text: str) -> Option<mint.model.Settings> {
     let defaults = mint.model.Settings {}
     try {
@@ -70,9 +108,16 @@ priv fn sanitize(text: str) -> Option<mint.model.Settings> {
         .Some(mint.model.Settings {
             provider: field_or(root, "provider", defaults.provider),
             claude_model: field_or(root, "claudeModel", defaults.claude_model).trim(),
+            codex_model: field_or(root, "codexModel", defaults.codex_model).trim(),
+            trusted_domains: mint.model.clean_domains(string_list(root, "trustedDomains")),
+            theme: field_or(root, "theme", defaults.theme),
+            font: field_or(root, "font", defaults.font),
+            mono_font: field_or(root, "monoFont", defaults.mono_font),
+            font_size: field_or(root, "fontSize", defaults.font_size),
+            lesson_view: field_or(root, "lessonView", defaults.lesson_view),
             study_depth: field_or(root, "studyDepth", defaults.study_depth),
             tutor_style: field_or(root, "tutorStyle", defaults.tutor_style),
-            theme: field_or(root, "theme", defaults.theme),
+            focus: focus_of(root),
             schema_version: field_or(root, "schemaVersion", defaults.schema_version),
         })
     } catch {
@@ -90,4 +135,68 @@ priv fn field_or<T: std.Json>(object: std.json.Cursor, key: str, move fallback: 
     } catch {
         std.json.Bad { .. } => fallback,
     }
+}
+
+/// The strings of the list at `key`, skipping elements that are not strings; empty when absent.
+/// A list cut short by broken JSON keeps the strings before the break.
+priv fn string_list(object: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    try {
+        let .Some(list) = object.get_field(key)? else {
+            return out
+        }
+        if list.kind()? != .Array {
+            return out
+        }
+        loop {
+            let .Some(item) = list.next_elem()? else {
+                break
+            }
+            let s: Option<str> = try item.decode<str>()
+            if s is .Some(text) {
+                out.push(text)
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => return out,
+    }
+    out
+}
+
+/// The focus rhythm, each number on its own: rounded and clamped into its range, or its default
+/// when it is not a number.
+priv fn focus_of(root: std.json.Cursor) -> mint.model.FocusSpec {
+    let d = mint.model.FocusSpec {}
+    let found: Option<std.json.Cursor> = try { root.get_field("focus")? } catch { std.json.Bad { .. } => .None }
+    let .Some(focus) = found else {
+        return d
+    }
+    let is_object: bool = try { focus.kind()? == .Object } catch { std.json.Bad { .. } => false }
+    if !is_object {
+        return d
+    }
+    mint.model.FocusSpec {
+        focus_minutes: minutes_or(focus, "focusMinutes", d.focus_minutes),
+        short_break_minutes: minutes_or(focus, "shortBreakMinutes", d.short_break_minutes),
+        long_break_minutes: minutes_or(focus, "longBreakMinutes", d.long_break_minutes),
+        rounds: minutes_or(focus, "rounds", d.rounds),
+        auto_start: field_or(focus, "autoStart", d.auto_start),
+        sound: field_or(focus, "sound", d.sound),
+    }.sanitized()
+}
+
+/// A whole number at `key`, rounded, for `FocusSpec.sanitized` to clamp; `fallback` when it is
+/// not a number.
+priv fn minutes_or(object: std.json.Cursor, key: str, fallback: u32) -> u32 {
+    let n: Option<f64> = field_or(object, key, .None)
+    let .Some(x) = n else {
+        return fallback
+    }
+    if x < 0.5 {
+        return 0
+    }
+    if x > 1000000.0 {
+        return 1000000
+    }
+    (x + 0.5).floor().to_u32()
 }

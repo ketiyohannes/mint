@@ -121,19 +121,7 @@ pub fn DataDir.read_state_reported(dir: DataDir, class_id: str) -> StateRead nee
         if recovery is .Some(r) {
             recovered.push(r)
         }
-        match file {
-            .Sources(v) => state.sources = v,
-            .Diagnostic(v) => state.diagnostic = v,
-            .Curriculum(v) => state.curriculum = v,
-            .CurriculumProposals(v) => state.curriculum_proposals = v,
-            .Progress(v) => state.progress = v,
-            .Sessions(v) => state.sessions = v,
-            .Threads(v) => state.threads = v,
-            .HelpEvents(v) => state.help_events = v,
-            .Records(v) => state.records = v,
-            .Glossary(v) => state.glossary = v,
-            .IndependenceHistory(v) => state.independence_history = v,
-        }
+        state.set(file)
     }
     StateRead { state, recovered }
 }
@@ -148,6 +136,10 @@ pub fn DataDir.read_state_file_reported(dir: DataDir, class_id: str, key: StateK
             let (v, r) = read_json_list_reported<mint.model.SourceMeta>(path)?
             (StateFile.Sources(v), r)
         },
+        .Proposals => {
+            let (v, r) = read_json_list_reported<mint.model.SourceProposal>(path)?
+            (StateFile.Proposals(v), r)
+        },
         .Diagnostic => {
             let (v, r) = read_json_reported<Option<mint.model.Diagnostic>>(path, .None)?
             (StateFile.Diagnostic(v), r)
@@ -159,6 +151,14 @@ pub fn DataDir.read_state_file_reported(dir: DataDir, class_id: str, key: StateK
         .CurriculumProposals => {
             let (v, r) = read_json_list_reported<mint.model.CurriculumProposal>(path)?
             (StateFile.CurriculumProposals(v), r)
+        },
+        .Contents => {
+            let (v, r) = read_json_reported<Option<mint.model.Contents>>(path, .None)?
+            (StateFile.Contents(v), r)
+        },
+        .QuickCourse => {
+            let (v, r) = read_json_reported<Option<mint.model.QuickCourse>>(path, .None)?
+            (StateFile.QuickCourse(v), r)
         },
         .Progress => {
             let (v, r) = read_json_reported<Map<str, mint.model.TopicProgress>>(path, Map.new())?
@@ -172,6 +172,10 @@ pub fn DataDir.read_state_file_reported(dir: DataDir, class_id: str, key: StateK
             let (v, r) = read_json_list_reported<mint.model.Thread>(path)?
             (StateFile.Threads(v), r)
         },
+        .Annotations => {
+            let (v, r) = read_json_list_reported<mint.model.Annotation>(path)?
+            (StateFile.Annotations(v), r)
+        },
         .HelpEvents => {
             let (v, r) = read_json_list_reported<mint.model.HelpEvent>(path)?
             (StateFile.HelpEvents(v), r)
@@ -184,11 +188,18 @@ pub fn DataDir.read_state_file_reported(dir: DataDir, class_id: str, key: StateK
             let (v, r) = read_json_list_reported<mint.model.GlossaryTerm>(path)?
             (StateFile.Glossary(v), r)
         },
+        .Notes => {
+            let (v, r) = read_json_list_reported<mint.model.NoteDoc>(path)?
+            (StateFile.Notes(v), r)
+        },
+        .Explorables => {
+            let (v, r) = read_json_list_reported<mint.model.Explorable>(path)?
+            (StateFile.Explorables(v), r)
+        },
         .IndependenceHistory => {
             let (v, r) = read_json_list_reported<mint.model.ScorePoint>(path)?
             (StateFile.IndependenceHistory(v), r)
         },
-
     }
 }
 
@@ -199,15 +210,21 @@ pub fn DataDir.write_state_file(dir: DataDir, class_id: str, move file: StateFil
     let path = state_path(dir, class_id, file.key())?
     match move file {
         .Sources(v) => write_json(path, v)?,
+        .Proposals(v) => write_json(path, v)?,
         .Diagnostic(v) => write_json(path, v)?,
         .Curriculum(v) => write_json(path, v)?,
         .CurriculumProposals(v) => write_json(path, v)?,
+        .Contents(v) => write_json(path, v)?,
+        .QuickCourse(v) => write_json(path, v)?,
         .Progress(v) => write_json(path, v)?,
         .Sessions(v) => write_json(path, v)?,
         .Threads(v) => write_json(path, v)?,
+        .Annotations(v) => write_json(path, v)?,
         .HelpEvents(v) => write_json(path, v)?,
         .Records(v) => write_json(path, v)?,
         .Glossary(v) => write_json(path, v)?,
+        .Notes(v) => write_json(path, v)?,
+        .Explorables(v) => write_json(path, v)?,
         .IndependenceHistory(v) => write_json(path, v)?,
     }
 }
@@ -241,6 +258,35 @@ pub fn DataDir.write_source(dir: DataDir, move doc: mint.model.SourceDoc, conten
     write_json(std.path.join(folder, "doc.json"), doc)?
     write_atomic(std.path.join(folder, "content.md"), content_md)?
     doc
+}
+
+/// Removes a source's folder: its document, text and original. One already gone counts as removed.
+pub fn DataDir.delete_source(dir: DataDir, class_id: str, source_id: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    require_class(dir, class_id)?
+    let folder = source_path(dir, class_id, source_id)?
+    if std.sys.Fs.exists(folder)? {
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+/// The bytes of a source's original file; `None` when it has none or it is gone. Only a file in
+/// the source's own folder is read, whatever `doc.json` says.
+pub fn DataDir.read_original(dir: DataDir, class_id: str, source_id: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, Error } {
+    let .Some(doc) = dir.read_source(class_id, source_id)? else {
+        return .None
+    }
+    let .Some(stored) = doc.meta.original_file else {
+        return .None
+    }
+    let name = std.path.file_name(stored) ?? ""
+    if !name.starts_with("original.") {
+        return .None
+    }
+    let path = std.path.join(source_path(dir, class_id, source_id)?, name)
+    try { .Some(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { kind, .. } if kind == .NotFound => .None,
+        e => fail e,
+    }
 }
 
 /// Lists again the sources an interrupted import stored but never listed, and answers them. A

@@ -1,0 +1,73 @@
+namespace mint.app
+
+// The Codex runtime's place in the model worker, and the model lists of the pickers. Owned by U10.
+
+/// What Settings shows until the Codex runtime is in this build.
+pub const CODEX_MISSING_MESSAGE: str = "Codex is not available in this build."
+
+@derive(std.Eq)
+pub enum ModelsMsg {
+    /// Asks the provider for its models.
+    Refresh(mint.model.Provider),
+    Listed { provider: mint.model.Provider, models: Vec<mint.model.ModelOption> },
+    ListFailed { provider: mint.model.Provider, message: str },
+}
+
+@derive(std.Eq, Show)
+pub struct ModelsState {
+    /// The models each provider offered last, by provider.
+    pub claude: Vec<mint.model.ModelOption> = [],
+    pub codex: Vec<mint.model.ModelOption> = [],
+    pub demo: Vec<mint.model.ModelOption> = [],
+    pub error: Option<str> = .None,
+}
+
+priv fn update_models(mut s: State, move m: ModelsMsg) {
+    match move m {
+        .Refresh(provider) => s.outbox.push(.Model(.ListModels(provider))),
+        .Listed { provider, models } => {
+            s.models.error = .None
+            match provider {
+                .Claude => s.models.claude = models,
+                .Codex => s.models.codex = models,
+                .Demo => s.models.demo = models,
+            }
+        },
+        .ListFailed { message, .. } => s.models.error = .Some(message),
+    }
+}
+
+/// The models `provider` offers, as a message for `update`.
+priv fn list_models(provider: mint.model.Provider) -> Msg needs { http.Client, ui.desktop.CredentialHost } {
+    let listed = match provider {
+        .Demo => provide { mint.agent.Runtime.Demo } { try mint.agent.Runtime.list_models() },
+        .Claude => {
+            let config = live_config("")
+            provide { mint.agent.Runtime.Live(config) } { try mint.agent.Runtime.list_models() }
+        },
+        .Codex => return .Models(.ListFailed { provider, message: CODEX_MISSING_MESSAGE }),
+    }
+    match move listed {
+        .Ok(models) => .Models(.Listed { provider, models }),
+        .Err(e) => .Models(.ListFailed { provider, message: e.message.clone() }),
+    }
+}
+
+/// Whether Codex can answer with `model`.
+/// Codex runs as a child process, which some builds may not start.
+pub const CODEX_NO_SPAWN_MESSAGE: str = "This build cannot start Codex."
+
+priv fn check_codex(model: str) -> mint.agent.ProviderCheck needs { std.sys.Process } {
+    let _ = model
+    let message = if std.sys.allows_native_spawn() { CODEX_MISSING_MESSAGE } else { CODEX_NO_SPAWN_MESSAGE }
+    mint.agent.ProviderCheck { ok: false, message }
+}
+
+/// Runs `job` on Codex, ending it with exactly one `JobDone` or `JobFailed` as `run_job` does.
+priv fn run_codex(job: ModelJob, cancel: std.tasks.CancelSource, emit: (move Msg) -> ()) -> Msg needs { std.sys.Process } {
+    if cancel.is_cancelled() {
+        return stopped_job(job.id)
+    }
+    let message = if std.sys.allows_native_spawn() { CODEX_MISSING_MESSAGE } else { CODEX_NO_SPAWN_MESSAGE }
+    .JobFailed { job_id: job.id.clone(), error: mint.agent.AgentError { kind: .Unavailable, message } }
+}

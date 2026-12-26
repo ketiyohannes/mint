@@ -1,0 +1,132 @@
+namespace mint.model
+
+// The focus timer (`src/shared/focus.ts`): focus blocks with short breaks between them and a long
+// break after every few blocks. Pure transitions over epoch milliseconds, so the state survives a
+// restart: it is a deadline, not a count of ticks.
+
+/// The allowed range of each number of a `FocusSpec`.
+pub const FOCUS_MINUTES_RANGE: (u32, u32) = (5, 120)
+pub const SHORT_BREAK_RANGE: (u32, u32) = (1, 30)
+pub const LONG_BREAK_RANGE: (u32, u32) = (5, 60)
+pub const ROUNDS_RANGE: (u32, u32) = (2, 8)
+
+/// `spec` with every number inside its range.
+pub fn FocusSpec.sanitized(spec: FocusSpec) -> FocusSpec {
+    FocusSpec {
+        focus_minutes: clamp_to(spec.focus_minutes, FOCUS_MINUTES_RANGE),
+        short_break_minutes: clamp_to(spec.short_break_minutes, SHORT_BREAK_RANGE),
+        long_break_minutes: clamp_to(spec.long_break_minutes, LONG_BREAK_RANGE),
+        rounds: clamp_to(spec.rounds, ROUNDS_RANGE),
+        auto_start: spec.auto_start,
+        sound: spec.sound,
+    }
+}
+
+priv fn clamp_to(n: u32, range: (u32, u32)) -> u32 {
+    let (lo, hi) = range
+    std.num.clamp(n, lo, hi)
+}
+
+@derive(std.Json, std.Eq, Copy, Show)
+@std.Json(rename_all: "kebab-case")
+pub enum FocusPhase {
+    Focus,
+    Short,
+    Long,
+}
+
+pub fn FocusPhase.name(p: FocusPhase) -> str {
+    match p {
+        .Focus => "Focus",
+        .Short => "Short break",
+        .Long => "Long break",
+    }
+}
+
+/// Running when `ends_at` is set, paused when `left` is set, else ready to start the phase from its
+/// full length. Times are epoch milliseconds.
+@derive(std.Json, std.Eq, Copy, Show)
+@std.Json(rename_all: "camelCase")
+pub struct FocusState {
+    pub phase: FocusPhase = .Focus,
+    pub ends_at: Option<i64> = .None,
+    pub left: Option<i64> = .None,
+    /// Focus blocks finished in this cycle; the long break starts a new cycle.
+    pub done: u32 = 0,
+}
+
+/// The idle timer.
+pub fn FocusState.idle() -> FocusState {
+    FocusState {}
+}
+
+/// Today's tally (`mint.focus.today`): `day` is the local date, `YYYY-MM-DD`.
+@derive(std.Json, std.Eq, Show)
+@std.Json(rename_all: "camelCase")
+pub struct FocusToday {
+    pub day: str,
+    pub blocks: u32,
+    pub minutes: u32,
+}
+
+/// A phase's length in milliseconds.
+pub fn phase_length(spec: FocusSpec, phase: FocusPhase) -> i64 {
+    let minutes = match phase {
+        .Focus => spec.focus_minutes,
+        .Short => spec.short_break_minutes,
+        .Long => spec.long_break_minutes,
+    }
+    minutes.to_i64() * 60_000
+}
+
+/// Milliseconds left in the phase at `now`.
+pub fn FocusState.remaining(state: FocusState, spec: FocusSpec, now: i64) -> i64 {
+    if state.ends_at is .Some(end) {
+        return std.num.max(0i64, end - now)
+    }
+    state.left ?? phase_length(spec, state.phase)
+}
+
+pub fn FocusState.is_running(state: FocusState) -> bool {
+    state.ends_at.is_some()
+}
+
+/// Whether the timer has not been touched since its phase began (Reset is disabled then).
+pub fn FocusState.is_pristine(state: FocusState) -> bool {
+    state.ends_at.is_none() && state.left.is_none() && state.phase == .Focus && state.done == 0
+}
+
+pub fn FocusState.start(state: FocusState, spec: FocusSpec, now: i64) -> FocusState {
+    if state.ends_at.is_some() {
+        return state
+    }
+    FocusState { ends_at: .Some(now + state.remaining(spec, now)), left: .None, ..state }
+}
+
+pub fn FocusState.pause(state: FocusState, spec: FocusSpec, now: i64) -> FocusState {
+    if state.ends_at.is_none() {
+        return state
+    }
+    FocusState { ends_at: .None, left: .Some(state.remaining(spec, now)), ..state }
+}
+
+/// The next phase, as when the current one ends or is skipped: a focus block leads to a short
+/// break, or a long one once the cycle is full; a long break starts a new cycle. `run` starts it.
+pub fn FocusState.advance(state: FocusState, spec: FocusSpec, now: i64, run: bool) -> FocusState {
+    let done = state.done
+    let phase: FocusPhase = .Focus
+    if state.phase == .Focus {
+        done += 1
+        phase = if done >= spec.rounds { .Long } else { .Short }
+    } else if state.phase == .Long {
+        done = 0
+    }
+    FocusState { phase, done, left: .None, ends_at: if run { .Some(now + phase_length(spec, phase)) } else { .None } }
+}
+
+/// Milliseconds as `m:ss`, rounded up so `0:00` only shows at the end.
+pub fn focus_clock(ms: i64) -> str {
+    let total = if ms <= 0 { 0i64 } else { (ms + 999) / 1000 }
+    let seconds = total % 60
+    "${total / 60}:${if seconds < 10 { "0" } else { "" }}$seconds"
+}

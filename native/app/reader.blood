@@ -1,0 +1,76 @@
+namespace mint.app
+
+// The reader: reading positions and original files. Owned by U6.
+
+@derive(std.Eq)
+pub enum ReaderMsg {
+    /// Where the learner is in a source, kept across restarts.
+    SetPosition { source_id: str, position: mint.model.ReadingPosition },
+    /// Reads a source's original file of the open class, for the page view.
+    LoadOriginal(str),
+    OriginalLoaded { source_id: str, bytes: Vec<u8> },
+    OriginalFailed { source_id: str, message: str },
+}
+
+/// A source's original file as read.
+@derive(std.Eq, Show)
+pub struct OriginalBytes {
+    pub source_id: str,
+    pub bytes: Vec<u8>,
+}
+
+@derive(std.Eq, Show)
+pub struct ReaderState {
+    /// The original read last.
+    pub original: Option<OriginalBytes> = .None,
+}
+
+priv fn update_reader(mut s: State, move m: ReaderMsg) {
+    match move m {
+        .SetPosition { source_id, position } => {
+            // Re-inserting moves the source to the end, so the oldest positions go first.
+            if s.prefs.reading_positions.remove(source_id) is .Some(_) {}
+            s.prefs.reading_positions.insert(source_id, position)
+            while s.prefs.reading_positions.len() > mint.model.MAX_READING_POSITIONS {
+                let .Some(oldest) = first_key(s.prefs.reading_positions) else {
+                    break
+                }
+                if s.prefs.reading_positions.remove(oldest) is .Some(_) {}
+            }
+            s.prefs_changed()
+        },
+        .LoadOriginal(source_id) => {
+            let .Some(class_id) = s.open_class_id.clone() else {
+                error(mut s, NO_CLASS_MESSAGE)
+                return
+            }
+            s.outbox.push(.Io(.Reader(.Original { class_id, source_id })))
+        },
+        .OriginalLoaded { source_id, bytes } => s.reader.original = .Some(OriginalBytes { source_id, bytes }),
+        .OriginalFailed { message, .. } => error(mut s, message),
+    }
+}
+
+/// Reader work for the IO worker.
+@derive(std.Eq, Show)
+pub enum ReaderIo {
+    Original { class_id: str, source_id: str },
+}
+
+priv fn run_reader_io(dir: mint.store.DataDir, request: ReaderIo) -> Msg needs { std.sys.Fs, std.sys.Clock } {
+    match request {
+        .Original { class_id, source_id } => {
+            try {
+                match dir.read_original(class_id, source_id)? {
+                    .Some(bytes) => .Reader(.OriginalLoaded { source_id: source_id.clone(), bytes }),
+                    .None => .Reader(.OriginalFailed { source_id: source_id.clone(), message: "This source has no original file." }),
+                }
+            } catch {
+                std.sys.IoError { kind, path } => .Reader(.OriginalFailed { source_id: source_id.clone(), message: unexpected("could not read the original (${kind} at ${path})") }),
+                mint.store.Error.ClassGone { .. } => .Reader(.OriginalFailed { source_id: source_id.clone(), message: CLASS_GONE_MESSAGE }),
+                mint.store.Error.InvalidId { id } => .Reader(.OriginalFailed { source_id: source_id.clone(), message: unexpected("invalid id ${id}") }),
+                mint.store.Error.NoHome => .Reader(.OriginalFailed { source_id: source_id.clone(), message: unexpected("there is no home folder to keep data in") }),
+            }
+        },
+    }
+}

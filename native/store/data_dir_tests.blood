@@ -104,21 +104,26 @@ test "a folder that mixes in anything the port does not write is refused unmarke
         // One Electron class beside a port class.
         put_file("/mixed/classes/class_a/class.json", std.bytes.of_str(native_class("class_a")))?
         put_file("/mixed/classes/class_1/class.json", std.bytes.of_str(ELECTRON_CLASS))?
-        // A port class.json that carries one of the Electron app's keys anyway.
-        put_file("/keys/classes/class_a/class.json", std.bytes.of_str(native_class("class_a").replace(r#""hue""#, r#""trustedDomains":[],"hue""#)))?
-        // A state file only the Electron app writes.
-        put_file("/notes/classes/class_a/class.json", std.bytes.of_str(native_class("class_a")))?
-        put_file("/notes/classes/class_a/state/notes.json", b"[]")?
         // A file the port never writes.
         put_file("/extra/classes/class_a/class.json", std.bytes.of_str(native_class("class_a")))?
         put_file("/extra/notes.txt", b"mine")?
         // Settings in the Electron app's form.
         put_file("/settings/settings.json", b"{\"trustedDomains\":[]}")?
-        for root in ["/mixed", "/keys", "/notes", "/extra", "/settings"] {
+        for root in ["/mixed", "/extra", "/settings"] {
             let before = snapshot(root)?
             assert try { let _ = DataDir.open(root)?; false } catch { ForeignProfile { root: r } => r == root, e => fail e }
             assert snapshot(root)? == before
         }
+    }
+}
+
+test "a class.json with trusted domains and every state file the port writes are still the port's" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        put_file("/keys/classes/class_a/class.json", std.bytes.of_str(native_class("class_a").replace(r#""hue""#, r#""trustedDomains":[],"hue""#)))?
+        for key in StateKey.all() {
+            put_file("/keys/classes/class_a/state/${key.file_stem()}.json", b"[]")?
+        }
+        assert DataDir { root: "/keys" }.ownership()? == .Adoptable
     }
 }
 
@@ -149,4 +154,20 @@ test "a class path refuses an id that could leave the classes folder" {
     assert dir.class_path("class_1")? == "/data/classes/class_1"
     assert try { let _ = dir.class_path("../settings")?; false } catch { Error.InvalidId { id } => id == "../settings", e => fail e }
     assert dir.settings_path() == "/data/settings.json"
+}
+
+test "a folder whose settings.json is not mint's is refused, and the file is never rewritten" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let editor = r#"{"editor.tabSize":4}"#
+        put_file("/editor/settings.json", std.bytes.of_str(editor))?
+        std.sys.Env.Test.set("MINT_NATIVE_DATA_DIR", "/editor")
+        assert try { let _ = DataDir.locate()?; false } catch { ForeignProfile { root } => root == "/editor", e => fail e }
+        assert !std.sys.Fs.exists("/editor/mint-native.json")?
+        assert std.sys.Fs.read_text("/editor/settings.json")? == editor
+        // Even in a folder the port owns, a read keeps the bytes of a file that is not its settings.
+        put_file("/marked/mint-native.json", b"{\"schemaVersion\":1}")?
+        put_file("/marked/settings.json", std.bytes.of_str(editor))?
+        assert DataDir.open("/marked")?.read_settings_reported()?.0 == mint.model.Settings {}
+        assert std.sys.Fs.read_text("/marked/settings.json")? == editor
+    }
 }

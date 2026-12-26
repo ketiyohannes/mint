@@ -1,0 +1,56 @@
+namespace mint.store
+
+test "the Electron data folder is found under Application Support/mint" {
+    provide { std.sys.Env.Test } {
+        assert electron_data_root() == .None
+        std.sys.Env.Test.set("HOME", "/Users/ada")
+        assert electron_data_root() == .Some("/Users/ada/Library/Application Support/mint/data")
+    }
+}
+
+test "importing an Electron folder copies its classes and settings and leaves the source byte for byte" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        put_file("/desktop/classes/class_1/class.json", std.bytes.of_str(ELECTRON_CLASS))?
+        put_file("/desktop/classes/class_1/state/threads.json", b"[]")?
+        put_file("/desktop/classes/class_1/state/contents.json", b"{\"summary\":\"s\",\"items\":[]}")?
+        put_file("/desktop/classes/class_1/sources/src_1/doc.json", b"{\"id\":\"src_1\"}")?
+        put_file("/desktop/classes/class_1/sources/src_1/original.pdf", b"%PDF-1.7 bytes")?
+        put_file("/desktop/classes/class_1/Glossary.md", b"# Glossary")?
+        put_file("/desktop/classes/broken/class.json", b"{ torn")?
+        put_file("/desktop/classes/taken/class.json", std.bytes.of_str(ELECTRON_CLASS.replace(r#""class_1""#, r#""taken""#)))?
+        put_file("/desktop/settings.json", std.bytes.of_str(r#"{"provider":"codex","codexModel":"gpt","theme":"nord","font":"inter"}"#))?
+        put_file("/desktop/secrets.json", b"{\"anthropic\":\"encrypted\"}")?
+        let before = snapshot("/desktop")?
+
+        let dir = DataDir.open("/native")?
+        put_file("/native/classes/taken/class.json", b"{\"mine\":true}")?
+        let report = dir.import_electron("/desktop")?
+
+        assert snapshot("/desktop")? == before
+        assert report == ElectronImport { imported: ["class_1"], clashed: ["taken"], unreadable: ["broken"], settings: true }
+        // The class is the port's now: stamped, and readable with every state file kept.
+        let .Some(meta) = dir.read_class("class_1")? else {
+            fail std.sys.io(.NotFound, "class_1")
+        }
+        assert meta.trusted_domains == ["arxiv.org"]
+        assert std.sys.Fs.read_text("/native/classes/class_1/class.json")?.contains("\"schemaVersion\": 1")
+        assert std.sys.Fs.read("/native/classes/class_1/sources/src_1/original.pdf")? == std.sys.Fs.read("/desktop/classes/class_1/sources/src_1/original.pdf")?
+        assert std.sys.Fs.read_text("/native/classes/class_1/state/contents.json")? == "{\"summary\":\"s\",\"items\":[]}"
+        assert std.sys.Fs.read_text("/native/classes/taken/class.json")? == "{\"mine\":true}"
+        assert !std.sys.Fs.exists("/native/classes/.import-class_1")?
+        // Settings come over in the port's form; the key does not.
+        let settings = dir.read_settings_reported()?.0
+        assert settings.provider == .Codex && settings.codex_model == "gpt" && settings.theme == .Nord
+        assert settings.schema_version == mint.model.SCHEMA_VERSION
+        assert !std.sys.Fs.exists("/native/secrets.json")?
+        assert dir.ownership()? == .Own
+    }
+}
+
+test "importing from a folder with nothing in it changes nothing" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed } {
+        let dir = DataDir.open("/native")?
+        assert dir.import_electron("/nowhere")? == ElectronImport {}
+        assert !std.sys.Fs.exists("/native/settings.json")?
+    }
+}
