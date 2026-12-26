@@ -14,7 +14,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 child.stdout.on('data', (buf) => {
   queue = queue.then(async () => {
     const i = buf.findIndex((b) => b >= 0xc0)
-    if (i < 0) { process.stdout.write(buf); return }
+    if (i < 0) {
+      process.stdout.write(buf)
+      return
+    }
     process.stdout.write(buf.subarray(0, i + 1))
     await sleep(4)
     process.stdout.write(buf.subarray(i + 1))
