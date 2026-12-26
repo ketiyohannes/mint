@@ -138,7 +138,8 @@ priv fn Children.admit(mut c: services.Children, cancelled: bool) -> bool {
 }
 
 /// Finishes an admitted spawn. If the registry closed or the job was cancelled meanwhile, the
-/// child is killed here, under the lock, before the spawn stops counting, and is not registered.
+/// child's group is first killed here, under the lock, before the spawn stops counting, and is
+/// not registered; `spawn` then ends the group.
 priv fn Children.register(mut c: services.Children, job: u64, move key: services.JobKey, pgid: u32, cancelled: bool) -> bool needs { services.Signal } {
     c.starting -= 1
     if c.closed || cancelled {
@@ -201,6 +202,32 @@ pub fn Children.signal_held(c: services.Children, key: services.JobKey, groups: 
     n
 }
 
+/// How long ending a process group may go on signalling it.
+pub const END_GROUP_NS: u64 = 1_000_000_000
+
+/// Ends process groups: SIGKILL to each, again and again until nothing in it is alive or
+/// `limit_ns` has passed. One SIGKILL is not enough: a member starting a process as its group is
+/// signalled can leave that process alive in the group. `kill` signals the groups still alive
+/// and answers how many it reached, so a caller can signal only groups still registered; 0 ends
+/// the work, as their owner ends them. Members that are dead and not yet reaped count as gone.
+/// Answers whether nothing is left alive. Every place that ends a group goes through here.
+pub fn end_groups(groups: Vec<u32>, limit_ns: u64, kill: |Vec<u32>| -> u64) -> bool needs { services.Signal, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        let alive: Vec<u32> = []
+        for g in groups { if group_alive(g) { alive.push(g) } }
+        if alive.is_empty() { return true }
+        if kill(alive) == 0 { return true }
+        if std.sys.Clock.now() - start >= limit_ns { return !groups.any({ g => group_alive(g) }) }
+        std.time.sleep(std.time.millis(1))
+    }
+}
+
+/// [[end_groups]] for groups the caller holds, each signalled directly.
+pub fn kill_groups(groups: Vec<u32>, limit_ns: u64) -> bool needs { services.Signal, std.sys.Clock } {
+    end_groups(groups, limit_ns) { left => { signal_groups(left, SIGKILL); left.len() } }
+}
+
 /// Sends `sig` to each process group.
 pub fn signal_groups(groups: Vec<u32>, sig: i32) needs { services.Signal } {
     for g in groups {
@@ -254,9 +281,9 @@ pub fn JobCtx.pause(c: services.JobCtx, ns: u64) -> bool needs { std.tasks.Tasks
 }
 
 /// A child process a job started, in a process group of its own. The group stays registered,
-/// so Stop and quit can signal it while the job is blocked on it, until `JobCtx.end_child`
-/// unregisters it and then reaps it. That is the only way to end one, so nothing signals a
-/// group after its id is free for the system to reuse.
+/// so Stop and quit can signal it while the job is blocked on it, until `JobCtx.end_child` has
+/// reaped it and nothing in its group is alive. That is the only way to end one, so nothing
+/// signals a group after its id is free for the system to reuse.
 pub linear struct Child {
     priv io: std.sys.IoChild
     priv pgid: u32
@@ -277,7 +304,7 @@ pub fn Child.read_stdout_some(mut c: services.Child, mut into: std.bytes.Bytes) 
 /// Stop cancels the job before it reads the registry, and both steps here read the cancel under
 /// the registry's lock, so either Stop finds the child registered or this step finds the job
 /// cancelled. Quit closes the registry and waits for `starting` to reach 0 the same way.
-pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>, env: services.ChildEnv, cwd: str) -> services.Child needs { services.Spawner, services.Signal, std.sys.Process } fails { std.sys.IoError, services.SpawnRefused } {
+pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>, env: services.ChildEnv, cwd: str) -> services.Child needs { services.Spawner, services.Signal, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, services.SpawnRefused } {
     let admitted = std.sync.Shared.with_mutex(c.children) { mut reg => reg.admit(c.cancel.is_cancelled()) }
     if !admitted { fail services.SpawnRefused {} }
     let started = try { services.Spawner.spawn(argv, env, cwd)? }
@@ -292,6 +319,7 @@ pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>, env: services.ChildEnv, 
     let kept = std.sync.Shared.with_mutex(c.children) { mut reg => reg.register(c.id, c.key.clone(), pgid, c.cancel.is_cancelled()) }
     if !kept {
         std.sys.IoChild.abort(move io)
+        let _ = kill_groups([pgid], END_GROUP_NS)
         fail services.SpawnRefused {}
     }
     services.Child { io, pgid }
@@ -301,22 +329,24 @@ pub fn JobCtx.spawn(c: services.JobCtx, argv: Vec<str>, env: services.ChildEnv, 
 @derive(Copy, Eq, Show)
 pub struct SpawnRefused {}
 
-/// Ends a child, whether it exited or not: unregisters its group, then kills what is left of the
-/// group and reaps it. Until the reap the group id cannot be reused, so unregistering first
-/// leaves no moment when a registered id could name another process.
-pub fn JobCtx.end_child(c: services.JobCtx, move child: services.Child) needs { std.sys.Process } {
+/// Ends a child, whether it exited or not: kills its group and reaps it, kills the group until
+/// nothing in it is alive, then unregisters it. Reaping frees the child's pid, but the group's
+/// number stays taken while any member lives, so while the group is registered its number names
+/// no other process. Takes at most [[END_GROUP_NS]] more than the reap.
+pub fn JobCtx.end_child(c: services.JobCtx, move child: services.Child) needs { std.sys.Process, services.Signal, std.sys.Clock } {
     let services.Child { io, pgid } = move child
-    std.sync.Shared.with_mutex(c.children) { mut reg => reg.remove(pgid) }
     std.sys.IoChild.abort(move io)
+    let _ = kill_groups([pgid], END_GROUP_NS)
+    std.sync.Shared.with_mutex(c.children) { mut reg => reg.remove(pgid) }
 }
 
 /// Ends the job: kills any child it left running, unregisters its children and frees its
 /// handles. The runtime calls this after the job returns, with how it failed if it did, and
 /// this reports `Done` or `Failed`.
-pub fn JobCtx.close(move c: services.JobCtx, move failure: Option<model.Failure>) needs { services.Signal } {
+pub fn JobCtx.close(move c: services.JobCtx, move failure: Option<model.Failure>) needs { services.Signal, std.sys.Clock } {
     let services.JobCtx { id, key, cancel, reports, bell, children } = move c
     let left = std.sync.Shared.with_mutex(children) { mut reg => reg.groups(.Some(id)) }
-    signal_groups(left.clone(), SIGKILL)
+    let _ = kill_groups(left.clone(), END_GROUP_NS)
     std.sync.Shared.with_mutex(children) { mut reg => { for g in left { reg.remove(g) } } }
     let output: services.JobOutput = match move failure {
         .Some(f) => .Failed { failure: f }

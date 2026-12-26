@@ -411,7 +411,7 @@ priv fn quit_state(rt: mint.Runtime, mut st: services.Store, move running: Vec<m
     while groups.any({ g => services.group_alive(g) }) && std.sys.Clock.now() - started < QUIT_GRACE_NS {
         let _ = std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled {} => break }
     }
-    services.signal_groups(groups, services.SIGKILL)
+    let _ = services.kill_groups(groups, services.END_GROUP_NS)
     for r in move running { r.cancel.close() }
     send_out(rt, .QuitDone { saved })
 }
@@ -433,7 +433,7 @@ priv fn killer(rt: mint.Runtime) needs { services.Signal, std.sys.Clock } {
             ready
         }
         for x in due {
-            let _ = std.sync.Shared.with_mutex(rt.children) { mut reg => reg.signal_held(x.key, x.groups, services.SIGKILL) }
+            let _ = services.end_groups(x.groups, services.END_GROUP_NS) { left => kill_held(rt, x.key, left) }
         }
         let next = std.sync.Shared.with_mutex(rt.doomed) { mut d =>
             let first: Option<u64> = .None
@@ -454,11 +454,16 @@ priv fn killer(rt: mint.Runtime) needs { services.Signal, std.sys.Clock } {
     }
 }
 
+/// SIGKILL to each of `groups` that `key`'s job still has registered, under the registry's lock.
+priv fn kill_held(rt: mint.Runtime, key: services.JobKey, groups: Vec<u32>) -> u64 needs { services.Signal } {
+    std.sync.Shared.with_mutex(rt.children) { mut reg => reg.signal_held(key, groups, services.SIGKILL) }
+}
+
 // ---- the job host ----
 
 /// Forks every job and joins each one after it reports its end. The state thread never joins a
 /// job, so a job that ignores cancellation can stall only itself.
-priv fn job_host(rt: mint.Runtime) needs { std.tasks.Tasks, services.Provider, services.Importer, services.Signal } {
+priv fn job_host(rt: mint.Runtime) needs { std.tasks.Tasks, services.Provider, services.Importer, services.Signal, std.sys.Clock } {
     let waiting = std.sync.Shared.new_mutex<Vec<mint.Launched>>([])
     scope {
         let slots: Vec<u64> = []
@@ -511,7 +516,7 @@ priv fn reap(rt: mint.Runtime, mut slots: Vec<u64>, move tasks: Vec<std.tasks.Ta
 }
 
 priv fn run_job(rt: mint.Runtime, move waiting: std.sync.Shared<std.sync.Mutex<Vec<mint.Launched>>>, slot: u64) needs {
-    services.Provider, services.Importer, services.Signal
+    services.Provider, services.Importer, services.Signal, std.sys.Clock
 } {
     let mine = std.sync.Shared.with_mutex(waiting) { mut w => take_launched(mut w, slot) }
     std.sync.Shared.release_mutex_with(move waiting) { move left => close_waiting(move left) }
@@ -854,8 +859,9 @@ priv fn end_children(rt: mint.Runtime, deadline_ns: u64) -> bool needs { mint.Pi
             left
         }
         if move seen is .Some(.Some((groups, starting))) {
-            services.signal_groups(groups, services.SIGKILL)
-            return starting == 0
+            let now = std.sys.Clock.now()
+            let ended = services.kill_groups(groups, if deadline_ns > now { deadline_ns - now } else { 0 })
+            return ended && starting == 0
         }
         if last { return false }
         nap_ms(1i32)
