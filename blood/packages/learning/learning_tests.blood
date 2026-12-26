@@ -234,3 +234,56 @@ test "appendHistory: every recorded answer" {
         }
     }
 }
+
+@overflow(wrap)
+priv fn next(mut state: u64) -> u64 {
+    state = state * 6364136223846793005 + 1442695040888963407
+    state >> 33
+}
+
+priv fn random_help(mut state: u64, n: u64) -> Vec<model.HelpEvent> {
+    let out: Vec<model.HelpEvent> = []
+    for i in 0..n {
+        let at = model.Stamp.from_unix_ms((next(mut state) % 1000).to_i64() * 60_000)
+        let thread = model.Id.of<model.id.Thread>("t${next(mut state) % 4}")
+        let rung = model.Rung.from_number(1 + next(mut state) % 4) ?? .Hint
+        let start = model.Rung.from_number(1 + next(mut state) % 4) ?? .Hint
+        out.push(model.HelpEvent { id: model.Id.of<model.id.Help>("h${i % 50}"), at, thread_id: thread, rung, default_rung: start, escalated: next(mut state) % 3 == 0 })
+    }
+    out
+}
+
+priv fn random_sessions(mut state: u64, n: u64) -> Vec<model.Session> {
+    let attempts: Vec<model.CheckAttempt> = []
+    for i in 0..n {
+        let verdict: Option<model.Verdict> = match next(mut state) % 4 {
+            0 => .None
+            1 => .Some(model.Verdict { result: .Pass, feedback: "", misconceptions: [] })
+            2 => .Some(model.Verdict { result: .Partial, feedback: "", misconceptions: [] })
+            _ => .Some(model.Verdict { result: .Fail, feedback: "", misconceptions: [] })
+        }
+        attempts.push(model.CheckAttempt { id: model.Id.of<model.id.Attempt>("a$i"), kind: .Explain, prompt: "", answer: "", at: model.Stamp.from_unix_ms(0), verdict })
+    }
+    let s = model.Session { id: model.Id.of<model.id.Session>("s"), class_id: model.Id.of<model.id.Class>("c"), topic_id: model.Id.of<model.id.Topic>("t"), kind: .Learn, phase: .Wrap, started_at: model.Stamp.from_unix_ms(0), prompts: model.SomeChecks<str> {}, attempts }
+    [s]
+}
+
+test "independence stays in range, counts at most 20 asks, and starts where its level says" (seed: u64) {
+    let state = seed + 1
+    for _i in 0..300u64 {
+        let help = random_help(mut state, next(mut state) % 60)
+        let sessions = random_sessions(mut state, next(mut state) % 30)
+        let s = learning.compute_independence(help, sessions, [])
+        assert s.score >= 0.0 && s.score <= 1.0
+        assert s.asks <= 20 && s.asks <= help.len()
+        assert s.default_rung == learning.default_rung(s.level)
+        if s.level == .Independent { assert s.reason.contains("recent checks") }
+    }
+}
+
+test "independence over twenty thousand help events" {
+    let state: u64 = 7
+    let help = random_help(mut state, 20_000)
+    let s = learning.compute_independence(help, random_sessions(mut state, 2_000), [])
+    assert s.asks == 20
+}
