@@ -220,13 +220,6 @@ priv fn info_entry(data: [u8], mut doc: pdf.Doc, key: str) -> Option<str> fails 
     .Some(decode_pdf_string(raw.view_of()))
 }
 
-/// The text of each page, in page order, with the metadata title and author.
-priv struct PdfText {
-    pages: Vec<str>,
-    title: Option<str>,
-    author: Option<str>,
-}
-
 priv fn read_pdf_text(data: [u8]) -> PdfText fails { pdf.Error } {
     let doc = pdf.parse_doc(data)?
     // Metadata is optional; a broken information dictionary must not fail the import.
@@ -258,15 +251,42 @@ priv fn pdf_failure(e: pdf.Error) -> ImportError {
     ImportError { message }
 }
 
-/// Imports a PDF: one section per page with text, labeled `p. N`. The title is the metadata
-/// title when it means something, else the file name.
-pub fn parse_pdf(data: [u8], file_name: str) -> Parsed fails { ImportError } {
-    let text = read_pdf_text(data) catch { e => fail pdf_failure(e) }
+/// Page sections labeled `p. N`, one per page with text.
+priv fn page_sections(text: PdfText) -> Vec<mint.model.SourceSection> {
     let raw: Vec<RawSection> = []
     for i in 0..text.pages.len() {
         raw.push(RawSection { label: "p. ${i + 1}", blocks: page_text_to_blocks(text.pages[i]) })
     }
-    let sections = normalize_sections(raw)
+    normalize_sections(raw)
+}
+
+/// The text from mint's own parser, or from `PdfReader` when it refuses the file or finds none.
+priv fn read_with_fallback(data: [u8]) -> PdfText needs { PdfReader } fails { ImportError } {
+    let own = try read_pdf_text(data)
+    match move own {
+        .Ok(t) => {
+            if !page_sections(t).is_empty() { return t }
+            // A scan has no text for any reader; keep this result so the message says so.
+            (try PdfReader.read(data)).ok() ?? t
+        },
+        .Err(e) => PdfReader.read(data) catch {
+            PdfReadError.Locked => fail ImportError { message: PASSWORD_MESSAGE },
+            _ => fail pdf_failure(e),
+        },
+    }
+}
+
+/// Imports a PDF with mint's own parser only. See `parse_pdf_with_reader`.
+priv fn parse_pdf(data: [u8], file_name: str) -> Parsed fails { ImportError } {
+    provide { PdfReader.Builtin } { parse_pdf_with_reader(data, file_name)? }
+}
+
+/// Imports a PDF: one section per page with text, labeled `p. N`. The title is the metadata
+/// title when it means something, else the file name. mint's own parser goes first; when it
+/// refuses the file or finds no text, `PdfReader` gets a turn.
+pub fn parse_pdf_with_reader(data: [u8], file_name: str) -> Parsed needs { PdfReader } fails { ImportError } {
+    let text = read_with_fallback(data)?
+    let sections = page_sections(text)
     if sections.is_empty() { fail ImportError { message: NO_TEXT_MESSAGE } }
     let title = meaningful_title(text.title ?? "") ?? title_from_file_name(file_name)
     let author_text = collapse_whitespace(text.author ?? "")

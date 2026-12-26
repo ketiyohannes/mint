@@ -1,0 +1,116 @@
+namespace mint.sources
+
+/// A two-page PDF printed by macOS with an embedded TrueType subset (Monaco), the way most
+/// producers write text. mint's own parser refuses its fonts.
+priv const EMBEDDED_PDF: str = "sources/testdata/embedded.pdf"
+
+/// A reader that answers with fixed text, or fails, so the fallback rules can be checked
+/// without PDFKit.
+priv layer PdfReader.Fixed(answer: Result<PdfText, PdfReadError>): PdfReader {
+    fn read(data: [u8]) -> PdfText fails { PdfReadError } {
+        match answer {
+            .Ok(text) => text.clone(),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+priv fn fixed_text() -> PdfText {
+    PdfText { pages: ["Read by the second reader."], title: .Some("Second Reader Title") }
+}
+
+priv fn message_with(answer: Result<PdfText, PdfReadError>, data: [u8]) -> str {
+    provide { PdfReader.Fixed(answer) } {
+        try { parse_pdf_with_reader(data, "x.pdf")?; "" } catch { ImportError { message } => message }
+    }
+}
+
+test "mint's own parser refuses a PDF with embedded fonts" {
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read(EMBEDDED_PDF)?
+        assert pdf_error(data, "embedded.pdf") == "This file could not be read as a PDF (unsupported PDF feature: embedded font text extraction)."
+    }
+}
+
+test "a PDF with embedded fonts imports page by page through PDFKit" {
+    provide { std.sys.SystemFs, PdfKitSys, PdfReader.Native } {
+        let data = std.sys.Fs.read(EMBEDDED_PDF)?
+        let source = parse_pdf_with_reader(data, "embedded_fonts.pdf")?
+        assert source.kind == mint.model.SourceKind.Pdf
+        assert source.title == "embedded fonts"
+        let want_labels: Vec<str> = ["p. 1", "p. 2"]
+        assert labels_of(source.sections) == want_labels
+        let page1 = std.text.join(block_texts(source.sections[0]), " ")
+        assert page1 == "Eigenvectors keep their direction when a matrix acts on them. The matrix only stretches them by a factor, the eigenvalue."
+        let page2 = std.text.join(block_texts(source.sections[1]), " ")
+        assert page2 == "A rotation in the plane has no real eigenvectors. A shear keeps one direction fixed."
+    }
+}
+
+test "the file entry point reads embedded fonts with the native reader" {
+    provide { std.sys.SystemFs, PdfKitSys, PdfReader.Native } {
+        let imported = import_file_with_reader(EMBEDDED_PDF, NewSource { id: "src_e", class_id: "c", added_at: "now" })?
+        assert imported.doc.meta.section_count == 2
+        assert content_md(imported.doc).contains("## [p. 2]\nA rotation in the plane")
+    }
+}
+
+test "PDFKit also reads what mint's own parser reads" {
+    provide { PdfKitSys, PdfReader.Native } {
+        let text = PdfReader.read(build_pdf([["First page."], ["Second page."]], "Native Title"))?
+        assert text.title == .Some("Native Title")
+        assert text.pages.len() == 2
+        assert trim_space(text.pages[1]) == "Second page."
+    }
+}
+
+test "PDFKit refuses bytes that are not a PDF" {
+    provide { PdfKitSys, PdfReader.Native } {
+        let got = try PdfReader.read(std.bytes.of_str("not a pdf"))
+        assert got == .Err(PdfReadError.NotPdf)
+    }
+}
+
+test "the second reader is not asked when mint's own parser finds text" {
+    provide { PdfReader.Fixed(.Ok(fixed_text())) } {
+        let source = parse_pdf_with_reader(build_pdf([["Own text."]], "Own Title"), "x.pdf")?
+        assert source.title == "Own Title"
+        assert block_texts(source.sections[0])[0] == "Own text."
+    }
+}
+
+test "a refused PDF takes the second reader's text and title" {
+    provide { PdfReader.Fixed(.Ok(fixed_text())) } {
+        let source = parse_pdf_with_reader(std.bytes.of_str("%PDF-1.7 broken"), "x.pdf")?
+        assert source.title == "Second Reader Title"
+        assert block_texts(source.sections[0])[0] == "Read by the second reader."
+    }
+}
+
+test "a PDF without text for mint's own parser asks the second reader" {
+    provide { PdfReader.Fixed(.Ok(fixed_text())) } {
+        let source = parse_pdf_with_reader(build_pdf([[]], ""), "x.pdf")?
+        assert block_texts(source.sections[0])[0] == "Read by the second reader."
+    }
+}
+
+test "when both readers fail the messages say why" {
+    let broken = std.bytes.of_str("%PDF-1.7 broken")
+    assert message_with(.Err(PdfReadError.Locked), broken) == PASSWORD_MESSAGE
+    let own_error = pdf_error(broken, "x.pdf")
+    assert own_error.starts_with("This file could not be read as a PDF (")
+    assert message_with(.Err(PdfReadError.NotPdf), broken) == own_error
+    assert message_with(.Err(PdfReadError.Unavailable), broken) == own_error
+    assert message_with(.Ok(PdfText { pages: [" "] }), build_pdf([[]], "")) == NO_TEXT_MESSAGE
+}
+
+test "the PDFKit output splits into title, author and pages" {
+    let bytes = std.bytes.of_str("A Title\u{0}Ada Lovelace\u{0}Page one.\u{c}\u{c}Page caf\u{e9}.\u{c}")
+    let text = decode_pdfkit_text(bytes)
+    assert text.title == .Some("A Title")
+    assert text.author == .Some("Ada Lovelace")
+    let want: Vec<str> = ["Page one.", "", "Page caf\u{e9}."]
+    assert text.pages == want
+    let blank = decode_pdfkit_text(std.bytes.of_str(" \u{0}\u{0}"))
+    assert blank == PdfText { pages: [] }
+}
