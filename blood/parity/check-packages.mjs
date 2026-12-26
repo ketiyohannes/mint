@@ -114,8 +114,7 @@ function bound(c) {
       const m = part.trim().match(/^(?:mut\s+|move\s+)?([a-z_]\w*)$/)
       if (m) out.add(m[1])
     }
-  for (const h of c.matchAll(/\bfn\s+[\w.]+\s*(?:<[^>]*>)?\s*\(([^)]*)\)/g))
-    for (const m of h[1].matchAll(/(?:^|,)\s*(?:mut\s+|move\s+)?([a-z_]\w*)\s*:/g)) out.add(m[1])
+  for (const h of c.matchAll(/\bfn\s+[\w.]+\s*(?:<[^>]*>)?\s*\(([^)]*)\)/g)) for (const m of h[1].matchAll(/(?:^|,)\s*(?:mut\s+|move\s+)?([a-z_]\w*)\s*:/g)) out.add(m[1])
   return out
 }
 
@@ -206,7 +205,9 @@ if (isMain) {
         {
           file: k + '/' + k + '.blood',
           text:
-            'namespace ' + (v.name ?? k) + '\n\n' +
+            'namespace ' +
+            (v.name ?? k) +
+            '\n\n' +
             '// zz_undeclared.thing() is prose\n' +
             'pub fn f(zz_local: u64) -> str {\n' +
             (v.uses ?? []).map((u) => '    let _ = ' + (r.packages[u].name ?? u) + '.thing()\n').join('') +
@@ -234,9 +235,13 @@ if (isMain) {
       'a package with no row': () => edit('welcome/package.blood', (t) => t.replace('name: "welcome"', 'name: "greeter"')),
       'a dependency with no row': () => edit('lessons/package.blood', (t) => t.replace(dep('model'), dep('model') + ' ' + dep('notes2'))),
       'a source file using a package its manifest does not declare': () =>
-        made.map((f) => (f.file === 'timer/package.blood' ? { ...f, sources: [{ ...f.sources[0], text: f.sources[0].text.replace('pub fn f(', 'pub fn g() -> u64 { lessons.count() }\n\npub fn f(') }] } : f)),
+        made.map((f) =>
+          f.file === 'timer/package.blood' ? { ...f, sources: [{ ...f.sources[0], text: f.sources[0].text.replace('pub fn f(', 'pub fn g() -> u64 { lessons.count() }\n\npub fn f(') }] } : f
+        ),
       'a test file using a test package its manifest does not declare': () =>
-        made.map((f) => (f.file === 'shell/package.blood' ? { ...f, sources: [...f.sources, { file: 'shell/shell_tests.blood', text: 'namespace shell.shell_tests\n\ntest "x" { assert fixtures.ok() }\n' }] } : f))
+        made.map((f) =>
+          f.file === 'shell/package.blood' ? { ...f, sources: [...f.sources, { file: 'shell/shell_tests.blood', text: 'namespace shell.shell_tests\n\ntest "x" { assert fixtures.ok() }\n' }] } : f
+        )
     }
     for (const [name, change] of Object.entries(breaks)) {
       const changed = change()
