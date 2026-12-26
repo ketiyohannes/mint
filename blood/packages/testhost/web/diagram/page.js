@@ -10,4 +10,14 @@ addEventListener('message', (e) => {
 addEventListener('mousedown', () => window.__seen.mousedown++)
 addEventListener('keydown', (e) => window.__seen.keys.push((e.metaKey ? 'M-' : '') + e.key))
 window.__say = (m) => window.postMessage(m, '*')
+// What learner code might do when mint's message arrives: open a window and follow a link. Nothing
+// the learner did is behind it, so neither may open anything.
+addEventListener('message', (e) => {
+  if (e.source === window || !e.data || JSON.parse(e.data).n !== 2) return
+  window.open('https://example.com/on-message-diagram')
+  const a = document.createElement('a')
+  a.href = 'https://example.com/on-message-link-diagram'
+  document.body.appendChild(a)
+  a.click()
+})
 window.__say({ type: 'ready' })

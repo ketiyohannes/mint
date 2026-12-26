@@ -372,6 +372,26 @@ test("each kind's pages come from its own scheme and folder, and only what the p
   t.equal((await status('mint-editor://app/../diagram/page.js')).v, 404, 'a path that climbs out of the folder finds nothing')
   t.equal((await status('mint-editor://app/.hidden.js')).v, 404, 'a hidden file is never served')
   t.equal((await status('mint-editor://app/runtime.wasm')).v, 404, 'runtime data is served only from pyodide/')
+  // As src/main/diagramProtocol.ts: the path is read decoded, so an encoded slash is a slash; then
+  // a dot segment, a backslash, a NUL or a broken escape is refused, however it was encoded.
+  t.equal((await status('mint-editor://app/sub/page.js')).v, 200, 'a file in a folder of its own is served')
+  t.equal((await status('mint-editor://app/sub%2fpage.js')).v, 200, 'an encoded slash is a slash, as in Electron')
+  for (const bad of [
+    '..%2fdiagram/page.js',
+    'sub%2f..%2f..%2fdiagram%2fpage.js',
+    '%2e%2e/diagram/page.js',
+    '%2E%2E/%2E%2E/diagram/page.js',
+    'sub%5cpage.js',
+    '..%5cpage.js',
+    'page.js%00.js',
+    '%00page.js',
+    'sub/page.js%00',
+    '%E0%A4%A.js',
+    'sub%2f.hidden.js'
+  ]) {
+    const r = await status('mint-editor://app/' + bad)
+    t.ok(r.e || r.v === 404, bad + ' is refused: ' + JSON.stringify(r))
+  }
   const other = await status('mint-editor://other/page.js')
   t.ok(other.e || other.v === 404, 'nothing is served from another host: ' + JSON.stringify(other))
   t.ok((await settle(app, 1, "fetch('mint-diagram://app/page.js').then((r) => r.status)")).e, "another kind's scheme does not exist in an editor's view")

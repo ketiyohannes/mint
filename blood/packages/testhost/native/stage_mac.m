@@ -10,18 +10,20 @@
 
 static char g_root[PATH_MAX];
 
-// The pages beside the source: blood/out/mint-testhost reads blood/packages/testhost/web.
+// The pages beside the source: blood/out/mint-testhost reads blood/packages/testhost/web. A test
+// host run from an .app made under blood/out finds them the same way, from a folder further up.
 __attribute__((used, visibility("default"))) const char *mint_testhost_web_root(void) {
     if (g_root[0]) return g_root;
     char exe[PATH_MAX], real[PATH_MAX], pages[PATH_MAX];
     uint32_t n = sizeof exe;
     if (_NSGetExecutablePath(exe, &n) != 0 || !realpath(exe, real)) return NULL;
-    char *slash = strrchr(real, '/');
-    if (!slash) return NULL;
-    *slash = 0;
-    snprintf(pages, sizeof pages, "%s/../packages/testhost/web", real);
-    if (!realpath(pages, g_root)) g_root[0] = 0;
-    return g_root[0] ? g_root : NULL;
+    for (char *slash = strrchr(real, '/'); slash && slash != real; slash = strrchr(real, '/')) {
+        *slash = 0;
+        snprintf(pages, sizeof pages, "%s/../packages/testhost/web", real);
+        if (realpath(pages, g_root)) return g_root;
+    }
+    g_root[0] = 0;
+    return NULL;
 }
 
 // 1 when the stage's pages are where the host will look for them.

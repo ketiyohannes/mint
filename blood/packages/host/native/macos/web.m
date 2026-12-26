@@ -376,9 +376,24 @@ static NSString *const RELAY =
 // How mint's message reaches the page: a `message` event whose data is the JSON text.
 static NSString *const DELIVER = @"dispatchEvent(new MessageEvent('message', { data: text }))";
 
-static void deliver(MintWeb *v, NSString *text) {
-    [v.wv callAsyncJavaScript:DELIVER arguments:@{ @"text": text } inFrame:nil inContentWorld:v.world completionHandler:nil];
+// What mint runs in a page carries no user gesture, so a page cannot borrow one from mint's
+// message, seek or ping to open a window as if the learner had clicked: WebKit's public call runs
+// its script as if the learner had acted, and its private one can say otherwise. A WebKit without
+// that call runs mint's scripts with a gesture, and then nothing an exercise or a diagram opens
+// reaches the system browser (learner_did).
+static SEL gestureless(void) { return NSSelectorFromString(@"_callAsyncJavaScript:arguments:inFrame:inContentWorld:withUserGesture:completionHandler:"); }
+
+static bool runs_without_gesture(WKWebView *wv) { return [wv respondsToSelector:gestureless()]; }
+
+static void run_script(WKWebView *wv, NSString *body, NSDictionary *args, WKContentWorld *world, void (^done)(id, NSError *)) {
+    if (runs_without_gesture(wv)) {
+        ((void (*)(id, SEL, NSString *, NSDictionary *, id, WKContentWorld *, BOOL, void (^)(id, NSError *)))objc_msgSend)(wv, gestureless(), body, args, nil, world, NO, done);
+        return;
+    }
+    [wv callAsyncJavaScript:body arguments:args inFrame:nil inContentWorld:world completionHandler:done];
 }
+
+static void deliver(MintWeb *v, NSString *text) { run_script(v.wv, DELIVER, @{ @"text": text }, v.world, nil); }
 
 // ---- the video player ----
 
@@ -524,6 +539,7 @@ static bool main_may_load(MintWeb *v, NSURL *url) {
 // pages and the player relies on WebKit's pop-up blocker, which lets window.open through only
 // while the learner acts, and on the link having been clicked.
 static bool learner_did(MintWeb *v, WKNavigationAction *a) {
+    if (v.bridge == BRIDGE_CHECKED && !runs_without_gesture(v.wv)) return false;
     SEL s = NSSelectorFromString(@"_isUserInitiated");
     if ([a respondsToSelector:s]) return ((BOOL (*)(id, SEL))objc_msgSend)(a, s);
     if (v.bridge == BRIDGE_CHECKED) return false;
@@ -784,7 +800,8 @@ static void rule_hidden(WKWebViewConfiguration *c, uint32_t flags) {
 // without it loses the asynchronous clipboard API in every frame (WebKit's private feature switch;
 // without it the script below still runs) and document.execCommand's copy and cut; a kind with it
 // keeps both in its main frame only. No page may read the clipboard: WebKit pastes only after
-// asking the delegate, which denies.
+// asking the delegate, which denies, except what the same page wrote, so the clipboard API's read
+// calls are refused outright in every frame of every kind.
 static NSString *const NO_CLIPBOARD =
     @"(() => {\n"
      "  try { Object.defineProperty(Navigator.prototype, 'clipboard', { get: () => undefined, configurable: false }) } catch {}\n"
@@ -792,6 +809,15 @@ static NSString *const NO_CLIPBOARD =
      "  const refused = new Set(['copy', 'cut', 'paste'])\n"
      "  Object.defineProperty(Document.prototype, 'execCommand', { configurable: false, writable: false,\n"
      "    value: function (name, ...rest) { return refused.has(String(name).toLowerCase()) ? false : exec.call(this, name, ...rest) } })\n"
+     "})()\n";
+
+static NSString *const NO_CLIPBOARD_READS =
+    @"(() => {\n"
+     "  if (typeof Clipboard !== 'undefined') for (const name of ['read', 'readText']) Object.defineProperty(Clipboard.prototype, name, { configurable: false, writable: false,\n"
+     "    value: () => Promise.reject(new DOMException('Reading the clipboard is not allowed.', 'NotAllowedError')) })\n"
+     "  const exec = Document.prototype.execCommand\n"
+     "  try { Object.defineProperty(Document.prototype, 'execCommand', { configurable: false, writable: false,\n"
+     "    value: function (name, ...rest) { return String(name).toLowerCase() === 'paste' ? false : exec.call(this, name, ...rest) } }) } catch {}\n"
      "})()\n";
 
 static void set_feature(WKPreferences *p, NSString *key, BOOL on) {
@@ -810,6 +836,7 @@ static void rule_clipboard(WKWebViewConfiguration *c, uint32_t flags) {
     if (!writes) set_feature(c.preferences, @"AsyncClipboardAPIEnabled", NO);
     NSString *src = writes ? [@"if (window !== window.top) " stringByAppendingString:NO_CLIPBOARD] : NO_CLIPBOARD;
     [c.userContentController addUserScript:[[WKUserScript alloc] initWithSource:src injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO inContentWorld:WKContentWorld.pageWorld]];
+    [c.userContentController addUserScript:[[WKUserScript alloc] initWithSource:NO_CLIPBOARD_READS injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:NO inContentWorld:WKContentWorld.pageWorld]];
 }
 
 // Full screen: Electron grants it so the video player can fill the screen; here only the Video
@@ -877,11 +904,11 @@ static void ping_all(void) {
             }
             uint64_t ident = v.ident, seq = ++v.pingSeq;
             v.pingSent = now;
-            [v.wv evaluateJavaScript:@"0" inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld completionHandler:^(id value, NSError *err) {
+            run_script(v.wv, @"return 0", @{}, WKContentWorld.defaultClientWorld, ^(id value, NSError *err) {
                 (void)value; (void)err;
                 MintWeb *w = view_of(ident);
                 if (w && w.pingSeq == seq) w.pingSent = 0;
-            }];
+            });
         }
         watch_hangs();
     }
@@ -902,7 +929,7 @@ static void watch_hangs(void) {
 }
 
 // Whether the hang timer runs, for the test host to check that it stops.
-uint32_t mint_host_web_watching(void) { return g_ping_timer ? 1 : 0; }
+__attribute__((used, visibility("default"))) uint32_t mint_host_web_watching(void) { return g_ping_timer ? 1 : 0; }
 
 // ---- opening and destroying ----
 
@@ -1062,13 +1089,12 @@ void mint_host_web_read_page(uint64_t ident) {
         MintWeb *v = view_of(ident);
         if (!v || v.bridge != BRIDGE_ISOLATED_READS) return;
         uint64_t which = v.ident;
-        [v.wv callAsyncJavaScript:@"return document.documentElement ? document.documentElement.outerHTML : ''" arguments:@{} inFrame:nil inContentWorld:v.world
-                completionHandler:^(id value, NSError *err) {
+        run_script(v.wv, @"return document.documentElement ? document.documentElement.outerHTML : ''", @{}, v.world, ^(id value, NSError *err) {
             if (!view_of(which)) return;
             MintEvent *e = event_of(EV_PAGE_READ, which);
             e.text = utf8(!err && [value isKindOfClass:[NSString class]] ? value : @"");
             queue_event(e);
-        }];
+        });
     }
 }
 
@@ -1076,7 +1102,7 @@ void mint_host_web_seek(uint64_t ident, double seconds) {
     @autoreleasepool {
         MintWeb *v = view_of(ident);
         if (!v || v.bridge != BRIDGE_SEEK_ONLY || !isfinite(seconds) || seconds < 0) return;
-        [v.wv callAsyncJavaScript:@"const m = document.querySelector('video'); if (m) m.currentTime = seconds" arguments:@{ @"seconds": @(seconds) } inFrame:nil inContentWorld:v.world completionHandler:nil];
+        run_script(v.wv, @"const m = document.querySelector('video'); if (m) m.currentTime = seconds", @{ @"seconds": @(seconds) }, v.world, nil);
     }
 }
 

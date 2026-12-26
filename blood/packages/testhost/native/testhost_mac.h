@@ -15,3 +15,4 @@ void mint_testhost_measure_after_guard(void);
 void mint_testhost_measure_start(void);
 NSDictionary *mint_testhost_startup(void);
 int mint_testhost_measured_tree(pid_t *out, int cap);
+NSDictionary *mint_testhost_guards(Class cls);

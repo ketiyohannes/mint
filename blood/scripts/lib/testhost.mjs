@@ -187,6 +187,22 @@ export class App {
   async page(web, code) {
     return (await this.send('js', { code, web })).value
   }
+  // What the UI delegate of the host's view `web` answers to each permission WebKit can ask it for.
+  permissions(web) {
+    return this.send('permissions', { web })
+  }
+  // Whether the Web Inspector of the host's view `web` shows, with every window of the app.
+  inspector(web) {
+    return this.send('inspector', { web })
+  }
+  // Which of the guard's window hooks still hold for the class named `cls`.
+  guarded(cls) {
+    return this.send('guarded', { class: cls })
+  }
+  // Whether the host's hang timer runs.
+  async watching() {
+    return (await this.send('watching')).watching
+  }
   // The host's web views in windows, each with its frame and counts, and each window's order of
   // content views, bottom first.
   slots() {
