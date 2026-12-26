@@ -25,11 +25,23 @@ test "quit saves what the last turn left in the outbox" {
     }
 }
 
-/// Holds the registry's lock for `ms`, setting `held` once it has it.
-priv fn hold_children(rt: mint.Runtime, held: std.sync.Atomic<bool>, ms: u64) needs { std.tasks.Tasks } {
+/// How long `hold_children` keeps the registry's lock if `done` never comes. Only a quit that
+/// waits for the lock gets near it.
+priv const HOLD_CAP_NS: u64 = 60_000_000_000
+
+/// Holds the registry's lock until `done`, setting `held` once it has it. Gives up after
+/// `HOLD_CAP_NS`, setting `gave_up`, so a quit that waits for the lock fails instead of hanging.
+priv fn hold_children(rt: mint.Runtime, held: std.sync.Atomic<bool>, done: std.sync.Atomic<bool>, gave_up: std.sync.Atomic<bool>) needs { std.tasks.Tasks, std.sys.Clock } {
     std.sync.Shared.with_mutex(rt.children) { _reg =>
         held.store(true, std.sync.Ordering.Release)
-        let _ = std.tasks.sleep(std.time.millis(ms.to_i64())) catch { std.tasks.Cancelled {} => return }
+        let until = now() + HOLD_CAP_NS
+        while !done.load(std.sync.Ordering.Acquire) {
+            if now() > until {
+                gave_up.store(true, std.sync.Ordering.Release)
+                break
+            }
+            let _ = std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled {} => break }
+        }
     }
 }
 
@@ -38,9 +50,11 @@ priv fn lock_held(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint
     make_class(root, "algebra")
     assert load(mut link, rt, mut seen, "algebra")
     let held = std.sync.Atomic.new(false)
+    let done = std.sync.Atomic.new(false)
+    let gave_up = std.sync.Atomic.new(false)
     scope {
-        // Another thread sits on the registry's lock for longer than quit may take.
-        let holder = fork { hold_children(rt, held, 3000) }
+        // Another thread sits on the registry's lock until quit has returned.
+        let holder = fork { hold_children(rt, held, done, gave_up) }
         while !held.load(std.sync.Ordering.Acquire) {
             let _ = std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled {} => break }
         }
@@ -48,9 +62,12 @@ priv fn lock_held(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint
         let out = model.Outbox.new()
         let report = link.quit(rt, mut out, start + 1_000_000_000, mut seen)
         let took = now() - start
+        // Quit returned while the lock was still held, so it never waited for it.
+        let waited = gave_up.load(std.sync.Ordering.Acquire)
+        done.store(true, std.sync.Ordering.Release)
         holder.join_ok()
-        say("quit with the children's lock held for 3 s: deadline_ms=1000 took_ms=${took / 1_000_000} children_ended=${report.children_ended}")
-        assert took < 1_100_000_000
+        say("quit with the children's lock held until it returned: deadline_ms=1000 took_ms=${took / 1_000_000} children_ended=${report.children_ended}")
+        assert !waited
         assert !report.children_ended
         assert !report.complete()
     }
@@ -75,20 +92,27 @@ priv fn state_kills(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mi
     assert await_event(mut link, rt, mut seen, delta(k, fixtures.CHILD_READY), 10_000_000_000)
     let groups = rt.child_groups()
     let held = std.sync.Atomic.new(false)
+    let done = std.sync.Atomic.new(false)
+    let gave_up = std.sync.Atomic.new(false)
     let alive = true
     scope {
         // The UI thread cannot reach the registry before its deadline, so its own kill never
-        // happens; the state thread gets the lock 3 s in, and must then kill the child itself.
-        let holder = fork { hold_children(rt, held, 3000) }
+        // happens; the state thread gets the lock once quit has returned, and must then kill the
+        // child itself.
+        let holder = fork { hold_children(rt, held, done, gave_up) }
         while !held.load(std.sync.Ordering.Acquire) {
             let _ = std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled {} => break }
         }
         let start = now()
         let out = model.Outbox.new()
         let report = link.quit(rt, mut out, start + mint.QUIT_DEADLINE_NS, mut seen)
-        assert !report.children_ended
+        let waited = gave_up.load(std.sync.Ordering.Acquire)
+        done.store(true, std.sync.Ordering.Release)
         holder.join_ok()
-        let until = start + 3_000_000_000 + mint.QUIT_GRACE_NS + 2_000_000_000
+        assert !waited
+        assert !report.children_ended
+        // Only a failing run waits this long for the state thread's kill.
+        let until = now() + mint.QUIT_GRACE_NS + 20_000_000_000
         while groups.any({ g => services.group_alive(g) }) && now() < until {
             let _ = std.tasks.sleep(std.time.millis(5)) catch { std.tasks.Cancelled {} => break }
         }

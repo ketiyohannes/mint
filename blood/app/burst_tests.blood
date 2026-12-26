@@ -1,7 +1,8 @@
 namespace mint.runtime_tests
 
 // Proof 6: a burst of typing while a save is stalled never blocks the UI thread, keeps every
-// queue bounded, and loses no final text.
+// queue bounded, and loses no final text. Every send returns while the save is still held, so no
+// send waited for it, however slowly the machine runs.
 
 priv const EDITS: u64 = 12_000
 priv const DOCS: u64 = 8
@@ -22,6 +23,25 @@ priv fn idle(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, 
     ping(mut link, rt, mut seen, 777_777, timeout_ns).is_some()
 }
 
+/// How long the burst may take before `release_if_stuck` frees the save. Only a send that waits
+/// for the save gets near it.
+priv const STUCK_NS: u64 = 60_000_000_000
+
+/// Releases the stalled save if `sent` is still false `limit_ns` from now, so a send that waits
+/// for the save fails the test instead of hanging it, and records that in `stuck`.
+priv fn release_if_stuck(move disk: fixtures.Gate, sent: std.sync.Atomic<bool>, stuck: std.sync.Atomic<bool>, limit_ns: u64) needs { std.tasks.Tasks, std.sys.Clock } {
+    let until = now() + limit_ns
+    while !sent.load(std.sync.Ordering.Acquire) {
+        if now() > until {
+            stuck.store(true, std.sync.Ordering.Release)
+            disk.release()
+            break
+        }
+        let _ = std.tasks.sleep(std.time.millis(1)) catch { std.tasks.Cancelled {} => break }
+    }
+    disk.close()
+}
+
 priv fn burst(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fixtures.Gate) needs {
     mint.Pipe, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks
 } {
@@ -40,25 +60,35 @@ priv fn burst(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fixtures.G
     let slowest_send: u64 = 0
     let peak_flight: u64 = 0
     let peak_bytes: u64 = 0
+    let left = disk.left()
+    let sent = std.sync.Atomic.new(false)
+    let stuck = std.sync.Atomic.new(false)
     let start = now()
-    for i in 0..EDITS {
-        let j = i % DOCS
-        let t = text_of(j, i)
-        let t0 = now()
-        assert link.send(rt, draft_of(j, t)) == mint.Taken.Queued
-        let d = now() - t0
-        if d > slowest_send { slowest_send = d }
-        if rt.in_flight() > peak_flight { peak_flight = rt.in_flight() }
-        let bytes = link.pending_bytes()
-        if bytes > peak_bytes { peak_bytes = bytes }
-        finals[j] = t
+    scope {
+        let dog = fork { release_if_stuck(disk.share(), sent, stuck, STUCK_NS) }
+        for i in 0..EDITS {
+            let j = i % DOCS
+            let t = text_of(j, i)
+            let t0 = now()
+            assert link.send(rt, draft_of(j, t)) == mint.Taken.Queued
+            let d = now() - t0
+            if d > slowest_send { slowest_send = d }
+            if rt.in_flight() > peak_flight { peak_flight = rt.in_flight() }
+            let bytes = link.pending_bytes()
+            if bytes > peak_bytes { peak_bytes = bytes }
+            finals[j] = t
+        }
+        sent.store(true, std.sync.Ordering.Release)
+        dog.join_ok()
     }
     let burst_ns = now() - start
+    // Every send returned while the save stayed held: none of them waited for it.
+    assert !stuck.load(std.sync.Ordering.Acquire)
+    assert disk.left() == left
     // The command queue filled; past it, unsent text waits one entry per document.
     assert peak_flight == mint.CMD_CAP
     assert link.peak_pending() <= DOCS
     assert peak_bytes <= DOCS * 64
-    assert slowest_send < 5_000_000
     // Doc 0 had newer edits queued while its own save was stalled.
     assert disk.entered() == entered + 1
     disk.release()

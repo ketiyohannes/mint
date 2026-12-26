@@ -5,8 +5,10 @@ namespace mint.runtime_tests
 
 priv fn stall_count() -> u64 needs { std.tasks.Tasks } { std.tasks.Tasks.width() * 3 + 2 }
 
-/// Stops every request, timing each acknowledgement, and checks that a Ping is still answered
-/// promptly. Answers the slowest acknowledgement in nanoseconds.
+/// Stops every request and checks that a Ping is still answered after each. The callers free the
+/// stalled jobs only after this returns, so every acknowledgement and every Pong came while they
+/// were blocked, however slowly the machine runs. Answers the slowest acknowledgement in
+/// nanoseconds, for the report.
 priv fn stop_all(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Event>, keys: Vec<Key>) -> u64 needs {
     mint.Pipe, std.sys.Clock
 } {
@@ -17,11 +19,9 @@ priv fn stop_all(mut link: mint.Link, rt: mint.Runtime, mut seen: Vec<model.Even
         let want_any = await_stopped(mut link, rt, mut seen, k, 2_000_000_000)
         assert want_any
         let t = now() - start
-        assert t < 500_000_000
         if t > slowest { slowest = t }
         let p = ping(mut link, rt, mut seen, 10_000 + k.request.raw, 2_000_000_000)
         assert p.is_some()
-        assert (p ?? 0) < 100_000_000
     }
     slowest
 }
@@ -61,7 +61,8 @@ priv fn c_stalls(mut link: mint.Link, rt: mint.Runtime, root: str) needs {
     let ran = partials(seen, keys)
     assert ran > 0
     let slowest = stop_all(mut link, rt, mut seen, keys)
-    assert slowest < 500_000_000
+    // The jobs that reported are still blocked in read(2): nothing has written to the pipe yet.
+    assert rt.jobs_running() >= ran
     // A job asked for now cannot start until a stalled thread frees: see the report.
     let _ = link.send(rt, ask(key("algebra", 9999), "say:fresh"))
     write_bytes(fds.w, n)
@@ -106,7 +107,6 @@ priv fn child_stalls(mut link: mint.Link, rt: mint.Runtime, root: str) needs {
     assert said(seen, keys, ready) == n
     assert rt.child_count() == n
     let slowest = stop_all(mut link, rt, mut seen, keys)
-    assert slowest < 500_000_000
     // Stop sent SIGTERM; the children ignore it, so every job is still blocked.
     let groups = rt.child_groups()
     assert groups.len() == n
@@ -117,7 +117,8 @@ priv fn child_stalls(mut link: mint.Link, rt: mint.Runtime, root: str) needs {
     let _ = link.send(rt, ask(key("algebra", 9999), "say:fresh"))
     assert await_event(mut link, rt, mut seen, done(key("algebra", 9999)), 5_000_000_000)
     let fresh = now() - start
-    assert fresh < 1_000_000_000
+    assert groups.all({ g => services.group_alive(g) })
+    assert rt.jobs_running() >= n
     assert replies(seen, key("algebra", 9999)) == "fresh"
     // Release the stalls: the jobs read EOF, report "late" and end; all of it must be dropped.
     services.signal_groups(groups, services.SIGKILL)
@@ -139,9 +140,8 @@ test "Stop answers at once while more jobs than threads read from children that 
 }
 
 // Stop while a save is in progress. The state thread owns the disk, so Stop waits for the save
-// it is in; this measures how long.
+// it is in. The save is held until released, so the order shows it, not a timer.
 
-priv const SAVE_NS: u64 = 600_000_000
 priv const STOP_TRIALS: u64 = 5
 
 priv fn stop_during_save(mut link: mint.Link, rt: mint.Runtime, root: str, disk: fixtures.Gate) needs {
@@ -150,24 +150,29 @@ priv fn stop_during_save(mut link: mint.Link, rt: mint.Runtime, root: str, disk:
     let seen: Vec<model.Event> = []
     make_class(root, "algebra")
     assert load(mut link, rt, mut seen, "algebra")
-    disk.delay("interface", SAVE_NS)
     let times: Vec<u64> = []
     for t in 1..=STOP_TRIALS {
         let k = key("algebra", t)
         let _ = link.send(rt, ask(k, "say:partial;wait"))
         assert await_event(mut link, rt, mut seen, delta(k, "partial"), 5_000_000_000)
+        disk.hold("interface")
         let entered = disk.entered()
+        let left = disk.left()
         let _ = link.send(rt, draft("algebra", "draft", "rev $t"))
         assert disk.wait_entered(entered + 1, 5_000_000_000)
-        let start = now()
         let _ = link.send(rt, stop(k))
+        // The Stop is queued behind the held save; it may be answered only once the save ends.
+        step(mut link, rt, mut seen)
+        assert stopped_kept(seen, k).is_none()
+        let start = now()
+        disk.release()
         assert await_stopped(mut link, rt, mut seen, k, 5_000_000_000)
         times.push(now() - start)
+        assert disk.left() > left
     }
     assert settle_jobs(mut link, rt, mut seen, 10_000_000_000)
     let s = sorted(move times)
-    say("stop during a ${SAVE_NS / 1_000_000} ms save: trials=$STOP_TRIALS min_ms=${s[0] / 1_000_000} median_ms=${s[STOP_TRIALS / 2] / 1_000_000} max_ms=${s[STOP_TRIALS - 1] / 1_000_000}")
-    assert s[STOP_TRIALS - 1] < SAVE_NS + 500_000_000
+    say("stop during a held save, answered after its release: trials=$STOP_TRIALS min_ms=${s[0] / 1_000_000} median_ms=${s[STOP_TRIALS / 2] / 1_000_000} max_ms=${s[STOP_TRIALS - 1] / 1_000_000}")
 }
 
 test "Stop during a slow save is answered once that save ends" {
