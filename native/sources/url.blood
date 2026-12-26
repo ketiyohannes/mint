@@ -1,0 +1,796 @@
+namespace mint.sources
+
+// Web addresses as the WHATWG URL parser reads them, for the parts the importers rely on: the
+// http(s) authority with IPv4 numbers in any base and compressed IPv6, dot segments, relative
+// references, percent-encoding and the query as `URLSearchParams` sees it. The Electron app used
+// `new URL()`; the safety rules in `net.blood` depend on reading a host exactly as it did.
+
+/// A parsed address. Hosts are lower case; an IPv6 host has no brackets.
+@derive(std.Eq, Show)
+pub struct Url {
+    /// Lower case, without the colon.
+    pub scheme: str,
+    pub username: str = "",
+    pub password: str = "",
+    pub host: str = "",
+    /// Empty for the scheme's default port.
+    pub port: str = "",
+    /// Starts with `/` for http(s); the rest of the address for schemes mint does not fetch.
+    pub path: str = "",
+    pub query: Option<str> = .None,
+    pub fragment: Option<str> = .None,
+}
+
+/// An address that could not be read.
+@derive(std.Eq, Show)
+pub struct BadUrl {
+    pub input: str,
+}
+
+priv fn is_special(scheme: str) -> bool {
+    scheme == "http" || scheme == "https" || scheme == "ftp" || scheme == "ws" || scheme == "wss" || scheme == "file"
+}
+
+priv fn default_port(scheme: str) -> str {
+    match scheme {
+        "http" | "ws" => "80",
+        "https" | "wss" => "443",
+        "ftp" => "21",
+        _ => "",
+    }
+}
+
+/// The address as `URL.href` writes it.
+pub fn Url.href(u: Url) -> str {
+    let out = "${u.scheme}:"
+    if is_special(u.scheme) {
+        out.push("//")
+        if !u.username.is_empty() || !u.password.is_empty() {
+            out.push(u.username)
+            if !u.password.is_empty() {
+                out.push(":")
+                out.push(u.password)
+            }
+            out.push("@")
+        }
+        out.push(u.host_text())
+        if !u.port.is_empty() {
+            out.push(":")
+            out.push(u.port)
+        }
+    }
+    out.push(u.path)
+    if u.query is .Some(q) {
+        out.push("?")
+        out.push(q)
+    }
+    if u.fragment is .Some(f) {
+        out.push("#")
+        out.push(f)
+    }
+    out
+}
+
+/// The host as `URL.hostname` writes it: an IPv6 address in brackets.
+pub fn Url.host_text(u: Url) -> str {
+    if u.host.contains(":") { "[${u.host}]" } else { u.host.clone() }
+}
+
+/// The path split into its segments, empty ones dropped (`pathname.split('/').filter(Boolean)`).
+pub fn Url.segments(u: Url) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in u.path.split("/") {
+        if !part.is_empty() {
+            out.push(part.clone())
+        }
+    }
+    out
+}
+
+/// The first value of query parameter `name`, decoded as a form (`searchParams.get`).
+pub fn Url.param(u: Url, name: str) -> Option<str> {
+    let .Some(q) = u.query else {
+        return .None
+    }
+    for (k, v) in form_pairs(q) {
+        if k == name {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Whether the query has parameter `name` (`searchParams.has`).
+pub fn Url.has_param(u: Url, name: str) -> bool {
+    u.param(name).is_some()
+}
+
+/// The address with parameter `name` set to `value`, the query written again as a form, as
+/// `searchParams.set` does.
+pub fn Url.with_param(u: Url, name: str, value: str) -> Url {
+    let pairs: Vec<(str, str)> = []
+    let placed = false
+    if u.query is .Some(q) {
+        for (k, v) in form_pairs(q) {
+            if k == name {
+                if !placed {
+                    pairs.push((k.clone(), value.clone()))
+                    placed = true
+                }
+            } else {
+                pairs.push((k.clone(), v.clone()))
+            }
+        }
+    }
+    if !placed {
+        pairs.push((name.clone(), value.clone()))
+    }
+    let parts: Vec<str> = []
+    for (k, v) in pairs {
+        parts.push("${form_encode(k)}=${form_encode(v)}")
+    }
+    Url { query: .Some(std.text.join(parts, "&")), ..u.clone() }
+}
+
+/// Name and value of each `&`-separated pair, decoded as a form.
+priv fn form_pairs(q: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in q.split("&") {
+        if part.is_empty() {
+            continue
+        }
+        let eq = (try part.find("=")).ok()
+        let (k, v) = if eq is .Some(i) { (part[0..i].clone(), part[i + 1..part.len()].clone()) } else { (part.clone(), "") }
+        out.push((form_decode(k), form_decode(v)))
+    }
+    out
+}
+
+priv fn form_decode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_form_lossy(mut out, s)
+    out
+}
+
+/// `application/x-www-form-urlencoded` serialization of one name or value.
+priv fn form_encode(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '*' || b == '-' || b == '.' || b == '_' {
+            out.push(s[i..i + 1])
+        } else if b == ' ' {
+            out.push("+")
+        } else {
+            push_pct(mut out, b)
+        }
+    }
+    out
+}
+
+priv fn hex_digit(n: u8) -> str {
+    let digits = "0123456789ABCDEF"
+    digits[n.to_u64()..n.to_u64() + 1].clone()
+}
+
+priv fn push_pct(mut out: str, b: u8) {
+    out.push("%")
+    out.push(hex_digit(b >> 4))
+    out.push(hex_digit(b & 15))
+}
+
+/// Characters the URL standard percent-encodes in a path, query or fragment, beyond controls,
+/// spaces and non-ASCII.
+priv fn needs_pct(b: u8, part: u8, special: bool) -> bool {
+    if b <= 0x20 || b >= 0x7f {
+        return true
+    }
+    match part {
+        'p' => b == '"' || b == '#' || b == '<' || b == '>' || b == '?' || b == '`' || b == '{' || b == '}',
+        'q' => b == '"' || b == '#' || b == '<' || b == '>' || (special && b == '\''),
+        _ => b == '"' || b == '<' || b == '>' || b == '`',
+    }
+}
+
+priv fn encode_part(s: str, part: u8, special: bool) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if needs_pct(b, part, special) {
+            push_pct(mut out, b)
+        } else {
+            out.push(s[i..i + 1])
+        }
+    }
+    out
+}
+
+/// Whether `s` (its first byte a letter) is a scheme up to a colon; the colon's index if so.
+priv fn scheme_end(s: str) -> Option<u64> {
+    if s.is_empty() || !std.text.is_ascii_alpha(s.byte(0)) {
+        return .None
+    }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if b == ':' {
+            return .Some(i)
+        }
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') {
+            return .None
+        }
+    }
+    .None
+}
+
+/// The input as the URL parser first sees it: edge controls and spaces gone, tabs and newlines
+/// removed anywhere.
+priv fn clean_input(s: str) -> str {
+    let start: u64 = 0
+    let end = s.len()
+    while start < end && s.byte(start) <= 0x20 {
+        start += 1
+    }
+    while end > start && s.byte(end - 1) <= 0x20 {
+        end -= 1
+    }
+    let out = ""
+    for i in start..end {
+        let b = s.byte(i)
+        if b != '\t' && b != '\n' && b != '\r' {
+            out.push(s[i..i + 1])
+        }
+    }
+    out
+}
+
+/// Reads an absolute address.
+pub fn parse_url(input: str) -> Url fails { BadUrl } {
+    let s = clean_input(input)
+    let .Some(colon) = scheme_end(s) else {
+        fail BadUrl { input: input.clone() }
+    }
+    let scheme = std.text.ascii_lower_str(s[0..colon].clone())
+    let rest: str = s[colon + 1..s.len()].clone()
+    if !is_special(scheme) {
+        return split_opaque(scheme, rest)
+    }
+    let at: u64 = 0
+    while at < rest.len() && (rest.byte(at) == '/' || rest.byte(at) == '\\') {
+        at += 1
+    }
+    parse_after_slashes(scheme, rest[at..rest.len()].clone(), input)?
+}
+
+/// A scheme mint does not fetch: everything after the colon is kept as it is.
+priv fn split_opaque(scheme: str, rest: str) -> Url {
+    let body = rest.clone()
+    let fragment: Option<str> = .None
+    if (try body.find("#")).ok() is .Some(i) {
+        fragment = .Some(body[i + 1..body.len()].clone())
+        body = body[0..i].clone()
+    }
+    let query: Option<str> = .None
+    if (try body.find("?")).ok() is .Some(i) {
+        query = .Some(body[i + 1..body.len()].clone())
+        body = body[0..i].clone()
+    }
+    Url { scheme: scheme.clone(), path: body, query, fragment }
+}
+
+/// Splits `authority/path?query#fragment` for a special scheme.
+priv fn parse_after_slashes(scheme: str, s: str, input: str) -> Url fails { BadUrl } {
+    let end: u64 = 0
+    while end < s.len() {
+        let b = s.byte(end)
+        if b == '/' || b == '\\' || b == '?' || b == '#' {
+            break
+        }
+        end += 1
+    }
+    let authority: str = s[0..end].clone()
+    let u = parse_authority(scheme, authority, input)?
+    let tail_text: str = s[end..s.len()].clone()
+    let Tail { path, query, fragment } = split_tail(tail_text)
+    u.path = normalize_path(path, true)
+    u.query = query.map({ move q => encode_part(q, 'q', true) })
+    u.fragment = fragment.map({ move f => encode_part(f, 'f', true) })
+    u
+}
+
+/// Path, query and fragment of what follows the authority.
+priv struct Tail {
+    path: str,
+    query: Option<str>,
+    fragment: Option<str>,
+}
+
+priv fn split_tail(s: str) -> Tail {
+    let body = s.clone()
+    let fragment: Option<str> = .None
+    if (try body.find("#")).ok() is .Some(i) {
+        fragment = .Some(body[i + 1..body.len()].clone())
+        body = body[0..i].clone()
+    }
+    let query: Option<str> = .None
+    if (try body.find("?")).ok() is .Some(i) {
+        query = .Some(body[i + 1..body.len()].clone())
+        body = body[0..i].clone()
+    }
+    Tail { path: body, query, fragment }
+}
+
+priv fn parse_authority(scheme: str, authority: str, input: str) -> Url fails { BadUrl } {
+    let username = ""
+    let password = ""
+    let hostport = authority.clone()
+    if (try authority.rfind("@")).ok() is .Some(i) {
+        let info: str = authority[0..i].clone()
+        hostport = authority[i + 1..authority.len()].clone()
+        if (try info.find(":")).ok() is .Some(c) {
+            username = encode_part(info[0..c].clone(), 'u', true)
+            password = encode_part(info[c + 1..info.len()].clone(), 'u', true)
+        } else {
+            username = encode_part(info, 'u', true)
+        }
+    }
+    let host_part = hostport.clone()
+    let port = ""
+    if hostport.starts_with("[") {
+        let .Some(close) = (try hostport.find("]")).ok() else {
+            fail BadUrl { input: input.clone() }
+        }
+        host_part = hostport[0..close + 1].clone()
+        let after: str = hostport[close + 1..hostport.len()].clone()
+        if after.starts_with(":") {
+            port = after[1..after.len()].clone()
+        } else if !after.is_empty() {
+            fail BadUrl { input: input.clone() }
+        }
+    } else if (try hostport.rfind(":")).ok() is .Some(c) {
+        host_part = hostport[0..c].clone()
+        port = hostport[c + 1..hostport.len()].clone()
+    }
+    if !port.is_empty() {
+        for i in 0..port.len() {
+            if !std.text.is_ascii_digit(port.byte(i)) {
+                fail BadUrl { input: input.clone() }
+            }
+        }
+        let n = std.num.parse_u64(port) catch {
+            _ => fail BadUrl { input: input.clone() },
+        }
+        if n > 65535 {
+            fail BadUrl { input: input.clone() }
+        }
+        port = "$n"
+        if port == default_port(scheme) {
+            port = ""
+        }
+    }
+    let host = parse_host(host_part, input)?
+    if host.is_empty() && scheme != "file" {
+        fail BadUrl { input: input.clone() }
+    }
+    Url { scheme: scheme.clone(), username, password, host, port }
+}
+
+priv fn is_forbidden_host_byte(b: u8) -> bool {
+    b == 0 || b == '\t' || b == '\n' || b == '\r' || b == ' ' || b == '#' || b == '/' || b == ':' || b == '<' || b == '>' || b == '?' || b == '@' || b == '[' || b == '\\' || b == ']' || b == '^' || b == '|' || b == '%'
+}
+
+/// A host as the URL parser reads it: IPv6 in brackets, an IPv4 number in any of its forms, or a
+/// lower-case name.
+priv fn parse_host(host_input: str, input: str) -> str fails { BadUrl } {
+    if host_input.starts_with("[") {
+        if !host_input.ends_with("]") {
+            fail BadUrl { input: input.clone() }
+        }
+        let .Some(groups) = parse_ipv6(host_input[1..host_input.len() - 1].clone()) else {
+            fail BadUrl { input: input.clone() }
+        }
+        return format_ipv6(groups)
+    }
+    let decoded = ""
+    std.enc.push_percent_decode_lossy(mut decoded, host_input)
+    let host = std.text.ascii_lower_str(decoded)
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        if is_forbidden_host_byte(b) || b < 0x20 || b == 0x7f {
+            fail BadUrl { input: input.clone() }
+        }
+    }
+    if ends_in_number(host) {
+        let .Some(n) = parse_ipv4_number(host) else {
+            fail BadUrl { input: input.clone() }
+        }
+        return format_ipv4(n)
+    }
+    host
+}
+
+/// Whether the last label (a trailing dot aside) is a number, which makes the whole host an IPv4
+/// address to the parser.
+priv fn ends_in_number(host: str) -> bool {
+    let labels = host.split(".")
+    if labels.is_empty() {
+        return false
+    }
+    let last = labels.len() - 1
+    if labels[last].is_empty() {
+        if labels.len() == 1 {
+            return false
+        }
+        last -= 1
+    }
+    let label = labels[last].clone()
+    if label.is_empty() {
+        return false
+    }
+    let all_digits = true
+    for i in 0..label.len() {
+        if !std.text.is_ascii_digit(label.byte(i)) {
+            all_digits = false
+        }
+    }
+    if all_digits {
+        return true
+    }
+    parse_ipv4_part(label).is_some()
+}
+
+/// One part of an IPv4 address: decimal, `0x` hex or `0` octal.
+priv fn parse_ipv4_part(part: str) -> Option<u64> {
+    if part.is_empty() {
+        return .None
+    }
+    let digits: str = part.clone()
+    let radix: u64 = 10
+    if part.len() >= 2 && part.byte(0) == '0' && (part.byte(1) == 'x' || part.byte(1) == 'X') {
+        digits = part[2..part.len()].clone()
+        radix = 16
+    } else if part.len() >= 2 && part.byte(0) == '0' {
+        digits = part[1..part.len()].clone()
+        radix = 8
+    }
+    if digits.is_empty() {
+        return .Some(0)
+    }
+    let n: u64 = 0
+    for i in 0..digits.len() {
+        let b = digits.byte(i)
+        let d: u64 = if std.text.is_ascii_digit(b) { (b - '0').to_u64() } else if b >= 'a' && b <= 'f' { (b - 'a').to_u64() + 10 } else { 99 }
+        if d >= radix {
+            return .None
+        }
+        n = n * radix + d
+        if n > 0xFFFF_FFFF {
+            return .Some(0x1_0000_0000)
+        }
+    }
+    .Some(n)
+}
+
+/// An IPv4 host in the URL standard's forms (`2130706433`, `0x7f.0.0.1`, `127.1`) as a number.
+priv fn parse_ipv4_number(host: str) -> Option<u64> {
+    let parts = host.split(".")
+    if parts.len() > 1 && parts[parts.len() - 1].is_empty() {
+        parts.truncate(parts.len() - 1)
+    }
+    if parts.is_empty() || parts.len() > 4 {
+        return .None
+    }
+    let nums: Vec<u64> = []
+    for p in parts {
+        let .Some(n) = parse_ipv4_part(p) else {
+            return .None
+        }
+        nums.push(n)
+    }
+    let last = nums.len() - 1
+    for i in 0..last {
+        if nums[i] > 255 {
+            return .None
+        }
+    }
+    let width: u64 = 8 * (5 - nums.len())
+    if nums[last] >= (1 << width) {
+        return .None
+    }
+    let value = nums[last]
+    for i in 0..last {
+        value += nums[i] << (8 * (3 - i))
+    }
+    .Some(value)
+}
+
+priv fn format_ipv4(n: u64) -> str {
+    "${(n >> 24) & 255}.${(n >> 16) & 255}.${(n >> 8) & 255}.${n & 255}"
+}
+
+/// Strict dotted-decimal IPv4 (`net.isIPv4`): four parts 0-255, no leading zeros.
+pub fn ipv4_value(ip: str) -> Option<u64> {
+    let parts = ip.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let value: u64 = 0
+    for p in parts {
+        if p.is_empty() || p.len() > 3 || (p.len() > 1 && p.byte(0) == '0') {
+            return .None
+        }
+        let n: u64 = 0
+        for i in 0..p.len() {
+            let b = p.byte(i)
+            if !std.text.is_ascii_digit(b) {
+                return .None
+            }
+            n = n * 10 + (b - '0').to_u64()
+        }
+        if n > 255 {
+            return .None
+        }
+        value = value * 256 + n
+    }
+    .Some(value)
+}
+
+/// Dotted-decimal IPv4 the URL standard accepts inside IPv6 (`::ffff:192.168.0.1`).
+priv fn dotted_ipv4(ip: str) -> Option<u64> {
+    let parts = ip.split(".")
+    if parts.len() != 4 {
+        return .None
+    }
+    let value: u64 = 0
+    for p in parts {
+        if p.is_empty() || p.len() > 3 {
+            return .None
+        }
+        let n: u64 = 0
+        for i in 0..p.len() {
+            let b = p.byte(i)
+            if !std.text.is_ascii_digit(b) {
+                return .None
+            }
+            n = n * 10 + (b - '0').to_u64()
+        }
+        if n > 255 {
+            return .None
+        }
+        value = value * 256 + n
+    }
+    .Some(value)
+}
+
+priv fn hex_value(b: u8) -> Option<u64> {
+    if std.text.is_ascii_digit(b) {
+        return .Some((b - '0').to_u64())
+    }
+    let l = std.text.ascii_lower(b)
+    if l >= 'a' && l <= 'f' {
+        return .Some((l - 'a').to_u64() + 10)
+    }
+    .None
+}
+
+/// Eight 16-bit groups of an IPv6 address, an embedded dotted IPv4 tail included.
+pub fn parse_ipv6(input: str) -> Option<Vec<u64>> {
+    let ip = input.clone()
+    if (try ip.find("%")).ok() is .Some(i) {
+        ip = ip[0..i].clone()
+    }
+    // An embedded IPv4 tail becomes two hex groups.
+    if (try ip.rfind(":")).ok() is .Some(c) {
+        let tail: str = ip[c + 1..ip.len()].clone()
+        if tail.contains(".") {
+            let .Some(v4) = dotted_ipv4(tail) else {
+                return .None
+            }
+            ip = "${ip[0..c + 1]}${hex_group(v4 >> 16)}:${hex_group(v4 & 0xffff)}"
+        }
+    }
+    let halves: Vec<str> = []
+    if (try ip.find("::")).ok() is .Some(i) {
+        halves.push(ip[0..i].clone())
+        let rest: str = ip[i + 2..ip.len()].clone()
+        if rest.contains("::") {
+            return .None
+        }
+        halves.push(rest)
+    } else {
+        halves.push(ip.clone())
+    }
+    let head: Vec<str> = if halves[0].is_empty() { [] } else { halves[0].split(":") }
+    let tail: Vec<str> = if halves.len() == 2 && !halves[1].is_empty() { halves[1].split(":") } else { [] }
+    let used = head.len() + tail.len()
+    if used > 8 {
+        return .None
+    }
+    let missing = 8 - used
+    if halves.len() == 1 && missing != 0 {
+        return .None
+    }
+    if halves.len() == 2 && missing < 1 {
+        return .None
+    }
+    let groups: Vec<u64> = []
+    for g in head {
+        groups.push(parse_group(g)?)
+    }
+    if halves.len() == 2 {
+        for _ in 0..missing {
+            groups.push(0)
+        }
+    }
+    for g in tail {
+        groups.push(parse_group(g)?)
+    }
+    .Some(groups)
+}
+
+priv fn parse_group(g: str) -> Option<u64> {
+    if g.is_empty() || g.len() > 4 {
+        return .None
+    }
+    let n: u64 = 0
+    for i in 0..g.len() {
+        n = n * 16 + hex_value(g.byte(i))?
+    }
+    .Some(n)
+}
+
+priv fn hex_group(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let started = false
+    for shift in [12u64, 8, 4, 0] {
+        let d = (n >> shift) & 15
+        if d != 0 || started || shift == 0 {
+            out.push(digits[d..d + 1])
+            started = true
+        }
+    }
+    out
+}
+
+/// IPv6 groups as the URL standard writes them: lower-case hex, the first longest run of two or
+/// more zero groups as `::`.
+priv fn format_ipv6(groups: Vec<u64>) -> str {
+    let best_start: u64 = 8
+    let best_len: u64 = 1
+    let i: u64 = 0
+    while i < 8 {
+        if groups[i] == 0 {
+            let j = i
+            while j < 8 && groups[j] == 0 {
+                j += 1
+            }
+            if j - i > best_len {
+                best_start = i
+                best_len = j - i
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    let out = ""
+    let k: u64 = 0
+    while k < 8 {
+        if k == best_start {
+            out.push(if k == 0 { "::" } else { ":" })
+            k += best_len
+            continue
+        }
+        out.push(hex_group(groups[k]))
+        if k < 7 {
+            out.push(":")
+        }
+        k += 1
+    }
+    out
+}
+
+/// A path with dot segments resolved and characters percent-encoded; `/` for an empty one.
+priv fn normalize_path(path: str, special: bool) -> str {
+    let unified = if special { path.replace("\\", "/") } else { path.clone() }
+    let parts = unified.split("/")
+    let out: Vec<str> = []
+    // The first part is what precedes the leading slash: always empty here.
+    for i in 1..parts.len() {
+        let seg = parts[i].clone()
+        let lower = std.text.ascii_lower_str(seg)
+        let is_last = i + 1 == parts.len()
+        if lower == ".." || lower == ".%2e" || lower == "%2e." || lower == "%2e%2e" {
+            if !out.is_empty() {
+                out.truncate(out.len() - 1)
+            }
+            if is_last {
+                out.push("")
+            }
+        } else if lower == "." || lower == "%2e" {
+            if is_last {
+                out.push("")
+            }
+        } else {
+            out.push(encode_part(seg, 'p', special))
+        }
+    }
+    if out.is_empty() {
+        return "/"
+    }
+    "/${std.text.join(out, "/")}"
+}
+
+/// Resolves `input` against `base` as `new URL(input, base)` does.
+pub fn resolve_url(base: Url, input: str) -> Url fails { BadUrl } {
+    let s = clean_input(input)
+    if scheme_end(s) is .Some(colon) {
+        let scheme = std.text.ascii_lower_str(s[0..colon].clone())
+        // `http:path` with the base's own scheme is relative in the standard.
+        let rest: str = s[colon + 1..s.len()].clone()
+        if scheme == base.scheme && is_special(scheme) && !rest.starts_with("/") && !rest.starts_with("\\") {
+            return resolve_url(base, rest)?
+        }
+        return parse_url(s)?
+    }
+    if !is_special(base.scheme) {
+        fail BadUrl { input: input.clone() }
+    }
+    if s.starts_with("//") || s.starts_with("\\\\") || s.starts_with("/\\") || s.starts_with("\\/") {
+        return parse_url("${base.scheme}:$s")?
+    }
+    let keep = Url { scheme: base.scheme.clone(), username: base.username.clone(), password: base.password.clone(), host: base.host.clone(), port: base.port.clone() }
+    if s.starts_with("/") || s.starts_with("\\") {
+        let Tail { path, query, fragment } = split_tail(s)
+        keep.path = normalize_path(path, true)
+        keep.query = query.map({ move q => encode_part(q, 'q', true) })
+        keep.fragment = fragment.map({ move f => encode_part(f, 'f', true) })
+        return keep
+    }
+    if s.is_empty() {
+        return Url { fragment: .None, ..base.clone() }
+    }
+    if s.starts_with("?") {
+        let Tail { path: _, query, fragment } = split_tail(s)
+        keep.path = base.path.clone()
+        keep.query = query.map({ move q => encode_part(q, 'q', true) })
+        keep.fragment = fragment.map({ move f => encode_part(f, 'f', true) })
+        return keep
+    }
+    if s.starts_with("#") {
+        return Url { fragment: .Some(encode_part(s[1..s.len()].clone(), 'f', true)), ..base.clone() }
+    }
+    let dir = base.path.clone()
+    if (try dir.rfind("/")).ok() is .Some(i) {
+        dir = dir[0..i + 1].clone()
+    } else {
+        dir = "/"
+    }
+    let Tail { path, query, fragment } = split_tail(s)
+    keep.path = normalize_path("$dir$path", true)
+    keep.query = query.map({ move q => encode_part(q, 'q', true) })
+    keep.fragment = fragment.map({ move f => encode_part(f, 'f', true) })
+    keep
+}
+
+/// `decodeURIComponent`, failing on a broken escape or bytes that are not UTF-8.
+pub fn decode_component(s: str) -> Option<str> {
+    let bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' {
+            if i + 2 >= s.len() {
+                return .None
+            }
+            let hi = hex_value(s.byte(i + 1))?
+            let lo = hex_value(s.byte(i + 2))?
+            bytes.push_byte((hi * 16 + lo).to_u8())
+            i += 3
+        } else {
+            bytes.push_byte(b)
+            i += 1
+        }
+    }
+    (try bytes.to_str()).ok()
+}
