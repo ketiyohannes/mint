@@ -1,0 +1,82 @@
+namespace mint.runtime_tests
+
+// An import runs on a job thread the state thread never waits on, and Stop reaches it through
+// its request id. S18's importer does the work through `services.Importer`; this one stands in
+// for it: from a folder named `wait` it waits for Stop and leaves a mark in its own folder,
+// from any other it says how far it got and brings one draft.
+
+priv fn import_ask(n: u64, folder: str) -> model.Command { .Ask { request: model.RequestId { raw: n }, op: .Migrate(.Import { folder: folder.clone() }) } }
+
+priv fn answered(n: u64, move outcome: model.Outcome) -> model.Event { .Answer { request: model.RequestId { raw: n }, outcome } }
+
+priv const STOPPED_MARK: str = "stopped"
+
+pub layer StandIn: services.Importer needs { std.sys.Fs, std.tasks.Tasks } {
+    fn prepare(folder: str, staging: str, ctx: services.JobCtx) fails { services.JobFailed } {
+        ctx.importing(model.ImportProgress { step: .Copying, done: 1, of: 3 })
+        if folder != "wait" { return }
+        let until: u64 = 0
+        while !ctx.pause(20_000_000) && until < 500 { until += 1 }
+        if ctx.cancelled() {
+            let _ = try { std.sys.Fs.make_dir_all(staging)? }
+            let _ = try { std.sys.write_text(std.path.join(staging, STOPPED_MARK), "")? }
+        }
+    }
+    fn place(staging: str, root: str, ui: model.Ui) -> services.Placed fails { services.JobFailed } {
+        let _ = staging
+        let _ = root
+        let _ = ui
+        services.Placed { report: model.ImportReport { came: ["classes/geometry/class.json"] }, ui: [.ChatDraft { class: model.Id.of<model.id.Class>("geometry"), thread: .None, text: "from Electron" }] }
+    }
+}
+
+priv fn not_built_import(mut link: mint.Link, rt: mint.Runtime) needs { mint.Pipe, std.sys.Clock } {
+    let seen: Vec<model.Event> = []
+    let _ = link.send(rt, import_ask(1, "/old/export"))
+    let failed = answered(1, .Failed { failure: .Internal { cause: services.IMPORT_NOT_BUILT } })
+    assert await_event(mut link, rt, mut seen, failed, 5_000_000_000)
+    assert seen.contains(model.Event.Importing { request: model.RequestId { raw: 1 }, progress: model.ImportProgress { step: .Checking, done: 0, of: 0 } })
+    assert !seen.any({ e => e is .Imported { .. } })
+}
+
+test "an import in a build without the importer is answered as not in this build" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Provider.Demo } {
+        let dir = std.r#test.TempDir.with_prefix("mint-import-none")?
+        let rt = mint.Runtime.open()
+        rt.serve(dir.path()) { mut link => not_built_import(mut link, rt) }
+        rt.close()
+        dir.close()?
+    }
+}
+
+priv fn stop_and_finish(mut link: mint.Link, rt: mint.Runtime, root: str) needs { mint.Pipe, std.sys.Clock, std.sys.Fs } {
+    let seen: Vec<model.Event> = []
+    let _ = link.send(rt, import_ask(1, "wait"))
+    let copying = model.ImportProgress { step: .Copying, done: 1, of: 3 }
+    assert await_event(mut link, rt, mut seen, .Importing { request: model.RequestId { raw: 1 }, progress: copying }, 5_000_000_000)
+    let _ = link.send(rt, .Stop { request: model.RequestId { raw: 1 } })
+    assert await_event(mut link, rt, mut seen, answered(1, .Stopped), 2_000_000_000)
+    let mark = std.path.join(std.path.join(std.path.join(root, "import"), "1"), STOPPED_MARK)
+    let until = now() + 5_000_000_000
+    while !exists(mark) && now() < until { let _ = link.wait(rt, 20i32); step(mut link, rt, mut seen) }
+    assert exists(mark)
+    let _ = link.send(rt, import_ask(2, "/old/export"))
+    let report = model.ImportReport { came: ["classes/geometry/class.json"] }
+    assert await_event(mut link, rt, mut seen, answered(2, .Done { reply: .Imported(report) }), 5_000_000_000)
+    let at = seen.len()
+    for i in 0..seen.len() { if seen[i] is .Imported { .. } { at = i } }
+    assert at < seen.len()
+    assert seen[at] is .Imported { ui, .. } && ui.len() == 1
+    let answers_to_one = seen.filter({ e => e is .Answer { request, .. } && request.raw == 1 })
+    assert answers_to_one.len() == 1
+}
+
+test "Stop ends an import through its request id, the job hears it, and the next import places what it brought" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, mint.Pipe, store.SecretStore.Memory, services.Signal, store.Disk.Live, services.Provider.Demo, StandIn } {
+        let dir = std.r#test.TempDir.with_prefix("mint-import-stop")?
+        let rt = mint.Runtime.open()
+        rt.serve_with_importer(dir.path()) { mut link => stop_and_finish(mut link, rt, dir.path()) }
+        rt.close()
+        dir.close()?
+    }
+}
