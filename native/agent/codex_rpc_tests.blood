@@ -1,0 +1,236 @@
+namespace mint.agent
+
+// Ported from the Electron app's `tests/unit/codex-jsonrpc.test.ts`, against the scriptable peer
+// in `agent/fixtures/fake_codex.py`.
+
+priv const FAKE_CODEX: str = "agent/fixtures/fake_codex.py"
+priv const RPC_WAIT_NS: u64 = 10_000_000_000
+
+priv fn start_peer() -> RpcClient needs { std.sys.Process } fails { RpcError } {
+    let cmd = std.sys.command(FAKE_CODEX)
+    cmd.args = ["peer"]
+    RpcClient.start(cmd)?
+}
+
+/// Answers nothing the child asks.
+priv fn ignore_all(m: RpcMessage) -> RpcAnswer {
+    let _ = m
+    .Unhandled
+}
+
+priv fn call(mut c: RpcClient, method: str, params: Option<str>) -> str needs { std.sys.Process, std.sys.Clock } fails { RpcError } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let id = c.request(method, params)
+    c.wait(id, RPC_WAIT_NS, cancel, ignore_all)?
+}
+
+priv fn collect_notification(mut seen: Vec<str>, m: RpcMessage) -> RpcAnswer {
+    if m is .Notification { method, params } {
+        seen.push("$method $params")
+    }
+    .Unhandled
+}
+
+priv fn answer_ping(m: RpcMessage) -> RpcAnswer {
+    match m {
+        .Request { method, params, .. } if method == "client/ping" => .Result("{\"pong\":$params}"),
+        .Request { method, .. } if method == "client/deny" => .Error { code: -32000, message: "denied" },
+        _ => .Unhandled,
+    }
+}
+
+test "lines are split across chunks, with CRLF, blank lines and a tail kept" {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(r#"{"a":"#)
+    assert take_lines(mut buf) == []
+    buf.push_str("1}\n{\"b\":2}\r\n\n{\"c\"")
+    assert take_lines(mut buf) == [r#"{"a":1}"#, r#"{"b":2}"#]
+    buf.push_str(":3}\n")
+    assert take_lines(mut buf) == [r#"{"c":3}"#]
+    buf.push_str(r#"{"tail":true}"#)
+    assert take_lines(mut buf) == []
+    assert buf.to_str()? == r#"{"tail":true}"#
+}
+
+test "a character split across reads comes back whole" {
+    let whole = std.bytes.of_str("{\"t\":\"h\u{e9}llo \u{2713}\"}\n")
+    let cut: u64 = 8
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(whole.slice(0, cut))
+    assert take_lines(mut buf) == []
+    buf.push_bytes(whole.slice(cut, whole.len()))
+    assert take_lines(mut buf) == ["{\"t\":\"h\u{e9}llo \u{2713}\"}"]
+}
+
+test "a line parses as a reply, an error, a notification or a request" {
+    assert parse_rpc_line(r#"{"id":3,"result":{"x":1}}"#) == .Some(RpcMessage.Reply { id: 3, outcome: .Ok(r#"{"x":1}"#) })
+    assert parse_rpc_line(r#"{"id":4,"error":{"code":42,"message":"nope","data":{"why":"test"}}}"#) == .Some(RpcMessage.Reply { id: 4, outcome: .Err(RpcError.Remote { code: 42, message: "nope", data: r#"{"why":"test"}"# }) })
+    assert parse_rpc_line(r#"{"method":"turn/started","params":{"threadId":"t"}}"#) == .Some(RpcMessage.Notification { method: "turn/started", params: r#"{"threadId":"t"}"# })
+    assert parse_rpc_line(r#"{"id":"srv-1","method":"ask","params":{}}"#) == .Some(RpcMessage.Request { id: r#""srv-1""#, method: "ask", params: "{}" })
+    assert parse_rpc_line("not json") == .None
+    assert parse_rpc_line("[1,2]") == .None
+}
+
+test "replies are matched to requests out of order, and no jsonrpc field is sent" {
+    provide { std.sys.Host } {
+        let c = start_peer()?
+        let outcome = try {
+            let cancel = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cancel)
+            let slow = c.request("delayed", .Some(r#"{"value":"slow","ms":60}"#))
+            let fast = c.request("delayed", .Some(r#"{"value":"fast","ms":5}"#))
+            let echoed = c.request("echo", .Some(r#"{"x":1}"#))
+            assert c.wait(fast, RPC_WAIT_NS, cancel, ignore_all)? == r#""fast""#
+            assert c.wait(slow, RPC_WAIT_NS, cancel, ignore_all)? == r#""slow""#
+            assert c.wait(echoed, RPC_WAIT_NS, cancel, ignore_all)? == r#"{"params":{"x":1},"hasJsonrpc":false}"#
+        }
+        RpcClient.shutdown(move c, KILL_GRACE_NS)
+        assert outcome is .Ok(())
+    }
+}
+
+test "an error reply fails with the peer's code, message and data" {
+    provide { std.sys.Host } {
+        let c = start_peer()?
+        let failed = try call(mut c, "fail", .None)
+        RpcClient.shutdown(move c, KILL_GRACE_NS)
+        assert failed is .Err(e) && e == RpcError.Remote { code: 42, message: "nope", data: r#"{"why":"test"}"# }
+    }
+}
+
+test "a request times out on its own and the client keeps working" {
+    provide { std.sys.Host } {
+        let c = start_peer()?
+        let cancel = std.tasks.CancelSource.new()
+        let id = c.request("sleep", .None)
+        let timed_out = try c.wait(id, 50_000_000, cancel, ignore_all)
+        let after = try call(mut c, "delayed", .Some(r#"{"value":1,"ms":1}"#))
+        std.tasks.CancelSource.close(move cancel)
+        RpcClient.shutdown(move c, KILL_GRACE_NS)
+        assert timed_out is .Err(e) && e == RpcError.Timeout { method: "sleep", ms: 50 }
+        assert after is .Ok(r) && r == "1"
+    }
+}
+
+test "notifications reach the handler, several per read and split across reads" {
+    provide { std.sys.Host } {
+        let c = start_peer()?
+        let seen: Vec<str> = []
+        let outcome = try {
+            let cancel = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cancel)
+            let first = c.request("notifyThenReply", .None)
+            assert c.wait(first, RPC_WAIT_NS, cancel) { m => collect_notification(mut seen, m) }? == r#""ok""#
+            let second = c.request("burst", .None)
+            assert c.wait(second, RPC_WAIT_NS, cancel) { m => collect_notification(mut seen, m) }? == r#""burst-done""#
+        }
+        RpcClient.shutdown(move c, KILL_GRACE_NS)
+        assert outcome is .Ok(())
+        assert seen == [r#"peer/event {"n":1}"#, r#"peer/event {"n":1}"#, r#"peer/event {"n":2}"#]
+    }
+}
+
+test "notifications go out without an id or jsonrpc field" {
+    provide { std.sys.Host } {
+        let c = start_peer()?
+        let got: Vec<str> = []
+        c.notify("initialized", .None)
+        let outcome = try {
+            let id = c.request("delayed", .Some(r#"{"value":0,"ms":30}"#))
+            let cancel = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cancel)
+            let _ = c.wait(id, RPC_WAIT_NS, cancel) { m =>
+                if m is .Notification { params, .. } {
+                    got.push(params.clone())
+                }
+                RpcAnswer.Unhandled
+            }?
+        }
+        RpcClient.shutdown(move c, KILL_GRACE_NS)
+        assert outcome is .Ok(())
+        assert got == [r#"{"method":"initialized","hasJsonrpc":false}"#]
+    }
+}
+
+test "the child's requests are answered by the handler, and with -32601 when unhandled" {
+    provide { std.sys.Host } {
+        let c = start_peer()?
+        let outcome = try {
+            let cancel = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cancel)
+            let pinged = c.request("ask", .Some(r#"{"method":"client/ping"}"#))
+            assert c.wait(pinged, RPC_WAIT_NS, cancel) { m => answer_ping(m) }? == r#"{"id":1000,"result":{"pong":{"q":1}}}"#
+            let unknown = c.request("ask", .Some(r#"{"method":"client/unknown"}"#))
+            assert c.wait(unknown, RPC_WAIT_NS, cancel) { m => answer_ping(m) }?.contains(r#""code":-32601"#)
+            let denied = c.request("ask", .Some(r#"{"method":"client/deny"}"#))
+            assert c.wait(denied, RPC_WAIT_NS, cancel) { m => answer_ping(m) }? == r#"{"id":1002,"error":{"code":-32000,"message":"denied"}}"#
+        }
+        RpcClient.shutdown(move c, KILL_GRACE_NS)
+        assert outcome is .Ok(())
+    }
+}
+
+test "a child that exits fails every waiting call with its status and stderr" {
+    provide { std.sys.Host } {
+        let c = start_peer()?
+        let cancel = std.tasks.CancelSource.new()
+        let sleeping = c.request("sleep", .None)
+        let dying = c.request("die", .None)
+        let died = try c.wait(dying, RPC_WAIT_NS, cancel, ignore_all)
+        let slept = try c.wait(sleeping, RPC_WAIT_NS, cancel, ignore_all)
+        let alive = c.alive()
+        let later = try call(mut c, "echo", .None)
+        std.tasks.CancelSource.close(move cancel)
+        RpcClient.shutdown(move c, KILL_GRACE_NS)
+        let expected = RpcError.Process { message: "process exited with code 7\nfatal: something broke", code: .Some(7) }
+        assert died is .Err(e) && e == expected
+        assert slept is .Err(e) && e == expected
+        assert later is .Err(e) && e == expected
+        assert !alive
+    }
+}
+
+test "a missing executable fails as not found" {
+    provide { std.sys.Host } {
+        let started = try RpcClient.start(std.sys.command("/nonexistent/codex-binary"))
+        match move started {
+            .Ok(c) => {
+                RpcClient.shutdown(move c, KILL_GRACE_NS)
+                assert false
+            },
+            .Err(e) => assert e is .Process { message, .. } && message.contains("not found"),
+        }
+    }
+}
+
+test "a cancelled wait stops at once and drops the late reply" {
+    provide { std.sys.Host } {
+        let c = start_peer()?
+        let cancel = std.tasks.CancelSource.new()
+        cancel.cancel()
+        let id = c.request("delayed", .Some(r#"{"value":"late","ms":20}"#))
+        let stopped = try c.wait(id, RPC_WAIT_NS, cancel, ignore_all)
+        let after = try call(mut c, "delayed", .Some(r#"{"value":"next","ms":60}"#))
+        std.tasks.CancelSource.close(move cancel)
+        RpcClient.shutdown(move c, KILL_GRACE_NS)
+        assert stopped is .Err(RpcError.Stopped)
+        assert after is .Ok(r) && r == r#""next""#
+    }
+}
+
+test "shutdown kills a child that ignores the end of its input" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "trap '' TERM; sleep 30"]
+        let c = RpcClient.start(cmd)?
+        let started = std.sys.Clock.now()
+        RpcClient.shutdown(move c, 200_000_000)
+        assert std.sys.Clock.now() - started < 2_000_000_000
+    }
+}
+
+test "terminal colours are removed from stderr lines" {
+    assert strip_ansi("\u{1b}[31mERROR\u{1b}[0m fake codex: simulated crash") == "ERROR fake codex: simulated crash"
+    assert strip_ansi("plain [1] text") == "plain [1] text"
+}

@@ -1,0 +1,318 @@
+namespace mint.agent
+
+// Ported from the Electron app's `tests/unit/codex.test.ts`, against the fake app-server in
+// `agent/fixtures/fake_codex.py`. Each job starts its own server.
+
+priv fn fake_codex() -> CodexConfig {
+    CodexConfig { binary: FAKE_CODEX }
+}
+
+priv fn codex_request(prompt: str) -> JobRequest {
+    JobRequest { purpose: "test", system: [SystemBlock { text: "You are a tutor." }], prompt: prompt.clone(), stream: true, demo: "" }
+}
+
+priv struct CodexOutcome {
+    outcome: std.Result<JobResult, AgentError>,
+    deltas: Vec<str>,
+    tool_inputs: Vec<str>,
+}
+
+/// Runs `request` on Codex as `config` says; tool calls are answered with a fixed text.
+priv fn codex_go(config: CodexConfig, request: JobRequest) -> CodexOutcome needs { std.sys.Process, std.sys.Clock } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let deltas: Vec<str> = []
+    let tool_inputs: Vec<str> = []
+    let outcome = provide { Runtime.Codex(config) } {
+        try Runtime.run(request, cancel, { move e =>
+            if e is .Delta(text) {
+                deltas.push(text.clone())
+            }
+        }) { call =>
+            tool_inputs.push("${call.name} ${call.input}")
+            ToolOutput { content: "Section one says hi." }
+        }
+    }
+    CodexOutcome { outcome, deltas, tool_inputs }
+}
+
+priv fn read_section_tool() -> ToolSpec {
+    ToolSpec { name: "read_section", description: "Reads a section.", input_schema: r#"{"type":"object","properties":{"section":{"type":"string"}},"required":["section"]}"# }
+}
+
+test "a turn streams the answer and returns the final text" {
+    provide { std.sys.Host } {
+        let run = codex_go(fake_codex(), codex_request("hi there"))
+        assert run.outcome is .Ok(r) && r.text == "Hello from fake codex: hi there" && r.stop == .EndTurn
+        assert run.deltas.len() > 1
+        assert std.text.join(run.deltas, "") == "Hello from fake codex: hi there"
+        assert !std.text.join(run.deltas, "").contains("SECRET_REASONING")
+    }
+}
+
+test "commentary is kept apart in the stream and left out of the answer" {
+    provide { std.sys.Host } {
+        let run = codex_go(fake_codex(), codex_request("COMMENTARY please"))
+        assert run.outcome is .Ok(r) && r.text == "Hello from fake codex: COMMENTARY please"
+        assert std.text.join(run.deltas, "") == "Thinking out loud.\n\nHello from fake codex: COMMENTARY please"
+    }
+}
+
+test "a job that does not stream sends no deltas" {
+    provide { std.sys.Host } {
+        let request = codex_request("quiet")
+        request.stream = false
+        let run = codex_go(fake_codex(), request)
+        assert run.outcome is .Ok(r) && r.text == "Hello from fake codex: quiet"
+        assert run.deltas == []
+    }
+}
+
+test "the thread is ephemeral, read-only, never asks, and gets the allowed domains" {
+    provide { std.sys.Host } {
+        let config = fake_codex()
+        config.model = "gpt-test"
+        let request = codex_request("ECHO_PARAMS")
+        request.web = .Some(WebAccess { allowed_domains: ["en.wikipedia.org", "khanacademy.org"] })
+        request.effort = .Low
+        let run = codex_go(config, request)
+        let .Ok(result) = run.outcome else {
+            assert false
+            return
+        }
+        let bytes = std.bytes.of_str(result.text)
+        let root = std.json.Cursor.new(bytes)
+        let thread = root.field("thread")?
+        assert thread.field("cwd")?.as_str()? == "/var/empty"
+        assert thread.field("model")?.as_str()? == "gpt-test"
+        assert thread.field("ephemeral")?.as_bool()?
+        assert thread.field("sandbox")?.as_str()? == "read-only"
+        assert thread.field("approvalPolicy")?.as_str()? == "never"
+        assert std.text.from_utf8_slice(thread.field("config")?.raw()?)? == r#"{"web_search":"live","tools":{"web_search":{"allowed_domains":["en.wikipedia.org","khanacademy.org"]}}}"#
+        let developer = thread.field("developerInstructions")?.as_str()?
+        assert developer.starts_with("You are a tutor.\n\n# Tool policy\n- Do not run shell commands")
+        assert developer.contains("restricted to these domains: en.wikipedia.org, khanacademy.org.")
+        assert thread.opt_field("dynamicTools")?.is_none()
+        let turn = root.field("turn")?
+        assert std.text.from_utf8_slice(turn.field("input")?.raw()?)? == r#"[{"type":"text","text":"ECHO_PARAMS","text_elements":[]}]"#
+        assert turn.field("effort")?.as_str()? == "low"
+        assert turn.opt_field("outputSchema")?.is_none()
+    }
+}
+
+test "without the web the thread disables search and the policy says so" {
+    provide { std.sys.Host } {
+        let request = codex_request("ECHO_PARAMS")
+        request.tools = [read_section_tool()]
+        let run = codex_go(fake_codex(), request)
+        let .Ok(result) = run.outcome else {
+            assert false
+            return
+        }
+        let bytes = std.bytes.of_str(result.text)
+        let thread = std.json.Cursor.new(bytes).field("thread")?
+        assert std.text.from_utf8_slice(thread.field("config")?.raw()?)? == r#"{"web_search":"disabled"}"#
+        assert thread.opt_field("model")?.is_none()
+        let developer = thread.field("developerInstructions")?.as_str()?
+        assert developer.contains("- Do not access the web.")
+        assert developer.contains("only through the tools provided")
+        assert developer.ends_with("- Do not ask the user questions; this turn is non-interactive.")
+        assert std.text.from_utf8_slice(thread.field("dynamicTools")?.raw()?)? == r#"[{"type":"function","name":"read_section","description":"Reads a section.","inputSchema":{"type":"object","properties":{"section":{"type":"string"}},"required":["section"]}}]"#
+    }
+}
+
+test "a structured answer is read, fenced or not" {
+    provide { std.sys.Host } {
+        let request = codex_request("plain")
+        request.schema = .Some(r#"{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}"#)
+        let plain = codex_go(fake_codex(), request)
+        assert plain.outcome is .Ok(r) && r.text == r#"{"answer":"plain"}"#
+        request.prompt = "FENCED"
+        let fenced = codex_go(fake_codex(), request)
+        assert fenced.outcome is .Ok(r) && r.text == r#"{"answer":"FENCED"}"#
+    }
+}
+
+test "a structured answer that is not JSON fails as invalid output" {
+    provide { std.sys.Host } {
+        let request = codex_request("BADJSON")
+        request.schema = .Some(r#"{"type":"object"}"#)
+        let run = codex_go(fake_codex(), request)
+        assert run.outcome is .Err(e) && e.kind == .InvalidOutput && e.message == "Codex returned invalid structured output: Sorry, here is prose."
+    }
+}
+
+test "command approvals are declined" {
+    provide { std.sys.Host } {
+        let run = codex_go(fake_codex(), codex_request("NEED_APPROVAL"))
+        assert run.outcome is .Ok(r) && r.text.ends_with("decision=decline")
+    }
+}
+
+test "a dynamic tool call is answered by the job's tool" {
+    provide { std.sys.Host } {
+        let request = codex_request("TOOL")
+        request.tools = [read_section_tool()]
+        let run = codex_go(fake_codex(), request)
+        assert run.outcome is .Ok(r) && r.text.ends_with("tool=Section one says hi. success=true")
+        assert run.tool_inputs == [r#"read_section {"section":"s1"}"#]
+    }
+}
+
+test "a tool the job does not offer is refused" {
+    provide { std.sys.Host } {
+        let run = codex_go(fake_codex(), codex_request("TOOL"))
+        assert run.outcome is .Ok(r) && r.text.ends_with("tool=Tool not available success=false")
+        assert run.tool_inputs == []
+    }
+}
+
+test "a failed turn fails with the turn's error" {
+    provide { std.sys.Host } {
+        let run = codex_go(fake_codex(), codex_request("FAIL"))
+        assert run.outcome is .Err(e) && e == AgentError { kind: .Failed, message: "Codex turn failed: model exploded" }
+    }
+}
+
+test "an error the server retries does not fail the turn" {
+    provide { std.sys.Host } {
+        let run = codex_go(fake_codex(), codex_request("RETRYERR"))
+        assert run.outcome is .Ok(r) && r.text == "Hello from fake codex: RETRYERR"
+    }
+}
+
+test "an unauthorized turn and a signed-out account give the login message" {
+    provide { std.sys.Host } {
+        let refused = codex_go(fake_codex(), codex_request("AUTHFAIL"))
+        assert refused.outcome is .Err(e) && e == AgentError { kind: .Auth, message: CODEX_LOGIN_MESSAGE }
+        let signed_out = CodexConfig { binary: "agent/fixtures/fake_codex_logged_out.sh" }
+        let run = codex_go(signed_out, codex_request("hello"))
+        assert run.outcome is .Err(e) && e == AgentError { kind: .Auth, message: CODEX_LOGIN_MESSAGE }
+        let check = provide { Runtime.Codex(signed_out) } { Runtime.check() }
+        assert check == ProviderCheck { ok: false, message: CODEX_LOGIN_MESSAGE }
+    }
+}
+
+test "stopping a turn interrupts it on the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let config = fake_codex()
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let rpc = codex_start(config, cancel)?
+        let state = CodexTurnState { thread_id: "" }
+        let started = try codex_call(mut rpc, config, "thread/start", codex_thread_params(config, codex_request("HANG")), cancel)
+        let thread: str = match started {
+            .Ok(reply) => (try { std.json.Cursor.new(std.bytes.of_str(reply)).field("thread")?.field("id")?.as_str()? }).ok() ?? "",
+            .Err(_) => "",
+        }
+        state.thread_id = thread
+        assert !state.thread_id.is_empty()
+        let (stopped, took_ms) = scope {
+            let stopper = fork { stop_after(cancel, 100) }
+            let began = std.sys.Clock.now()
+            let stopped = try codex_turn(mut rpc, mut state, config, codex_request("HANG"), cancel, { move _e => () }) { call => ToolOutput.unknown(call) }
+            let took_ms = (std.sys.Clock.now() - began) / 1_000_000
+            std.tasks.Task.join_ok(move stopper)
+            (stopped, took_ms)
+        }
+        let fresh = std.tasks.CancelSource.new()
+        let stats = try codex_call(mut rpc, config, "fake/stats", "{}", fresh)
+        RpcClient.shutdown(move rpc, KILL_GRACE_NS)
+        std.tasks.CancelSource.close(move fresh)
+        assert stopped is .Err(e) && e == AgentError { kind: .Aborted, message: "Stopped." }
+        assert took_ms < STOP_WITHIN_MS
+        assert stats is .Ok(s) && s == r#"{"interrupts":1,"unsubscribes":0}"#
+    }
+}
+
+test "a stopped job ends at once and the next job runs" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let cancel = std.tasks.CancelSource.new()
+        let (stopped, took_ms) = provide { Runtime.Codex(fake_codex()) } {
+            scope {
+                let stopper = fork { stop_after(cancel, 300) }
+                let began = std.sys.Clock.now()
+                let stopped = try Runtime.run(codex_request("HANG"), cancel, { move _e => () }) { call => ToolOutput.unknown(call) }
+                let took_ms = (std.sys.Clock.now() - began) / 1_000_000
+                std.tasks.Task.join_ok(move stopper)
+                (stopped, took_ms)
+            }
+        }
+        std.tasks.CancelSource.close(move cancel)
+        assert stopped is .Err(e) && e.kind == .Aborted
+        assert took_ms < STOP_WITHIN_MS
+        let after = codex_go(fake_codex(), codex_request("after stop"))
+        assert after.outcome is .Ok(r) && r.text == "Hello from fake codex: after stop"
+    }
+}
+
+test "a job stopped before it starts never starts the server" {
+    provide { std.sys.Host } {
+        let cancel = std.tasks.CancelSource.new()
+        cancel.cancel()
+        let missing = CodexConfig { binary: "/nonexistent/codex" }
+        let failed = provide { Runtime.Codex(missing) } { try Runtime.run(codex_request("x"), cancel, { move _e => () }) { call => ToolOutput.unknown(call) } }
+        std.tasks.CancelSource.close(move cancel)
+        assert failed is .Err(e) && e.kind == .Aborted
+    }
+}
+
+test "a turn that never finishes times out" {
+    provide { std.sys.Host } {
+        let config = fake_codex()
+        config.turn_timeout_ms = 150
+        let run = codex_go(config, codex_request("HANG"))
+        assert run.outcome is .Err(e) && e == AgentError { kind: .Failed, message: "Codex turn timed out after 0 s" }
+    }
+}
+
+test "a server that crashes mid-turn fails the job with its stderr, without colours" {
+    provide { std.sys.Host } {
+        let run = codex_go(fake_codex(), codex_request("CRASH"))
+        assert run.outcome is .Err(e) && e.kind == .Unavailable
+        assert run.outcome is .Err(e) && e.message == "Codex app-server stopped unexpectedly: process exited with code 3\nERROR fake codex: simulated crash"
+        let after = codex_go(fake_codex(), codex_request("back again"))
+        assert after.outcome is .Ok(r) && r.text == "Hello from fake codex: back again"
+    }
+}
+
+test "the check reports the sign-in without running a turn" {
+    provide { std.sys.Host } {
+        let check = provide { Runtime.Codex(fake_codex()) } { Runtime.check() }
+        assert check == ProviderCheck { ok: true, message: "Codex app-server ready (ChatGPT login)" }
+    }
+}
+
+test "a missing binary is reported as not found" {
+    provide { std.sys.Host } {
+        let missing = CodexConfig { binary: "/nonexistent/codex" }
+        let run = codex_go(missing, codex_request("x"))
+        assert run.outcome is .Err(e) && e == AgentError { kind: .Unavailable, message: CODEX_NOT_FOUND_MESSAGE }
+        let check = provide { Runtime.Codex(missing) } { Runtime.check() }
+        assert check == ProviderCheck { ok: false, message: CODEX_NOT_FOUND_MESSAGE }
+    }
+}
+
+test "the model list reads every page and leaves out hidden models" {
+    provide { std.sys.Host } {
+        let models = provide { Runtime.Codex(fake_codex()) } { Runtime.list_models()? }
+        assert models == [
+            mint.model.ModelOption { id: "gpt-test", label: "GPT Test", description: "Fast", is_default: .Some(true) },
+            mint.model.ModelOption { id: "m3", label: "m3", description: "Second page", is_default: .Some(false) },
+        ]
+    }
+}
+
+test "structured answers are found in fences and surrounding prose" {
+    assert structured_json(r#"{"a":1}"#) == .Some(r#"{"a":1}"#)
+    assert structured_json("```json\n{\"a\":1}\n```") == .Some(r#"{"a":1}"#)
+    assert structured_json("```\n[1,2]\n```") == .Some("[1,2]")
+    assert structured_json(r#"Here you go: {"a":1} done"#) == .Some(r#"{"a":1}"#)
+    assert structured_json("no json here") == .None
+}
+
+test "turn budgets read in minutes or seconds" {
+    assert budget_text(360_000) == "6 min"
+    assert budget_text(90_000) == "1.5 min"
+    assert budget_text(45_000) == "45 s"
+}

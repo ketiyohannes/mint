@@ -1,0 +1,416 @@
+namespace mint.agent
+
+// JSON-RPC 2.0 with a child process over stdio, one JSON object per line each way, in the
+// dialect of `codex app-server`: the `jsonrpc` field is left out when sending and ignored when
+// reading. `pkg/jsonrpc` insists on that field, so the few shapes needed are written here.
+// The client is synchronous: `wait` reads the child's output until the reply it wants arrives,
+// passing notifications and the child's own requests to the caller as they come.
+
+pub const RPC_METHOD_NOT_FOUND: i64 = -32601
+pub const RPC_INTERNAL_ERROR: i64 = -32603
+/// Lines of the child's stderr kept for error messages.
+priv const STDERR_TAIL_LINES: u64 = 20
+/// The longest one read waits, so cancellation and deadlines are seen this often.
+priv const RPC_POLL_NS: u64 = 50_000_000
+/// How long a child that closed its output may take to report its exit status.
+priv const EXIT_WAIT_NS: u64 = 2_000_000_000
+/// How long a child may take to exit once its stdin is closed before it is killed.
+pub const KILL_GRACE_NS: u64 = 2_000_000_000
+
+@derive(std.Eq, Show)
+pub enum RpcError {
+    /// The peer answered with an error. `data` is its JSON text, or empty.
+    Remote { code: i64, message: str, data: str },
+    /// The child could not be started, exited, or was shut down. `code` is its exit status.
+    Process { message: str, code: Option<u8> },
+    /// No reply came in time.
+    Timeout { method: str, ms: u64 },
+    /// The caller's `CancelSource` fired while waiting.
+    Stopped,
+}
+
+/// What a handler answers to a request from the child.
+@derive(std.Eq, Show)
+pub enum RpcAnswer {
+    /// The `result`, as JSON text.
+    Result(str),
+    Error { code: i64, message: str },
+    /// Answered with `RPC_METHOD_NOT_FOUND`.
+    Unhandled,
+}
+
+/// One message from the child, read from a line.
+@derive(std.Eq, Show)
+pub enum RpcMessage {
+    /// A reply to the request with this id; `.Ok` holds the `result` JSON text.
+    Reply { id: u64, outcome: std.Result<str, RpcError> },
+    Notification { method: str, params: str },
+    /// A request from the child. `id` is its id as JSON text, sent back as is.
+    Request { id: str, method: str, params: str },
+}
+
+/// A running child and the calls still waiting on it. Consume it with `RpcClient.shutdown`.
+pub struct RpcClient {
+    priv child: std.sys.IoChild,
+    priv program: str,
+    /// Output read but not yet a whole line.
+    priv out: std.bytes.Bytes,
+    priv err: std.bytes.Bytes,
+    priv stderr_tail: Vec<str>,
+    priv next_id: u64,
+    priv pending: Vec<u64>,
+    priv pending_methods: Vec<str>,
+    /// Replies that came while the caller waited for another.
+    priv done_ids: Vec<u64>,
+    priv done: Vec<std.Result<str, RpcError>>,
+    /// Set once the child has gone; every later call fails with it.
+    priv exited: Option<RpcError>,
+}
+
+/// Starts `cmd` with piped stdio. A program that cannot be run fails `Process`.
+pub fn RpcClient.start(cmd: std.sys.Command) -> RpcClient needs { std.sys.Process } fails { RpcError } {
+    let program = cmd.program.clone()
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => fail RpcError.Process { message: "executable not found: $program", code: .None },
+        e => fail RpcError.Process { message: "failed to run $program: ${std.text.show(e.kind)}", code: .None },
+    }
+    RpcClient {
+        child,
+        program,
+        out: std.bytes.Bytes.new(),
+        err: std.bytes.Bytes.new(),
+        stderr_tail: [],
+        next_id: 1,
+        pending: [],
+        pending_methods: [],
+        done_ids: [],
+        done: [],
+        exited: .None,
+    }
+}
+
+/// Whether the child is still running.
+pub fn RpcClient.alive(c: RpcClient) -> bool {
+    c.exited.is_none()
+}
+
+/// Why the child is gone, once it is.
+pub fn RpcClient.exit_error(c: RpcClient) -> Option<RpcError> {
+    c.exited.clone()
+}
+
+/// The child's last stderr lines, oldest first, without terminal colours.
+pub fn RpcClient.stderr(c: RpcClient) -> Vec<str> {
+    c.stderr_tail.clone()
+}
+
+/// Sends a request and answers its id; `wait` collects the reply. `params` is JSON text. A call
+/// to a child that has gone fails at once, at its `wait`.
+pub fn RpcClient.request(mut c: RpcClient, method: str, params: Option<str>) -> u64 {
+    let id = c.next_id
+    c.next_id += 1
+    if c.exited is .Some(e) {
+        c.done_ids.push(id)
+        c.done.push(.Err(e.clone()))
+        return id
+    }
+    c.pending.push(id)
+    c.pending_methods.push(method.clone())
+    let line = "{\"id\":$id,\"method\":${std.json.encode(method)}"
+    if params is .Some(p) {
+        line.push(",\"params\":")
+        line.push(p)
+    }
+    line.push("}")
+    send_line(mut c, line)
+    id
+}
+
+/// Sends a notification. Nothing is sent once the child has gone.
+pub fn RpcClient.notify(mut c: RpcClient, method: str, params: Option<str>) {
+    if c.exited.is_some() {
+        return
+    }
+    let line = "{\"method\":${std.json.encode(method)}"
+    if params is .Some(p) {
+        line.push(",\"params\":")
+        line.push(p)
+    }
+    line.push("}")
+    send_line(mut c, line)
+}
+
+/// Gives up on the reply to `id`: a late one is dropped.
+pub fn RpcClient.forget(mut c: RpcClient, id: u64) {
+    drop_pending(mut c, id)
+    if c.done_ids.find_index({ d => d == id }) is .Some(i) {
+        let _ = try c.done_ids.swap_remove(i)
+        let _ = try c.done.swap_remove(i)
+    }
+}
+
+/// Waits for the reply to `id`, up to `timeout_ns` (0 waits as long as it takes) and until
+/// `cancel` fires. Messages that come first go to `on_message`: notifications, other replies'
+/// arrival, and the child's requests, whose answer it returns. Fails with the peer's error, a
+/// timeout, `Stopped`, or the child's exit.
+pub fn RpcClient.wait(
+    mut c: RpcClient,
+    id: u64,
+    timeout_ns: u64,
+    cancel: std.tasks.CancelSource,
+    on_message: (RpcMessage) -> RpcAnswer,
+) -> str needs { std.sys.Process, std.sys.Clock } fails { RpcError } {
+    let started = std.sys.Clock.now()
+    loop {
+        if c.done_ids.find_index({ d => d == id }) is .Some(i) {
+            let _ = try c.done_ids.swap_remove(i)
+            let taken = try c.done.swap_remove(i)
+            match move taken {
+                .Ok(outcome) => match move outcome {
+                    .Ok(result) => return result,
+                    .Err(e) => fail e,
+                },
+                .Err(_) => fail RpcError.Process { message: "lost the reply", code: .None },
+            }
+        }
+        if cancel.is_cancelled() {
+            drop_pending(mut c, id)
+            fail RpcError.Stopped
+        }
+        if timeout_ns > 0 && std.sys.Clock.now() - started >= timeout_ns {
+            let method = pending_method(c, id)
+            drop_pending(mut c, id)
+            fail RpcError.Timeout { method, ms: timeout_ns / 1_000_000 }
+        }
+        pump(mut c, RPC_POLL_NS, on_message)
+    }
+}
+
+/// Reads what the child sent within `slice_ns` and handles it: replies are kept for `wait`,
+/// everything else goes to `on_message`. Notices the child's exit.
+pub fn RpcClient.pump(mut c: RpcClient, slice_ns: u64, on_message: (RpcMessage) -> RpcAnswer) needs { std.sys.Process } {
+    pump(mut c, slice_ns, on_message)
+}
+
+/// Stops the child: closes its stdin, waits up to `grace_ns` for it to exit, then kills it.
+/// Calls still waiting fail.
+pub fn RpcClient.shutdown(move c: RpcClient, grace_ns: u64) needs { std.sys.Process } {
+    c.child.close_stdin()
+    if c.exited.is_none() {
+        let _ = try c.child.wait_within(grace_ns)
+    }
+    std.sys.IoChild.abort(move c.child)
+}
+
+priv fn send_line(mut c: RpcClient, line: str) {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(line)
+    bytes.push_byte('\n')
+    // A child that has died fails the write with a broken pipe; its exit is reported by `pump`.
+    let _ = try c.child.write_all(bytes.view_of())
+}
+
+priv fn pending_method(c: RpcClient, id: u64) -> str {
+    match c.pending.find_index({ p => p == id }) {
+        .Some(i) => c.pending_methods[i].clone(),
+        .None => "",
+    }
+}
+
+priv fn drop_pending(mut c: RpcClient, id: u64) {
+    if c.pending.find_index({ p => p == id }) is .Some(i) {
+        let _ = try c.pending.swap_remove(i)
+        let _ = try c.pending_methods.swap_remove(i)
+    }
+}
+
+priv fn pump(mut c: RpcClient, slice_ns: u64, on_message: (RpcMessage) -> RpcAnswer) needs { std.sys.Process } {
+    if c.exited.is_some() {
+        return
+    }
+    let read = try c.child.read_stdout_within(mut c.out, slice_ns)
+    read_stderr(mut c)
+    let ended = match read {
+        .Ok(n) => n == 0,
+        .Err(std.sys.IoError { kind: .TimedOut, .. }) => false,
+        // A cancelled task scope interrupts the read; the caller sees its cancel next.
+        .Err(_) => !std.tasks.scope_cancelled(),
+    }
+    for line in take_lines(mut c.out) {
+        handle_line(mut c, line, on_message)
+    }
+    if ended {
+        child_exited(mut c)
+    }
+}
+
+priv fn read_stderr(mut c: RpcClient) {
+    loop {
+        let got = try c.child.read_stderr_within(mut c.err, 0)
+        match got {
+            .Ok(n) if n > 0 => {},
+            _ => break,
+        }
+    }
+    for line in take_lines(mut c.err) {
+        c.stderr_tail.push(strip_ansi(line))
+        if c.stderr_tail.len() > STDERR_TAIL_LINES {
+            let _ = try c.stderr_tail.remove(0)
+        }
+    }
+}
+
+/// The whole lines at the front of `buf`, without line ends or blank lines; the rest stays.
+priv fn take_lines(mut buf: std.bytes.Bytes) -> Vec<str> {
+    let lines: Vec<str> = []
+    let view = buf.view_of()
+    let start: u64 = 0
+    for i in 0..view.len() {
+        if view[i] == '\n' {
+            let end = if i > start && view[i - 1] == '\r' { i - 1 } else { i }
+            let line = std.text.from_utf8_lossy(view[start..end])
+            if !line.trim().is_empty() {
+                lines.push(line)
+            }
+            start = i + 1
+        }
+    }
+    if start > 0 {
+        let rest = std.bytes.Bytes.new()
+        rest.push_bytes(view[start..view.len()])
+        buf.clear()
+        buf.push_bytes(rest.view_of())
+    }
+    lines
+}
+
+/// `text` without ANSI colour sequences, which Codex writes to its log.
+pub fn strip_ansi(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 0x1b && i + 1 < text.len() && text.byte(i + 1) == '[' {
+            let j = i + 2
+            while j < text.len() && (text.byte(j) == ';' || (text.byte(j) >= '0' && text.byte(j) <= '9')) {
+                j += 1
+            }
+            if j < text.len() && is_ascii_letter(text.byte(j)) {
+                i = j + 1
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn is_ascii_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// Reads one line. Lines that are not JSON objects, or replies nobody waits for, are skipped.
+priv fn handle_line(mut c: RpcClient, line: str, on_message: (RpcMessage) -> RpcAnswer) {
+    let .Some(message) = parse_rpc_line(line) else { return }
+    match move message {
+        .Reply { id, outcome } => {
+            if c.pending.find_index({ p => p == id }) is .Some(_) {
+                drop_pending(mut c, id)
+                c.done_ids.push(id)
+                c.done.push(outcome.clone())
+            }
+            let _ = on_message(.Reply { id, outcome })
+        },
+        .Notification { method, params } => {
+            let _ = on_message(.Notification { method, params })
+        },
+        .Request { id, method, params } => {
+            let answer = on_message(.Request { id: id.clone(), method: method.clone(), params })
+            let reply = match answer {
+                .Result(result) => "{\"id\":$id,\"result\":$result}",
+                .Error { code, message } => "{\"id\":$id,\"error\":{\"code\":$code,\"message\":${std.json.encode(message)}}}",
+                .Unhandled => "{\"id\":$id,\"error\":{\"code\":$RPC_METHOD_NOT_FOUND,\"message\":${std.json.encode("Method not supported: $method")}}}",
+            }
+            send_line(mut c, reply)
+        },
+    }
+}
+
+/// One line as a message, or `None` when it is not one.
+pub fn parse_rpc_line(line: str) -> Option<RpcMessage> {
+    let bytes = std.bytes.of_str(line)
+    let parsed = try {
+        let root = std.json.Cursor.new(bytes)
+        if root.kind()? != .Object {
+            return .None
+        }
+        let method = root.opt_str("method")?
+        let id_raw: Option<str> = match root.opt_field("id")? {
+            .Some(field) => if field.kind()? == .Null { .None } else { .Some(std.text.from_utf8_lossy(field.raw()?)) },
+            .None => .None,
+        }
+        let params = match root.opt_field("params")? {
+            .Some(field) => std.text.from_utf8_lossy(field.raw()?),
+            .None => "null",
+        }
+        match (method, id_raw) {
+            (.Some(m), .Some(id)) => .Some(RpcMessage.Request { id, method: m, params }),
+            (.Some(m), .None) => .Some(RpcMessage.Notification { method: m, params }),
+            (.None, .Some(id)) => {
+                let n: Option<u64> = try std.num.parse_u64(id)
+                let .Some(n) = n else { return .None }
+                let error = root.opt_field("error")?
+                let is_error = match error {
+                    .Some(e) => e.kind()? == .Object,
+                    .None => false,
+                }
+                let outcome: std.Result<str, RpcError> = if is_error && error is .Some(e) {
+                    .Err(RpcError.Remote {
+                        code: e.i64_or("code", RPC_INTERNAL_ERROR)?,
+                        message: e.str_or("message", "Unknown error")?,
+                        data: match e.opt_field("data")? {
+                            .Some(d) => std.text.from_utf8_lossy(d.raw()?),
+                            .None => "",
+                        },
+                    })
+                } else {
+                    .Ok(match root.opt_field("result")? {
+                        .Some(r) => std.text.from_utf8_lossy(r.raw()?),
+                        .None => "null",
+                    })
+                }
+                .Some(RpcMessage.Reply { id: n, outcome })
+            },
+            (.None, .None) => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    parsed
+}
+
+/// The child has closed its output: it has exited, or is about to. Every call still waiting
+/// fails with its exit status and last stderr lines.
+priv fn child_exited(mut c: RpcClient) {
+    let status = (try c.child.wait_within(EXIT_WAIT_NS)).ok() ?? .None
+    read_stderr(mut c)
+    let (how, code): (str, Option<u8>) = match status {
+        .Some(.Code { code }) => ("code $code", .Some(code)),
+        .Some(.Signal { number }) => ("signal $number", .None),
+        _ => ("an unknown status", .None),
+    }
+    let message = "process exited with $how"
+    if !c.stderr_tail.is_empty() {
+        message.push("\n")
+        message.push(std.text.join(c.stderr_tail, "\n"))
+    }
+    let error = RpcError.Process { message, code }
+    for id in c.pending {
+        c.done_ids.push(id)
+        c.done.push(.Err(error.clone()))
+    }
+    c.pending.clear()
+    c.pending_methods.clear()
+    c.exited = .Some(error)
+}
