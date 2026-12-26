@@ -13,19 +13,25 @@ pub extern service WebSys {
     fn read_page(view: u64) = "mint_host_web_read_page"
     fn seek(view: u64, seconds: f64) = "mint_host_web_seek"
     fn destroy(view: u64) = "mint_host_web_destroy"
+    fn shortcuts(keys: [u32], mods: [u32]) = "mint_host_web_shortcuts"
+}
+
+/// What every native view shares, through native/macos/slots.m and events.m: one id space, one
+/// placement and one event queue with its wake pipe.
+pub extern service ViewSys {
     /// One batch: `counts[i]` placements for window `windows[i]`, in order. Each placement is
     /// its slot, 12 numbers (rect, radii top left, top right, bottom right, bottom left, clip)
     /// and its flags (1 visible, 2 in an overlay). Answers how many views it moved or showed.
-    fn place(windows: [u64], counts: [u32], slots: [u32], numbers: [f32], flags: [u32]) -> u64 = "mint_host_web_place"
+    fn place(windows: [u64], counts: [u32], slots: [u32], numbers: [f32], flags: [u32]) -> u64 = "mint_host_place"
     /// The oldest event: `head` gets its kind (0 for none), view, page, run, time in
     /// milliseconds, main frame, Browser flags and the length of a title at the end of its text;
     /// its text goes to `body`. Answers the text's length; longer than `body`, it waits for `again`.
-    fn next(mut head: [u64], mut body: [u8]) -> u64 = "mint_host_web_next"
+    fn next(mut head: [u64], mut body: [u8]) -> u64 = "mint_host_events_next"
     fn again(mut buf: [u8]) -> u64 = "mint_host_again"
-    fn wake_fd() -> i32 = "mint_host_web_wake_fd"
-    fn shortcuts(keys: [u32], mods: [u32]) = "mint_host_web_shortcuts"
-    fn open_count() -> u64 = "mint_host_web_open_count"
-    fn dropped() -> u64 = "mint_host_web_dropped"
+    fn wake_fd() -> i32 = "mint_host_events_wake_fd"
+    /// Views of every kind open now.
+    fn open_count() -> u64 = "mint_host_views_open_count"
+    fn dropped() -> u64 = "mint_host_events_dropped"
 }
 
 priv const EVENT_NONE: u64 = 0
@@ -105,7 +111,7 @@ priv fn open_live(kind: host.WebKind, slot: Option<host.Slot>) -> u64 needs { ho
     host.WebSys.open(kind_code(kind), name.view_of(), raw, slotted, storage_code(r.storage), reach_code(r.reach), bridge_code(r.bridge), flags)
 }
 
-priv fn place_live(shown: Vec<host.Shown>) -> u64 needs { host.WebSys } {
+priv fn place_live(shown: Vec<host.Shown>) -> u64 needs { host.ViewSys } {
     let windows: Vec<u64> = []
     let counts: Vec<u32> = []
     let slots: Vec<u32> = []
@@ -120,23 +126,23 @@ priv fn place_live(shown: Vec<host.Shown>) -> u64 needs { host.WebSys } {
             flags.push((if p.visible { 1u32 } else { 0u32 }) | (if p.overlay { 2u32 } else { 0u32 }))
         }
     }
-    host.WebSys.place(windows.view_of(), counts.view_of(), slots.view_of(), numbers.view_of(), flags.view_of())
+    host.ViewSys.place(windows.view_of(), counts.view_of(), slots.view_of(), numbers.view_of(), flags.view_of())
 }
 
 /// The text of an event, fetched with `again` when it did not fit.
-priv fn event_text(move buf: Vec<u8>, n: u64) -> str needs { host.WebSys } {
+priv fn event_text(move buf: Vec<u8>, n: u64) -> str needs { host.ViewSys } {
     if n > buf.len() {
         buf = Vec.zeroed_u8(n)
-        if host.WebSys.again(mut buf) != n { return "" }
+        if host.ViewSys.again(mut buf) != n { return "" }
     }
     buf.truncate(n)
     std.text.from_utf8(buf) ?? ""
 }
 
-priv fn next_live() -> Option<host.Event> needs { host.WebSys } {
+priv fn next_live() -> Option<host.Event> needs { host.ViewSys } {
     let head: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0]
     let buf = Vec.zeroed_u8(BODY_BUFFER)
-    let n = host.WebSys.next(mut head, mut buf)
+    let n = host.ViewSys.next(mut head, mut buf)
     let kind = head[0]
     if kind == EVENT_NONE { return .None }
     let view = head[1]
@@ -157,7 +163,7 @@ priv fn next_live() -> Option<host.Event> needs { host.WebSys } {
     .None
 }
 
-pub layer host.Native.Live: host.Native needs { host.WebSys } {
+pub layer host.Native.Live: host.Native needs { host.WebSys, host.ViewSys } {
     fn open_web(kind: host.WebKind, slot: Option<host.Slot>) -> u64 { open_live(kind, slot) }
     fn open_pdf(path: str, slot: host.Slot) -> u64 { let _ = path; let _ = slot; 0 }
     fn open_secure(slot: host.Slot) -> u64 { let _ = slot; 0 }
@@ -171,7 +177,7 @@ pub layer host.Native.Live: host.Native needs { host.WebSys } {
     fn take_typed(field: u64, mut into: Vec<u8>) { let _ = field; into.clear() }
     fn destroy(view: u64) { host.WebSys.destroy(view) }
     fn next() -> Option<host.Event> { next_live() }
-    fn wake_fd() -> i32 { host.WebSys.wake_fd() }
+    fn wake_fd() -> i32 { host.ViewSys.wake_fd() }
     fn shortcuts(chords: Vec<host.Chord>) {
         let keys: Vec<u32> = []
         let mods: Vec<u32> = []
@@ -181,7 +187,7 @@ pub layer host.Native.Live: host.Native needs { host.WebSys } {
         }
         host.WebSys.shortcuts(keys.view_of(), mods.view_of())
     }
-    fn open_count() -> u64 { host.WebSys.open_count() }
-    fn dropped() -> u64 { host.WebSys.dropped() }
+    fn open_count() -> u64 { host.ViewSys.open_count() }
+    fn dropped() -> u64 { host.ViewSys.dropped() }
     fn can(what: host.Ability) -> bool { what == .WebPages }
 }
