@@ -329,3 +329,76 @@ test "a refused key fails the model list with the sign-in message" {
         assert failed is .Err(e) && e == AgentError { kind: .Auth, message: AUTH_MESSAGE }
     }
 }
+
+/// A recorded stream of one turn that says `text`, ends with `stop` and ran in container `container`.
+priv fn paused_stream(text: str, stop: str, container: str) -> str {
+    let parts: Vec<str> = [
+        sse_event("message_start", r#"{"type":"message_start","message":{"id":"msg_5","content":[],"stop_reason":null,"container":null}}"#),
+        sse_event("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#),
+        sse_event("content_block_delta", std.json.encode(StreamTextDelta { delta: StreamText { text: text.clone() } })),
+        sse_event("content_block_stop", r#"{"type":"content_block_stop","index":0}"#),
+        sse_event("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop\",\"container\":{\"id\":\"$container\"}}}"),
+        sse_event("message_stop", r#"{"type":"message_stop"}"#),
+    ]
+    std.text.join(parts, "")
+}
+
+@derive(std.Json)
+priv struct StreamText {
+    @std.Json(rename: "type") kind: str = "text_delta",
+    text: str,
+}
+
+@derive(std.Json)
+priv struct StreamTextDelta {
+    @std.Json(rename: "type") kind: str = "content_block_delta",
+    index: u64 = 0,
+    delta: StreamText,
+}
+
+test "a paused turn is sent back unchanged with its container and the answer joins both turns" {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let job = live_stream_job()
+    job.web = .Some(WebAccess { allowed_domains: ["openstax.org"] })
+    provide { http.Client.Stub(.empty()), Runtime.Live(live_config()) } {
+        live_reply(200, paused_stream("Searching. ", "pause_turn", "cntr_1"))
+        let events: Vec<StreamEvent> = []
+        let result = Runtime.run(job, cancel, { move e =>
+            // The first request is open by the time its text arrives, so this route answers only the second.
+            live_reply(200, paused_stream("A cell is a unit.", "end_turn", "cntr_1"))
+            events.push(move e)
+        }) { call => ToolOutput.unknown(call) }?
+        assert result == JobResult { text: "Searching. A cell is a unit.", stop: .EndTurn }
+        assert events == [.Delta("Searching. "), .Delta("A cell is a unit.")]
+        let sent = http.ClientStubCtrl.requests()
+        assert sent.len() == 2
+        let messages = start_conversation(job.prompt)
+        add_assistant_turn(mut messages, r#"[{"type":"text","text":"Searching. "}]"#)
+        assert live_body(sent[0]) == request_body("claude-opus-5-6", job, start_conversation(job.prompt))
+        assert live_body(sent[1]) == turn_body("claude-opus-5-6", job, messages, "cntr_1")
+    }
+}
+
+test "a job without tools that keeps pausing stops after four turns" {
+    let job = live_text_job("loop")
+    job.web = .Some(WebAccess { allowed_domains: ["openstax.org"] })
+    provide { http.Client.Stub(.empty()), Runtime.Live(live_config()) } {
+        live_reply(200, live_message(r#"[{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{}}]"#, "pause_turn"))
+        let failed = try live_run(job)
+        assert failed is .Err(e) && e.kind == .Failed && e.message == "The tutor used too many tool calls. Please try again."
+        assert http.ClientStubCtrl.request_count() == 4
+    }
+}
+
+test "a job's own turn limit caps its tool loop" {
+    let job = live_text_job("loop")
+    job.tools = [ToolSpec { name: "read_section", description: "Read.", input_schema: r#"{"type":"object"}"# }]
+    job.max_turns = .Some(3)
+    provide { http.Client.Stub(.empty()), Runtime.Live(live_config()) } {
+        live_reply(200, live_message(r#"[{"type":"tool_use","id":"toolu_1","name":"read_section","input":{}}]"#, "tool_use"))
+        let failed = try live_run(job)
+        assert failed is .Err(e) && e.kind == .Failed
+        assert http.ClientStubCtrl.request_count() == 3
+    }
+}

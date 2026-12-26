@@ -146,7 +146,8 @@ priv fn messages_request(config: LiveConfig, body: str) -> http.ClientRequest fa
 }
 
 /// Runs one job to its final answer: one request per model turn, answering tool calls between
-/// turns until the model ends its turn or the turn cap is reached.
+/// turns and resuming turns the API paused (a long web search), until the model ends its turn or
+/// the job's turn limit is reached.
 priv fn run_live(
     config: LiveConfig,
     request: JobRequest,
@@ -159,21 +160,36 @@ priv fn run_live(
     }
     let model = model_id(config)
     let messages = start_conversation(request.prompt)
+    let limit = turn_limit(request)
     let turns: u64 = 0
+    // Text of paused turns: the turn that resumes them continues the same answer.
+    let carried = ""
+    let container = ""
     loop {
         stop_if_cancelled(cancel)?
         turns += 1
-        let body = request_body(model, request, messages)
+        let body = turn_body(model, request, messages, container)
         let turn = if request.stream {
             stream_turn(config, body, cancel) { piece => on_event(.Delta(piece.clone())) }?
         } else {
             whole_turn(config, body, cancel)?
         }
+        if !turn.container.is_empty() {
+            container = turn.container.clone()
+        }
+        if turn.stop == "pause_turn" {
+            if turns >= limit {
+                fail AgentError { kind: .Failed, message: TOO_MANY_TURNS_MESSAGE }
+            }
+            carried.push(turn.text)
+            add_assistant_turn(mut messages, turn.content)
+            continue
+        }
         if turn.stop == "tool_use" {
             if turn.calls.is_empty() {
                 fail unreadable()
             }
-            if turns >= MAX_TOOL_TURNS {
+            if turns >= limit {
                 fail AgentError { kind: .Failed, message: TOO_MANY_TURNS_MESSAGE }
             }
             let results: Vec<ToolResult> = []
@@ -183,10 +199,14 @@ priv fn run_live(
             }
             add_tool_round(mut messages, turn.content, results)
             // The result is the last turn's text, so the UI drops what an earlier turn streamed.
-            if request.stream && !turn.text.is_empty() {
+            if request.stream && (!turn.text.is_empty() || !carried.is_empty()) {
                 on_event(.Reset)
             }
+            carried = ""
             continue
+        }
+        if !carried.is_empty() {
+            turn.text = "$carried${turn.text}"
         }
         return finish_turn(request, move turn)?
     }
