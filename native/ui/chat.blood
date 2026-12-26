@@ -1,0 +1,387 @@
+namespace mint.ui
+
+// The chat column: title and activity, messages with their cards, the study dock over them while
+// a lesson is open, and the composer with its slash menu.
+
+priv const HERO_TITLE: str = "What do you want to learn?"
+priv const FIRST_PLACEHOLDER: str = "Describe what you want to learn, and how much you already know…"
+priv const EMPTY_PLACEHOLDER: str = "Ask anything, or type / for tools"
+priv const REPLY_PLACEHOLDER: str = "Reply… (/ for tools)"
+
+/// A slash command: what to type, and what it does.
+pub struct Slash {
+    pub name: str,
+    pub hint: str,
+}
+
+pub fn slash_commands() -> Vec<Slash> {
+    [
+        Slash { name: "/lesson", hint: "Start the next lesson (or a named one)" },
+        Slash { name: "/quiz", hint: "A short quiz on what you are studying" },
+        Slash { name: "/plan", hint: "Re-plan the curriculum" },
+        Slash { name: "/explain", hint: "A full explanation of a topic" },
+    ]
+}
+
+/// The commands the slash menu offers for a draft: every command starting with what was typed,
+/// while the draft is a lone word starting with "/".
+pub fn slash_matches(draft: str) -> Vec<Slash> {
+    let out: Vec<Slash> = []
+    if !draft.starts_with("/") || draft.contains(" ") || draft.contains("\n") {
+        return out
+    }
+    for c in slash_commands() {
+        if c.name.starts_with(draft) && c.name != draft {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+/// Whether the class still waits for the learner to say what they want to learn.
+priv fn awaiting_request(d: mint.app.ClassData) -> bool {
+    d.meta.stage == .Intake && !d.state.threads.any({ t => !t.messages.is_empty() })
+}
+
+pub fn chat_column(s: Screen, f: Frame, ci: u64, mut v: ui.View<Msg>) {
+    let l = f.look
+    let d = s.app.loaded[ci].clone()
+    let thread = s.app.open_thread()
+    let lesson = s.app.open_lesson()
+    let docked = s.app.view.dock_open && lesson.is_some()
+    v.col("chat", ui.Box { h: .Fill }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 10.0, pad: ui.Insets.xy(20.0, 12.0) }) { mut v =>
+            let title = if thread is .Some(t) { t.title.clone() } else { d.meta.title.clone() }
+            v.text("title", title, v.style(ink(l.text, 15.0, ui.FACE_SEMIBOLD)))
+            v.space()
+            let activity = s.app.activity(d.meta.id)
+            if !activity.is_empty() {
+                v.text("activity", "${std.text.join(activity, " · ")}…", v.style(l.small()))
+            }
+        }
+        v.stack("body", ui.Box { h: .Fill }) { mut v =>
+            messages(s, f, d, thread, mut v)
+            if docked && lesson is .Some(session) {
+                dock(s, f, d, session, mut v)
+            }
+        }
+        composer(s, f, d, thread, mut v)
+    }
+}
+
+priv fn messages(s: Screen, f: Frame, d: mint.app.ClassData, thread: Option<mint.model.Thread>, mut v: ui.View<Msg>) {
+    let l = f.look
+    let empty = if thread is .Some(t) { t.messages.is_empty() } else { true }
+    if empty {
+        hero(s, f, d, mut v)
+        return
+    }
+    let .Some(t) = thread else {
+        return
+    }
+    v.scroll("messages", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(24.0, 12.0) }) { mut v =>
+        for i in 0..t.messages.len() {
+            message(s, f, d, t, i, mut v)
+        }
+        if s.app.stream_text(t.id) is .Some(text) {
+            v.col("stream", ui.Box { gap: 6.0 }) { mut v =>
+                if text.trim().is_empty() {
+                    v.text("waiting", "…", v.style(l.small()))
+                } else {
+                    rich_text(mut v, "text", text, f)
+                }
+            }
+        }
+    }
+}
+
+priv fn message(s: Screen, f: Frame, d: mint.app.ClassData, t: mint.model.Thread, i: u64, mut v: ui.View<Msg>) {
+    let l = f.look
+    let m = t.messages[i].clone()
+    if m.role == .User {
+        v.row_ix(i, ui.Box { justify: .End }) { mut v =>
+            let bubble = v.style(ui.Style { bg: .Some(l.raised), radius: 12.0, pad: ui.Insets.xy(12.0, 8.0) })
+            v.col("bubble", ui.Box { w: .Hug, max_w: 520.0, style: bubble }) { mut v =>
+                v.text("text", m.text, v.style(l.body()))
+            }
+        }
+        return
+    }
+    v.col_ix(i, ui.Box { gap: 8.0 }) { mut v =>
+        if m.error == .Some(true) {
+            v.text("error", m.text, v.style(ink(l.bad, 13.5, ui.FACE_REGULAR)))
+        } else if !m.text.trim().is_empty() {
+            rich_text(mut v, "text", m.text, f)
+        }
+        if m.widget is .Some(w) {
+            widget(s, f, d, t.id, m.id, w, mut v)
+        }
+    }
+}
+
+priv fn hero(s: Screen, f: Frame, d: mint.app.ClassData, mut v: ui.View<Msg>) {
+    let l = f.look
+    let intake = d.meta.stage == .Intake
+    v.col("hero", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 16.0, pad: ui.Insets.all(24.0) }) { mut v =>
+        v.text("title", if intake { HERO_TITLE } else { d.meta.title.clone() }, v.style(ink(l.text, 24.0, ui.FACE_SEMIBOLD)))
+        let examples: Vec<(str, str)> = if intake {
+            [
+                ("I want to understand this deeply", "I want to understand this deeply"),
+                ("I have an exam coming up", "I have an exam coming up"),
+                ("I need this for a project at work", "I need this for a project at work"),
+            ]
+        } else {
+            [
+                ("Start the next lesson", "/lesson"),
+                ("Quiz me", "/quiz"),
+                ("Explain the main idea in plain words", "Explain the main idea in plain words"),
+            ]
+        }
+        v.row("chips", ui.Box { w: .Hug, gap: 8.0 }) { mut v =>
+            for i in 0..examples.len() {
+                let (label, text) = examples[i].clone()
+                v.button_styled("c$i", label, v.style(l.chip()), Msg.App(.Send(text)))
+            }
+        }
+    }
+}
+
+priv fn composer(s: Screen, f: Frame, d: mint.app.ClassData, thread: Option<mint.model.Thread>, mut v: ui.View<Msg>) {
+    let l = f.look
+    let draft = s.app.draft()
+    let busy = s.app.open_chat_busy()
+    let empty = if thread is .Some(t) { t.messages.is_empty() } else { true }
+    let placeholder = if awaiting_request(d) { FIRST_PLACEHOLDER } else if empty { EMPTY_PLACEHOLDER } else { REPLY_PLACEHOLDER }
+    v.col("composer", ui.Box { gap: 6.0, pad: ui.Insets { left: 20.0, right: 20.0, top: 8.0, bottom: 16.0 } }) { mut v =>
+        let matches = if d.meta.stage == .Active { slash_matches(draft) } else { [] }
+        if !matches.is_empty() {
+            v.col("slash", ui.Box { gap: 2.0, style: v.style(l.card()) }) { mut v =>
+                for i in 0..matches.len() {
+                    let c = matches[i].clone()
+                    v.row_ix(i, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                        v.button_styled("run", c.name, v.style(l.chip()), Msg.App(.Send(c.name.clone())))
+                        v.text("hint", c.hint, v.style(l.small()))
+                    }
+                }
+            }
+        }
+        v.row("bar", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.field("input", placeholder, draft, ui.FieldSpec { h: .Fixed(38.0) }) { move t => Msg.App(.SetDraft(t)) }
+            if !draft.trim().is_empty() && !busy {
+                v.on_key(.Enter, ui.Mods {}, Msg.App(.Send(draft.clone())))
+            }
+            if busy {
+                v.on_key(.Escape, ui.Mods {}, Msg.App(.Stop))
+                ui.kit.button(mut v, "stop", "Stop", button(.Secondary, .Ready), l.kit(), Msg.App(.Stop))
+            } else {
+                ui.kit.button(mut v, "send", "Send", button(.Primary, press_if_not(draft.trim().is_empty())), l.kit(), Msg.App(.Send(draft.clone())))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Cards under tutor messages
+// ---------------------------------------------------------------------------------------------
+
+priv fn widget(s: Screen, f: Frame, d: mint.app.ClassData, thread_id: str, message_id: str, w: mint.model.Widget, mut v: ui.View<Msg>) {
+    let l = f.look
+    v.col("card", ui.Box { gap: 10.0, style: v.style(l.card()) }) { mut v =>
+        match w {
+            .Questions { questions, answers, skipped } => questions_card(s, f, thread_id, message_id, questions, answers, skipped, mut v),
+            .Plan { version: _ } => plan_card(s, f, d, mut v),
+            .Lesson { session_id } => lesson_card(s, f, d, session_id, mut v),
+            .Quiz { title, questions, choices } => quiz_card(s, f, thread_id, message_id, title, questions, choices, mut v),
+        }
+    }
+}
+
+priv fn questions_card(s: Screen, f: Frame, thread_id: str, message_id: str, questions: [mint.model.ChoiceQuestion], answers: Option<Map<str, Vec<str>>>, skipped: Option<bool>, mut v: ui.View<Msg>) {
+    let l = f.look
+    if skipped == .Some(true) {
+        v.text("skipped", "Skipped", v.style(l.small()))
+        return
+    }
+    if answers is .Some(given) {
+        for i in 0..questions.len() {
+            let q = questions[i].clone()
+            let picked = given.get_cloned(q.id) ?? []
+            let text = if picked.is_empty() { "no answer" } else { std.text.join(picked, ", ") }
+            v.row_ix(i, ui.Box { gap: 8.0 }) { mut v =>
+                v.text("header", q.header, v.style(ink(l.muted, 12.0, ui.FACE_SEMIBOLD)))
+                v.text("answer", text, v.style(l.body()))
+            }
+        }
+        return
+    }
+    for i in 0..questions.len() {
+        let q = questions[i].clone()
+        let key = pick_key(message_id, q.id)
+        let picked = s.local.picks.get_cloned(key) ?? []
+        v.col_ix(i, ui.Box { gap: 6.0 }) { mut v =>
+            v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                v.text("header", q.header, v.style(ink(l.accent, 12.0, ui.FACE_SEMIBOLD)))
+                v.text("mode", if q.multi_select { "Pick any" } else { "Pick one" }, v.style(l.small()))
+            }
+            rich_text(mut v, "question", q.question, f)
+            for j in 0..q.options.len() {
+                let o = q.options[j].clone()
+                let on = picked.contains(o.label)
+                v.row_ix(j, ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    ui.kit.button(mut v, "option", o.label, button(kind_for(on), .Ready), l.kit(), Msg.Pick { message_id: message_id.clone(), question_id: q.id.clone(), label: o.label.clone(), multi: q.multi_select })
+                    if o.description is .Some(desc) {
+                        v.text("desc", desc, v.style(l.small()))
+                    }
+                }
+            }
+            let other = s.local.others.get_cloned(key) ?? ""
+            v.field("other", "Other: type your own answer", other, ui.FieldSpec {}) { move t => Msg.SetOther { message_id: message_id.clone(), question_id: q.id.clone(), text: t } }
+        }
+    }
+    let chosen = card_answers(s.local, message_id, questions)
+    v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        ui.kit.button(mut v, "skip", "Skip", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, l.kit(), Msg.App(.AnswerWidget { thread_id: thread_id.clone(), message_id: message_id.clone(), answer: .SkipQuestions }))
+        v.space()
+        ui.kit.button(mut v, "submit", "Submit", button(.Primary, press_if_not(chosen.len() == 0)), l.kit(), Msg.App(.AnswerWidget {
+            thread_id: thread_id.clone(),
+            message_id: message_id.clone(),
+            answer: .Questions { answers: chosen, note: .None },
+        }))
+    }
+}
+
+priv fn plan_card(s: Screen, f: Frame, d: mint.app.ClassData, mut v: ui.View<Msg>) {
+    let l = f.look
+    let .Some(c) = d.state.curriculum.clone() else {
+        v.text("none", "No plan yet.", v.style(l.small()))
+        return
+    }
+    let topics = mint.learning.all_topics(d.state.curriculum)
+    let mastered = topics.filter({ t => d.progress.get_view(t.id) is .Some(p) && p.status == .Mastered }).len()
+    v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text("title", "Plan", v.style(ink(l.text, 13.5, ui.FACE_SEMIBOLD)))
+        v.text("done", "$mastered/${topics.len()} done", v.style(l.small()))
+    }
+    for i in 0..c.milestones.len() {
+        let m = c.milestones[i].clone()
+        v.col_ix(i, ui.Box { gap: 3.0 }) { mut v =>
+            v.text("title", "${two_digits(i + 1)}  ${m.title}", v.style(ink(l.text, 13.0, ui.FACE_MEDIUM)))
+            for j in 0..m.topics.len() {
+                let t = m.topics[j].clone()
+                v.text("t$j", "${status_mark(d, t.id)}  ${t.title}", v.style(l.small()))
+            }
+        }
+    }
+    if d.next_topic_id.is_some() {
+        ui.kit.button(mut v, "start", "Start the next lesson", button(.Primary, .Ready), l.kit(), Msg.App(.RunCommand { command: .Lesson, arg: "" }))
+    }
+}
+
+priv fn lesson_card(s: Screen, f: Frame, d: mint.app.ClassData, session_id: str, mut v: ui.View<Msg>) {
+    let l = f.look
+    let .Some(session) = d.state.sessions.find({ x => x.id == session_id }) else {
+        v.text("gone", "This lesson is no longer available.", v.style(l.small()))
+        return
+    }
+    let topic = mint.learning.find_topic(d.state.curriculum, session.topic_id)
+    let checks = mint.learning.session_checks(session, s.app.settings.study_depth)
+    let passed = checks.filter({ k => session.attempts.any({ a => a.kind == k && a.verdict.clone().map({ move x => x.result }) == .Some(.Pass) }) }).len()
+    let ended = session.ended_at.is_some()
+    let stage = if ended { "complete" } else if session.phase == .Wrap { "wrapping up" } else { mint.learning.phase_label(session.phase) }
+    let kind = if session.kind == .Review { "Review" } else { "Lesson" }
+    let noun = if checks.len() == 1 { "check" } else { "checks" }
+    let is_open = d.meta.open_lesson_id == .Some(session.id.clone()) && s.app.view.dock_open
+    v.row("lesson", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.col("body", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("title", if topic is .Some(t) { t.title.clone() } else { "Lesson" }, v.style(ink(l.text, 13.5, ui.FACE_SEMIBOLD)))
+            v.text("status", "$kind · $stage · $passed/${checks.len()} $noun passed", v.style(l.small()))
+        }
+        if !is_open && !ended {
+            ui.kit.button(mut v, "open", "Resume", button(.Secondary, .Ready), l.kit(), Msg.App(.ResumeLesson(session.id.clone())))
+        }
+    }
+}
+
+priv fn quiz_card(s: Screen, f: Frame, thread_id: str, message_id: str, title: str, questions: [mint.model.QuizQuestion], choices: Option<Vec<u64>>, mut v: ui.View<Msg>) {
+    let l = f.look
+    let graded = choices.is_some()
+    v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        v.text("title", title, v.style(ink(l.text, 13.5, ui.FACE_SEMIBOLD)))
+        v.space()
+        if graded {
+            let score = mint.app.quiz_score(mint.model.Widget.Quiz { title: title.clone(), questions: questions.to_vec(), choices: choices.clone() })
+            if score is .Some((right, total)) {
+                let tone = if right == total { l.good } else if right > 0 { l.warn } else { l.bad }
+                v.text("score", "$right/$total", v.style(ink(tone, 13.5, ui.FACE_SEMIBOLD)))
+            }
+        }
+    }
+    for i in 0..questions.len() {
+        let q = questions[i].clone()
+        let mine: Option<u64> = if choices is .Some(c) { c.get_cloned(i) } else { s.local.quiz.get_cloned(quiz_key(message_id, i)) }
+        v.col_ix(i, ui.Box { gap: 6.0 }) { mut v =>
+            rich_text(mut v, "prompt", "${i + 1}. ${q.prompt}", f)
+            for j in 0..q.options.len() {
+                let label = "${option_letter(j)}  ${plain(parse_inline(q.options[j]))}"
+                let picked = mine == .Some(j)
+                if graded {
+                    let mark = if j == q.answer { "✓ " } else if picked { "✗ " } else { "" }
+                    let color = if j == q.answer { l.good } else if picked { l.bad } else { l.text }
+                    v.text("o$j", "$mark$label", v.style(ink(color, 13.0, ui.FACE_REGULAR)))
+                } else {
+                    ui.kit.button(mut v, "o$j", label, button(kind_for(picked), .Ready), l.kit(), Msg.PickQuiz { message_id: message_id.clone(), question: i, option: j })
+                }
+            }
+            if graded {
+                let right = mine == .Some(q.answer)
+                let lead = if right { "Right." } else { "Not quite." }
+                rich_text(mut v, "explanation", "**$lead** ${q.explanation}", f)
+            }
+        }
+    }
+    if !graded {
+        let picked = quiz_choices(s.local, message_id, questions.len())
+        let answered: u64 = questions.len() - count_missing(s.local, message_id, questions.len())
+        v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.text("count", "$answered/${questions.len()} answered", v.style(l.small()))
+            v.space()
+            let msg = if picked is .Some(c) {
+                Msg.App(.AnswerWidget { thread_id: thread_id.clone(), message_id: message_id.clone(), answer: .Quiz { choices: c.clone() } })
+            } else {
+                Msg.CancelAsk
+            }
+            ui.kit.button(mut v, "submit", "Check answers", button(.Primary, press_if_not(picked.is_none())), l.kit(), msg)
+        }
+    }
+}
+
+priv fn count_missing(l: Local, message_id: str, count: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..count {
+        if !l.quiz.contains(quiz_key(message_id, i)) {
+            n += 1
+        }
+    }
+    n
+}
+
+/// "A", "B", … for the options of a quiz question.
+priv fn option_letter(j: u64) -> str {
+    let a: u32 = 'A'
+    std.text.from_scalar(a + j.to_u32())
+}
+
+priv fn two_digits(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// A topic's status as one mark: done, under way, open or locked.
+pub fn status_mark(d: mint.app.ClassData, topic_id: str) -> str {
+    let status = if d.progress.get_view(topic_id) is .Some(p) { p.status } else { mint.model.TopicStatus.Locked }
+    match status {
+        .Mastered => "✓",
+        .InProgress => "◐",
+        .Available => "○",
+        .Locked => "·",
+    }
+}

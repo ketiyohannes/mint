@@ -1,0 +1,276 @@
+namespace mint.ui
+
+// What the window owns besides `mint.app.State`: choices a learner is still making on screen
+// (options picked on a card before Submit, a key being typed, a question being confirmed). None of
+// it changes the learner's data, so it stays out of `mint.app`; every change to data goes through
+// `Msg.App` and `mint.app.update`.
+
+/// A question the learner must confirm before `action` runs.
+@derive(std.Eq)
+pub struct Confirm {
+    pub text: str,
+    /// The confirm button's label.
+    pub yes: str,
+    pub action: mint.app.Msg,
+}
+
+/// Choices in progress on screen.
+@derive(std.Eq)
+pub struct Local {
+    pub settings_open: bool,
+    /// Set by the "Course from a folder" button; the window loop opens the folder dialog.
+    pub picking_folder: bool,
+    pub confirm: Option<Confirm>,
+    /// Options picked on a questions card, by `pick_key`.
+    pub picks: Map<str, Vec<str>>,
+    /// "Other" answers on a questions card, by `pick_key`.
+    pub others: Map<str, str>,
+    /// Options picked in a quiz, by `quiz_key`.
+    pub quiz: Map<str, u64>,
+    /// Wrap-up records and terms the learner unticked, by `wrap_key`.
+    pub wrap_skip: Set<str>,
+    /// The API key being typed. Cleared once it is saved.
+    pub key_draft: str,
+    /// A custom model id being typed; `None` shows the saved one.
+    pub model_draft: Option<str>,
+}
+
+/// The window's state.
+pub struct Screen {
+    pub app: mint.app.State,
+    pub local: Local,
+    /// The macOS appearance at startup, for the System theme.
+    pub system_dark: bool,
+    /// Where the data lives, shown in Settings.
+    pub data_dir: str,
+}
+
+pub fn Screen.new(move app: mint.app.State, system_dark: bool, data_dir: str) -> Screen {
+    Screen {
+        app,
+        local: Local {
+            settings_open: false,
+            picking_folder: false,
+            confirm: .None,
+            picks: Map.new(),
+            others: Map.new(),
+            quiz: Map.new(),
+            wrap_skip: Set.new(),
+            key_draft: "",
+            model_draft: .None,
+        },
+        system_dark,
+        data_dir: data_dir.clone(),
+    }
+}
+
+/// Every message the window handles: the app's own, wrapped in `App`, and the on-screen choices.
+@derive(std.Eq)
+pub enum Msg {
+    App(mint.app.Msg),
+    OpenSettings,
+    CloseSettings,
+    /// Asks the window loop for the folder dialog.
+    PickFolder,
+    /// The folder dialog's answer; `None` when it was cancelled.
+    FolderPicked(Option<str>),
+    Ask(Confirm),
+    CancelAsk,
+    ConfirmAsk,
+    /// Picks or unpicks an option of a questions card.
+    Pick { message_id: str, question_id: str, label: str, multi: bool },
+    SetOther { message_id: str, question_id: str, text: str },
+    PickQuiz { message_id: str, question: u64, option: u64 },
+    /// Ticks or unticks a wrap-up record or term (a `wrap_key`).
+    ToggleWrap(str),
+    SetKeyDraft(str),
+    SetModelDraft(str),
+}
+
+pub fn pick_key(message_id: str, question_id: str) -> str {
+    "$message_id/$question_id"
+}
+
+pub fn quiz_key(message_id: str, question: u64) -> str {
+    "$message_id/$question"
+}
+
+/// `kind` is "r" for a record and "t" for a term.
+pub fn wrap_key(session_id: str, kind: str, index: u64) -> str {
+    "$session_id/$kind/$index"
+}
+
+pub fn update(mut s: Screen, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .App(m) => app_update(mut s, move m, mut cmds),
+        .OpenSettings => s.local.settings_open = true,
+        .CloseSettings => s.local.settings_open = false,
+        .PickFolder => s.local.picking_folder = true,
+        .FolderPicked(path) => {
+            s.local.picking_folder = false
+            if path is .Some(p) {
+                app_update(mut s, .NewCourseFromFolder(p), mut cmds)
+            }
+        },
+        .Ask(c) => s.local.confirm = .Some(c),
+        .CancelAsk => s.local.confirm = .None,
+        .ConfirmAsk => {
+            if std.mem.replace(mut s.local.confirm, .None) is .Some(c) {
+                app_update(mut s, c.action, mut cmds)
+            }
+        },
+        .Pick { message_id, question_id, label, multi } => pick(mut s.local, pick_key(message_id, question_id), label, multi),
+        .SetOther { message_id, question_id, text } => {
+            let key = pick_key(message_id, question_id)
+            if !multi_of(s, message_id, question_id) {
+                // One answer per question: typing your own replaces the picked option.
+                if s.local.picks.remove(key) is .Some(_) {}
+            }
+            s.local.others.insert(key, text)
+        },
+        .PickQuiz { message_id, question, option } => s.local.quiz.insert(quiz_key(message_id, question), option),
+        .ToggleWrap(key) => {
+            if !s.local.wrap_skip.remove(key) {
+                let _ = s.local.wrap_skip.insert(key)
+            }
+        },
+        .SetKeyDraft(text) => s.local.key_draft = text,
+        .SetModelDraft(text) => s.local.model_draft = .Some(text),
+    }
+}
+
+/// Hands `m` to `mint.app.update`, first tidying what it makes stale on screen.
+priv fn app_update(mut s: Screen, move m: mint.app.Msg, mut cmds: ui.Cmds<Msg>) {
+    match m {
+        .OpenClass(_) => s.local.settings_open = false,
+        .OpenChat(_) => s.local.settings_open = false,
+        .NewChat => s.local.settings_open = false,
+        .NewCourseFromFolder(_) => s.local.settings_open = false,
+        .SaveKey(_) => s.local.key_draft = "",
+        .RemoveKey => s.local.key_draft = "",
+        .SetModel(_) => s.local.model_draft = .None,
+        _ => {},
+    }
+    let inner: ui.Cmds<mint.app.Msg> = ui.Cmds.new()
+    mint.app.update(mut s.app, move m, mut inner)
+    while inner.pop() is .Some(e) {
+        match move e {
+            .Send { msg } => cmds.send(Msg.App(msg)),
+            .After { delay_ns, msg } => cmds.push(.After { delay_ns, msg: Msg.App(msg) }),
+            .Focus { key } => cmds.focus(key),
+            .Animate { key, prop, to, token } => cmds.animate(key, prop, to, token),
+            .Quit => cmds.quit(),
+            .Fullscreen => cmds.fullscreen(),
+            .Authority { change } => cmds.push(.Authority { change }),
+        }
+    }
+}
+
+priv fn pick(mut l: Local, key: str, label: str, multi: bool) {
+    let current = l.picks.get_cloned(key) ?? []
+    let next: Vec<str> = []
+    if multi {
+        next = current.clone()
+        if next.contains(label) {
+            next.retain { x => x != label }
+        } else {
+            next.push(label.clone())
+        }
+    } else if !current.contains(label) {
+        next.push(label.clone())
+        // One answer per question: picking an option replaces your own.
+        if l.others.remove(key) is .Some(_) {}
+    }
+    l.picks.insert(key.clone(), next)
+}
+
+/// Whether a question on a card in the open chat takes several answers.
+priv fn multi_of(s: Screen, message_id: str, question_id: str) -> bool {
+    let .Some(thread) = s.app.open_thread() else {
+        return false
+    }
+    for m in thread.messages {
+        if m.id == message_id && m.widget is .Some(mint.model.Widget.Questions { questions, .. }) {
+            for q in questions {
+                if q.id == question_id {
+                    return q.multi_select
+                }
+            }
+        }
+    }
+    false
+}
+
+/// The answers a questions card would send: picked options, then the learner's own text.
+pub fn card_answers(l: Local, message_id: str, questions: [mint.model.ChoiceQuestion]) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for q in questions {
+        let key = pick_key(message_id, q.id)
+        let labels = l.picks.get_cloned(key) ?? []
+        let other = (l.others.get_cloned(key) ?? "").trim()
+        if !other.is_empty() {
+            labels.push(other)
+        }
+        if !labels.is_empty() {
+            out.insert(q.id.clone(), labels)
+        }
+    }
+    out
+}
+
+/// The options picked in a quiz, or `None` until every question has one.
+pub fn quiz_choices(l: Local, message_id: str, count: u64) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for i in 0..count {
+        let .Some(c) = l.quiz.get_cloned(quiz_key(message_id, i)) else {
+            return .None
+        }
+        out.push(c)
+    }
+    .Some(out)
+}
+
+/// The indexes of the wrap-up items still ticked.
+pub fn wrap_kept(l: Local, session_id: str, kind: str, count: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..count {
+        if !l.wrap_skip.contains(wrap_key(session_id, kind, i)) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// The API key as the Settings field shows it: one dot per character.
+pub fn masked(key: str) -> str {
+    let out = ""
+    for _ in key.chars() {
+        out.push("•")
+    }
+    out
+}
+
+/// The key after an edit to its masked field. Edits happen at the end of a key (typing, pasting,
+/// deleting), so the dots still shown keep that many characters and anything else was typed.
+pub fn unmask(key: str, shown: str) -> str {
+    let kept: u64 = 0
+    let typed = ""
+    for c in shown.chars() {
+        if c == 0x2022 {
+            kept += 1
+        } else {
+            std.text.push_scalar(mut typed, c)
+        }
+    }
+    let out = ""
+    let n: u64 = 0
+    for c in key.chars() {
+        if n >= kept {
+            break
+        }
+        std.text.push_scalar(mut out, c)
+        n += 1
+    }
+    out.push(typed)
+    out
+}

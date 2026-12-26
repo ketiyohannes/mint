@@ -1,0 +1,388 @@
+namespace mint.ui
+
+// Every screen drawn headless for the states of the course journey, with its controls found by
+// key and pressed through the scene's input, as a learner would.
+
+priv const NOW: str = "2026-12-26T09:00:00.000Z"
+priv const FOLDER: str = "/materials/Linear Algebra"
+
+priv fn now() -> std.time.Timestamp {
+    std.time.parse_rfc3339(NOW) ?? std.time.Timestamp { ns: 0 }
+}
+
+priv fn data() -> mint.store.DataDir {
+    mint.store.DataDir { root: "/data" }
+}
+
+/// The window state, drawn in a window tall enough to show a whole chat (input only reaches
+/// controls on screen), with its model work held back while `hold` is set, as the model workers would.
+priv struct Rig {
+    screen: Screen,
+    hold: bool,
+    held: Vec<mint.app.ModelRequest>,
+    scene: ui.Scene<Msg>,
+}
+
+priv fn rig() -> Rig needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
+    let r = Rig { screen: Screen.new(mint.app.State.new(now()), false, "/data"), hold: false, held: [], scene: ui.Scene.open<Msg>(16384, 1280.0, 9000.0) }
+    drain(mut r)
+    redraw(mut r)
+    r
+}
+
+priv fn on(mut s: Screen, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move m, mut c)
+    c
+}
+
+/// Applies `m` and runs what it asked for.
+priv fn send(mut r: Rig, move m: Msg) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
+    let c: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut r.screen, move m, mut c)
+    drain(mut r)
+    redraw(mut r)
+}
+
+priv fn app(mut r: Rig, move m: mint.app.Msg) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
+    send(mut r, Msg.App(m))
+}
+
+/// Presses the control at `path`, then runs what it asked for.
+priv fn press(mut r: Rig, path: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
+    let id = id_of(path)
+    assert r.scene.rect_of(id) is .Some(_)
+    r.scene.input_with(mut r.screen, .Activate { id }, draw, on)
+    drain(mut r)
+    redraw(mut r)
+}
+
+/// Draws the current state; the scene only notices changes made through its own input.
+priv fn redraw(mut r: Rig) {
+    r.scene.invalidate()
+    let sh = ui.FakeShell {}
+    let _ = r.scene.step_with(r.screen, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn drain(mut r: Rig) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
+    while !r.screen.app.outbox.is_empty() {
+        let requests = std.mem.replace(mut r.screen.app.outbox, [])
+        for q in move requests {
+            match move q {
+                .Io(x) => {
+                    let m = mint.app.run_io(data(), x)
+                    deliver(mut r.screen, move m)
+                },
+                .Model(x) => {
+                    if r.hold {
+                        r.held.push(x)
+                    } else {
+                        model(mut r.screen, move x)
+                    }
+                },
+                .Cancel(_) => {},
+            }
+        }
+    }
+}
+
+priv fn model(mut s: Screen, move x: mint.app.ModelRequest) needs { http.Client, ui.desktop.CredentialHost } {
+    let results: Vec<mint.app.Msg> = []
+    mint.app.run_model(x, { _ => false }) { move m => results.push(m) }
+    for m in move results {
+        deliver(mut s, move m)
+    }
+}
+
+priv fn deliver(mut s: Screen, move m: mint.app.Msg) {
+    let c: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, Msg.App(m), mut c)
+}
+
+priv fn release(mut r: Rig) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
+    r.hold = false
+    let held = std.mem.replace(mut r.held, [])
+    for x in move held {
+        model(mut r.screen, move x)
+    }
+    drain(mut r)
+    redraw(mut r)
+}
+
+/// An id from its path of keys; "#3" is the fourth child of a loop.
+priv fn id_of(path: [str]) -> ui.Id {
+    let id = ui.Id.root()
+    for i in 0..path.len() {
+        let p = path[i]
+        if p.starts_with("#") {
+            id = id.index(std.num.parse_u64(p[1..p.len()]) ?? 0)
+        } else if i == 0 {
+            id = ui.key(p)
+        } else {
+            id = id.child(p)
+        }
+    }
+    id
+}
+
+priv fn shows(r: Rig, path: [str]) -> bool {
+    r.scene.rect_of(id_of(path)) is .Some(_)
+}
+
+priv fn expect_shown(r: Rig, path: [str]) {
+    assert shows(r, path)
+}
+
+priv fn put_folder() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let md = provide { std.sys.SystemFs } { std.sys.Fs.read("sources/testdata/eigen.md")? }
+    std.sys.Fs.make_dir_all(FOLDER)?
+    std.sys.Fs.write("$FOLDER/eigen.md", md)?
+}
+
+/// The open chat's messages.
+priv fn chat_messages(r: Rig) -> Vec<mint.model.ThreadMessage> {
+    if r.screen.app.open_thread() is .Some(t) { t.messages } else { [] }
+}
+
+priv fn last_index(r: Rig) -> str {
+    "#${chat_messages(r).len() - 1}"
+}
+
+priv fn messages_path() -> Vec<str> {
+    ["root", "main", "workspace", "chat", "body", "messages"]
+}
+
+priv fn at(base: [str], more: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in base {
+        out.push(p.clone())
+    }
+    for p in more {
+        out.push(p.clone())
+    }
+    out
+}
+
+priv fn dock_path(more: [str]) -> Vec<str> {
+    at(["root", "main", "workspace", "chat", "body", "dock", "panel"], more)
+}
+
+priv fn where_now(r: Rig) -> str {
+    if r.screen.app.open_lesson() is .Some(s) { mint.app.lesson_where(s, r.screen.app.settings.study_depth) } else { "" }
+}
+
+test "the welcome screen offers a course from a folder and asks the window for the dialog" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let r = rig()
+        assert r.screen.app.booted
+        expect_shown(r, ["root", "main", "welcome", "card", "title"])
+        expect_shown(r, ["root", "main", "welcome", "card", "intro"])
+        expect_shown(r, ["root", "main", "sidebar", "new-class"])
+        expect_shown(r, ["root", "main", "sidebar", "settings"])
+        press(mut r, ["root", "main", "welcome", "card", "folder"])
+        assert r.screen.local.picking_folder
+        send(mut r, .FolderPicked(.None))
+        assert !r.screen.local.picking_folder
+        assert r.screen.app.classes.is_empty()
+    }
+}
+
+test "the course journey draws every step: intake, plan, streaming, quiz and a lesson to its end" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder()?
+        let r = rig()
+        app(mut r, .SetProvider(.Demo))
+        send(mut r, .FolderPicked(.Some(FOLDER)))
+        assert r.screen.app.classes.len() == 1
+        expect_shown(r, ["root", "main", "workspace", "chat", "body", "hero", "title"])
+        expect_shown(r, ["root", "main", "workspace", "chat", "composer", "bar", "input"])
+        expect_shown(r, ["root", "main", "workspace", "panel", "sources", "#0", "open"])
+        expect_shown(r, ["root", "main", "sidebar", "classes", "#0", "chats", "new-chat"])
+
+        // The intake: a questions card, answered by pressing an option per question.
+        app(mut r, .SetDraft("I want to understand eigenvectors for graphics."))
+        expect_shown(r, ["root", "main", "workspace", "chat", "composer", "bar", "send"])
+        press(mut r, ["root", "main", "workspace", "chat", "composer", "bar", "send"])
+        let card = at(messages_path(), [last_index(r), "card"])
+        let .Some(mint.model.Widget.Questions { questions, .. }) = chat_messages(r)[chat_messages(r).len() - 1].widget.clone() else {
+            assert false
+            return
+        }
+        expect_shown(r, at(card, ["foot", "skip"]))
+        for i in 0..questions.len() {
+            press(mut r, at(card, ["#$i", "#0", "option"]))
+        }
+        expect_shown(r, at(card, ["#0", "other"]))
+        press(mut r, at(card, ["foot", "submit"]))
+        assert r.screen.app.loaded[0].meta.stage == .Active
+        expect_shown(r, at(messages_path(), [last_index(r), "card", "start"]))
+
+        // The Lessons tab lists the plan with an action per open topic.
+        app(mut r, .SetPanelTab(.Lessons))
+        expect_shown(r, ["root", "main", "workspace", "panel", "lessons", "stats", "independence"])
+        expect_shown(r, ["root", "main", "workspace", "panel", "lessons", "stats", "mastered"])
+        expect_shown(r, ["root", "main", "workspace", "panel", "lessons", "#0", "head", "progress"])
+        expect_shown(r, ["root", "main", "workspace", "panel", "lessons", "#0", "#0", "action"])
+        expect_shown(r, ["root", "main", "workspace", "panel", "lessons", "#0", "#0", "remove"])
+
+        // A streaming reply shows as it arrives, with Stop in place of Send.
+        r.hold = true
+        app(mut r, .Send("What does the eigenvalue measure?"))
+        let job_id = r.screen.app.jobs[0].id.clone()
+        app(mut r, .StreamDelta { job_id, text: "It measures **the stretch**." })
+        expect_shown(r, at(messages_path(), ["stream", "text"]))
+        expect_shown(r, ["root", "main", "workspace", "chat", "composer", "bar", "stop"])
+        release(mut r)
+        assert !shows(r, at(messages_path(), ["stream", "text"]))
+        expect_shown(r, ["root", "main", "workspace", "chat", "composer", "bar", "send"])
+
+        // The slash menu, then a quiz answered by pressing options, scored.
+        app(mut r, .SetDraft("/qu"))
+        expect_shown(r, ["root", "main", "workspace", "chat", "composer", "slash", "#0", "run"])
+        press(mut r, ["root", "main", "workspace", "chat", "composer", "slash", "#0", "run"])
+        let quiz = at(messages_path(), [last_index(r), "card"])
+        let .Some(mint.model.Widget.Quiz { questions: quiz_questions, .. }) = chat_messages(r)[chat_messages(r).len() - 1].widget.clone() else {
+            assert false
+            return
+        }
+        for i in 0..quiz_questions.len() {
+            press(mut r, at(quiz, ["#$i", "o${quiz_questions[i].answer}"]))
+        }
+        press(mut r, at(quiz, ["foot", "submit"]))
+        expect_shown(r, at(quiz, ["head", "score"]))
+        expect_shown(r, at(quiz, ["#0", "explanation"]))
+
+        // A lesson from the Lessons tab, step by step in the dock.
+        press(mut r, ["root", "main", "workspace", "panel", "lessons", "#0", "#0", "action"])
+        assert where_now(r) == "Brief · 1 of 6"
+        expect_shown(r, dock_path(["head", "where"]))
+        expect_shown(r, dock_path(["body", "brief", "win"]))
+        press(mut r, dock_path(["foot", "next"]))
+        assert where_now(r) == "Read · 2 of 6"
+        expect_shown(r, dock_path(["body", "brief", "hint"]))
+        press(mut r, dock_path(["foot", "next"]))
+        assert where_now(r) == "Explain · 3 of 6"
+        expect_shown(r, dock_path(["body", "check", "answer"]))
+        let answer = "An eigenvector keeps its direction when the matrix acts on it, so the matrix only stretches it by the eigenvalue."
+        app(mut r, .SetCheckDraft { kind: .Explain, text: answer.clone() })
+        press(mut r, dock_path(["body", "check", "submit", "check"]))
+        expect_shown(r, dock_path(["body", "check", "#0", "verdict"]))
+        press(mut r, dock_path(["foot", "next"]))
+        app(mut r, .SubmitCheck { kind: .Apply, answer: answer.clone() })
+        press(mut r, dock_path(["foot", "next"]))
+        app(mut r, .SubmitCheck { kind: .Distinguish, answer })
+        press(mut r, dock_path(["foot", "next"]))
+        assert where_now(r) == "Wrap up · 6 of 6"
+        expect_shown(r, dock_path(["body", "wrap", "finish"]))
+        let .Some(session) = r.screen.app.open_lesson() else {
+            assert false
+            return
+        }
+        let wrapped = session.wrap.clone().map({ move w => w.records.len() }) ?? 0
+        if wrapped > 0 {
+            press(mut r, dock_path(["body", "wrap", "records", "r0", "action"]))
+            assert r.screen.local.wrap_skip.contains(wrap_key(session.id, "r", 0))
+        }
+        press(mut r, dock_path(["body", "wrap", "finish"]))
+        assert where_now(r) == "Complete"
+        expect_shown(r, dock_path(["body", "complete"]))
+        expect_shown(r, ["root", "toasts", "#0", "text"])
+        press(mut r, dock_path(["body", "close-finished"]))
+        assert r.screen.app.open_lesson().is_none()
+    }
+}
+
+test "ending a lesson early asks first, and cancelling keeps it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder()?
+        let r = rig()
+        app(mut r, .SetProvider(.Demo))
+        send(mut r, .FolderPicked(.Some(FOLDER)))
+        app(mut r, .Send("I want to understand eigenvectors."))
+        app(mut r, .AnswerWidget { thread_id: r.screen.app.open_thread_id.clone() ?? "", message_id: chat_messages(r)[chat_messages(r).len() - 1].id.clone(), answer: .SkipQuestions })
+        let topic = r.screen.app.loaded[0].next_topic_id.clone() ?? ""
+        app(mut r, .StartTopic(topic))
+        press(mut r, dock_path(["foot", "end-early"]))
+        assert r.screen.local.confirm.clone().map({ move c => c.text }) == .Some(END_EARLY_QUESTION)
+        expect_shown(r, ["root", "confirm", "center", "panel", "buttons", "yes"])
+        press(mut r, ["root", "confirm", "center", "panel", "buttons", "cancel"])
+        assert r.screen.local.confirm.is_none()
+        assert where_now(r) == "Brief · 1 of 6"
+        press(mut r, dock_path(["foot", "end-early"]))
+        press(mut r, ["root", "confirm", "center", "panel", "buttons", "yes"])
+        // Ending early closes the dock; the topic keeps what was passed.
+        assert r.screen.app.open_lesson().is_none()
+        assert !r.screen.app.view.dock_open
+        assert !shows(r, dock_path(["head", "where"]))
+    }
+}
+
+test "deleting a chat from the sidebar asks first" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        put_folder()?
+        let r = rig()
+        app(mut r, .SetProvider(.Demo))
+        send(mut r, .FolderPicked(.Some(FOLDER)))
+        app(mut r, .Send("I want to understand eigenvectors."))
+        let chats = r.screen.app.loaded[0].state.threads.len()
+        assert chats == 1
+        press(mut r, ["root", "main", "sidebar", "classes", "#0", "chats", "#0", "delete"])
+        assert r.screen.loaded_threads() == chats
+        press(mut r, ["root", "confirm", "center", "panel", "buttons", "yes"])
+        assert r.screen.loaded_threads() == 0
+    }
+}
+
+priv fn Screen.loaded_threads(s: Screen) -> u64 {
+    if s.app.open_class_index() is .Some(i) { s.app.loaded[i].state.threads.len() } else { 0 }
+}
+
+test "settings draws every section and saves a key typed into its masked field" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, http.Client.Stub(.empty()) } {
+        let r = rig()
+        press(mut r, ["root", "main", "sidebar", "settings"])
+        assert r.screen.local.settings_open
+        let page: Vec<str> = ["root", "main", "settings", "page"]
+        expect_shown(r, at(page, ["provider", "claude", "pick"]))
+        expect_shown(r, at(page, ["provider", "demo", "pick"]))
+        expect_shown(r, at(page, ["provider", "test", "run"]))
+        expect_shown(r, at(page, ["key", "edit", "input"]))
+        expect_shown(r, at(page, ["model", "m0"]))
+        expect_shown(r, at(page, ["model", "custom", "use"]))
+        expect_shown(r, at(page, ["depth", "choice"]))
+        expect_shown(r, at(page, ["theme", "choice"]))
+        expect_shown(r, at(page, ["data", "path"]))
+        press(mut r, at(page, ["provider", "demo", "pick", "action"]))
+        assert r.screen.app.settings.provider == .Demo
+        press(mut r, at(page, ["provider", "test", "run"]))
+        assert r.screen.app.provider_check.clone().map({ move c => c.ok }) == .Some(true)
+        expect_shown(r, at(page, ["provider", "test", "result"]))
+        send(mut r, .SetKeyDraft(unmask(r.screen.local.key_draft, "sk-ant-test")))
+        assert r.screen.local.key_draft == "sk-ant-test"
+        press(mut r, at(page, ["key", "edit", "save"]))
+        assert r.screen.app.has_key
+        assert r.screen.local.key_draft == ""
+        assert r.screen.app.toasts.any { t => t.text == mint.app.KEY_SAVED_MESSAGE }
+        expect_shown(r, at(page, ["key", "edit", "remove"]))
+        press(mut r, at(page, ["key", "edit", "remove"]))
+        assert !r.screen.app.has_key
+        press(mut r, at(page, ["model", "m1", "action"]))
+        assert r.screen.app.settings.claude_model == "claude-sonnet-5-6"
+        send(mut r, .SetModelDraft("claude-custom-1"))
+        press(mut r, at(page, ["model", "custom", "use"]))
+        assert r.screen.app.settings.claude_model == "claude-custom-1"
+        assert r.screen.local.model_draft.is_none()
+        app(mut r, .SetTheme(.Dark))
+        assert frame_of(r.screen).look.dark
+        press(mut r, at(page, ["head", "done"]))
+        assert !r.screen.local.settings_open
+    }
+}
+
+test "the theme follows Settings, and System follows macOS" {
+    assert is_dark(.System, true)
+    assert !is_dark(.System, false)
+    assert is_dark(.Dark, false)
+    assert !is_dark(.Light, true)
+    assert look_for(.Dark, false).bg != look_for(.Light, false).bg
+}
+

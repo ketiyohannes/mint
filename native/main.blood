@@ -1,6 +1,565 @@
 namespace mint
 
-/// Placeholder entry so the package builds; the ui wave replaces it with the window loop.
-pub fn main() -> u8 {
+// The app binary. With no flag it opens the window and runs the app: one `mint.ui.Screen` owned by
+// the window loop, an IO worker for file work and model workers for the tutor, results fed back
+// through `Runner.send`. Two headless modes check a built binary without a window:
+//   --smoke [folder]   the course journey on the Demo runtime in a fresh temp data folder
+//   --probe-api        one Messages API call with ANTHROPIC_API_KEY, printed
+
+@derive(Copy, Eq, Show)
+pub enum Win {
+    Main,
+}
+
+/// How long the loop waits for input when nothing is running, and while the tutor is writing.
+priv const IDLE_WAIT_MS: u64 = 50
+priv const BUSY_WAIT_MS: u64 = 16
+/// The longest a smoke step may wait for its workers.
+priv const STEP_TIMEOUT_NS: u64 = 60_000_000_000
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Live } {
+        let flag = std.sys.Env.arg(0) ?? ""
+        if flag == "--smoke" {
+            // The smoke run keeps the key in memory: it must never read or write the Keychain.
+            return provide { ui.desktop.CredentialHost.Memory, ui.WindowHost } { smoke(std.sys.Env.arg(1)) }
+        }
+        if flag == "--probe-api" {
+            return probe_api()
+        }
+        provide { ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live, ui.desktop.DesktopSys, ui.desktop.Host.Live, ui.WindowHost } {
+            // `Keychain.Live` keeps the Keychain it was provided with; everything inside sees the
+            // in-memory copy.
+            provide { Keychain.Live } {
+                provide { ui.desktop.CredentialHost.Memory } { run_window() }
+            }
+        }
+    }
+}
+
+/// Prints one line of the run's report. A closed stdout goes to stderr instead, so the line is
+/// not lost.
+priv fn say(line: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out("$line\n")?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln(line),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The loop shared by the window and the smoke run
+// ---------------------------------------------------------------------------------------------
+
+priv fn shell(s: mint.ui.Screen, mut sh: ui.app.Shell<Win, mint.ui.Msg>) {
+    let look = mint.ui.look_for(s.app.settings.theme, s.system_dark)
+    sh.window_with(Win.Main, "mint", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(1240.0, 820.0), min: .Some(ui.app.Size.new(960.0, 620.0)) },
+        theme: look.kit(),
+        capacity: 16384,
+    })
+}
+
+/// The channels between the window loop and its workers.
+priv struct Pipes {
+    io: std.sync.Channel<mint.app.IoRequest>,
+    model: std.sync.Channel<mint.app.ModelRequest>,
+    results: std.sync.Channel<mint.app.Msg>,
+    board: Shared<Mutex<Set<str>>>,
+}
+
+/// One turn: draw and handle input, then apply what the workers sent. `false` once the window is
+/// gone. The caller hands the requests `update` queued to the workers.
+priv fn turn(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, p: Pipes) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    let busy = !s.app.jobs.is_empty() || !s.app.streams.is_empty()
+    r.set_idle_wait_ms(if busy { BUSY_WAIT_MS } else { IDLE_WAIT_MS })
+    s.app.now = std.sys.Clock.wall()
+    if !r.next(mut s, shell, { _w, st, mut v => mint.ui.draw(st, mut v) }, mint.ui.update) {
+        return false
+    }
+    while p.results.try_recv() is .Ok(m) {
+        s.app.now = std.sys.Clock.wall()
+        let _ = r.send(mut s, Win.Main, mint.ui.Msg.App(m), mint.ui.update)
+    }
+    true
+}
+
+priv fn flush(mut s: mint.ui.Screen, p: Pipes) {
+    mint.app.route(std.mem.replace(mut s.app.outbox, []), p.io, p.model, p.board)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The window
+// ---------------------------------------------------------------------------------------------
+
+/// Whether macOS draws dark windows, for the System theme.
+priv fn system_dark() -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/defaults")
+    c.args = ["read", "-g", "AppleInterfaceStyle"]
+    try {
+        let out = std.sys.run_bytes(c, 256)?
+        std.text.from_utf8(out.stdout)?.trim() == "Dark"
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+    }
+}
+
+/// Reports a folder dialog that could not open; the learner sees nothing picked.
+priv fn fail_picker(why: str) -> Option<Vec<str>> needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("mint: the folder dialog failed: $why")
+    .None
+}
+
+/// The folder the learner picks for a new course; `None` when the dialog is cancelled.
+priv fn pick_folder() -> Option<str> needs { ui.desktop.Host, std.sys.Stdio } {
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Course from a folder"),
+        prompt: .Some("Open"),
+        directory: .None,
+        can_choose_files: false,
+        can_choose_directories: true,
+        allows_multiple: false,
+        allowed_extensions: [],
+    }
+    let picked = try {
+        ui.desktop.open_files(opts)?
+    } catch {
+        ui.desktop.Error.Unsupported => fail_picker("folder dialogs are not supported here"),
+        ui.desktop.Error.InvalidUrl { message } | ui.desktop.Error.InvalidInput { message } | ui.desktop.Error.Failed { message } => fail_picker(message),
+    }
+    if picked is .Some(paths) && !paths.is_empty() {
+        return .Some(paths[0].clone())
+    }
+    .None
+}
+
+// The Keychain binding is not thread-safe, so the workers never reach it. They read and write an
+// in-memory copy of the key (`CredentialHost.Memory`), filled from the Keychain at start; the
+// window thread writes each saved or removed key through to the Keychain, via `Keychain`, before
+// the IO worker sees the request.
+
+priv service Keychain {
+    fn load() -> Option<str>
+    fn save(value: str) fails { ui.desktop.CredentialError }
+}
+
+priv layer Keychain.Live: Keychain needs { ui.desktop.CredentialHost } {
+    fn load() -> Option<str> {
+        mint.store.read_api_key()
+    }
+
+    fn save(value: str) fails { ui.desktop.CredentialError } {
+        mint.store.save_api_key(value)?
+    }
+}
+
+priv const KEYCHAIN_FAILED: str = "The key could not be saved in the Keychain."
+priv const KEYCHAIN_MISSING: str = "Secure storage is not available on this system, so keys cannot be saved."
+
+/// Writes queued key changes to the Keychain. A change the Keychain refuses is dropped and
+/// reported, so the in-memory copy never holds a key the Keychain lacks.
+priv fn persist_keys(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen) needs { Keychain, ui.WindowHost, std.sys.Clock } {
+    let kept: Vec<mint.app.Request> = []
+    let refused: Vec<str> = []
+    let queued = std.mem.replace(mut s.app.outbox, [])
+    for q in move queued {
+        let refusal: Option<str> = if q is .Io(mint.app.IoRequest.SaveKey(key)) { keychain_refusal(key) } else { .None }
+        if refusal is .Some(message) {
+            refused.push(message.clone())
+        } else {
+            kept.push(move q)
+        }
+    }
+    s.app.outbox = kept
+    for message in refused {
+        s.app.now = std.sys.Clock.wall()
+        let _ = r.send(mut s, Win.Main, mint.ui.Msg.App(.SaveFailed { class_id: .None, message: message.clone() }), mint.ui.update)
+    }
+}
+
+/// Why the Keychain refused to save `key`, or `None` once it is saved.
+priv fn keychain_refusal(key: str) -> Option<str> needs { Keychain } {
+    match try Keychain.save(key) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(if e == .Unsupported { KEYCHAIN_MISSING } else { KEYCHAIN_FAILED }),
+    }
+}
+
+priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, http.Client, Keychain, ui.desktop.CredentialHost, ui.desktop.Host, ui.WindowHost } {
+    let dir = mint.store.DataDir.locate() catch {
+        _ => {
+            std.sys.Stdio.eprintln("mint: there is no data folder: set HOME or MINT_DATA_DIR.")
+            return 1
+        },
+    }
+    {
+        if Keychain.load() is .Some(key) && (try mint.store.save_api_key(key)) is .Err(_) {
+            std.sys.Stdio.eprintln("mint: the saved API key could not be loaded.")
+        }
+        let s = mint.ui.Screen.new(mint.app.State.new(std.sys.Clock.wall()), system_dark(), dir.root)
+        let p = Pipes { io: std.sync.Channel.new(0), model: std.sync.Channel.new(0), results: std.sync.Channel.new(0), board: mint.app.new_cancel_board() }
+        let r = ui.app.Runner.open<Win, mint.ui.Msg>()
+        scope {
+            let w_io = fork { mint.app.io_worker(dir, p.io, p.results) }
+            let w_m1 = fork { mint.app.model_worker(p.model, p.results, p.board) }
+            let w_m2 = fork { mint.app.model_worker(p.model, p.results, p.board) }
+            let w_m3 = fork { mint.app.model_worker(p.model, p.results, p.board) }
+            // The boot request goes out before the first frame.
+            flush(mut s, p)
+            while turn(mut r, mut s, p) {
+                if s.local.picking_folder {
+                    let picked = pick_folder()
+                    let _ = r.send(mut s, Win.Main, mint.ui.Msg.FolderPicked(picked), mint.ui.update)
+                }
+                persist_keys(mut r, mut s)
+                flush(mut s, p)
+            }
+            r.close()
+            stop_workers(p)
+            let _ = w_io.join()
+            let _ = w_m1.join()
+            let _ = w_m2.join()
+            let _ = w_m3.join()
+        }
+        release(move p)
+    }
+    0
+}
+
+/// Ends the workers: no more requests, and no one left to read their results.
+priv fn stop_workers(p: Pipes) {
+    std.sync.Channel.close(p.io)
+    std.sync.Channel.close(p.model)
+    std.sync.Channel.close(p.results)
+}
+
+priv fn release(move p: Pipes) {
+    std.sync.Channel.release(move p.io)
+    std.sync.Channel.release(move p.model)
+    std.sync.Channel.release(move p.results)
+    mint.app.close_cancel_board(move p.board)
+}
+
+// ---------------------------------------------------------------------------------------------
+// --probe-api
+// ---------------------------------------------------------------------------------------------
+
+priv fn probe_api() -> u8 needs { std.sys.Env, std.sys.Stdio, http.Client } {
+    {
+        let key = std.sys.Env.var("ANTHROPIC_API_KEY") ?? ""
+        say(mint.agent.probe(key.trim()))
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------------------------
+// --smoke
+// ---------------------------------------------------------------------------------------------
+
+priv const SMOKE_NOTES: str = "# Eigenvectors\n\n## Vectors that keep their direction\n\nA matrix can rotate, shear or stretch space. A few special vectors stay on the same line through the origin when the matrix acts on them; they are only stretched or shrunk. These are the eigenvectors, and the stretch factor is the eigenvalue.\n\n## The defining equation\n\nThe idea fits in one equation: A x equals lambda x. Rewriting it as (A minus lambda I) x equals zero shows that the determinant of A minus lambda I must be zero.\n\n- The characteristic equation is det(A minus lambda I) equals 0.\n- Its roots are the eigenvalues.\n\n## Why they matter\n\nAlong its eigenvectors a matrix acts like simple scaling, which makes repeated multiplication easy to predict.\n"
+
+priv const SMOKE_ANSWER: str = "An eigenvector of a matrix keeps its direction when the matrix acts on it, so the matrix only stretches or shrinks it, and the eigenvalue is the factor of that stretch along the line."
+
+/// A fresh folder under the system temp folder.
+priv fn temp_folder() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let bytes = std.sys.Random.bytes(6)?
+    let name = "mint-smoke-"
+    for b in bytes {
+        std.text.push_u64(mut name, b.to_u64())
+    }
+    let path = std.path.join(base, name)
+    std.sys.Fs.make_dir_all(path)?
+    path
+}
+
+/// The smoke run's state between steps.
+priv struct Smoke {
+    r: ui.app.Runner<Win, mint.ui.Msg>,
+    s: mint.ui.Screen,
+    frames: u64,
+}
+
+/// Sends `m` as the window would, through `update`.
+priv fn act(mut k: Smoke, move m: mint.ui.Msg, p: Pipes) needs { ui.WindowHost, std.sys.Clock } {
+    k.s.app.now = std.sys.Clock.wall()
+    let _ = k.r.send(mut k.s, Win.Main, move m, mint.ui.update)
+    flush(mut k.s, p)
+}
+
+/// Turns the loop until `done` holds, or fails after `STEP_TIMEOUT_NS`.
+priv fn wait(mut k: Smoke, p: Pipes, done: |mint.ui.Screen| -> bool) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    let start = std.sys.Clock.now()
+    loop {
+        if !turn(mut k.r, mut k.s, p) {
+            return false
+        }
+        flush(mut k.s, p)
+        k.frames += 1
+        if done(k.s) {
+            return true
+        }
+        if std.sys.Clock.now() - start > STEP_TIMEOUT_NS {
+            return false
+        }
+    }
+}
+
+/// The open chat's last message.
+priv fn last(s: mint.ui.Screen) -> Option<mint.model.ThreadMessage> {
+    let .Some(t) = s.app.open_thread() else {
+        return .None
+    }
+    if t.messages.is_empty() { .None } else { .Some(t.messages[t.messages.len() - 1].clone()) }
+}
+
+priv fn last_widget(s: mint.ui.Screen) -> Option<mint.model.Widget> {
+    if last(s) is .Some(m) { m.widget } else { .None }
+}
+
+priv fn where_now(s: mint.ui.Screen) -> str {
+    if s.app.open_lesson() is .Some(x) { mint.app.lesson_where(x, s.app.settings.study_depth) } else { "" }
+}
+
+priv fn has_prompt(s: mint.ui.Screen, kind: mint.model.CheckKind) -> bool {
+    let .Some(x) = s.app.open_lesson() else {
+        return false
+    }
+    match kind {
+        .Explain => x.prompts.explain.is_some(),
+        .Apply => x.prompts.apply.is_some(),
+        .Distinguish => x.prompts.distinguish.is_some(),
+    }
+}
+
+priv fn judged(s: mint.ui.Screen, kind: mint.model.CheckKind) -> bool {
+    let .Some(x) = s.app.open_lesson() else {
+        return false
+    }
+    x.attempts.any({ a => a.kind == kind && a.verdict.is_some() }) && s.app.lesson_loading(x.id).is_none()
+}
+
+/// The quiz card `id` in the open chat shows `n` of `n`.
+priv fn scored(s: mint.ui.Screen, id: str, n: u64) -> bool {
+    let .Some(t) = s.app.open_thread() else {
+        return false
+    }
+    for m in t.messages {
+        if m.id == id && m.widget is .Some(w) {
+            return mint.app.quiz_score(w) == .Some((n, n))
+        }
+    }
+    false
+}
+
+/// No toast reports a failure.
+priv fn no_errors(s: mint.ui.Screen) -> bool {
+    !s.app.toasts.any({ t => t.kind == .Error })
+}
+
+priv fn first_error(s: mint.ui.Screen) -> str {
+    for t in s.app.toasts {
+        if t.kind == .Error {
+            return t.text.clone()
+        }
+    }
+    ""
+}
+
+/// Runs the course journey; the step that failed, or `None`.
+priv fn journey(mut k: Smoke, p: Pipes, folder: str) -> Option<str> needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio } {
+    if !wait(mut k, p, { s => s.app.booted }) || !k.r.is_open(Win.Main) {
+        return .Some("boot (headless window ${if k.r.has_open_error(Win.Main) { "failed to open" } else { "closed" }})")
+    }
+    say("smoke: booted, ${k.frames} frames drawn")
+
+    act(mut k, .App(.SetProvider(.Demo)), p)
+    if !wait(mut k, p, { s => s.app.settings.provider == .Demo }) {
+        return .Some("demo provider")
+    }
+    say("smoke: provider set to Demo")
+
+    act(mut k, .FolderPicked(.Some(folder.clone())), p)
+    if !wait(mut k, p, { s => s.app.open_class_index() is .Some(i) && s.app.loaded[i].import.is_none() && !s.app.loaded[i].materials.is_empty() }) || !no_errors(k.s) {
+        return .Some("course from a folder: ${first_error(k.s)}")
+    }
+    let ci = k.s.app.open_class_index() ?? 0
+    say("smoke: class \"${k.s.app.loaded[ci].meta.title}\" with ${k.s.app.loaded[ci].materials.len()} source(s)")
+
+    act(mut k, .App(.Send("I want to understand eigenvectors well enough for machine learning")), p)
+    if !wait(mut k, p, { s => last_widget(s) is .Some(mint.model.Widget.Questions { .. }) }) {
+        return .Some("intake questions: ${first_error(k.s)}")
+    }
+    let .Some(card) = last(k.s) else {
+        return .Some("intake questions")
+    }
+    let .Some(mint.model.Widget.Questions { questions, .. }) = card.widget.clone() else {
+        return .Some("intake questions")
+    }
+    say("smoke: intake asked ${questions.len()} question(s)")
+
+    let picked: Map<str, Vec<str>> = Map.new()
+    for q in questions {
+        picked.insert(q.id.clone(), [q.options[0].label.clone()])
+    }
+    let thread_id = k.s.app.open_thread_id.clone() ?? ""
+    act(mut k, .App(.AnswerWidget { thread_id: thread_id.clone(), message_id: card.id.clone(), answer: .Questions { answers: picked, note: .None } }), p)
+    if !wait(mut k, p, { s => s.app.jobs.is_empty() && last_widget(s) is .Some(mint.model.Widget.Plan { .. }) }) {
+        return .Some("plan: ${first_error(k.s)}")
+    }
+    let topics = mint.learning.all_topics(k.s.app.loaded[ci].state.curriculum).len()
+    say("smoke: plan ready with $topics lesson(s)")
+
+    act(mut k, .App(.Send("Why does an eigenvector keep its direction?")), p)
+    let streamed = false
+    if !wait(mut k, p, { s =>
+        if s.app.stream_text(thread_id) is .Some(t) && !t.is_empty() {
+            streamed = true
+        }
+        !s.app.open_chat_busy() && last(s) is .Some(m) && m.role == .Tutor && m.widget.is_none() && m.error.is_none()
+    }) {
+        return .Some("chat reply: ${first_error(k.s)}")
+    }
+    say("smoke: tutor replied${if streamed { " (streamed)" } else { "" }}")
+
+    act(mut k, .App(.Send("/quiz")), p)
+    if !wait(mut k, p, { s => last_widget(s) is .Some(mint.model.Widget.Quiz { .. }) }) {
+        return .Some("quiz: ${first_error(k.s)}")
+    }
+    let .Some(quiz) = last(k.s) else {
+        return .Some("quiz")
+    }
+    let .Some(mint.model.Widget.Quiz { questions: quiz_questions, .. }) = quiz.widget.clone() else {
+        return .Some("quiz")
+    }
+    let choices: Vec<u64> = []
+    for q in quiz_questions {
+        choices.push(q.answer)
+    }
+    let n = quiz_questions.len()
+    act(mut k, .App(.AnswerWidget { thread_id: thread_id.clone(), message_id: quiz.id.clone(), answer: .Quiz { choices } }), p)
+    if !wait(mut k, p, { s => scored(s, quiz.id, n) }) {
+        return .Some("quiz score")
+    }
+    say("smoke: quiz scored $n/$n")
+
+    let topic_id = k.s.app.loaded[ci].next_topic_id.clone() ?? ""
+    act(mut k, .App(.StartTopic(topic_id)), p)
+    if !wait(mut k, p, { s => s.app.open_lesson().map({ move x => x.brief.is_some() }) == .Some(true) && s.app.view.dock_open }) {
+        return .Some("lesson brief: ${first_error(k.s)}")
+    }
+    say("smoke: lesson started at ${where_now(k.s)}")
+
+    let checks: Vec<mint.model.CheckKind> = [.Explain, .Apply, .Distinguish]
+    act(mut k, .App(.LessonNext), p)
+    if !wait(mut k, p, { s => where_now(s).starts_with("Read") }) {
+        return .Some("lesson reading")
+    }
+    say("smoke: ${where_now(k.s)}")
+    for kind in checks {
+        act(mut k, .App(.LessonNext), p)
+        if !wait(mut k, p, { s => has_prompt(s, kind) }) {
+            return .Some("check prompt (${mint.learning.phase_label(mint.learning.check_phase(kind))}): ${first_error(k.s)}")
+        }
+        act(mut k, .App(.SubmitCheck { kind, answer: SMOKE_ANSWER }), p)
+        if !wait(mut k, p, { s => judged(s, kind) }) {
+            return .Some("check verdict (${mint.learning.phase_label(mint.learning.check_phase(kind))}): ${first_error(k.s)}")
+        }
+        let verdict = k.s.app.open_lesson().and_then({ move x => x.attempts.find({ a => a.kind == kind }) }).and_then({ move a => a.verdict }).map({ move v => mint.ui.verdict_label(v.result) }) ?? ""
+        say("smoke: ${where_now(k.s)}, verdict $verdict")
+    }
+
+    act(mut k, .App(.LessonNext), p)
+    if !wait(mut k, p, { s => s.app.open_lesson().map({ move x => x.wrap.is_some() }) == .Some(true) }) {
+        return .Some("wrap up: ${first_error(k.s)}")
+    }
+    let .Some(wrap) = k.s.app.open_lesson().and_then({ move x => x.wrap }) else {
+        return .Some("wrap up")
+    }
+    let records: Vec<u64> = []
+    for i in 0..wrap.records.len() {
+        records.push(i)
+    }
+    let terms: Vec<u64> = []
+    for i in 0..wrap.terms.len() {
+        terms.push(i)
+    }
+    say("smoke: ${where_now(k.s)} with ${wrap.records.len()} record(s) and ${wrap.terms.len()} term(s)")
+    act(mut k, .App(.FinishLesson { records, terms }), p)
+    if !wait(mut k, p, { s => where_now(s) == "Complete" && s.app.toasts.any({ t => t.text == mint.app.SESSION_SAVED_MESSAGE }) }) {
+        return .Some("finish lesson: ${first_error(k.s)}")
+    }
+    say("smoke: lesson complete, \"${mint.app.SESSION_SAVED_MESSAGE}\"")
+    act(mut k, .App(.CloseLesson), p)
+    if !wait(mut k, p, { s => s.app.open_lesson().is_none() && s.app.classes.len() == 1 && s.app.classes[0].topics_mastered == 1 }) {
+        return .Some("close lesson")
+    }
+    say("smoke: dock closed, 1 topic mastered")
+    if !no_errors(k.s) {
+        return .Some("errors shown: ${first_error(k.s)}")
+    }
+    .None
+}
+
+priv fn smoke(folder_arg: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, http.Client, ui.desktop.CredentialHost, ui.WindowHost } {
+    {
+        let made = try {
+            let root = temp_folder()?
+            let folder = if folder_arg is .Some(f) {
+                f.clone()
+            } else {
+                let notes = std.path.join(root, "Linear Algebra")
+                std.sys.Fs.make_dir_all(notes)?
+                std.sys.write_text(std.path.join(notes, "eigenvectors.md"), SMOKE_NOTES)?
+                notes
+            }
+            (root, folder)
+        } catch {
+            std.sys.IoError { .. } => {
+                say("smoke: failed at temp folder")
+                return 1
+            },
+            std.os.Errno { .. } => {
+                say("smoke: failed at temp folder")
+                return 1
+            },
+        }
+        let (root, folder) = made
+        let dir = mint.store.DataDir { root: std.path.join(root, "data") }
+        say("smoke: data folder ${dir.root}, materials ${folder}")
+        let s = mint.ui.Screen.new(mint.app.State.new(std.sys.Clock.wall()), false, dir.root)
+        let p = Pipes { io: std.sync.Channel.new(0), model: std.sync.Channel.new(0), results: std.sync.Channel.new(0), board: mint.app.new_cancel_board() }
+        let k = Smoke { r: ui.app.Runner.open_headless<Win, mint.ui.Msg>(.Scale1x), s: move s, frames: 0 }
+        k.r.set_quit_policy(.Explicit)
+        let failed: Option<str> = .None
+        scope {
+            let w_io = fork { mint.app.io_worker(dir, p.io, p.results) }
+            let w_m1 = fork { mint.app.model_worker(p.model, p.results, p.board) }
+            let w_m2 = fork { mint.app.model_worker(p.model, p.results, p.board) }
+            let w_m3 = fork { mint.app.model_worker(p.model, p.results, p.board) }
+            flush(mut k.s, p)
+            failed = journey(mut k, p, folder)
+            k.r.close()
+            stop_workers(p)
+            let _ = w_io.join()
+            let _ = w_m1.join()
+            let _ = w_m2.join()
+            let _ = w_m3.join()
+        }
+        release(move p)
+        if failed is .Some(step) {
+            // The data folder stays behind so the failure can be looked at.
+            say("smoke: failed at $step")
+            return 1
+        }
+        say("smoke: ${k.frames} frames drawn")
+        try {
+            std.sys.Fs.remove_tree(root)?
+        } catch {
+            std.sys.IoError { kind, .. } => say("smoke: could not remove ${root} (${kind})"),
+        }
+        say("smoke: ok")
+    }
     0
 }
