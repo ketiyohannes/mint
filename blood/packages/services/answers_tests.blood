@@ -109,3 +109,23 @@ test "every request is answered exactly once over random commands, stops, delete
         assert ok
     }
 }
+
+test "a key saved or forgotten while settings.json is corrupt is answered as done, and every window hears where it stands" {
+    provide { std.sys.Host, std.os.Libc, store.Disk.Live, store.SecretStore.Memory } {
+        let dir = std.r#test.TempDir.with_prefix("mint-key-corrupt")?
+        let _ = try { std.sys.write_text(std.path.join(dir.path(), "settings.json"), "[oops")? }
+        let st = services.Store.open(dir.path())
+        let b = std.bytes.of_str("sk-x")
+        let step = st.save_secret(model.RequestId { raw: 1 }, .Anthropic, model.Secret.take(mut b))
+        let kept = store.SecretStore.has(.Anthropic)
+        let forget = st.apply(.Ask { request: model.RequestId { raw: 2 }, op: .Settings(.ForgetSecret { name: .Anthropic }) }, model.Stamp.from_unix_ms(0))
+        let forgotten = !store.SecretStore.has(.Anthropic)
+        let left = std.sys.Fs.read_text(std.path.join(dir.path(), "settings.json")) ?? ""
+        dir.close()?
+        assert kept && forgotten && left == "[oops"
+        std.r#test.assert_msg(step.events.len() == 2 && step.events[0] == model.Event.Answer { request: model.RequestId { raw: 1 }, outcome: .Done { reply: .Nothing } }, "${step.events}")
+        assert step.events[1] is .Settings { view } && view.has_anthropic_key
+        std.r#test.assert_msg(forget.events.len() == 2 && forget.events[0] == model.Event.Answer { request: model.RequestId { raw: 2 }, outcome: .Done { reply: .Nothing } }, "${forget.events}")
+        assert forget.events[1] is .Settings { view: v } && !v.has_anthropic_key
+    }
+}
