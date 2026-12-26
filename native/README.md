@@ -1,7 +1,8 @@
 # mint native
 
-The core of mint rewritten as a native macOS app in [Blood](https://github.com/anomalyco/blood) (toolchain 0.0.22,
-pinned in `package.blood`). The Electron app in the repository root stays the reference for behaviour.
+mint rewritten as a native macOS app in [Blood](https://github.com/anomalyco/blood) (toolchain 0.0.22, pinned in
+`package.blood`). The Electron app in the repository root stays the reference for behaviour; the port aims at all of
+it, with the same interface.
 
 ## Commands
 
@@ -38,6 +39,19 @@ no `trustedDomains`) with nothing else it does not write. Any other folder, such
 refused with "This folder belongs to the desktop mint app. Choose another data folder." and left byte for byte as it
 was. The check reads no settings once the marker is there, so unreadable settings never stop the app from starting.
 
+Beside `settings.json` and `classes/` the folder holds `ui.json` (panel, sidebar and dock layout, the last class,
+drafts, reading positions, focus timer; written once per burst of changes), `windows.json` (window bounds and which
+panes are detached) and `mint-native.lock`. The lock keeps one copy of the app per data folder: a second copy says
+"mint is already open on this data folder." and exits 1.
+
+### Import from mint
+
+`DataDir.import_electron` copies the Electron app's classes from `~/Library/Application Support/mint/data` into the
+port's own folder and brings its settings over, field by field. It only reads that folder, which stays byte for byte as
+it was. Each class is copied into `classes/.import-<id>` and renamed into place once whole, stamped with
+`schemaVersion`; a class whose id is already there is left alone and counted. The API key is not copied: the learner
+types it again.
+
 ### The API key in the window
 
 The Keychain binding is not thread-safe, so the workers use an in-memory copy of the key that the app fills from the
@@ -59,8 +73,31 @@ Settings and each class are read on their own. A class that cannot be read is hi
 that cannot be read show the defaults, and changes to them are kept in memory so they never overwrite the file.
 Settings that are not JSON are set aside as `settings.json.corrupt-<millis>`, and a toast names the copy. Sources that
 an import cut short by quitting stored but never listed (a `doc.json` of the class not in `sources.json`) are listed
-again, oldest first; a source folder without one is left alone. Until boot answers, learner actions are refused and
-the folder buttons are disabled.
+again, oldest first; a source folder without one is left alone.
+
+Boot runs in two steps. The first reads settings, the key, `ui.json`, `windows.json` and the class metadata, so the
+window opens on the last class at once; the second (`IoRequest.Survey`) reads every class's listing in the background
+and fills in the sidebar. A learner action taken before the first step answers waits in the queue and runs right
+after it, in order.
+
+### Toasts
+
+Notes close after 4 seconds, errors after 9, and at most 3 show at a time; the oldest goes first.
+
+### Windows
+
+The main window opens at 1440 by 920 and can shrink to 1040 by 680. The lesson and the panel can each be detached into
+a window of their own; `main.blood` routes each window to its own draw function. On quit the workers get 3 seconds to
+finish what they are doing: queued writes still happen, imports that have not started are skipped.
+
+### Native views
+
+AppKit views (the PDF page, web views, text views) sit above the Blood view of a window. A screen declares where one goes
+with `v.surface(key, slot, w, h)`, using a slot id from `platform/host.blood`; after each frame the window loop moves
+every slot's view to where it was drawn, hides the slots no screen drew and removes them when the window closes. Each
+shim in `platform/darwin/` fills its slot through `mint_host_content` (`host_darwin.h`). `UiMetalView` and its
+`shellHandle` are private to `pkg/ui`, so `platform/host_tests.blood` checks them against the real class in an unshown
+window.
 
 ### New classes
 
@@ -80,9 +117,21 @@ Root namespace `mint`, one folder per module:
 | `sources/`  | PDF, Markdown and text import into sections and blocks; `content.md` rendering.                   |
 | `agent/`    | The `Runtime` service (`runtime.blood`) and its Live (Messages API) and Demo layers.              |
 | `jobs/`     | Prompts, JSON schemas, output checks and Demo answers for each model job.                         |
-| `app/`      | `State`, `Msg` and the pure `update`; the IO and model workers and the cancel board they share.  |
-| `ui/`       | Screens drawn with `pkg/ui`: sidebar, chat, study dock, sources and lessons panel, settings, the Markdown renderer (`rich.blood`), and `Screen`, which wraps `app.State` with view-only state. |
+| `app/`      | `State`, `Msg` and the pure `update`; one file per feature; the IO and model workers and the cancel board they share. |
+| `ui/`       | One file per screen, page and card, drawn with `pkg/ui`; the Markdown renderer (`rich.blood`); `Screen`, which wraps `app.State` with view-only state. |
+| `platform/` | The native view host and the Objective-C shims in `platform/darwin/`; the web view and the updater. |
 | `main.blood`| The window loop, the Keychain write-through, and the `--smoke` and `--probe-api` modes.           |
+
+### One file per feature
+
+The shared files (`app/state.blood`, `app/msg.blood`, `app/update.blood`, `app/io.blood`, `ui/screen.blood`,
+`ui/view.blood`) only nest. Each feature in `app/<feature>.blood` defines its own message enum, state struct and
+`update_<feature>(mut State, move <Feature>Msg)`; `Msg`, `State`, `JobPurpose` and `IoRequest` hold one variant or field
+per feature (`Msg.Notes(NotesMsg)`, `State.notes`, `JobPurpose.Notes(NotesJob)`, `IoRequest.Exports(ExportsIo)`), and
+`update`, the IO worker and the model job handlers pass each one to the feature's file. A feature's on-screen choices
+follow the same rule in `ui/screen.blood` (`Msg.Text(TextMsg)` and `Screen.text`, handled in `ui/text_box.blood`).
+`ui/view.blood` calls one function per page (`panel_page`) and per card (`feature_card`), each in its own file.
+Timers go through `State.after(millis, msg)`, which `update` turns into commands.
 
 Only `store/` and `agent/` reach the outside world, through services that tests replace (`std.sys.MemFs`,
 `http.Client.Stub`, `CredentialHost.Memory`, the Demo runtime). Model output changes state only after it decodes and
@@ -90,19 +139,10 @@ passes a check in code, and every job has a Demo answer.
 
 ## JSON compatibility
 
-`model/` reads and writes the Electron app's files: camelCase keys, string enums such as `"in-progress"`, tagged
-unions on `kind`. Optional TS fields are `Option` and are left out when empty. Differences:
+`model/` reads and writes the Electron app's files, all of them: camelCase keys, string enums such as `"in-progress"`,
+tagged unions on `kind`. Optional TS fields are `Option` and are left out when empty. `electron_fixtures_tests.blood`
+round-trips files in the Electron app's own shapes. Differences:
 
-- Enums list the ported scope only (for example `SourceKind` is `pdf | markdown | text`), so a record of a dropped
-  kind fails to decode and the store skips it. `ClassMode` keeps `simple` and `quick` so such classes are recognised.
-- Fields of dropped features (fonts, focus, trusted domains, video ids) are skipped on read and not written.
 - `settings.json` and `class.json` gain `schemaVersion: 1`; a file without it reads as version 0.
+- Settings are read field by field: one bad field falls back to its default and keeps the others.
 - `WidgetAnswer` never touches disk; skipping questions is its own `skip-questions` variant.
-
-## Scope
-
-Kept: course mode with the learner's own materials (PDF, Markdown, text), the Teach tutor style, the Claude Messages API
-and Demo runtimes, the learning rules, atomic JSON state, settings and the Keychain key.
-
-Dropped: Simple and Quick modes, the Coach style UI, trusted-source search, diagrams, learner code, Codex, YouTube,
-Word, HTML, notes, annotations, the updater, popout windows and exports.
