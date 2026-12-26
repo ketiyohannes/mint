@@ -23,6 +23,14 @@ pub struct Step {
     pub cancel: Vec<services.JobKey> = []
 }
 
+/// An interface document as it is on disk, and the encoding of what mint read from it.
+@derive(Eq, Show)
+priv struct ReadDoc {
+    doc: model.UiDoc
+    raw: std.json.Value
+    before: std.json.Value
+}
+
 /// A chat reply still wanted, with the text that has arrived so far.
 @derive(Eq, Show)
 priv struct Live {
@@ -42,9 +50,14 @@ pub struct Store {
     priv ui: model.Ui = model.Ui {}
     /// The interface documents changed since the last flush.
     priv dirty: Vec<model.UiDoc> = []
-    /// Documents that could not be read and could not be kept aside either: never written in
-    /// this run, so what is in them is not lost.
+    /// Documents that could not be read and could not be kept aside either, or that a newer mint
+    /// wrote: never written in this run, so what is in them is not lost.
     priv held: Vec<model.UiDoc> = []
+    /// The held documents a newer mint wrote.
+    priv newer: Vec<model.UiDoc> = []
+    /// Each document as read, and what mint made of it, so a save lays back what mint could not
+    /// read (`model.keep_unknown`): entries that did not fit, keys it does not know.
+    priv read: Vec<services.ReadDoc> = []
     /// Held documents changed in this run: they are lost at quit, which reports it. Each is
     /// reported once, not on every flush.
     priv lost: Vec<model.UiDoc> = []
@@ -504,9 +517,10 @@ pub fn Store.accept(mut st: services.Store, move r: services.JobReport, now: mod
 
 /// Reads what the interface shows from the start and answers the one `Started` event. Each
 /// interface document is read tolerantly: a missing one, or a field that does not fit, gives
-/// its defaults. One that cannot be read as JSON is renamed to `<file>.corrupt-<ms>`, as
-/// Electron's `readJson` does, and starts afresh; if even that fails it is held, never written
-/// in this run. Unreadable settings show their defaults here and are reported by the requests
+/// its defaults, and an entry that does not fit is left out and kept on disk. One that cannot be
+/// read as JSON is renamed to `<file>.corrupt-<ms>`, as Electron's `readJson` does, and starts
+/// afresh; if even that fails it is held, never written in this run. One a newer mint wrote
+/// shows its defaults and is held too. Unreadable settings show their defaults here and are reported by the requests
 /// that need them.
 pub fn Store.start(mut st: services.Store, now: model.Stamp) -> services.Step needs { store.Disk, store.SecretStore } {
     for d in model.UI_DOCS {
@@ -518,6 +532,13 @@ pub fn Store.start(mut st: services.Store, now: model.Stamp) -> services.Step ne
         let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
         if move parsed is .Some(v) {
             st.ui.load(d, v)
+            if model.ui_from_newer(v) {
+                st.held.push(d)
+                st.newer.push(d)
+            } else {
+                let before = std.json.Value.parse(st.ui.encode(d)) ?? std.json.Value.Null
+                st.read.push(services.ReadDoc { doc: d, raw: v.clone(), before })
+            }
             continue
         }
         let r = try { store.Disk.rename(path, "$path.corrupt-${now.unix_ms()}")? }
@@ -542,15 +563,32 @@ pub fn Store.flush(mut st: services.Store) -> Vec<model.Event> needs { store.Dis
         if st.held.contains(d) {
             if !st.lost.contains(d) {
                 st.lost.push(d)
-                out.push(.SaveFailed { key: d.file(), failure: .Internal { cause: "$path could not be read at start, so it is not written in this run" } })
+                let why = if st.newer.contains(d) { "was written by a newer mint" } else { "could not be read at start" }
+                out.push(.SaveFailed { key: d.file(), failure: .Internal { cause: "$path $why, so it is not written in this run" } })
             }
             continue
         }
+        let text = st.ui.encode(d)
+        let after = std.json.Value.parse(text) ?? std.json.Value.Null
+        let kept = after.clone()
+        for r in st.read {
+            if r.doc == d {
+                kept = model.keep_unknown(r.raw, r.before, after)
+                text = kept.encode()
+            }
+        }
         let r = try {
             store.Disk.make_dir(std.path.join(st.root, "interface"))?
-            store.Disk.save(path, std.bytes.of_str(st.ui.encode(d)))?
+            store.Disk.save(path, std.bytes.of_str(text))?
         }
-        if r.is_err() {
+        if r.is_ok() {
+            for x in mut st.read {
+                if x.doc == d {
+                    x.raw = kept.clone()
+                    x.before = after.clone()
+                }
+            }
+        } else {
             out.push(.SaveFailed { key: d.file(), failure: .Internal { cause: "could not write $path" } })
             failed.push(d)
         }

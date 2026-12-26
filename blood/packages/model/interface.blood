@@ -1,7 +1,9 @@
 /// The interface state Electron kept in `localStorage`: drafts, reading places, layout, the
 /// focus timer and a few choices. Here the state thread keeps it, as five small documents, so
 /// every window sees the same state. Each document carries a version and is read tolerantly:
-/// a field that is missing or unreadable falls back to its default instead of losing the rest.
+/// a field that is missing or unreadable falls back to its default, and an entry of a map or a
+/// list that is unreadable is left out, instead of losing the rest. The store lays what was left
+/// out back over what it writes (`keep_unknown`), so nothing is lost on disk either.
 namespace model
 
 /// The version every document is written with. A document of a newer version, written by a
@@ -18,11 +20,42 @@ priv fn field<T: std.Json>(v: std.json.Value, key: str) -> Option<T> {
     }
 }
 
+/// Each entry of the object at `key` of `v` whose key is an id and whose value decodes: one that
+/// does not is left out, and the others are kept.
+priv fn entries<K: model.IdKind, V: std.Json>(v: std.json.Value, key: str) -> model.IdMap<K, V> {
+    let out = model.IdMap.new<K, V>()
+    let .Some(x) = v.get_view(key) else { return out }
+    let .Object { keys, values } = x else { return out }
+    for i in 0..keys.len() {
+        let .Some(id) = model.Id.parse<K>(keys[i]) else { continue }
+        let r = try { std.json.decode<V>(values[i].encode())? }
+        if move r is .Ok(value) { out.insert(id, move value) }
+    }
+    out
+}
+
+/// Each element of the list at `key` of `v` that decodes, in order.
+priv fn elements<T: std.Json>(v: std.json.Value, key: str) -> Vec<T> {
+    let out: Vec<T> = []
+    let .Some(x) = v.get_view(key) else { return out }
+    let .List { items } = x else { return out }
+    for i in 0..items.len() {
+        let r = try { std.json.decode<T>(items[i].encode())? }
+        if move r is .Ok(t) { out.push(move t) }
+    }
+    out
+}
+
+/// True when a newer mint wrote `v`. Its meaning cannot be known, so it reads as defaults, and the
+/// store must never write over it.
+pub fn ui_from_newer(v: std.json.Value) -> bool { (field<u64>(v, "version") ?? model.UI_VERSION) > model.UI_VERSION }
+
 /// True when `v` is a document this version of mint can read.
-priv fn readable(v: std.json.Value) -> bool {
-    if !(v is .Object { .. }) { return false }
-    let version = field<u64>(v, "version") ?? model.UI_VERSION
-    version <= model.UI_VERSION
+priv fn readable(v: std.json.Value) -> bool { v is .Object { .. } && !model.ui_from_newer(v) }
+
+/// One class's chat drafts, each chat's entry on its own.
+priv fn chat_drafts(v: std.json.Value) -> model.ChatDrafts {
+    model.ChatDrafts { new: field<str>(v, "new"), threads: entries<model.id.Thread, str>(v, "threads") }
 }
 
 /// The unsent text of a class's chats: the new-chat prompt and each chat's composer.
@@ -48,11 +81,20 @@ pub const MAX_DRAFT_LESSONS: u64 = 30
 
 pub fn Drafts.read(v: std.json.Value) -> model.Drafts {
     if !readable(v) { return model.Drafts {} }
+    let chat = model.IdMap.new<model.id.Class, model.ChatDrafts>()
+    if v.get_view("chat") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let .Some(class) = model.Id.parse<model.id.Class>(keys[i]) else { continue }
+            if !(values[i] is .Object { .. }) { continue }
+            if values[i].get_view("new") is .Some(n) && !(n is .Str { .. } || n is .Null) { continue }
+            chat.insert(class, chat_drafts(values[i]))
+        }
+    }
     model.Drafts {
-        chat: field<model.IdMap<model.id.Class, model.ChatDrafts>>(v, "chat") ?? model.IdMap.new()
-        code: field<model.IdMap<model.id.Message, str>>(v, "code") ?? model.IdMap.new()
-        checks: field<model.IdMap<model.id.Session, model.SomeChecks<str>>>(v, "checks") ?? model.IdMap.new()
-        showing: field<model.IdMap<model.id.Session, model.CheckKind>>(v, "showing") ?? model.IdMap.new()
+        chat
+        code: entries<model.id.Message, str>(v, "code")
+        checks: entries<model.id.Session, model.SomeChecks<str>>(v, "checks")
+        showing: entries<model.id.Session, model.CheckKind>(v, "showing")
     }
 }
 
@@ -104,7 +146,7 @@ pub const MAX_READING_POSITIONS: u64 = 200
 
 pub fn Positions.read(v: std.json.Value) -> model.Positions {
     if !readable(v) { return model.Positions {} }
-    model.Positions { reading: field<Vec<model.PlaceInSource>>(v, "reading") ?? [], quick: field<model.IdMap<model.id.Class, u64>>(v, "quick") ?? model.IdMap.new() }
+    model.Positions { reading: elements<model.PlaceInSource>(v, "reading"), quick: entries<model.id.Class, u64>(v, "quick") }
 }
 
 pub fn Positions.find(p: model.Positions, class: model.Id<model.id.Class>, source: model.Id<model.id.Source>, view: model.ReadingView) -> Option<model.ReadingPosition> {
@@ -247,7 +289,7 @@ pub fn Choices.read(v: std.json.Value) -> model.Choices {
     if !readable(v) { return model.Choices {} }
     model.Choices {
         last_class: field<model.Id<model.id.Class>>(v, "lastClass")
-        browser_pages: field<model.IdMap<model.id.Class, str>>(v, "browserPages") ?? model.IdMap.new()
+        browser_pages: entries<model.id.Class, str>(v, "browserPages")
         answer_language: field<model.LanguageId>(v, "answerLanguage") ?? .Python
     }
 }
