@@ -46,6 +46,24 @@ priv linear struct Held<K> {
     ready: bool
 }
 
+/// A close sent to a ready editor view, until its `kept` comes back. A view that ends or loads a
+/// new page first never will, so the root answers for it (see `answer_lost`).
+priv struct Closing {
+    view: u64
+    place: host.EditorPlace
+    doc: editor.DocKey
+}
+
+/// The `kept` a view would send, as `editor.FromView.read` reads it.
+@derive(std.Json)
+priv struct KeptBody {
+    @std.Json(rename: "type") kind: str
+    doc: str
+    anchor: u64
+    head: u64
+    history: str
+}
+
 /// The views the root has open, one per place. What decides a view's life is the feature that
 /// holds its place, read from that feature's state every turn:
 ///
@@ -73,6 +91,7 @@ pub linear struct Views {
     priv reopened: Vec<(host.Place, f64)>
     /// Places whose view ended too often.
     priv closed: Vec<host.Place>
+    priv closing: Vec<mint.Closing>
 }
 
 pub fn Views.new() -> mint.Views {
@@ -84,6 +103,7 @@ pub fn Views.new() -> mint.Views {
         places: host.Places.new()
         reopened: []
         closed: []
+        closing: []
     }
 }
 
@@ -96,7 +116,7 @@ priv fn destroy_all<K>(move held: Vec<mint.Held<K>>) needs { host.Native } {
 
 /// Destroys every view still open.
 pub fn Views.close(move v: mint.Views) needs { host.Native } {
-    let mint.Views { browsers, editors, diagrams, secure, places: _, reopened: _, closed: _ } = move v
+    let mint.Views { browsers, editors, diagrams, secure, places: _, reopened: _, closed: _, closing: _ } = move v
     destroy_all(move browsers)
     destroy_all(move editors)
     destroy_all(move diagrams)
@@ -197,6 +217,9 @@ priv fn match_views(s: mint.State, mut v: mint.Views) needs { host.Native } {
     for d in s.sandbox.diagrams { diagrams.push(.Diagram { message: d.message.clone() }) }
     prune(mut v.diagrams, mut v.places, diagrams)
     for d in s.sandbox.diagrams { open_diagram(mut v, d.message) }
+    let open: Vec<u64> = []
+    for i in 0..v.editors.len_linear() { open.push(v.editors[i].view.id()) }
+    v.closing.retain { c => open.contains(c.view) }
     v.closed.retain { p => browsers.contains(p) || editors.contains(p) || diagrams.contains(p) }
 }
 
@@ -238,6 +261,11 @@ pub fn serve_host(mut s: mint.State, mut v: mint.Views, mut out: Vec<mint.Msg>) 
     for o in move s.notes.editor.take_outgoing() { editing.push(o) }
     let drawing = s.sandbox.take_outgoing()
     if web { match_views(s, mut v) }
+    // Which pages were ready when `editing` was made: one that says so in the events taken next
+    // gets the document from the editor's answer to its ready, so an open made before then would
+    // reach it twice.
+    let ready_before: Vec<u64> = []
+    for i in 0..v.editors.len_linear() { if v.editors[i].ready { ready_before.push(v.editors[i].view.id()) } }
     // What the host reported is taken before anything is sent, so it goes to the page each view
     // shows now: a view that loaded a new page, or ended and opened again, waits for its new
     // page's ready. It is taken again after, for what the sending itself made.
@@ -255,10 +283,21 @@ pub fn serve_host(mut s: mint.State, mut v: mint.Views, mut out: Vec<mint.Msg>) 
             }
         }
         for (place, to) in editing {
-            let .Some(i) = index_of(v.editors, .Editor(place.clone())) else { continue }
+            let at = index_of(v.editors, .Editor(place.clone()))
+            let ready = at is .Some(i) && v.editors[i].ready && ready_before.contains(v.editors[i].view.id())
+            if to is .Close { doc } {
+                // A page that was not ready was never given the document, so it has nothing to
+                // keep and would never answer; the editor would wait for it for good.
+                if !ready {
+                    if move kept_for(s, place, doc) is .Some(m) { out.push(m) }
+                    continue
+                }
+            }
             // The page's ready makes the editor open its document again.
-            if to is .Open { .. } && !v.editors[i].ready { continue }
+            if !ready { continue }
+            let .Some(i) = at else { continue }
             v.editors[i].view.send(.None, to.encode())
+            if to is .Close { doc } { v.closing.push(mint.Closing { view: v.editors[i].view.id(), place: place.clone(), doc: doc.clone() }) }
         }
         for (message, to) in drawing {
             if index_of(v.diagrams, .Diagram { message: message.clone() }) is .Some(i) { v.diagrams[i].view.send(.None, to.encode()) }
@@ -266,6 +305,9 @@ pub fn serve_host(mut s: mint.State, mut v: mint.Views, mut out: Vec<mint.Msg>) 
     } else {
         let wanted = !editor_places(s).is_empty() || !s.sandbox.diagrams.is_empty()
         if wanted || !actions.is_empty() || !editing.is_empty() || !drawing.is_empty() { say_missing(s, mut out, .WebPages) }
+        for (place, to) in editing {
+            if to is .Close { doc } { if move kept_for(s, place, doc) is .Some(m) { out.push(m) } }
+        }
     }
     match_field(s, mut v, mut out)
     // Diagram clicks open a side chat anchored to the element (S11); no feature takes them yet.
@@ -286,6 +328,8 @@ priv fn take_events(s: mint.State, mut v: mint.Views, mut out: Vec<mint.Msg>, ta
     while n < HOST_EVENTS_PER_TURN {
         let .Some(e) = host.Native.next() else { return n }
         n += 1
+        if e is .Ended { view } { answer_lost(s, mut v, mut out, view) }
+        if e is .Loaded { view, .. } { answer_lost(s, mut v, mut out, view) }
         if move from_host(s, mut v, move e) is .Some(m) { out.push(m) }
     }
     n
@@ -320,7 +364,11 @@ priv fn from_host(s: mint.State, mut v: mint.Views, move e: host.Event) -> Optio
             let view = a.view()
             if index_of_view(v.editors, view) is .Some(i) {
                 let .Some(c) = v.editors[i].inbox.check(move a) else { return .None }
-                if editor.FromView.read(c.body()) is .Some(.Ready) { v.editors[i].ready = true }
+                match editor.FromView.read(c.body()) {
+                    .Some(.Ready) => { v.editors[i].ready = true }
+                    .Some(.Kept { doc, .. }) => { v.closing.retain { e => !(e.view == view && e.doc == doc) } }
+                    _ => {}
+                }
                 let .Editor(place) = v.editors[i].place.clone() else { return .None }
                 let arrived = editor.Msg.Arrived { place: place.clone(), body: c.body().to_owned() }
                 if s.notes.editor.holds(place) { return .Some(.Notes { m: .Editor(arrived) }) }
@@ -342,6 +390,32 @@ priv fn from_host(s: mint.State, mut v: mint.Views, move e: host.Event) -> Optio
         // No feature shows PDF pages or takes drops yet: the reader (S13) will.
         .PdfPage { .. } | .Dropped { .. } => .None
     }
+}
+
+/// The `kept` the view on `place` would send for `doc`, made from the caret and undo history mint
+/// holds, as a message to the editor that holds the place; `.None` when none holds it or `doc`.
+priv fn kept_for(s: mint.State, place: host.EditorPlace, doc: editor.DocKey) -> Option<mint.Msg> {
+    let in_notes = s.notes.editor.holds(place)
+    if !in_notes && !s.editor.holds(place) { return .None }
+    let docs = if in_notes { s.notes.editor.docs.clone() } else { s.editor.docs.clone() }
+    for d in docs {
+        if d.key != doc { continue }
+        let body = std.json.encode(mint.KeptBody { kind: "kept", doc: doc.text(), anchor: d.snapshot.anchor, head: d.snapshot.head, history: d.snapshot.history.clone() })
+        let arrived = editor.Msg.Arrived { place: place.clone(), body }
+        if in_notes { return .Some(.Notes { m: .Editor(arrived) }) }
+        return .Some(.Editor { m: arrived })
+    }
+    .None
+}
+
+/// `view` ended or loaded a new page, so the closes it was sent and has not answered never will
+/// be: they are answered for it, whether or not its place opens again.
+priv fn answer_lost(s: mint.State, mut v: mint.Views, mut out: Vec<mint.Msg>, view: u64) {
+    let lost: Vec<(host.EditorPlace, editor.DocKey)> = []
+    for c in v.closing { if c.view == view { lost.push((c.place.clone(), c.doc.clone())) } }
+    if lost.is_empty() { return }
+    v.closing.retain { c => c.view != view }
+    for (place, doc) in lost { if move kept_for(s, place, doc) is .Some(m) { out.push(m) } }
 }
 
 /// Whether `place`'s view may be opened again now, and if so counts it.

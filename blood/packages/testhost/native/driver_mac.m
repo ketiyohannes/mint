@@ -920,9 +920,9 @@ static void cmd_boards(id rid) {
 @property (nonatomic, strong) id source;
 @property (nonatomic) NSDragOperation mask;
 @property (nonatomic) NSInteger sequence;
-@property (nonatomic) NSDraggingFormation draggingFormation;
-@property (nonatomic) BOOL animatesToDestination;
-@property (nonatomic) NSInteger numberOfValidItemsForDrop;
+@property NSDraggingFormation draggingFormation;
+@property BOOL animatesToDestination;
+@property NSInteger numberOfValidItemsForDrop;
 @end
 
 @implementation MintStandInDrag

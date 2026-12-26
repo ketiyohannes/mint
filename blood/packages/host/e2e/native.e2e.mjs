@@ -117,7 +117,11 @@ test("a PDF's links go nowhere by themselves", async (t) => {
   // A click on a link reaches PDFKit through gesture recognizers the test host cannot feed (see
   // the first test), so the driver has the view perform each link's action, as the click would.
   const done = [await app.send('pdf_link', { web: pdf.view, index: pdf.links.indexOf(web) }), await app.send('pdf_link', { web: pdf.view, index: pdf.links.indexOf(inner) })]
-  t.equal(done.map((d) => d.action), ['PDFActionURL', 'PDFActionGoTo'], 'the view performed the web link and the link to page 4')
+  t.equal(
+    done.map((d) => d.action),
+    ['PDFActionURL', 'PDFActionGoTo'],
+    'the view performed the web link and the link to page 4'
+  )
   await delay(500)
   const opened = (await app.blocked()).calls.slice(blockedBefore).filter((c) => /NSWorkspace|open/i.test(c.call))
   t.equal(opened, [], 'the web link asked nothing to open it')
@@ -151,64 +155,72 @@ function summary(text) {
   return b.length + ' bytes ' + h
 }
 
-test('a key typed into the secure field reaches only take_typed, and no copy of it is left anywhere', async (t) => {
-  const app = await stage(t)
-  await app.click('Native')
-  const field = await fieldOf(app, (n) => !n.hidden)
-  await app.click(middle(field.frame))
-  await fieldOf(app, (n) => n.editing, 'the field to take the keyboard')
-  await app.type(MARKER)
-  const typed = await fieldOf(app, (n) => n.length === MARKER.length, 'the key typed')
-  t.equal([typed.allows_undo, typed.can_undo], [false, false], 'typing left nothing to undo')
-  const marked = (await app.send('native', { web: typed.view, picture: true })).picture
+test(
+  'a key typed into the secure field reaches only take_typed, and no copy of it is left anywhere',
+  async (t) => {
+    const app = await stage(t)
+    await app.click('Native')
+    const field = await fieldOf(app, (n) => !n.hidden)
+    await app.click(middle(field.frame))
+    await fieldOf(app, (n) => n.editing, 'the field to take the keyboard')
+    await app.type(MARKER)
+    const typed = await fieldOf(app, (n) => n.length === MARKER.length, 'the key typed')
+    t.equal([typed.allows_undo, typed.can_undo], [false, false], 'typing left nothing to undo')
+    const marked = (await app.send('native', { web: typed.view, picture: true })).picture
 
-  t.equal((await app.send('action', { name: 'selectAll:' })).handled, true, 'select all reaches the field')
-  const menu = [await app.send('action', { name: 'copy:' }), await app.send('action', { name: 'cut:' })]
-  t.equal(menu.map((r) => r.enabled), [false, false], 'copy and cut are off in the Edit menu while the field has the keyboard')
-  await app.key('c', ['cmd'])
-  await app.key('x', ['cmd'])
-  await app.key('e', ['cmd'])
-  const boards = await app.send('boards')
-  t.ok(!holds(boards.general, MARKER) && !holds(boards.find, MARKER) && boards.general === '', 'copy and cut give nothing: the pasteboards hold ' + JSON.stringify([boards.general, boards.find]))
-  t.equal((await fieldOf(app)).length, MARKER.length, 'cut took nothing out of the field')
-  await app.send('action', { name: 'undo:' })
-  await app.key('z', ['cmd'])
-  t.equal((await fieldOf(app)).length, MARKER.length, 'undo changed nothing')
+    t.equal((await app.send('action', { name: 'selectAll:' })).handled, true, 'select all reaches the field')
+    const menu = [await app.send('action', { name: 'copy:' }), await app.send('action', { name: 'cut:' })]
+    t.equal(
+      menu.map((r) => r.enabled),
+      [false, false],
+      'copy and cut are off in the Edit menu while the field has the keyboard'
+    )
+    await app.key('c', ['cmd'])
+    await app.key('x', ['cmd'])
+    await app.key('e', ['cmd'])
+    const boards = await app.send('boards')
+    t.ok(!holds(boards.general, MARKER) && !holds(boards.find, MARKER) && boards.general === '', 'copy and cut give nothing: the pasteboards hold ' + JSON.stringify([boards.general, boards.find]))
+    t.equal((await fieldOf(app)).length, MARKER.length, 'cut took nothing out of the field')
+    await app.send('action', { name: 'undo:' })
+    await app.key('z', ['cmd'])
+    t.equal((await fieldOf(app)).length, MARKER.length, 'undo changed nothing')
 
-  await app.key('Enter')
-  await shows(app, 'Entered', 1)
-  t.pass('Return is reported, without the text')
+    await app.key('Enter')
+    await shows(app, 'Entered', 1)
+    t.pass('Return is reported, without the text')
 
-  const ax = await fieldOf(app)
-  t.ok(!ax.ax.some((s) => holds(s, MARKER)), "the field's accessibility texts hold no key: " + JSON.stringify(ax.ax))
-  const everyNode = JSON.stringify(await app.tree())
-  t.ok(!holds(everyNode, MARKER), "the window's accessibility tree holds no key")
+    const ax = await fieldOf(app)
+    t.ok(!ax.ax.some((s) => holds(s, MARKER)), "the field's accessibility texts hold no key: " + JSON.stringify(ax.ax))
+    const everyNode = JSON.stringify(await app.tree())
+    t.ok(!holds(everyNode, MARKER), "the window's accessibility tree holds no key")
 
-  await app.click('Take key')
-  await shows(app, 'Key', summary(MARKER))
-  t.pass('take_typed gave the whole key: ' + summary(MARKER))
-  t.equal((await fieldOf(app)).length, 0, 'taking the key emptied the field')
-  await app.send('action', { name: 'undo:' })
-  t.equal((await fieldOf(app)).length, 0, 'undo does not bring the key back')
+    await app.click('Take key')
+    await shows(app, 'Key', summary(MARKER))
+    t.pass('take_typed gave the whole key: ' + summary(MARKER))
+    t.equal((await fieldOf(app)).length, 0, 'taking the key emptied the field')
+    await app.send('action', { name: 'undo:' })
+    t.equal((await fieldOf(app)).length, 0, 'undo does not bring the key back')
 
-  await app.click(middle(field.frame))
-  await app.type(OTHER)
-  await fieldOf(app, (n) => n.length === OTHER.length, 'another text of the same length')
-  const other = (await app.send('native', { web: typed.view, picture: true })).picture
-  t.ok(marked.w > 0 && marked.hash === other.hash, "a picture of the field's view tree is the same whatever it holds: " + marked.hash + ' and ' + other.hash)
+    await app.click(middle(field.frame))
+    await app.type(OTHER)
+    await fieldOf(app, (n) => n.length === OTHER.length, 'another text of the same length')
+    const other = (await app.send('native', { web: typed.view, picture: true })).picture
+    t.ok(marked.w > 0 && marked.hash === other.hash, "a picture of the field's view tree is the same whatever it holds: " + marked.hash + ' and ' + other.hash)
 
-  t.ok(!holds(await reads(app, 'Log'), MARKER), "no host event carried the key: the stage's log is " + JSON.stringify(await reads(app, 'Log')))
-  await app.click('Close views')
-  await app.waitFor('the field to close', async () => (await natives(app, 'MintSecureField')).length === 0)
-  const home = app.home
-  const code = await app.quit()
-  t.equal(code, 0, 'the stage quit')
-  const files = filesHolding(home, MARKER)
-  t.equal(files.hits, [], 'no file in the home holds the key, of ' + files.read + ' read')
-  t.ok(!holds(app.stdout, MARKER) && !holds(app.stderr, MARKER), 'stdout and stderr hold no key')
-  const log = systemLog(app.pid)
-  t.ok(log.ok && !holds(log.text, MARKER), "the system log holds no key from the test host's process (" + log.text.split('\n').length + ' lines)')
-}, { timeout: 120 })
+    t.ok(!holds(await reads(app, 'Log'), MARKER), "no host event carried the key: the stage's log is " + JSON.stringify(await reads(app, 'Log')))
+    await app.click('Close views')
+    await app.waitFor('the field to close', async () => (await natives(app, 'MintSecureField')).length === 0)
+    const home = app.home
+    const code = await app.quit()
+    t.equal(code, 0, 'the stage quit')
+    const files = filesHolding(home, MARKER)
+    t.equal(files.hits, [], 'no file in the home holds the key, of ' + files.read + ' read')
+    t.ok(!holds(app.stdout, MARKER) && !holds(app.stderr, MARKER), 'stdout and stderr hold no key')
+    const log = systemLog(app.pid)
+    t.ok(log.ok && !holds(log.text, MARKER), "the system log holds no key from the test host's process (" + log.text.split('\n').length + ' lines)')
+  },
+  { timeout: 120 }
+)
 
 test('files, links and text dropped anywhere on the window reach mint with their point, and a web view never takes them', async (t) => {
   const app = await stage(t)
@@ -223,7 +235,11 @@ test('files, links and text dropped anywhere on the window reach mint with their
   await shows(app, 'Drops', 1)
   const win = (await app.windows()).windows.find((w) => w.blood)
   const drop = await reads(app, 'Drop')
-  t.match(drop, new RegExp('^\\d+ ' + at.x + ',' + at.y + ' file:' + file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ' file:' + dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'), 'files and folders arrive with the point in logical points')
+  t.match(
+    drop,
+    new RegExp('^\\d+ ' + at.x + ',' + at.y + ' file:' + file.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ' file:' + dir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$'),
+    'files and folders arrive with the point in logical points'
+  )
   t.ok(win, 'the window is a Blood window')
 
   r = await app.send('drop', { ...at, files: [file], links: ['https://example.com/a'] })
@@ -266,7 +282,11 @@ test('a native menu opens at its point, picking an item answers it, and dismissi
     await app.waitFor('the menu to answer', async () => (await app.send('menus')).menus.length > 0 && (await reads(app, 'Menu answer')) !== '')
     await shows(app, 'Menu answer', want)
     const shown = (await app.send('menus')).menus.at(-1)
-    t.equal([shown.x, shown.y, shown.view, shown.items.map((i) => i.title + (i.enabled ? '' : ' (off)'))], [120, 80, 'NSView', ['One', 'Two (off)', 'Three']], 'the menu was asked to open at 120,80 of the window with its three items')
+    t.equal(
+      [shown.x, shown.y, shown.view, shown.items.map((i) => i.title + (i.enabled ? '' : ' (off)'))],
+      [120, 80, 'NSView', ['One', 'Two (off)', 'Three']],
+      'the menu was asked to open at 120,80 of the window with its three items'
+    )
     t.pass((pick === null ? 'dismissing' : 'picking item ' + pick) + ' answers ' + want)
     await app.send('menus')
     await app.click('Single')
@@ -274,68 +294,72 @@ test('a native menu opens at its point, picking an item answers it, and dismissi
   t.equal((await app.windows()).onscreen, 0, 'no window of the test host was ever on screen')
 })
 
-test('an idle stage with a PDF and the key field open sleeps, and closing them leaves no view and gives memory back', async (t) => {
-  const app = await stage(t)
-  await app.click('Native')
-  await pdfOf(app, (n) => !n.hidden)
-  const field = await fieldOf(app, (n) => !n.hidden)
-  await app.click(middle(field.frame))
-  await fieldOf(app, (n) => n.editing)
-  await app.waitFor('the loop to settle', async () => (await pollsOver(app, 500)) === 0, 15000)
-  const idle = await pollsOver(app, 3000)
-  t.ok(idle <= 2, 'the loop polled ' + idle + ' times in 3 s with a PDF and the key field open, the field editing')
-  t.log('polls in 3 s idle with a PDF and the key field open:', idle)
-
-  // AppKit, Metal and WebKit give back what closed views held on timers of their own, and the
-  // footprint swings by tens of MiB while they do, so it is read at its lowest over a while.
-  const hostMib = async () => (await app.memory()).processes.find((p) => p.name === 'mint-testhost').footprint / 1048576
-  const lowest = async (ms, enough = 0) => {
-    let low = Infinity
-    for (const end = Date.now() + ms; Date.now() < end && low > enough; await delay(500)) low = Math.min(low, await hostMib())
-    return low
-  }
-  const cycle = async () => {
-    await app.click('Close views')
-    await app.waitFor('every view closed', async () => (await app.slots()).slots.length === 0)
-    await app.click('Open views')
+test(
+  'an idle stage with a PDF and the key field open sleeps, and closing them leaves no view and gives memory back',
+  async (t) => {
+    const app = await stage(t)
+    await app.click('Native')
     await pdfOf(app, (n) => !n.hidden)
-  }
-  const KINDS = ['MintPdfPages', 'MintPdfView', 'PDFDocument', 'PDFPage', 'CGPDFDocument', 'MintSecure', 'MintSecureField', 'MintWeb', 'WKWebView', 'MintSlotView']
-  const hostPid = (await app.memory()).processes.find((p) => p.name === 'mint-testhost').pid
-  for (let i = 0; i < 3; i++) await cycle()
-  const open = liveObjects(hostPid, KINDS)
-  t.ok(open.ok, 'heap read the test host: ' + (open.why ?? ''))
-  const start = await lowest(6000)
-  for (let i = 0; i < 20; i++) await cycle()
-  // PDFKit's rendering threads let go of a closed view and its document a moment after it closes.
-  let after = liveObjects(hostPid, KINDS)
-  for (let i = 0; i < 10 && JSON.stringify(after.counts) !== JSON.stringify(open.counts); i++) {
-    await delay(500)
-    after = liveObjects(hostPid, KINDS)
-  }
-  t.equal(after.counts, open.counts, 'after 20 more opens and closes, as many views, documents and pages are alive as after 3: ' + JSON.stringify(open.counts))
-  const end = await lowest(15000, start + 32)
-  t.log('footprint of the test host after 3 opens of the PDF: ' + start.toFixed(1) + ' MiB; after 20 more opens and closes: ' + end.toFixed(1) + ' MiB')
-  t.ok(end - start <= 32, 'its footprint comes back within 32 MiB of where it was: ' + start.toFixed(1) + ' to ' + end.toFixed(1) + ' MiB')
+    const field = await fieldOf(app, (n) => !n.hidden)
+    await app.click(middle(field.frame))
+    await fieldOf(app, (n) => n.editing)
+    await app.waitFor('the loop to settle', async () => (await pollsOver(app, 500)) === 0, 15000)
+    const idle = await pollsOver(app, 3000)
+    t.ok(idle <= 2, 'the loop polled ' + idle + ' times in 3 s with a PDF and the key field open, the field editing')
+    t.log('polls in 3 s idle with a PDF and the key field open:', idle)
 
-  const pids = (await app.slots()).slots.map((s) => s.pid).filter((p) => p > 0)
-  await app.click('Close views')
-  await shows(app, 'Views', 0)
-  t.equal((await app.slots()).slots, [], 'no view is left in the window')
-  let left = liveObjects(hostPid, KINDS)
-  for (let i = 0; i < 10 && Object.values(left.counts).some((n) => n > 0); i++) {
-    await delay(500)
-    left = liveObjects(hostPid, KINDS)
-  }
-  t.equal(left.counts, Object.fromEntries(KINDS.map((k) => [k, 0])), 'no view, document or page outlives its close')
-  await app.waitFor('the web content processes to end', () => pids.every((p) => !alive(p)), 5000)
-  const helpers = async () => (await app.memory()).processes.filter((p) => p.name !== 'mint-testhost').map((p) => p.name)
-  await app.waitFor('the web content and networking processes to end', async () => (await helpers()).every((n) => n === 'com.apple.WebKit.GPU'), 15000)
-  t.pass('the web content and networking processes ended')
-  // WebKit ends its GPU process on a timer of its own once no page needs it: after 50 to 60 s
-  // when this was written.
-  const t0 = Date.now()
-  await app.waitFor('the GPU process to end', async () => (await helpers()).length === 0, 90000)
-  t.log('the GPU process ended ' + Math.round((Date.now() - t0) / 1000) + ' s after the others')
-  t.equal(await helpers(), [], 'no helper process is left')
-}, { timeout: 240 })
+    // AppKit, Metal and WebKit give back what closed views held on timers of their own, and the
+    // footprint swings by tens of MiB while they do, so it is read at its lowest over a while.
+    const hostMib = async () => (await app.memory()).processes.find((p) => p.name === 'mint-testhost').footprint / 1048576
+    const lowest = async (ms, enough = 0) => {
+      let low = Infinity
+      for (const end = Date.now() + ms; Date.now() < end && low > enough; await delay(500)) low = Math.min(low, await hostMib())
+      return low
+    }
+    const cycle = async () => {
+      await app.click('Close views')
+      await app.waitFor('every view closed', async () => (await app.slots()).slots.length === 0)
+      await app.click('Open views')
+      await pdfOf(app, (n) => !n.hidden)
+    }
+    const KINDS = ['MintPdfPages', 'MintPdfView', 'PDFDocument', 'PDFPage', 'CGPDFDocument', 'MintSecure', 'MintSecureField', 'MintWeb', 'WKWebView', 'MintSlotView']
+    const hostPid = (await app.memory()).processes.find((p) => p.name === 'mint-testhost').pid
+    for (let i = 0; i < 3; i++) await cycle()
+    const open = liveObjects(hostPid, KINDS)
+    t.ok(open.ok, 'heap read the test host: ' + (open.why ?? ''))
+    const start = await lowest(6000)
+    for (let i = 0; i < 20; i++) await cycle()
+    // PDFKit's rendering threads let go of a closed view and its document a moment after it closes.
+    let after = liveObjects(hostPid, KINDS)
+    for (let i = 0; i < 10 && JSON.stringify(after.counts) !== JSON.stringify(open.counts); i++) {
+      await delay(500)
+      after = liveObjects(hostPid, KINDS)
+    }
+    t.equal(after.counts, open.counts, 'after 20 more opens and closes, as many views, documents and pages are alive as after 3: ' + JSON.stringify(open.counts))
+    const end = await lowest(15000, start + 32)
+    t.log('footprint of the test host after 3 opens of the PDF: ' + start.toFixed(1) + ' MiB; after 20 more opens and closes: ' + end.toFixed(1) + ' MiB')
+    t.ok(end - start <= 32, 'its footprint comes back within 32 MiB of where it was: ' + start.toFixed(1) + ' to ' + end.toFixed(1) + ' MiB')
+
+    const pids = (await app.slots()).slots.map((s) => s.pid).filter((p) => p > 0)
+    await app.click('Close views')
+    await shows(app, 'Views', 0)
+    t.equal((await app.slots()).slots, [], 'no view is left in the window')
+    let left = liveObjects(hostPid, KINDS)
+    for (let i = 0; i < 10 && Object.values(left.counts).some((n) => n > 0); i++) {
+      await delay(500)
+      left = liveObjects(hostPid, KINDS)
+    }
+    t.equal(left.counts, Object.fromEntries(KINDS.map((k) => [k, 0])), 'no view, document or page outlives its close')
+    await app.waitFor('the web content processes to end', () => pids.every((p) => !alive(p)), 5000)
+    const helpers = async () => (await app.memory()).processes.filter((p) => p.name !== 'mint-testhost').map((p) => p.name)
+    await app.waitFor('the web content and networking processes to end', async () => (await helpers()).every((n) => n === 'com.apple.WebKit.GPU'), 15000)
+    t.pass('the web content and networking processes ended')
+    // WebKit ends its GPU process on a timer of its own once no page needs it: after 50 to 60 s
+    // when this was written.
+    const t0 = Date.now()
+    await app.waitFor('the GPU process to end', async () => (await helpers()).length === 0, 90000)
+    t.log('the GPU process ended ' + Math.round((Date.now() - t0) / 1000) + ' s after the others')
+    t.equal(await helpers(), [], 'no helper process is left')
+  },
+  { timeout: 240 }
+)
