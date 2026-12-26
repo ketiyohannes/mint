@@ -20,6 +20,21 @@ pub enum Msg {
     RemoveKey,
     /// Asks the selected provider whether it can answer (the Settings "Test" button).
     TestProvider,
+    /// A Codex model id; blank means the default model.
+    SetCodexModel(str),
+    SetTutorStyle(mint.model.TutorStyle),
+    SetFont(mint.model.FontId),
+    SetMonoFont(mint.model.MonoFontId),
+    SetFontSize(mint.model.FontSize),
+    SetLessonView(mint.model.LessonView),
+    /// Adds a domain new classes trust for web search; refused when it is not a domain.
+    AddTrustedDomain(str),
+    RemoveTrustedDomain(str),
+    SetFocusSpec(mint.model.FocusSpec),
+    /// Theme, fonts and size back to their defaults.
+    ResetAppearance,
+    /// Copies the Electron app's classes and settings into this app's folder.
+    ImportElectron,
 
     // Classes.
     /// A course class built on the materials in a folder.
@@ -69,14 +84,41 @@ pub enum Msg {
     RemoveTopic(str),
 
     // The panel beside the chat.
-    SetPanelTab(PanelTab),
+    SetPanelTab(mint.model.PanelTab),
     /// Opens a source in the Sources tab, at a section when one is given (a cite chip or a reading).
     OpenSource { source_id: str, section: Option<str> },
     CloseSource,
     DismissToast(u64),
+    /// Writes `State.prefs` if it changed (sent by `State.prefs_changed`'s timer).
+    FlushPrefs,
+
+    // One nest per feature, each handled by `update_<feature>` in `app/<feature>.blood`.
+    Shell(ShellMsg),
+    Setup(SetupMsg),
+    Imports(ImportsMsg),
+    Threads(ThreadsMsg),
+    Reader(ReaderMsg),
+    Marks(MarksMsg),
+    Notes(NotesMsg),
+    Exports(ExportsMsg),
+    Diagrams(DiagramsMsg),
+    Code(CodeMsg),
+    Quick(QuickMsg),
+    Contents(ContentsMsg),
+    Focus(FocusMsg),
+    Models(ModelsMsg),
+    Windows(WindowsMsg),
+    Browser(BrowserMsg),
+    Updates(UpdatesMsg),
 
     // Worker results.
+    /// Settings, interface state and the class list: enough for the first frame.
     Booted(Boot),
+    /// What each class's list row counts, read after `Booted`.
+    Surveyed(Survey),
+    /// The import is done; `settings` are the ones it brought, if any.
+    ElectronImported { report: mint.store.ElectronImport, settings: Option<mint.model.Settings> },
+    ElectronImportFailed(str),
     /// The new class's folder and `class.json` are on disk; nothing was written for it before.
     ClassCreated { class_id: str },
     /// The new class could not be made. `taken` when its id names a class already on disk.
@@ -104,26 +146,51 @@ pub enum Msg {
     PlanAfterIntake { class_id: str, thread_id: str },
 }
 
+/// Whether `m` is a model worker's answer; every other worker answer is the IO worker's, one per
+/// `IoRequest`. The main loop counts IO requests in flight with it, to poll for their answers.
+pub fn Msg.from_model_worker(m: Msg) -> bool {
+    match m {
+        .StreamDelta { .. } | .StreamReset { .. } | .JobDone { .. } | .JobFailed { .. } | .ProviderChecked(_) => true,
+        .Models(.Listed { .. }) | .Models(.ListFailed { .. }) => true,
+        _ => false,
+    }
+}
+
 /// One class as the class list needs it at startup.
 @derive(std.Eq, Show)
 pub struct ClassListing {
     pub meta: mint.model.ClassMeta,
     pub curriculum: Option<mint.model.Curriculum>,
     pub progress: Map<str, mint.model.TopicProgress>,
+    /// `None` until the class's state files are read.
+    pub independence: Option<mint.model.IndependenceState> = .None,
 }
 
-/// What `boot` read. Settings and each class are read on their own, so one that fails costs only itself.
+/// What `boot` read: only what the first frame needs. Settings and each class are read on their
+/// own, so one that fails costs only itself. Counts come later, in `Survey`.
 @derive(std.Eq, Show)
 pub struct Boot {
     pub settings: mint.model.Settings,
     /// False when the settings file could not be read and `settings` are the defaults in its place.
     pub settings_read: bool,
     pub has_key: bool,
-    /// The classes that could be read.
+    /// The classes that could be read, without their curriculum and progress yet.
     pub classes: Vec<ClassListing>,
     /// Seeds `State.ids`.
     pub seed: u64,
     /// What could not be read, one line each, for the learner.
+    pub problems: Vec<str>,
+    pub prefs: mint.model.UiPrefs = mint.model.UiPrefs {},
+    /// Where the detached windows were.
+    pub windows: mint.model.WindowsFile = mint.model.WindowsFile {},
+}
+
+/// Each class's list row as its state files give it, read after boot.
+@derive(std.Eq, Show)
+pub struct Survey {
+    pub classes: Vec<ClassListing>,
+    /// Classes whose state could not be read: they leave the list.
+    pub hidden: Vec<str>,
     pub problems: Vec<str>,
 }
 
@@ -138,9 +205,14 @@ pub enum Request {
 
 /// File work, run by `run_io` in the order `update` asked for it.
 pub enum IoRequest {
-    /// Reads settings, the key's presence and the class list.
+    /// Reads settings, the key's presence, interface state and the class list.
     Boot,
+    /// Reads what each class's list row counts; answers `Surveyed`.
+    Survey,
     SaveSettings(mint.model.Settings),
+    SaveUi(mint.model.UiPrefs),
+    /// Imports the Electron app's folder at this path.
+    ImportElectron(str),
     LoadClass(str),
     /// Makes a new class's folder; answers `ClassCreated` or `CreateFailed`. Nothing else is
     /// queued for the class until it answers.
@@ -151,6 +223,12 @@ pub enum IoRequest {
     /// Lists the importable files in the picked folders.
     ExpandFolder { class_id: str, paths: Vec<str> },
     ImportFile { class_id: str, path: str, source: mint.sources.NewSource },
+    // One nest per feature, run by `run_<feature>_io` in `app/<feature>.blood`.
+    Imports(ImportsIo),
+    Reader(ReaderIo),
+    Exports(ExportsIo),
+    Windows(WindowsIo),
+    Updates(UpdatesIo),
 }
 
 /// Model work, run by `run_model`.
@@ -158,6 +236,8 @@ pub enum ModelRequest {
     Job(ModelJob),
     /// Whether the provider can answer, for Settings.
     Check { provider: mint.model.Provider, model: str },
+    /// The models the provider offers, for the model pickers; answers `Msg.Models`.
+    ListModels(mint.model.Provider),
 }
 
 /// One model job: the request `mint.jobs` built, and where to run it.

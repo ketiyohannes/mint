@@ -25,6 +25,29 @@ pub fn run_io(dir: mint.store.DataDir, request: IoRequest) -> Msg needs { std.sy
             .FolderExpanded { class_id: class_id.clone(), files: expanded.files, truncated: expanded.truncated }
         },
         .ImportFile { class_id, path, source } => import_one(dir, class_id, path, source),
+        .Survey => survey(dir),
+        .SaveUi(prefs) => {
+            try {
+                dir.write_ui(prefs)?
+                .Saved
+            } catch {
+                std.sys.IoError { kind, path } => .SaveFailed { class_id: .None, message: unexpected("could not save the window layout (${kind} at ${path})") },
+            }
+        },
+        .ImportElectron(source) => {
+            try {
+                let report = dir.import_electron(source)?
+                let settings: Option<mint.model.Settings> = if report.settings { .Some(dir.read_settings_reported()?.0) } else { .None }
+                .ElectronImported { report, settings }
+            } catch {
+                std.sys.IoError { kind, path } => .ElectronImportFailed(unexpected("could not import from mint (${kind} at ${path})")),
+            }
+        },
+        .Imports(r) => run_imports_io(dir, r),
+        .Reader(r) => run_reader_io(dir, r),
+        .Exports(r) => run_exports_io(dir, r),
+        .Windows(r) => run_windows_io(dir, r),
+        .Updates(r) => run_updates_io(dir, r),
     }
 }
 
@@ -85,11 +108,9 @@ priv fn delete_one(dir: mint.store.DataDir, class_id: str) -> Msg needs { std.sy
     }
 }
 
-/// Settings, whether a key is saved, and every class with what its list row needs. Settings and
-/// each class are read on their own: a failed read is reported and costs only itself. Sources an
-/// import cut short by a quit stored but never listed are listed again here, before any class loads. Every state
-/// file is read here first, so this is where a file the store set aside or trimmed is reported;
-/// later reads of the same class find the copy already made.
+/// What the first frame needs: settings, whether a key is saved, interface state and each
+/// `class.json`. Settings and each class are read on their own: a failed read is reported and costs
+/// only itself. State files wait for `survey`, so a large library does not hold up the window.
 pub fn boot(dir: mint.store.DataDir) -> Msg needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost } {
     let seed = boot_seed()
     let has_key = mint.store.has_api_key()
@@ -108,6 +129,8 @@ pub fn boot(dir: mint.store.DataDir) -> Msg needs { std.sys.Fs, std.sys.Clock, s
             mint.model.Settings.defaults()
         },
     }
+    let prefs = (try dir.read_ui()).ok() ?? mint.model.UiPrefs.defaults()
+    let windows = (try dir.read_windows()).ok() ?? mint.model.WindowsFile {}
     let classes: Vec<ClassListing> = []
     match try dir.scan_classes() {
         .Ok(scan) => {
@@ -115,24 +138,45 @@ pub fn boot(dir: mint.store.DataDir) -> Msg needs { std.sys.Fs, std.sys.Clock, s
                 problems.push(skipped_message(skipped))
             }
             for meta in scan.classes {
-                match try read_listing(dir, meta) {
-                    .Ok((listing, recovered, sources)) => {
-                        if !recovered.is_empty() {
-                            problems.push(recovered_message(meta.title, recovered))
-                        }
-                        let relisted: Option<Vec<mint.model.SourceMeta>> = try dir.recover_sources(meta.id, sources)
-                        if relisted.is_none() {
-                            problems.push("Some sources of “${meta.title}” could not be listed again. They are still in its folder.")
-                        }
-                        classes.push(listing)
-                    },
-                    .Err(e) => problems.push("“${meta.title}” could not be read, so it is hidden (${e.message})."),
-                }
+                classes.push(ClassListing { meta: meta.clone(), curriculum: .None, progress: Map.new() })
             }
         },
         .Err(e) => problems.push(unexpected("could not list the classes (${e.kind} at ${e.path})")),
     }
-    .Booted(Boot { settings, settings_read, has_key, classes, seed, problems })
+    .Booted(Boot { settings, settings_read, has_key, classes, seed, problems, prefs, windows })
+}
+
+/// What each class's list row counts. Sources an import cut short by a quit stored but never
+/// listed are listed again here, before any class loads. Every state file is read here first, so
+/// this is where a file the store set aside or trimmed is reported; later reads of the same class
+/// find the copy already made.
+pub fn survey(dir: mint.store.DataDir) -> Msg needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let problems: Vec<str> = []
+    let classes: Vec<ClassListing> = []
+    let hidden: Vec<str> = []
+    let scan = match try dir.scan_classes() {
+        .Ok(scan) => scan,
+        .Err(_) => return .Surveyed(Survey { classes, hidden, problems }),
+    }
+    for meta in scan.classes {
+        match try read_listing(dir, meta) {
+            .Ok((listing, recovered, sources)) => {
+                if !recovered.is_empty() {
+                    problems.push(recovered_message(meta.title, recovered))
+                }
+                let relisted: Option<Vec<mint.model.SourceMeta>> = try dir.recover_sources(meta.id, sources)
+                if relisted.is_none() {
+                    problems.push("Some sources of “${meta.title}” could not be listed again. They are still in its folder.")
+                }
+                classes.push(listing)
+            },
+            .Err(e) => {
+                hidden.push(meta.id.clone())
+                problems.push("“${meta.title}” could not be read, so it is hidden (${e.message}).")
+            },
+        }
+    }
+    .Surveyed(Survey { classes, hidden, problems })
 }
 
 /// What the learner is told about a class folder the store left out. The folder name is all there
@@ -159,7 +203,8 @@ priv fn recovered_message(title: str, recovered: Vec<mint.store.Recovery>) -> st
 priv fn read_listing(dir: mint.store.DataDir, meta: mint.model.ClassMeta) -> (ClassListing, Vec<mint.store.Recovery>, Vec<mint.model.SourceMeta>) needs { std.sys.Fs, std.sys.Clock } fails { StoreFailure } {
     try {
         let read = dir.read_state_reported(meta.id)?
-        (ClassListing { meta: meta.clone(), curriculum: read.state.curriculum.clone(), progress: read.state.progress.clone() }, read.recovered.clone(), read.state.sources.clone())
+        let independence = mint.learning.compute_independence(read.state.help_events, read.state.sessions, read.state.independence_history.clone())
+        (ClassListing { meta: meta.clone(), curriculum: read.state.curriculum.clone(), progress: read.state.progress.clone(), independence: .Some(independence) }, read.recovered.clone(), read.state.sources.clone())
     } catch {
         std.sys.IoError { kind, path } => fail StoreFailure { message: "${kind} at ${path}" },
         mint.store.Error.InvalidId { id } => fail StoreFailure { message: "invalid id ${id}" },

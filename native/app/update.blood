@@ -24,7 +24,6 @@ pub const BUSY_MESSAGE: str = "The tutor is still answering in this chat. Wait f
 pub const KEY_SAVED_MESSAGE: str = "Key saved securely."
 pub const KEY_REMOVED_MESSAGE: str = "Key removed."
 pub const SESSION_SAVED_MESSAGE: str = "Session saved."
-pub const STARTING_MESSAGE: str = "mint is still starting. Try again in a moment."
 pub const DELETE_FAILED_MESSAGE: str = "The class could not be deleted"
 pub const CREATE_FAILED_MESSAGE: str = "The class could not be created. Try again."
 /// Ids a new class tries before giving up; each clash means the generator repeated itself.
@@ -33,9 +32,10 @@ priv const MAX_CREATE_TRIES: u64 = 3
 /// Applies `msg`, then every step it queued, then refreshes what the learning rules derive.
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let toasts_before = s.next_toast
-    // Ids, settings and the class list come from boot: an action before it would build on blanks.
+    // Ids, settings and the class list come from boot: an action before it would build on blanks,
+    // so it waits and runs, in order, once boot is in.
     if !s.booted && waits_for_boot(msg) {
-        error(mut s, STARTING_MESSAGE)
+        s.before_boot.push(msg)
     } else {
         handle(mut s, move msg)
     }
@@ -47,17 +47,22 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
     refresh_dirty(mut s)
     for t in s.toasts {
-        if t.id >= toasts_before && t.kind == .Info {
-            cmds.after(std.time.seconds(TOAST_SECONDS), .DismissToast(t.id))
+        if t.id >= toasts_before {
+            let seconds = if t.kind == .Info { TOAST_SECONDS } else { ERROR_TOAST_SECONDS }
+            cmds.after(std.time.seconds(seconds), .DismissToast(t.id))
         }
+    }
+    for timer in move std.mem.replace(mut s.timers, []) {
+        cmds.after(std.time.millis(timer.millis), timer.msg)
     }
 }
 
 /// Whether `msg` is a learner action that changes data or queues work, which must wait for boot.
 priv fn waits_for_boot(msg: Msg) -> bool {
     match msg {
-        .SetPanelTab(_) | .CloseSource | .DismissToast(_) => false,
-        .Booted(_) | .ClassCreated { .. } | .CreateFailed { .. } | .ClassLoaded { .. } | .LoadFailed { .. } | .FolderExpanded { .. } | .FileImported { .. } | .ImportFailed { .. } => false,
+        .SetPanelTab(_) | .CloseSource | .DismissToast(_) | .FlushPrefs => false,
+        .Shell(_) | .Focus(_) | .Setup(_) => false,
+        .Booted(_) | .Surveyed(_) | .ElectronImported { .. } | .ElectronImportFailed(_) | .Models(.Listed { .. }) | .Models(.ListFailed { .. }) | .ClassCreated { .. } | .CreateFailed { .. } | .ClassLoaded { .. } | .LoadFailed { .. } | .FolderExpanded { .. } | .FileImported { .. } | .ImportFailed { .. } => false,
         .StreamDelta { .. } | .StreamReset { .. } | .JobDone { .. } | .JobFailed { .. } | .ProviderChecked(_) => false,
         .SettingsSaved(_) | .KeySaved { .. } | .Saved | .SaveFailed { .. } | .ClassDeleted { .. } | .DeleteFailed { .. } => false,
         .StartIntake { .. } | .PlanAfterIntake { .. } => false,
@@ -85,6 +90,50 @@ priv fn handle(mut s: State, move msg: Msg) {
             s.settings.theme = theme
             save_settings(mut s)
         },
+        .SetCodexModel(m) => {
+            s.settings.codex_model = mint.learning.clip(m.trim(), MAX_MODEL_ID)
+            s.provider_check = .None
+            save_settings(mut s)
+        },
+        .SetTutorStyle(style) => {
+            s.settings.tutor_style = style
+            save_settings(mut s)
+        },
+        .SetFont(font) => {
+            s.settings.font = font
+            save_settings(mut s)
+        },
+        .SetMonoFont(font) => {
+            s.settings.mono_font = font
+            save_settings(mut s)
+        },
+        .SetFontSize(size) => {
+            s.settings.font_size = size
+            save_settings(mut s)
+        },
+        .SetLessonView(view) => {
+            s.settings.lesson_view = view
+            save_settings(mut s)
+        },
+        .AddTrustedDomain(text) => add_trusted_domain(mut s, text),
+        .RemoveTrustedDomain(domain) => {
+            s.settings.trusted_domains.retain { d => d != domain }
+            s.settings.trusted_domains = mint.model.clean_domains(s.settings.trusted_domains)
+            save_settings(mut s)
+        },
+        .SetFocusSpec(spec) => {
+            s.settings.focus = spec.sanitized()
+            save_settings(mut s)
+        },
+        .ResetAppearance => {
+            let d = mint.model.Settings.defaults()
+            s.settings.theme = d.theme
+            s.settings.font = d.font
+            s.settings.mono_font = d.mono_font
+            s.settings.font_size = d.font_size
+            save_settings(mut s)
+        },
+        .ImportElectron => import_electron(mut s),
         .SaveKey(key) => s.key_changes.push(key.trim()),
         .RemoveKey => s.key_changes.push(""),
         .TestProvider => {
@@ -106,7 +155,8 @@ priv fn handle(mut s: State, move msg: Msg) {
         .DeleteChat(id) => delete_chat(mut s, id),
         .SetDraft(text) => {
             let key = draft_key(s)
-            s.view.drafts.insert(key, text)
+            s.prefs.drafts.insert(key, text)
+            s.prefs_changed()
         },
         .Send(text) => send(mut s, text),
         .RunCommand { command, arg } => run_command(mut s, command, arg),
@@ -123,11 +173,38 @@ priv fn handle(mut s: State, move msg: Msg) {
         .FinishLesson { records, terms } => finish_lesson(mut s, records, terms),
         .EndLessonEarly => end_lesson_early(mut s),
         .RemoveTopic(topic_id) => remove_topic(mut s, topic_id),
-        .SetPanelTab(tab) => s.view.panel_tab = tab,
+        .SetPanelTab(tab) => {
+            s.prefs.panel.tab = tab
+            s.prefs_changed()
+        },
         .OpenSource { source_id, section } => open_source(mut s, source_id, section),
         .CloseSource => s.view.source = .None,
         .DismissToast(id) => s.toasts.retain { t => t.id != id },
+        .FlushPrefs => s.flush_prefs(),
+        .Shell(m) => update_shell(mut s, m),
+        .Setup(m) => update_setup(mut s, m),
+        .Imports(m) => update_imports(mut s, m),
+        .Threads(m) => update_threads(mut s, m),
+        .Reader(m) => update_reader(mut s, m),
+        .Marks(m) => update_marks(mut s, m),
+        .Notes(m) => update_notes(mut s, m),
+        .Exports(m) => update_exports(mut s, m),
+        .Diagrams(m) => update_diagrams(mut s, m),
+        .Code(m) => update_code(mut s, m),
+        .Quick(m) => update_quick(mut s, m),
+        .Contents(m) => update_contents(mut s, m),
+        .Focus(m) => update_focus(mut s, m),
+        .Models(m) => update_models(mut s, m),
+        .Windows(m) => update_windows(mut s, m),
+        .Browser(m) => update_browser(mut s, m),
+        .Updates(m) => update_updates(mut s, m),
         .Booted(boot) => booted(mut s, boot),
+        .Surveyed(survey) => surveyed(mut s, survey),
+        .ElectronImported { report, settings } => electron_imported(mut s, report, settings),
+        .ElectronImportFailed(message) => {
+            s.importing_electron = false
+            error(mut s, message)
+        },
         .ClassCreated { class_id } => class_created(mut s, class_id),
         .CreateFailed { class_id, taken, message } => create_failed(mut s, class_id, taken, message),
         .ClassLoaded { class_id, meta, state, materials } => class_loaded(mut s, class_id, meta, state, materials),
@@ -201,9 +278,15 @@ priv fn handle(mut s: State, move msg: Msg) {
 // Toasts and errors
 // ---------------------------------------------------------------------------------------------
 
+/// Shows a toast; past `MAX_TOASTS` the oldest goes, as the Electron app keeps the last two and
+/// adds the new one.
 priv fn toast(mut s: State, kind: ToastKind, text: str) {
     let id = s.next_toast
     s.next_toast += 1
+    if s.toasts.len() >= MAX_TOASTS {
+        let drop = s.toasts.len() + 1 - MAX_TOASTS
+        s.toasts = s.toasts[drop..s.toasts.len()].to_vec()
+    }
     s.toasts.push(Toast { id, kind, text: text.clone() })
 }
 
@@ -292,7 +375,9 @@ priv fn refresh_derived(mut d: ClassData, now: std.time.Timestamp) {
 }
 
 priv fn summary_of(d: ClassData, now: std.time.Timestamp) -> ClassSummary {
-    summarize(d.meta, d.state.curriculum, d.state.progress, now)
+    let row = summarize(d.meta, d.state.curriculum, d.state.progress, now)
+    row.independence = .Some(d.independence.clone())
+    row
 }
 
 priv fn summarize(meta: mint.model.ClassMeta, curriculum: Option<mint.model.Curriculum>, stored: Map<str, mint.model.TopicProgress>, now: std.time.Timestamp) -> ClassSummary {
@@ -314,13 +399,16 @@ priv fn summarize(meta: mint.model.ClassMeta, curriculum: Option<mint.model.Curr
         id: meta.id.clone(),
         title: meta.title.clone(),
         stage: meta.stage,
+        mode: meta.class_mode(),
         topic: meta.mission.topic.clone(),
+        created_at: meta.created_at.clone(),
         updated_at: meta.updated_at.clone(),
         hue: meta.hue,
         topics_total: topics.len(),
         topics_mastered: mastered,
         reviews_due: mint.learning.reviews_due(progress, now).len(),
         next_topic: next,
+        independence: .None,
     }
 }
 
@@ -332,9 +420,9 @@ priv fn set_summary(mut s: State, move row: ClassSummary) {
     }
 }
 
+/// Newest class first, as the Electron app lists them. ISO timestamps sort as text.
 priv fn sort_summaries(mut s: State) {
-    // ISO timestamps sort as text.
-    s.classes.sort_by { a, b => b.updated_at.cmp(a.updated_at) }
+    s.classes.sort_by { a, b => b.created_at.cmp(a.created_at) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -353,19 +441,7 @@ priv fn save_meta(mut s: State, d: ClassData) {
 
 /// Queues the write of one state file with its whole current value.
 priv fn save_state(mut s: State, d: ClassData, key: mint.store.StateKey) {
-    let file: mint.store.StateFile = match key {
-        .Sources => .Sources(d.state.sources.clone()),
-        .Diagnostic => .Diagnostic(d.state.diagnostic.clone()),
-        .Curriculum => .Curriculum(d.state.curriculum.clone()),
-        .CurriculumProposals => .CurriculumProposals(d.state.curriculum_proposals.clone()),
-        .Progress => .Progress(d.state.progress.clone()),
-        .Sessions => .Sessions(d.state.sessions.clone()),
-        .Threads => .Threads(d.state.threads.clone()),
-        .HelpEvents => .HelpEvents(d.state.help_events.clone()),
-        .Records => .Records(d.state.records.clone()),
-        .Glossary => .Glossary(d.state.glossary.clone()),
-        .IndependenceHistory => .IndependenceHistory(d.state.independence_history.clone()),
-    }
+    let file = d.state.file(key)
     s.outbox.push(.Io(.WriteState { class_id: d.meta.id.clone(), file }))
 }
 
@@ -384,6 +460,8 @@ priv fn booted(mut s: State, move boot: Boot) {
     s.settings_read = boot.settings_read
     s.has_key = boot.has_key
     s.ids = IdGen { state: boot.seed }
+    s.prefs = boot.prefs.clone()
+    s.windows.bounds = boot.windows.clone()
     s.classes = []
     for c in boot.classes {
         s.classes.push(summarize(c.meta, c.curriculum, c.progress, s.now))
@@ -392,6 +470,75 @@ priv fn booted(mut s: State, move boot: Boot) {
     for problem in boot.problems {
         error(mut s, problem)
     }
+    s.outbox.push(.Io(.Survey))
+    // A class the learner had open comes back, unless an action sent meanwhile opens another.
+    if s.prefs.last_class is .Some(id) && s.classes.find_index({ c => c.id == id }).is_some() && s.open_class_id.is_none() {
+        s.inbox.push(.OpenClass(id.clone()))
+    }
+    for m in move std.mem.replace(mut s.before_boot, []) {
+        s.inbox.push(m)
+    }
+}
+
+/// Each class's counts are in. A class loaded meanwhile keeps its own, which are newer; one being
+/// deleted stays gone; one new on disk (an import) joins the list.
+priv fn surveyed(mut s: State, move survey: Survey) {
+    for c in survey.classes {
+        if class_index(s, c.meta.id).is_some() || s.deleting.find_index({ r => r.id == c.meta.id }).is_some() {
+            continue
+        }
+        let row = summarize(c.meta, c.curriculum, c.progress, s.now)
+        row.independence = c.independence.clone()
+        set_summary(mut s, row)
+    }
+    for id in survey.hidden {
+        if class_index(s, id).is_none() {
+            s.classes.retain { c => c.id != id }
+        }
+    }
+    sort_summaries(mut s)
+    for problem in survey.problems {
+        error(mut s, problem)
+    }
+}
+
+/// Adds a domain new classes trust; text that is not a domain is refused.
+priv fn add_trusted_domain(mut s: State, text: str) {
+    let domain = mint.model.normalize_domain(text)
+    if domain.is_empty() {
+        error(mut s, "That is not a web domain. Try one like arxiv.org.")
+        return
+    }
+    if !s.settings.trusted_domains.contains(domain) {
+        s.settings.trusted_domains.push(domain)
+        save_settings(mut s)
+    }
+}
+
+/// Copies the Electron app's classes and settings in; the API key is typed again.
+priv fn import_electron(mut s: State) {
+    if s.importing_electron {
+        return
+    }
+    let .Some(source) = s.electron_dir.clone() else {
+        error(mut s, "The desktop mint app's data folder was not found.")
+        return
+    }
+    s.importing_electron = true
+    s.outbox.push(.Io(.ImportElectron(source)))
+}
+
+priv fn electron_imported(mut s: State, move report: mint.store.ElectronImport, move settings: Option<mint.model.Settings>) {
+    s.importing_electron = false
+    if settings is .Some(imported) {
+        s.settings = imported
+        s.settings_read = true
+    }
+    s.outbox.push(.Io(.Survey))
+    let n = report.imported.len()
+    let classes = if n == 1 { "1 class" } else { "$n classes" }
+    let skipped = if report.clashed.is_empty() { "" } else { " ${report.clashed.len()} already here were left as they are." }
+    info(mut s, "Imported $classes from mint.$skipped Type your API key again in Settings.")
 }
 
 /// The folder's own name, as the Electron app names a class after the folder it was made from.
@@ -433,6 +580,7 @@ priv fn new_course(mut s: State, path: str) {
         },
         hue: (s.ids.next_u64() % 360).to_u32(),
         open_lesson_id: .None,
+        trusted_domains: s.settings.trusted_domains.clone(),
         schema_version: mint.model.SCHEMA_VERSION,
     }
     s.outbox.push(.Io(.CreateClass(meta.clone())))
@@ -458,7 +606,7 @@ priv fn class_created(mut s: State, class_id: str) {
     }
     s.open_class_id = .Some(id)
     s.open_thread_id = .None
-    s.view.panel_tab = .Sources
+    s.prefs.panel.tab = .Sources
     s.view.source = .None
     s.view.dock_open = false
 }
@@ -573,10 +721,16 @@ priv fn delete_class(mut s: State, id: str) {
     s.jobs.retain { j => j.class_id != id }
     // Its data goes, with the steps waiting for its import and its unsent lesson answers.
     if take_class(mut s, id) is .Some(d) {
-        for session in d.state.sessions {
-            let prefix = "${session.id}:"
-            s.view.check_drafts.retain { k, _ => !k.starts_with(prefix) }
+        let sources: Vec<str> = []
+        for source in d.state.sources {
+            sources.push(source.id.clone())
         }
+        let sessions: Vec<str> = []
+        for session in d.state.sessions {
+            sessions.push(session.id.clone())
+        }
+        s.prefs.forget_class(id, sources, sessions)
+        s.prefs_changed()
     }
     drop_class_drafts(mut s, id)
     if s.classes.find_index({ c => c.id == id }) is .Some(i) {
@@ -608,7 +762,8 @@ priv fn delete_failed(mut s: State, class_id: str, message: str) {
 /// Composer drafts of a deleted class.
 priv fn drop_class_drafts(mut s: State, class_id: str) {
     let prefix = chat_draft_key(class_id, .Some(""))
-    s.view.drafts.retain { k, _ => !k.starts_with(prefix) }
+    s.prefs.drafts.retain { k, _ => !k.starts_with(prefix) }
+    s.prefs_changed()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -694,5 +849,5 @@ priv fn open_source(mut s: State, source_id: str, section: Option<str>) {
         return
     }
     s.view.source = .Some(SourceView { source_id: source_id.clone(), section: section.clone() })
-    s.view.panel_tab = .Sources
+    s.prefs.panel.tab = .Sources
 }

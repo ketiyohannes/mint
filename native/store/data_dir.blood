@@ -2,15 +2,15 @@ namespace mint.store
 
 // Single writer: the app's IO worker is the only caller of the functions in this module that
 // write, and it runs one job at a time in order. That is what the Electron app's per-class mutex
-// and settings queue guaranteed, so nothing here locks; a second writer would need one.
+// and settings queue guaranteed. A second copy of the app is kept out by `DataDir.claim`.
 
 /// Overrides the data folder (tests, e2e runs). Not the Electron app's `MINT_DATA_DIR`: a variable
 /// set for that app would point the port at that app's folder.
 pub const DATA_DIR_ENV: str = "MINT_NATIVE_DATA_DIR"
 
 /// The default data folder under `$HOME`. Deliberately not the Electron app's
-/// `Application Support/mint`: the port drops kinds that app keeps, and rewriting a shared file
-/// would lose them.
+/// `Application Support/mint`: both apps may run on one Mac, and two writers on one folder would
+/// overwrite each other. Classes come over by `DataDir.import_electron`, which only reads.
 pub const DEFAULT_DATA_DIR: str = "Library/Application Support/mint-native/data"
 
 @derive(std.Eq, Show)
@@ -31,9 +31,8 @@ pub const FOREIGN_PROFILE_MESSAGE: str = "This folder belongs to the desktop min
 /// or when every class in it is already the port's, and never anywhere else.
 pub const OWNER_MARKER: str = "mint-native.json"
 
-/// The data folder holds data the port did not write (the Electron app's, as a rule). The port
-/// would rewrite its files in the port's smaller form and drop what it does not know, so it
-/// refuses the folder instead.
+/// The data folder holds data the port did not write (the Electron app's, as a rule). That app
+/// may still be writing it, so the port refuses the folder rather than share it.
 @derive(std.Eq, Show)
 pub struct ForeignProfile {
     pub root: str,
@@ -99,9 +98,10 @@ priv fn locate_root() -> str needs { std.sys.Env } fails { Error } {
     std.path.join(home, DEFAULT_DATA_DIR)
 }
 
-/// Who the folder belongs to. Reads only listings, `settings.json` when there is no marker, and
-/// each `class.json`; writes nothing and sets nothing aside. Settings that cannot be read are no
-/// evidence either way: boot reports them and keeps the defaults in memory.
+/// Who the folder belongs to. The marker alone decides when it is there. Without it, reads only
+/// listings, `settings.json` and each `class.json`; writes nothing and sets nothing aside. Settings
+/// that cannot be read (a folder in its place, no permission) are no evidence either way: boot
+/// reports them and keeps the defaults in memory. Settings that read but are not mint's are.
 pub fn DataDir.ownership(dir: DataDir) -> Ownership needs { std.sys.Fs } fails { std.sys.IoError } {
     if std.sys.Fs.exists(dir.marker_path())? {
         return .Own
@@ -121,8 +121,8 @@ pub fn DataDir.ownership(dir: DataDir) -> Ownership needs { std.sys.Fs } fails {
         } else if entry.name == "settings.json" {
             settings_are_ours(dir)
         } else {
-            // Backups and temp files of the port's own settings writes.
-            entry.name.starts_with("settings.json.") && entry.kind == .File
+            // The port's own root files, and backups and temp files of its writes.
+            entry.kind == .File && ROOT_FILES.any({ f => entry.name == f || entry.name.starts_with("$f.") })
         }
         if !ours {
             return .Foreign
@@ -135,20 +135,24 @@ pub fn DataDir.marker_path(dir: DataDir) -> str {
     std.path.join(dir.root, OWNER_MARKER)
 }
 
+/// Files the port keeps beside `classes/` besides `settings.json`, which is read to decide.
+priv const ROOT_FILES: [str; 4] = ["settings.json", "ui.json", "windows.json", INSTANCE_LOCK]
+
 /// Finder's per-folder file, which says nothing about who owns the folder.
 priv fn is_finder_file(name: str) -> bool {
     name == ".DS_Store"
 }
 
-/// Settings the Electron app wrote are not ours. Unreadable ones (a folder in its place, no
-/// permission, not text) are no evidence, so they do not decide.
+/// Settings the Electron app wrote are not ours, nor is a `settings.json` holding anything but
+/// settings keys (another program's settings, text that is not JSON). One that cannot be read at
+/// all (a folder in its place, no permission) is no evidence, so it does not decide.
 priv fn settings_are_ours(dir: DataDir) -> bool needs { std.sys.Fs } {
     let text = try { std.sys.Fs.read_text(dir.settings_path())? } catch {
         std.sys.IoError { kind, .. } if kind == .NotFound => return true,
         std.sys.IoError { .. } => return true,
-        std.Malformed { .. } => return true,
+        std.Malformed { .. } => return false,
     }
-    !is_electron_settings(text)
+    only_settings_keys(text) && !is_electron_settings(text)
 }
 
 /// Whether every class folder holds only what the port writes, under a `class.json` the port wrote.
@@ -164,8 +168,8 @@ priv fn classes_are_ours(dir: DataDir) -> bool needs { std.sys.Fs } fails { std.
     true
 }
 
-/// The Electron app's state files the port does not keep (notes, annotations and the like) and its
-/// `class.json` (no `schemaVersion`, always `trustedDomains`) both say the class is not ours.
+/// A file the port never writes in a class folder (the Electron app's exports, say), or a
+/// `class.json` without `schemaVersion`, says the class is not ours.
 priv fn class_is_ours(folder: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     for entry in std.sys.Fs.list(folder)? {
         let name = entry.name.clone()
@@ -201,9 +205,9 @@ priv fn state_is_ours(folder: str) -> bool needs { std.sys.Fs } fails { std.sys.
     true
 }
 
-/// A `class.json` the port wrote: a JSON object with `schemaVersion` 1 or more and none of the
-/// Electron app's keys. One that does not parse is set aside by the port's reads, so it says
-/// nothing about the owner.
+/// A `class.json` the port wrote: a JSON object with `schemaVersion` 1 or more, which the Electron
+/// app never writes. One that does not parse is set aside by the port's reads, so it says nothing
+/// about the owner.
 priv fn meta_is_ours(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = try { std.sys.Fs.read_text(path)? } catch {
         std.Malformed { .. } => return true,
@@ -213,9 +217,6 @@ priv fn meta_is_ours(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoE
         let root = std.json.Cursor.new(text)
         if root.kind()? != .Object {
             return true
-        }
-        if root.get_field("trustedDomains")?.is_some() {
-            return false
         }
         let .Some(version) = root.get_field("schemaVersion")? else {
             return false

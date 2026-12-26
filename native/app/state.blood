@@ -1,12 +1,5 @@
 namespace mint.app
 
-/// The tabs of the panel beside the chat.
-@derive(std.Eq, Copy, Show)
-pub enum PanelTab {
-    Sources,
-    Lessons,
-}
-
 @derive(std.Eq, Copy, Show)
 pub enum ToastKind {
     Info,
@@ -33,13 +26,17 @@ pub struct ClassSummary {
     pub id: str,
     pub title: str,
     pub stage: mint.model.ClassStage,
+    pub mode: mint.model.ClassMode = .Course,
     pub topic: str,
+    pub created_at: str = "",
     pub updated_at: str,
     pub hue: u32,
     pub topics_total: u64,
     pub topics_mastered: u64,
     pub reviews_due: u64,
     pub next_topic: Option<TopicRef>,
+    /// `None` until the class's evidence was read: right after boot, before the survey.
+    pub independence: Option<mint.model.IndependenceState> = .None,
 }
 
 /// Files of a folder import, while it runs.
@@ -88,6 +85,7 @@ pub struct Stream {
 }
 
 /// What `update` does with a model job's answer. Each carries what the answer needs besides itself.
+/// A feature's own jobs nest under its variant and are answered in its `app/<feature>.blood`.
 @derive(std.Eq, Show)
 pub enum JobPurpose {
     Intake { thread_id: str },
@@ -100,6 +98,14 @@ pub enum JobPurpose {
     CheckPrompt { session_id: str, kind: mint.model.CheckKind, phase: mint.model.Phase },
     Judge { session_id: str, kind: mint.model.CheckKind, answer: str },
     Wrap { session_id: str },
+    Setup(SetupJob),
+    Imports(ImportsJob),
+    Threads(ThreadsJob),
+    Notes(NotesJob),
+    Diagrams(DiagramsJob),
+    Code(CodeJob),
+    Quick(QuickJob),
+    Contents(ContentsJob),
 }
 
 /// A model job that has not answered yet.
@@ -122,27 +128,45 @@ pub struct SourceView {
     pub section: Option<str>,
 }
 
-/// Screen state that must survive from frame to frame. No pixels: sizes and scroll belong to the UI.
+/// Screen state that must survive from frame to frame but not a restart. What survives a restart
+/// is in `State.prefs`. No pixels: sizes and scroll belong to the UI.
 @derive(std.Eq, Show)
 pub struct ViewState {
-    pub panel_tab: PanelTab,
-    /// Composer drafts by `draft_key`: a class's chats and its empty chat each have their own.
-    pub drafts: Map<str, str>,
-    /// Study-dock answers by `check_draft_key`.
-    pub check_drafts: Map<str, str>,
-    pub source: Option<SourceView>,
+    pub source: Option<SourceView> = .None,
     /// Whether the open lesson shows in the study dock.
-    pub dock_open: bool,
+    pub dock_open: bool = false,
 }
 
 /// The composer draft key of a class's chat, or of its empty chat (the Electron app's `chatDraftKey`).
 priv fn chat_draft_key(class_id: str, thread_id: Option<str>) -> str {
-    "${class_id}.${thread_id.clone() ?? "new"}"
+    mint.model.draft_key_of(class_id, thread_id)
 }
 
-priv fn check_draft_key(session_id: str, kind: mint.model.CheckKind) -> str {
-    "${session_id}:${mint.learning.phase_label(mint.learning.check_phase(kind))}"
+/// The `checkDrafts` key of a check kind, as the Electron app spells it.
+priv fn check_kind_key(kind: mint.model.CheckKind) -> str {
+    match kind {
+        .Explain => "explain",
+        .Apply => "apply",
+        .Distinguish => "distinguish",
+    }
 }
+
+/// A message `update` sends itself after `millis`.
+@derive(std.Eq)
+pub struct Timer {
+    pub millis: i64,
+    pub msg: Msg,
+}
+
+/// Error toasts stay this long; info toasts close sooner (`update.blood`).
+pub const ERROR_TOAST_SECONDS: i64 = 9
+/// At most this many toasts show; a new one pushes out the oldest.
+pub const MAX_TOASTS: u64 = 3
+/// Why a job answer of a feature that starts no jobs in this build is refused.
+pub const UNUSED_ANSWER_MESSAGE: str = "This build does not use that answer."
+
+/// Interface state is written at most this often.
+pub const PREFS_WRITE_MILLIS: i64 = 300
 
 /// The whole app. The main loop owns one, sets `now` before each message, and hands `outbox` to the
 /// workers after each `update`.
@@ -169,6 +193,29 @@ pub struct State {
     pub jobs: Vec<PendingJob>,
     pub toasts: Vec<Toast>,
     pub view: ViewState,
+    /// Interface state kept in `ui.json`: change it through `State.prefs_changed`.
+    pub prefs: mint.model.UiPrefs,
+    /// Whether an Electron import runs.
+    pub importing_electron: bool,
+    /// The Electron app's data folder, which "Import from mint" copies; set by the main loop.
+    pub electron_dir: Option<str>,
+    // One state per feature, each changed only by its own `update_<feature>`.
+    pub shell: ShellState,
+    pub setup: SetupState,
+    pub imports: ImportsState,
+    pub threads: ThreadsState,
+    pub reader: ReaderState,
+    pub marks: MarksState,
+    pub notes: NotesState,
+    pub diagrams: DiagramsState,
+    pub code: CodeState,
+    pub quick: QuickState,
+    pub contents: ContentsState,
+    pub focus: FocusState,
+    pub models: ModelsState,
+    pub windows: WindowsState,
+    pub browser: BrowserState,
+    pub updates: UpdatesState,
     /// Work for the workers, drained by the main loop after each `update`.
     pub outbox: Vec<Request>,
     /// List rows of classes being deleted, kept to restore one whose deletion fails.
@@ -182,6 +229,13 @@ pub struct State {
     priv inbox: Vec<Msg>,
     /// Classes whose derived fields and summary need recomputing.
     priv dirty: Vec<str>,
+    /// Learner actions sent before boot finished, run in order once it has.
+    priv before_boot: Vec<Msg>,
+    /// Messages to send later, drained into `ui.Cmds` after each `update`.
+    priv timers: Vec<Timer>,
+    /// Whether `prefs` changed since the last write was queued, and a write is waiting.
+    priv prefs_dirty: bool,
+    priv prefs_flush_queued: bool,
 }
 
 /// A fresh app at `now`, asking the IO worker to boot it.
@@ -202,7 +256,26 @@ pub fn State.new(now: std.time.Timestamp) -> State {
         streams: [],
         jobs: [],
         toasts: [],
-        view: ViewState { panel_tab: .Sources, drafts: Map.new(), check_drafts: Map.new(), source: .None, dock_open: false },
+        view: ViewState {},
+        prefs: mint.model.UiPrefs.defaults(),
+        importing_electron: false,
+        electron_dir: .None,
+        shell: ShellState {},
+        setup: SetupState {},
+        imports: ImportsState {},
+        threads: ThreadsState {},
+        reader: ReaderState {},
+        marks: MarksState {},
+        notes: NotesState {},
+        diagrams: DiagramsState {},
+        code: CodeState {},
+        quick: QuickState {},
+        contents: ContentsState {},
+        focus: FocusState {},
+        models: ModelsState {},
+        windows: WindowsState {},
+        updates: UpdatesState {},
+        browser: BrowserState {},
         outbox: [.Io(.Boot)],
         deleting: [],
         creating: [],
@@ -210,7 +283,78 @@ pub fn State.new(now: std.time.Timestamp) -> State {
         key_changes: [],
         inbox: [],
         dirty: [],
+        before_boot: [],
+        timers: [],
+        prefs_dirty: false,
+        prefs_flush_queued: false,
     }
+}
+
+/// Sends `msg` to `update` after `millis`.
+pub fn State.after(mut s: State, millis: i64, move msg: Msg) {
+    s.timers.push(Timer { millis, msg })
+}
+
+/// Records that `prefs` changed. The write follows within `PREFS_WRITE_MILLIS`, so a burst of
+/// changes (a drag, typing) is written once.
+pub fn State.prefs_changed(mut s: State) {
+    s.prefs_dirty = true
+    if !s.prefs_flush_queued {
+        s.prefs_flush_queued = true
+        s.after(PREFS_WRITE_MILLIS, .FlushPrefs)
+    }
+}
+
+/// Queues the write of `prefs` now if it changed: on the timer, and when the app quits.
+pub fn State.flush_prefs(mut s: State) {
+    s.prefs_flush_queued = false
+    if s.prefs_dirty {
+        s.prefs_dirty = false
+        s.outbox.push(.Io(.SaveUi(s.prefs.clone())))
+    }
+}
+
+/// The first key of `map` in its order.
+priv fn first_key<V>(map: Map<str, V>) -> Option<str> {
+    for k in map.keys_view() {
+        return .Some(k.clone())
+    }
+    .None
+}
+
+/// The unsent study-dock answer for `kind` in lesson `session_id`.
+pub fn State.check_draft_of(s: State, session_id: str, kind: mint.model.CheckKind) -> Option<str> {
+    s.prefs.check_drafts.drafts.get_cloned(session_id)?.get_cloned(check_kind_key(kind))
+}
+
+/// Keeps the answer and drops the oldest lessons' drafts past `MAX_CHECK_DRAFT_LESSONS`.
+pub fn State.keep_check_draft(mut s: State, session_id: str, kind: mint.model.CheckKind, text: str) {
+    let drafts = s.prefs.check_drafts.drafts.get_cloned(session_id) ?? Map.new()
+    drafts.insert(check_kind_key(kind), text.clone())
+    s.prefs.check_drafts.drafts.insert(session_id.clone(), drafts)
+    while s.prefs.check_drafts.drafts.len() > mint.model.MAX_CHECK_DRAFT_LESSONS {
+        let .Some(oldest) = first_key(s.prefs.check_drafts.drafts) else {
+            break
+        }
+        if s.prefs.check_drafts.drafts.remove(oldest) is .Some(_) {}
+    }
+    s.prefs_changed()
+}
+
+pub fn State.drop_check_draft(mut s: State, session_id: str, kind: mint.model.CheckKind) {
+    if s.prefs.check_drafts.drafts.get_cloned(session_id) is .Some(drafts) {
+        if drafts.remove(check_kind_key(kind)) is .Some(_) {}
+        s.prefs.check_drafts.drafts.insert(session_id.clone(), drafts)
+        s.prefs_changed()
+    }
+}
+
+/// Drops every check draft of lesson `session_id`.
+pub fn State.drop_check_drafts(mut s: State, session_id: str) {
+    if s.prefs.check_drafts.drafts.remove(session_id) is .Some(_) {
+        s.prefs_changed()
+    }
+    if s.prefs.check_drafts.showing.remove(session_id) is .Some(_) {}
 }
 
 /// The key changes asked for since the last call, oldest first. Only the window thread takes them

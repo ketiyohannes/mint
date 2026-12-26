@@ -1,0 +1,92 @@
+namespace mint.app
+
+// Adding and removing sources after creation: files, links, pages and trusted search. Owned by U4.
+
+@derive(std.Eq)
+pub enum ImportsMsg {
+    /// The unsent address in the add-a-link field.
+    SetUrlDraft(str),
+    /// Removes a source from the open class, with its files.
+    RemoveSource(str),
+    SourceRemoved { class_id: str, source_id: str },
+}
+
+@derive(std.Eq, Show)
+pub struct ImportsState {
+    pub url_draft: str = "",
+}
+
+priv fn update_imports(mut s: State, move m: ImportsMsg) {
+    match move m {
+        .SetUrlDraft(text) => s.imports.url_draft = text,
+        .RemoveSource(source_id) => remove_source(mut s, source_id),
+        .SourceRemoved { .. } => {},
+    }
+}
+
+priv fn remove_source(mut s: State, source_id: str) {
+    let .Some(d) = take_open_class(mut s) else {
+        error(mut s, NO_CLASS_MESSAGE)
+        return
+    }
+    if d.state.sources.find_index({ m => m.id == source_id }) is .Some(_) {
+        d.state.sources.retain { m => m.id != source_id }
+        d.materials.retain { m => m.doc.meta.id != source_id }
+        if s.view.source is .Some(open) && open.source_id == source_id {
+            s.view.source = .None
+        }
+        save_state(mut s, d, .Sources)
+        s.outbox.push(.Io(.Imports(.RemoveSource { class_id: d.meta.id.clone(), source_id: source_id.clone() })))
+    }
+    put_class(mut s, move d)
+}
+
+/// Source work for the IO worker.
+@derive(std.Eq, Show)
+pub enum ImportsIo {
+    /// Deletes a source's folder; its listing was saved without it first.
+    RemoveSource { class_id: str, source_id: str },
+}
+
+priv fn run_imports_io(dir: mint.store.DataDir, request: ImportsIo) -> Msg needs { std.sys.Fs } {
+    match request {
+        .RemoveSource { class_id, source_id } => {
+            let removed = Msg.Imports(.SourceRemoved { class_id: class_id.clone(), source_id: source_id.clone() })
+            try {
+                dir.delete_source(class_id, source_id)?
+                removed
+            } catch {
+                std.sys.IoError { kind, path } => .SaveFailed { class_id: .Some(class_id.clone()), message: unexpected("could not remove the source (${kind} at ${path})") },
+                mint.store.Error.ClassGone { .. } => removed,
+                mint.store.Error.InvalidId { id } => .SaveFailed { class_id: .Some(class_id.clone()), message: unexpected("invalid id ${id}") },
+                mint.store.Error.NoHome => .SaveFailed { class_id: .Some(class_id.clone()), message: unexpected("there is no home folder to keep data in") },
+            }
+        },
+    }
+}
+
+/// Imports jobs, nested in `JobPurpose.Imports`.
+@derive(std.Eq, Show)
+pub enum ImportsJob {
+    /// Searches the trusted domains for sources to propose in `thread_id`.
+    ProposeTrusted { thread_id: Option<str> },
+}
+
+/// The chat whose stop button stops the job, if any.
+priv fn imports_job_thread(purpose: ImportsJob) -> Option<str> {
+    match purpose {
+        .ProposeTrusted { thread_id } => thread_id.clone(),
+    }
+}
+
+/// Uses a decoded, checked answer. Nothing starts these jobs yet, so an answer is refused.
+priv fn imports_job_answered(mut s: State, mut d: ClassData, job: PendingJob, purpose: ImportsJob, text: str) fails { mint.jobs.JobError } {
+    fail unusable(UNUSED_ANSWER_MESSAGE)
+}
+
+/// Reports a job that failed or was stopped.
+priv fn imports_job_failed(mut s: State, mut d: ClassData, job: PendingJob, purpose: ImportsJob, streamed: str, message: str, stopped: bool) {
+    if !stopped {
+        error(mut s, message)
+    }
+}
