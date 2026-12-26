@@ -4,10 +4,10 @@ The Blood rewrite of mint, growing next to the Electron app until it reaches par
 Blood 0.0.22 on macOS 15+ arm64 and Clang 16 or newer. `blood fmt` does not exist yet.
 
 ```sh
-blood/scripts/check      # locked packages, check, tests, lint, both binaries; no GPU, no window
+blood/scripts/check      # parity map, package uses, locked packages, check, tests, lint, both binaries; no GPU, no window
 blood/scripts/render     # one offscreen frame of the app as blood/out/welcome.png; needs Metal
 blood/scripts/roundtrip  # command and event round trips under Runner.open_headless; needs Metal
-blood/scripts/quit       # worst-case quit, timed from outside the process; no window
+blood/scripts/quit       # worst-case quit, timed from outside the process, also with a child that keeps starting others; no window
 blood/scripts/secrets    # a saved key reaches only the secret store, checked from outside; --breaks plants a leak per channel
 blood/scripts/refuses    # every way to leak a model.Secret, and an unanswered op, fails to compile
 blood/scripts/verify SNN # runs the tests the parity registry lists for a slice; --breaks proves each one catches its break
@@ -34,7 +34,9 @@ app/                package mint, entry mint.main
                     before the loop sleeps, and what this build cannot do told once
   notices.blood     refused and failed requests, shown until the learner dismisses them
   router.blood      holds intents until their class has loaded
-  runtime.blood     the state thread, the job host, the bounded queues and the wake pipe
+  runtime.blood     the state thread, the job host, the bounded queues and the wake pipe, and the
+                    thread that kills a stopped job's children 2 s after SIGTERM (`TERM_GRACE_NS`)
+                    if the job still holds them
   main.blood        the shell: declares windows, runs ui.app.Runner, stamps the clock and the
                     learner's local day before each message, serves the host and quits by the deadline
 packages/model/     commands, events, intents and the outbox; uses nothing
@@ -61,15 +63,17 @@ packages/agents/    the tutors mint can ask; Demo offline (no view reaches it ye
 packages/learning/  mint's learning rules, decided by code (no view reaches it yet)
 packages/net/       fetching through macOS's curl, one hop at a time (no view reaches it yet)
 packages/sources/   turning a learner's materials into a source (no view reaches it yet)
-packages/migrate/   importing the Electron app's export (no view reaches it yet)
+packages/migrate/   importing the Electron app's export, for `services.Importer` (no view reaches it yet)
 packages/updates/   signed releases and installing one (no view reaches it yet)
 packages/store/     the disk, documents that keep fields they do not know, class folders, settings
                     and the secret store
-packages/services/  the state the state thread owns, every request's answer, jobs, children and
-                    the provider
+packages/services/  the state the state thread owns, every request's answer, jobs, children (each
+                    group killed until it is empty, and the last 64 KiB of each stderr kept), the
+                    provider and the importer
 packages/welcome/   the in-memory welcome tour
-packages/fixtures/  test-only: a scripted provider, a disk whose saves can be held, and TZ for this
-                    process
+packages/fixtures/  test-only: a scripted provider, children that say when they are ready (one
+                    ignores SIGTERM, one keeps starting others, one floods stderr), a disk whose
+                    saves can be held, and TZ for this process
 packages/replay/    test-only: the answers today's TypeScript recorded in golden/answers
 packages/probe/     test-only binary behind scripts/roundtrip, scripts/quit and scripts/secrets
 packages/testhost/  test-only: offscreen PNG render of mint.draw and the window guard
@@ -110,14 +114,28 @@ secret store (the app has `SecretStore.Unavailable`, so saving a key is refused 
 message), the profile lock, exports, recovery tested by a crash at every step of a save, and the
 store's golden results against Electron. A corrupt class or settings file is reported as
 `store.Corrupt` and left where it is, where Electron renames it to `.corrupt-<time>` and starts
-again; an unreadable interface document is renamed that way when the state thread starts.
+again; an unreadable interface document is renamed that way when the state thread starts. An
+entry of an interface document that mint cannot read is left out and kept on disk, and a document
+a newer mint wrote is shown as defaults and never written in that run.
+
+## Importing from Electron
+
+`model.MigrateOp.Import` asks to import the export in a folder. The state thread answers it once,
+as every request: `Event.Importing` says how far it got and belongs to no class, `Event.Imported`
+brings the settings, class list and interface changes, and the answer is
+`Reply.Imported(ImportReport)`, which names every file of the export as brought over, already
+here and left alone, or left out with why. Stop with its request ends it before anything is put in
+place. S18 does the work by implementing `services.Importer`: `prepare` runs as a job, `place` on
+the state thread. Until then `Runtime.serve` provides `Importer.NotBuilt`, which answers every
+import as not in this build; with S18's importer, the app calls `Runtime.serve_with_importer` and
+provides it.
 
 ## Tests
 
 | Where | What |
 | --- | --- |
 | `packages/model/command_tests.blood` | request ids, coalescing, failure and refusal words, free text cut where Electron cuts it |
-| `packages/model/desk_tests.blood` | the desk follows events, `Started` and early changes; progress and ready PDF pages survive opening a class |
+| `packages/model/desk_tests.blood` | the desk follows events, `Started` and early changes; progress and ready PDF pages survive opening a class; an import's progress and the refresh it brings |
 | `packages/model/unknown_tests.blood` | fields a newer version wrote survive a save, also when list elements move |
 | `packages/model/{golden,ids,interface,records}_tests.blood` | model types against Electron's recorded answers, ids and stamps both ways, interface state, records |
 | `packages/policy/links_tests.blood` | finding links as Electron's links.ts does, replayed from its recorded answers |
@@ -127,6 +145,8 @@ again; an unreadable interface document is renamed that way when the state threa
 | `packages/services/answers_tests.blood` | every request answered exactly once over random command sequences (seeded) |
 | `packages/services/refusals_tests.blood` | a command naming nothing known is refused with its reason and changes nothing |
 | `packages/services/start_tests.blood` | an interface document that can be neither read nor kept aside is never written over |
+| `packages/services/interface_tests.blood` | a newer mint's drafts are never written over; entries mint cannot read stay on disk; a failed save is retried |
+| `packages/services/import_tests.blood` | an import's job, progress, report and refresh; Stop, a second import, a build without the importer |
 | `packages/welcome/welcome_tests.blood` | `update` transitions, labels, copy |
 | `packages/{chat,lessons,shell}/*_tests.blood` | each feature's own state and drawing |
 | `app/app_tests.blood` | clicks through `ui.FakeShell` reach only the welcome state, keyed layout, the shell's window |
@@ -139,9 +159,13 @@ again; an unreadable interface document is renamed that way when the state threa
 | `app/intents_tests.blood` | intents wait for their own class to load and arrive once, in order |
 | `app/roundtrip_tests.blood` | commands and events over real threads and the wake pipe |
 | `app/stop_tests.blood` | Stop while more jobs than threads are stalled |
+| `app/term_tests.blood` | a stopped or deleted job's children get SIGTERM, then SIGKILL after the grace period; quit inside it |
+| `app/group_tests.blood` | a child that keeps starting others leaves nothing in its group once its job ends it (50 runs) |
+| `app/stderr_tests.blood` | a child that writes 512 MiB to stderr leaves mint's memory bounded, its stdout whole and its stderr's tail kept |
+| `app/import_tests.blood` | an import over real threads: not in this build, stopped through its request id, placed |
 | `app/delete_tests.blood` | deleting a class answers its live requests and drops their late results |
 | `app/burst_tests.blood` | edits during a stalled save stay bounded and keep the last text; a full backlog refuses |
-| `app/{turn,wake,child,quit,data}_tests.blood` | the UI turn, waking, children, quit by the deadline, data folder |
+| `app/{turn,wake,child,quit,data}_tests.blood` | the UI turn, waking (8 s of racy rounds, at least 2,000 of them split), children, quit by the deadline and its own kill of children that ignore SIGTERM, data folder |
 | `app/secret_tests.blood` | a secret from the root reaches the store; refused, stopped, queued at quit or with no room; Save key through a secure field open while settings shows it |
 | `app/hooks_tests.blood` | the scripted provider, the held disk save, what a failed job shows, a child's environment and folder |
 | `app/started_tests.blood` | interface state from one run is on the desk in the next; an unreadable document is kept aside |
