@@ -14,7 +14,7 @@ priv fn squash(s: str, max: u64) -> str {
 
 /// The composer draft key of the open chat.
 priv fn draft_key(s: State) -> str {
-    s.open_thread_id.clone() ?? NEW_CHAT_DRAFT
+    chat_draft_key(s.open_class_id.clone() ?? "", s.open_thread_id)
 }
 
 /// A chat title: the message without a leading `> quote`, on one line, at most 70 characters.
@@ -158,12 +158,14 @@ priv fn delete_chat(mut s: State, id: str) {
         s.outbox.push(.Cancel(job_id.clone()))
         if take_job(mut s, job_id) is .Some(_) {}
     }
+    // Steps waiting for the import would otherwise send the deleted chat's words to the tutor.
+    d.waiting.retain { m => !waits_in(m, id) }
     d.state.threads.retain { t => t.id != id }
     save_state(mut s, d, .Threads)
     if holds(s.open_thread_id, id) {
         s.open_thread_id = .None
     }
-    if s.view.drafts.remove(id) is .Some(_) {}
+    if s.view.drafts.remove(chat_draft_key(d.meta.id, .Some(id.clone()))) is .Some(_) {}
     put_class(mut s, move d)
 }
 
@@ -262,7 +264,25 @@ priv fn pending_questions(d: ClassData) -> Option<(str, str)> {
     .None
 }
 
+/// Whether a deferred step will answer in the chat `thread_id`.
+priv fn waits_in(m: Msg, thread_id: str) -> bool {
+    match m {
+        .StartIntake { thread_id: t, .. } => t == thread_id,
+        .PlanAfterIntake { thread_id: t, .. } => t == thread_id,
+        _ => false,
+    }
+}
+
+/// Whether the class's intake is already asked for, running or waiting for the import.
+priv fn intake_pending(s: State, d: ClassData) -> bool {
+    d.waiting.any({ m => m is .StartIntake { .. } }) || s.jobs.any({ j => j.class_id == d.meta.id && j.purpose is .Intake { .. } })
+}
+
 priv fn start_intake(mut s: State, mut d: ClassData, message: str) {
+    if intake_pending(s, d) {
+        error(mut s, BUSY_MESSAGE)
+        return
+    }
     let thread_id = post_user_message(mut s, mut d, message, message)
     // The questions are about the materials, which may still be importing.
     if d.import.is_some() {

@@ -24,11 +24,18 @@ pub const BUSY_MESSAGE: str = "The tutor is still answering in this chat. Wait f
 pub const KEY_SAVED_MESSAGE: str = "Key saved securely."
 pub const KEY_REMOVED_MESSAGE: str = "Key removed."
 pub const SESSION_SAVED_MESSAGE: str = "Session saved."
+pub const STARTING_MESSAGE: str = "mint is still starting. Try again in a moment."
+pub const DELETE_FAILED_MESSAGE: str = "The class could not be deleted"
 
 /// Applies `msg`, then every step it queued, then refreshes what the learning rules derive.
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let toasts_before = s.next_toast
-    handle(mut s, move msg)
+    // Ids, settings and the class list come from boot: an action before it would build on blanks.
+    if !s.booted && waits_for_boot(msg) {
+        error(mut s, STARTING_MESSAGE)
+    } else {
+        handle(mut s, move msg)
+    }
     while !s.inbox.is_empty() {
         let queued = std.mem.replace(mut s.inbox, [])
         for m in move queued {
@@ -40,6 +47,18 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         if t.id >= toasts_before && t.kind == .Info {
             cmds.after(std.time.seconds(TOAST_SECONDS), .DismissToast(t.id))
         }
+    }
+}
+
+/// Whether `msg` is a learner action that changes data or queues work, which must wait for boot.
+priv fn waits_for_boot(msg: Msg) -> bool {
+    match msg {
+        .SetPanelTab(_) | .CloseSource | .DismissToast(_) => false,
+        .Booted(_) | .ClassLoaded { .. } | .LoadFailed { .. } | .FolderExpanded { .. } | .FileImported { .. } | .ImportFailed { .. } => false,
+        .StreamDelta { .. } | .StreamReset { .. } | .JobDone { .. } | .JobFailed { .. } | .ProviderChecked(_) => false,
+        .SettingsSaved(_) | .KeySaved { .. } | .Saved | .SaveFailed { .. } | .ClassDeleted { .. } | .DeleteFailed { .. } => false,
+        .StartIntake { .. } | .PlanAfterIntake { .. } => false,
+        _ => true,
     }
 }
 
@@ -144,6 +163,8 @@ priv fn handle(mut s: State, move msg: Msg) {
             info(mut s, if has_key { KEY_SAVED_MESSAGE } else { KEY_REMOVED_MESSAGE })
         },
         .Saved => {},
+        .ClassDeleted { class_id } => s.deleting.retain { c => c.id != class_id },
+        .DeleteFailed { class_id, message } => delete_failed(mut s, class_id, message),
         .SaveFailed { class_id, message } => {
             // A class deleted while its work was queued: its writes are refused on purpose.
             if class_id is .Some(id) && !has_summary(s, id) {
@@ -155,7 +176,10 @@ priv fn handle(mut s: State, move msg: Msg) {
             let .Some(d) = take_class(mut s, class_id) else {
                 return
             }
-            run_intake(mut s, mut d, thread_id, message)
+            // The chat may have been deleted while the materials imported.
+            if thread_index(d, thread_id).is_some() {
+                run_intake(mut s, mut d, thread_id, message)
+            }
             put_class(mut s, move d)
         },
         .PlanAfterIntake { class_id, thread_id } => {
@@ -313,7 +337,9 @@ priv fn sort_summaries(mut s: State) {
 // ---------------------------------------------------------------------------------------------
 
 priv fn save_settings(mut s: State) {
-    s.outbox.push(.Io(.SaveSettings(s.settings.clone())))
+    if s.settings_read {
+        s.outbox.push(.Io(.SaveSettings(s.settings.clone())))
+    }
 }
 
 priv fn save_meta(mut s: State, d: ClassData) {
@@ -350,6 +376,7 @@ priv fn touch(mut d: ClassData, now: std.time.Timestamp) {
 priv fn booted(mut s: State, move boot: Boot) {
     s.booted = true
     s.settings = boot.settings.clone()
+    s.settings_read = boot.settings_read
     s.has_key = boot.has_key
     s.ids = IdGen { state: boot.seed }
     s.classes = []
@@ -357,8 +384,8 @@ priv fn booted(mut s: State, move boot: Boot) {
         s.classes.push(summarize(c.meta, c.curriculum, c.progress, s.now))
     }
     sort_summaries(mut s)
-    if boot.error is .Some(e) {
-        error(mut s, e)
+    for problem in boot.problems {
+        error(mut s, problem)
     }
 }
 
@@ -500,8 +527,19 @@ priv fn delete_class(mut s: State, id: str) {
         s.streams.retain { st => st.job_id != job_id }
     }
     s.jobs.retain { j => j.class_id != id }
-    if take_class(mut s, id) is .Some(_) {}
-    s.classes.retain { c => c.id != id }
+    // Its data goes, with the steps waiting for its import and its unsent lesson answers.
+    if take_class(mut s, id) is .Some(d) {
+        for session in d.state.sessions {
+            let prefix = "${session.id}:"
+            s.view.check_drafts.retain { k, _ => !k.starts_with(prefix) }
+        }
+    }
+    drop_class_drafts(mut s, id)
+    if s.classes.find_index({ c => c.id == id }) is .Some(i) {
+        if (try s.classes.remove(i)) is .Ok(row) {
+            s.deleting.push(row)
+        }
+    }
     s.dirty.retain { c => c != id }
     if holds(s.open_class_id, id) {
         s.open_class_id = .None
@@ -510,6 +548,23 @@ priv fn delete_class(mut s: State, id: str) {
         s.view.dock_open = false
     }
     s.outbox.push(.Io(.DeleteClass(id.clone())))
+}
+
+/// The class is still on disk: it comes back to the list, to open again from its files.
+priv fn delete_failed(mut s: State, class_id: str, message: str) {
+    if s.deleting.find_index({ c => c.id == class_id }) is .Some(i) {
+        if (try s.deleting.remove(i)) is .Ok(row) {
+            set_summary(mut s, move row)
+            sort_summaries(mut s)
+        }
+    }
+    error(mut s, "${DELETE_FAILED_MESSAGE}: $message")
+}
+
+/// Composer drafts of a deleted class.
+priv fn drop_class_drafts(mut s: State, class_id: str) {
+    let prefix = chat_draft_key(class_id, .Some(""))
+    s.view.drafts.retain { k, _ => !k.starts_with(prefix) }
 }
 
 // ---------------------------------------------------------------------------------------------

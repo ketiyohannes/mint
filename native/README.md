@@ -14,25 +14,40 @@ Run these in `native/` with `~/.blood/bin` on `PATH`.
 | `blood lint`                        | Style and dead-code lints.                                                  |
 | `blood build mint.main -o out/mint` | Builds the app binary.                                                      |
 | `out/mint --smoke [folder]`         | Runs a whole course headless on the Demo runtime. Never opens a window.     |
-| `out/mint --probe-api`              | Sends one Messages API request with `ANTHROPIC_API_KEY` and prints the result. |
+| `out/mint --probe-api`              | Checks `ANTHROPIC_API_KEY` against the Anthropic API and prints the result; exits 1 unless it is ready. |
 | `out/mint`                          | Opens the app window.                                                       |
 
 Do not run `blood run` or `out/mint` without a flag to check a change: both open a window on your screen.
 
 ### Smoke run
 
-`--smoke` makes a fresh folder under `$TMPDIR` with its own data folder and, unless a folder is given, a Markdown
-fixture to study. It uses the real file system and workers, the Demo provider and an in-memory key store, so it never
+`--smoke` makes a fresh folder under `$TMPDIR` with its own data folder (or uses `MINT_NATIVE_DATA_DIR` as the data
+folder when it is set) and, unless a folder is given, a Markdown fixture to study. It uses the real file system and workers, the Demo provider and an in-memory key store, so it never
 reads or writes the Keychain. It creates a course from the folder, answers the intake, gets a plan, a chat reply and a
-`/quiz`, then takes the first lesson through every phase to its wrap and closes it. Each step prints one line and waits
-at most 60 seconds for the workers. A passing run prints `smoke: ok`, removes its temp folder and exits 0. A failing run
+`/quiz`, then takes the first lesson through every phase to its wrap and closes it. The chat reply must arrive in
+streamed pieces, and the run says how many. Each step prints one line and waits at most 60 seconds for the workers; a
+failure toast (a file that would not import, say) ends the step at once. A passing run prints `smoke: ok`, removes its temp folder and exits 0. A failing run
 prints `smoke: failed at <step>`, keeps the folder for inspection and exits 1.
 
 ### The API key in the window
 
 The Keychain binding is not thread-safe, so the workers use an in-memory copy of the key that the app fills from the
-Keychain at start. Saving or removing a key in Settings writes the Keychain on the window thread first. If the Keychain
-refuses, the change is dropped and a toast reports it.
+Keychain at start. Saving or removing a key in Settings writes the Keychain on the window thread first, then the
+in-memory copy, before any later action can start a model job. If the Keychain refuses, the change is dropped and a
+toast reports it.
+
+### Workers and shutdown
+
+`mint.app.with_workers` runs the window loop beside one IO worker (file writes in order, and imports) and three model
+workers. Each model request gets its own `CancelSource` on the cancel board, so Stop, deleting a chat or class, and
+closing the app reach the runtime mid-request. On close, requests stop, model work is cancelled, and the IO worker
+finishes every queued write before the app exits.
+
+### Boot
+
+Settings and each class are read on their own. A class that cannot be read is hidden and named in a toast; settings
+that cannot be read show the defaults, and changes to them are kept in memory so they never overwrite the file. Until
+boot answers, learner actions are refused and the folder buttons are disabled.
 
 ## Modules
 
@@ -46,9 +61,9 @@ Root namespace `mint`, one folder per module:
 | `sources/`  | PDF, Markdown and text import into sections and blocks; `content.md` rendering.                   |
 | `agent/`    | The `Runtime` service (`runtime.blood`) and its Live (Messages API) and Demo layers.              |
 | `jobs/`     | Prompts, JSON schemas, output checks and Demo answers for each model job.                         |
-| `app/`      | `State`, `Msg` and the pure `update`; the outbox the main loop hands to the IO and model workers. |
+| `app/`      | `State`, `Msg` and the pure `update`; the IO and model workers and the cancel board they share.  |
 | `ui/`       | Screens drawn with `pkg/ui`: sidebar, chat, study dock, sources and lessons panel, settings, the Markdown renderer (`rich.blood`), and `Screen`, which wraps `app.State` with view-only state. |
-| `main.blood`| The window loop, the IO and model workers, and the `--smoke` and `--probe-api` modes.             |
+| `main.blood`| The window loop, the Keychain write-through, and the `--smoke` and `--probe-api` modes.           |
 
 Only `store/` and `agent/` reach the outside world, through services that tests replace (`std.sys.MemFs`,
 `http.Client.Stub`, `CredentialHost.Memory`, the Demo runtime). Model output changes state only after it decodes and

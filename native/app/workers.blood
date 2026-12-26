@@ -4,31 +4,70 @@ namespace mint.app
 // request from `State.outbox` to the worker that runs it. The app forks one IO worker (file work
 // must stay in order) and a few model workers (a long plan must not hold up a chat reply).
 
-/// Model workers the app runs, so a plan, a reply and a check can be written at once.
-pub const MODEL_WORKERS: u64 = 3
+/// The channels between the window loop and its workers, and the cancel board they share.
+pub struct Pipes {
+    pub io: std.sync.Channel<IoRequest>,
+    pub model: std.sync.Channel<ModelRequest>,
+    pub results: std.sync.Channel<Msg>,
+    pub board: Shared<Mutex<CancelBoard>>,
+}
 
-/// Runs file work in order until `jobs` closes.
+pub fn Pipes.new() -> Pipes {
+    Pipes { io: std.sync.Channel.new(0), model: std.sync.Channel.new(0), results: std.sync.Channel.new(0), board: new_cancel_board() }
+}
+
+pub fn Pipes.release(move p: Pipes) {
+    std.sync.Channel.release(move p.io)
+    std.sync.Channel.release(move p.model)
+    std.sync.Channel.release(move p.results)
+    close_cancel_board(move p.board)
+}
+
+/// Runs `body` beside one IO worker and three model workers (so a plan, a reply and a check can be
+/// written at once), then stops them. Every write queued by then is made before this returns: the
+/// requests stop coming, model work is cancelled, the IO worker drains its queue, and only then do
+/// results close. Inline, so `body` runs on the caller's thread with the caller's services (the
+/// window's among them).
+@inline
+pub fn with_workers(dir: mint.store.DataDir, p: Pipes, body: () -> ()) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
+    scope {
+        let io_task = fork { io_worker(dir, p.io, p.results) }
+        let m1 = fork { model_worker(p.model, p.results, p.board) }
+        let m2 = fork { model_worker(p.model, p.results, p.board) }
+        let m3 = fork { model_worker(p.model, p.results, p.board) }
+        body()
+        std.sync.Channel.close(p.io)
+        std.sync.Channel.close(p.model)
+        cancel_all(p.board)
+        std.tasks.Task.join_ok(move io_task)
+        std.tasks.Task.join_ok(move m1)
+        std.tasks.Task.join_ok(move m2)
+        std.tasks.Task.join_ok(move m3)
+        std.sync.Channel.close(p.results)
+    }
+}
+
+/// Runs file work in order until `jobs` closes and is empty. Results nobody reads any more (the
+/// window has closed) are dropped, but the work is still done.
 pub fn io_worker(dir: mint.store.DataDir, jobs: std.sync.Channel<IoRequest>, results: std.sync.Channel<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost } {
     while (try jobs.recv()).ok() is .Some(request) {
-        if results.send(run_io(dir, request)) is .Err(_) {
-            return
-        }
+        if results.send(run_io(dir, request)) is .Err(_) {}
     }
 }
 
 /// Runs model work until `jobs` closes. Stream text goes to `results` as it arrives.
-pub fn model_worker(jobs: std.sync.Channel<ModelRequest>, results: std.sync.Channel<Msg>, board: Shared<Mutex<Set<str>>>) needs { http.Client, ui.desktop.CredentialHost } {
+pub fn model_worker(jobs: std.sync.Channel<ModelRequest>, results: std.sync.Channel<Msg>, board: Shared<Mutex<CancelBoard>>) needs { http.Client, ui.desktop.CredentialHost } {
     while (try jobs.recv()).ok() is .Some(request) {
-        let job_id = if request is .Job(job) { job.id.clone() } else { "" }
-        run_model(request, { id => is_cancelled(board, id) }) { move m =>
-            if results.send(m) is .Err(_) {}
+        with_cancel(board, request_key(request)) { cancel =>
+            run_model(request, cancel) { move m =>
+                if results.send(m) is .Err(_) {}
+            }
         }
-        forget_job(board, job_id)
     }
 }
 
 /// Hands each request to its worker; a stop goes on the cancel board at once.
-pub fn route(move requests: Vec<Request>, io: std.sync.Channel<IoRequest>, model: std.sync.Channel<ModelRequest>, board: Shared<Mutex<Set<str>>>) {
+pub fn route(move requests: Vec<Request>, io: std.sync.Channel<IoRequest>, model: std.sync.Channel<ModelRequest>, board: Shared<Mutex<CancelBoard>>) {
     for r in move requests {
         match move r {
             .Io(x) => {
@@ -38,79 +77,6 @@ pub fn route(move requests: Vec<Request>, io: std.sync.Channel<IoRequest>, model
                 if model.send(x) is .Err(_) {}
             },
             .Cancel(job_id) => cancel_job(board, job_id),
-        }
-    }
-}
-
-/// Runs `State` synchronously: each message is applied, then every request it queued runs at once
-/// and its result is applied, until nothing is left. Tests and headless runs use it in place of the
-/// threaded workers, under `std.sys.MemFs`, a fixed clock and the Demo runtime.
-pub struct Driver {
-    pub state: State,
-    pub dir: mint.store.DataDir,
-    /// While set, model work waits in `held` instead of running, so a test can stop it first.
-    pub hold_model: bool,
-    priv held: Vec<ModelRequest>,
-    /// Jobs the learner stopped.
-    priv cancelled: Set<str>,
-}
-
-/// A driver for a fresh app at `now`, booted from `dir`.
-pub fn Driver.open(dir: mint.store.DataDir, now: std.time.Timestamp) -> Driver needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
-    let d = Driver { state: State.new(now), dir: dir.clone(), hold_model: false, held: [], cancelled: Set.new() }
-    d.drain()
-    d
-}
-
-/// Applies `msg`, then runs everything it led to.
-pub fn Driver.send(mut d: Driver, move msg: Msg) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
-    d.apply(move msg)
-    d.drain()
-}
-
-/// Runs the model work held back by `hold_model`, and what follows from it.
-pub fn Driver.release(mut d: Driver) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
-    d.hold_model = false
-    let held = std.mem.replace(mut d.held, [])
-    for request in move held {
-        d.run_model_request(move request)
-    }
-    d.drain()
-}
-
-priv fn Driver.apply(mut d: Driver, move msg: Msg) {
-    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
-    update(mut d.state, move msg, mut cmds)
-}
-
-priv fn Driver.run_model_request(mut d: Driver, move request: ModelRequest) needs { http.Client, ui.desktop.CredentialHost } {
-    let results: Vec<Msg> = []
-    run_model(request, { id => d.cancelled.contains(id) }) { move m => results.push(m) }
-    for m in move results {
-        d.apply(move m)
-    }
-}
-
-priv fn Driver.drain(mut d: Driver) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, http.Client } {
-    while !d.state.outbox.is_empty() {
-        let requests = std.mem.replace(mut d.state.outbox, [])
-        for r in move requests {
-            match move r {
-                .Io(x) => {
-                    let m = run_io(d.dir, x)
-                    d.apply(move m)
-                },
-                .Model(x) => {
-                    if d.hold_model {
-                        d.held.push(x)
-                    } else {
-                        d.run_model_request(move x)
-                    }
-                },
-                .Cancel(job_id) => {
-                    let _ = d.cancelled.insert(job_id)
-                },
-            }
         }
     }
 }
