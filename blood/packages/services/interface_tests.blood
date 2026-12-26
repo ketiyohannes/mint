@@ -59,3 +59,43 @@ test "an entry this mint cannot read is kept on disk beside the drafts it saves"
         std.r#test.assert_msg(v.get_view("future") is .Some(_), left)
     }
 }
+
+/// The real disk, whose next `failures` saves fail.
+priv layer FailingSaves(move failures: std.sync.Shared<std.sync.Mutex<u64>>): store.Disk needs { store.Disk } {
+    fn save(path: str, bytes: [u8]) fails { store.DiskError } {
+        let refuse = std.sync.Shared.with_mutex(failures) { mut n =>
+            let now = n > 0
+            if now { n -= 1 }
+            now
+        }
+        if refuse { fail store.DiskError { path: path.clone() } }
+        store.Disk.save(path, bytes)?
+    }
+    ..
+}
+
+priv fn retried(root: str) needs { std.sys.Fs, store.Disk, store.SecretStore, std.test.Asserts } {
+    make_class(root, "algebra")
+    let st = services.Store.open(root)
+    let _ = st.start(at0())
+    let _ = st.apply(.Ask { request: model.RequestId { raw: 1 }, op: .Classes(.Load { class: class("algebra") }) }, at0())
+    let _ = st.apply(.Ui { change: .ChatDraft { class: class("algebra"), thread: .None, text: "typed while the disk was full" } }, at0())
+    let first = st.flush()
+    assert first.len() == 1 && first[0] is .SaveFailed { key, .. } && key == "drafts.json"
+    assert st.has_unsaved()
+    // Nothing else changed: the next flush still writes the document whose save failed.
+    let second = st.flush()
+    let left = std.sys.Fs.read_text(st.ui_path(.Drafts)) ?? "<missing>"
+    std.r#test.assert_msg(second.is_empty() && model.Drafts.read(std.json.Value.parse(left) ?? std.json.Value.Null).chat_text(class("algebra"), .None) == "typed while the disk was full", left)
+    assert !st.has_unsaved()
+}
+
+test "an interface document whose save failed is written by the next flush" {
+    provide { std.sys.Host, std.os.Libc, store.Disk.Live, store.SecretStore.Memory } {
+        let dir = std.r#test.TempDir.with_prefix("mint-ui-retry")?
+        let failures = std.sync.Shared.new_mutex(1u64)
+        provide { FailingSaves(failures.share()) } { retried(dir.path()) }
+        std.sync.Shared.release_mutex(move failures)
+        dir.close()?
+    }
+}
