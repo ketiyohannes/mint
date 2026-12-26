@@ -7,7 +7,10 @@ import os from 'node:os'
 
 const [run, input, output] = process.argv.slice(2)
 const ids = new Map()
-const fixed = (u) => { if (!ids.has(u)) ids.set(u, `00000000-0000-4000-8000-${String(ids.size + 1).padStart(12, '0')}`); return ids.get(u) }
+const fixed = (u) => {
+  if (!ids.has(u)) ids.set(u, `00000000-0000-4000-8000-${String(ids.size + 1).padStart(12, '0')}`)
+  return ids.get(u)
+}
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 const user = os.userInfo().username
 let text = fs.readFileSync(input, 'utf8')

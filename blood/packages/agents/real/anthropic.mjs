@@ -22,13 +22,20 @@ const log = (o) => fs.appendFileSync(logFile, JSON.stringify({ t: Date.now(), ..
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 let n = 0
 
-const textOf = (c) => (typeof c === 'string' ? c : (c ?? []).filter((b) => b.type === 'text').map((b) => b.text).join('\n'))
+const textOf = (c) =>
+  typeof c === 'string'
+    ? c
+    : (c ?? [])
+        .filter((b) => b.type === 'text')
+        .map((b) => b.text)
+        .join('\n')
 const systemText = (s) => (typeof s === 'string' ? s : (s ?? []).map((b) => b.text ?? '').join('\n'))
 function firstUserText(msgs) {
-  for (const m of msgs ?? []) if (m.role === 'user') {
-    const t = textOf(m.content)
-    if (t.trim()) return t
-  }
+  for (const m of msgs ?? [])
+    if (m.role === 'user') {
+      const t = textOf(m.content)
+      if (t.trim()) return t
+    }
   return ''
 }
 function lastToolResult(msgs) {
@@ -37,11 +44,15 @@ function lastToolResult(msgs) {
   return last.content.find((b) => b.type === 'tool_result') ?? null
 }
 
-function sse(res, ev, data) { res.write(`event: ${ev}\ndata: ${JSON.stringify({ type: ev, ...data })}\n\n`) }
+function sse(res, ev, data) {
+  res.write(`event: ${ev}\ndata: ${JSON.stringify({ type: ev, ...data })}\n\n`)
+}
 
 async function stream(res, body, plan) {
   res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', 'request-id': `req_${++n}` })
-  sse(res, 'message_start', { message: { id: `msg_${n}`, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 12, output_tokens: 1 } } })
+  sse(res, 'message_start', {
+    message: { id: `msg_${n}`, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 12, output_tokens: 1 } }
+  })
   let i = 0
   for (const block of plan.blocks) {
     if (block.type === 'text') {
@@ -93,21 +104,67 @@ const server = http.createServer((req, res) => {
   req.on('data', (c) => (raw += c))
   req.on('end', async () => {
     let body = {}
-    try { body = raw ? JSON.parse(raw) : {} } catch {}
-    const tools = (body.tools ?? []).map((t) => (t.allowed_domains || t.blocked_domains ? { name: t.name, type: t.type, allowed_domains: t.allowed_domains ?? null, blocked_domains: t.blocked_domains ?? null } : t.name))
-    log({ method: req.method, path: req.url.split('?')[0], key: req.headers['x-api-key'] ?? null, auth: req.headers.authorization ? 'present' : null, model: body.model, stream: !!body.stream, tools, system: systemText(body.system), prompt: firstUserText(body.messages).slice(0, 200), messages: (body.messages ?? []).length, planted: [...new Set(raw.match(/PLANTED-[A-Z-]+MARKER/g) ?? [])] })
+    try {
+      body = raw ? JSON.parse(raw) : {}
+    } catch {}
+    const tools = (body.tools ?? []).map((t) =>
+      t.allowed_domains || t.blocked_domains ? { name: t.name, type: t.type, allowed_domains: t.allowed_domains ?? null, blocked_domains: t.blocked_domains ?? null } : t.name
+    )
+    log({
+      method: req.method,
+      path: req.url.split('?')[0],
+      key: req.headers['x-api-key'] ?? null,
+      auth: req.headers.authorization ? 'present' : null,
+      model: body.model,
+      stream: !!body.stream,
+      tools,
+      system: systemText(body.system),
+      prompt: firstUserText(body.messages).slice(0, 200),
+      messages: (body.messages ?? []).length,
+      planted: [...new Set(raw.match(/PLANTED-[A-Z-]+MARKER/g) ?? [])]
+    })
     const path = req.url.split('?')[0]
     if (req.method === 'POST' && path === '/v1/messages') {
-      if (firstUserText(body.messages).includes('AUTH401')) { res.writeHead(401, { 'content-type': 'application/json' }); res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } })); return }
+      if (firstUserText(body.messages).includes('AUTH401')) {
+        res.writeHead(401, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ type: 'error', error: { type: 'authentication_error', message: 'invalid x-api-key' } }))
+        return
+      }
       const p = plan(body)
       if (body.stream) return stream(res, body, p)
       const text = p.blocks[0]?.type === 'text' ? p.blocks[0].pieces.map((x) => JSON.parse(x)).join('') : 'ok'
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ id: `msg_${++n}`, type: 'message', role: 'assistant', model: body.model, content: [{ type: 'text', text }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 5, output_tokens: 1 } }))
+      res.end(
+        JSON.stringify({
+          id: `msg_${++n}`,
+          type: 'message',
+          role: 'assistant',
+          model: body.model,
+          content: [{ type: 'text', text }],
+          stop_reason: 'end_turn',
+          stop_sequence: null,
+          usage: { input_tokens: 5, output_tokens: 1 }
+        })
+      )
       return
     }
-    if (req.method === 'POST' && path === '/v1/messages/count_tokens') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"input_tokens":12}'); return }
-    if (req.method === 'GET' && path === '/v1/models') { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ data: [{ type: 'model', id: 'claude-standin-1', display_name: 'Stand-in 1', created_at: '2026-01-01T00:00:00Z' }], has_more: false, first_id: 'claude-standin-1', last_id: 'claude-standin-1' })); return }
+    if (req.method === 'POST' && path === '/v1/messages/count_tokens') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end('{"input_tokens":12}')
+      return
+    }
+    if (req.method === 'GET' && path === '/v1/models') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          data: [{ type: 'model', id: 'claude-standin-1', display_name: 'Stand-in 1', created_at: '2026-01-01T00:00:00Z' }],
+          has_more: false,
+          first_id: 'claude-standin-1',
+          last_id: 'claude-standin-1'
+        })
+      )
+      return
+    }
     res.writeHead(404, { 'content-type': 'application/json' })
     res.end('{"type":"error","error":{"type":"not_found_error","message":"stand-in"}}')
   })
