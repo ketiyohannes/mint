@@ -48,3 +48,9 @@ bool mint_slots_taken(uint32_t slot);
 void mint_slots_add(MintSlot *s);
 void mint_slots_remove(MintSlot *s);
 MintSlot *mint_slots_find(uint64_t ident);
+
+// Whether e is one of the app's chords, sent on to the window host as the key it is; a native
+// view that takes keys asks this first, so the app's shortcuts work while it has the keyboard.
+bool mint_slots_forward_chord(uint64_t host, NSEvent *e);
+// The window's views changed; drops.m registers it for drops.
+void mint_drops_window(NSWindow *w, uint64_t host);

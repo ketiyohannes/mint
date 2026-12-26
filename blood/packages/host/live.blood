@@ -1,6 +1,6 @@
-/// `host.Native.Live`: web views in mint's windows, through native/macos/web.m. Every call runs on
-/// the UI thread. PDF pages and the secure field are not built yet: `can` says so, and the app
-/// tells the learner instead of opening them.
+/// `host.Native.Live`: web views, PDF pages and the secure field in mint's windows, through
+/// native/macos/web.m, pdfview.m and secure.m, all placed by slots.m and reporting through
+/// events.m, with drops on every window from drops.m. Every call runs on the UI thread.
 namespace host
 
 pub extern service WebSys {
@@ -32,6 +32,27 @@ pub extern service ViewSys {
     /// Views of every kind open now.
     fn open_count() -> u64 = "mint_host_views_open_count"
     fn dropped() -> u64 = "mint_host_events_dropped"
+    /// The app's chords, for the PDF view and the secure field; web.m keeps its own copy.
+    fn shortcuts(keys: [u32], mods: [u32]) = "mint_host_views_shortcuts"
+}
+
+/// A PDF's pages on a slot, through native/macos/pdfview.m.
+pub extern service PdfViewSys {
+    /// The view's id; 0 when its slot already has a view, -1 for a file that is not a PDF, -2 for
+    /// one that needs a password, -3 for no file that can be read at `path`.
+    fn open(path: [u8], slot: u32, slotted: u32) -> i64 = "mint_host_pdfview_open"
+    fn show_page(view: u64, page: u64) = "mint_host_pdfview_show_page"
+    fn destroy(view: u64) = "mint_host_pdfview_destroy"
+}
+
+/// The secure field on a slot, through native/macos/secure.m.
+pub extern service SecureSys {
+    /// The field's id; 0 when its slot already has a view.
+    fn open(slot: u32, slotted: u32) -> u64 = "mint_host_secure_open"
+    /// Copies what was typed into `buf` and empties the field; answers its length. Longer than
+    /// `buf`, nothing is copied or emptied.
+    fn take(field: u64, mut buf: [u8]) -> u64 = "mint_host_secure_take"
+    fn destroy(field: u64) = "mint_host_secure_destroy"
 }
 
 priv const EVENT_NONE: u64 = 0
@@ -40,6 +61,12 @@ priv const EVENT_LOADED: u64 = 2
 priv const EVENT_ENDED: u64 = 3
 priv const EVENT_NAVIGATED: u64 = 4
 priv const EVENT_PAGE_READ: u64 = 5
+priv const EVENT_PDF_PAGE: u64 = 6
+priv const EVENT_DROPPED: u64 = 7
+priv const EVENT_ENTERED: u64 = 8
+
+/// Room for any key; a longer text is taken with a buffer its size.
+priv const TYPED_BUFFER: u64 = 1024
 
 /// Most messages fit; a longer one is fetched with `again`.
 priv const BODY_BUFFER: u64 = 16_384
@@ -160,22 +187,71 @@ priv fn next_live() -> Option<host.Event> needs { host.ViewSys } {
         return .Some(.Navigated { view, url, title, loading: bits & 1 != 0, back: bits & 2 != 0, forward: bits & 4 != 0 })
     }
     if kind == EVENT_PAGE_READ { return .Some(.PageRead { view, html: text }) }
+    if kind == EVENT_PDF_PAGE { return .Some(.PdfPage { view, page: head[2] }) }
+    if kind == EVENT_ENTERED { return .Some(.Entered { view }) }
+    if kind == EVENT_DROPPED {
+        let x = (head[2].to_f64() / 100.0).to_f32()
+        let y = (head[3].to_f64() / 100.0).to_f32()
+        return .Some(.Dropped { window: view, x, y, items: dropped_items(text) })
+    }
     .None
 }
 
-pub layer host.Native.Live: host.Native needs { host.WebSys, host.ViewSys } {
+/// A drop's items as drops.m writes them: each a kind letter (f file, l link, t text) and its
+/// text, ended by a 0 byte.
+pub fn dropped_items(text: str) -> Vec<host.Dropped> {
+    let out: Vec<host.Dropped> = []
+    let start: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) != 0 { continue }
+        if i > start {
+            let body: str = text[start + 1..i].clone()
+            let k = text.byte(start)
+            if k == 'f' { out.push(.File { path: body }) } else if k == 'l' { out.push(.Link { url: body }) } else if k == 't' { out.push(.Text { text: body }) }
+        }
+        start = i + 1
+    }
+    out
+}
+
+priv fn open_pdf_live(path: str, slot: host.Slot) -> u64 needs { host.PdfViewSys } fails { host.PdfNotShown } {
+    let r = host.PdfViewSys.open(std.bytes.of_str(path).view_of(), slot.raw(), 1)
+    if r >= 0 { return r.to_u64() }
+    if r == -2 { fail host.PdfNotShown.Password }
+    if r == -3 { fail host.PdfNotShown.Missing }
+    fail host.PdfNotShown.NotAPdf
+}
+
+priv fn take_live(field: u64, mut into: Vec<u8>) needs { host.SecureSys } {
+    let buf = Vec.zeroed_u8(TYPED_BUFFER)
+    let n = host.SecureSys.take(field, mut buf)
+    if n > buf.len() {
+        buf = Vec.zeroed_u8(n)
+        n = host.SecureSys.take(field, mut buf)
+        if n > buf.len() { n = 0 }
+    }
+    buf.truncate(n)
+    into = buf
+}
+
+pub layer host.Native.Live: host.Native needs { host.WebSys, host.ViewSys, host.PdfViewSys, host.SecureSys } {
     fn open_web(kind: host.WebKind, slot: Option<host.Slot>) -> u64 { open_live(kind, slot) }
-    fn open_pdf(path: str, slot: host.Slot) -> u64 { let _ = path; let _ = slot; 0 }
-    fn open_secure(slot: host.Slot) -> u64 { let _ = slot; 0 }
+    fn open_pdf(path: str, slot: host.Slot) -> u64 fails { host.PdfNotShown } { open_pdf_live(path, slot)? }
+    fn open_secure(slot: host.Slot) -> u64 { host.SecureSys.open(slot.raw(), 1) }
     fn place(shown: Vec<host.Shown>) { let _ = place_live(shown) }
     fn send(view: u64, run: u64, body: str) { host.WebSys.send(view, run, std.bytes.of_str(body).view_of()) }
     fn navigate(view: u64, url: str) { host.WebSys.navigate(view, std.bytes.of_str(url).view_of()) }
     fn go(view: u64, nav: host.Nav) { host.WebSys.go(view, nav_code(nav)) }
     fn read_page(view: u64) { host.WebSys.read_page(view) }
     fn seek(view: u64, seconds: f64) { host.WebSys.seek(view, seconds) }
-    fn show_page(view: u64, page: u64) { let _ = view; let _ = page }
-    fn take_typed(field: u64, mut into: Vec<u8>) { let _ = field; into.clear() }
-    fn destroy(view: u64) { host.WebSys.destroy(view) }
+    fn show_page(view: u64, page: u64) { host.PdfViewSys.show_page(view, page) }
+    fn take_typed(field: u64, mut into: Vec<u8>) { take_live(field, mut into) }
+    /// Ids are shared by every kind, so only the kind that has `view` acts.
+    fn destroy(view: u64) {
+        host.WebSys.destroy(view)
+        host.PdfViewSys.destroy(view)
+        host.SecureSys.destroy(view)
+    }
     fn next() -> Option<host.Event> { next_live() }
     fn wake_fd() -> i32 { host.ViewSys.wake_fd() }
     fn shortcuts(chords: Vec<host.Chord>) {
@@ -186,8 +262,9 @@ pub layer host.Native.Live: host.Native needs { host.WebSys, host.ViewSys } {
             mods.push(mods_code(c.mods))
         }
         host.WebSys.shortcuts(keys.view_of(), mods.view_of())
+        host.ViewSys.shortcuts(keys.view_of(), mods.view_of())
     }
     fn open_count() -> u64 { host.ViewSys.open_count() }
     fn dropped() -> u64 { host.ViewSys.dropped() }
-    fn can(what: host.Ability) -> bool { what == .WebPages }
+    fn can(what: host.Ability) -> bool { let _ = what; true }
 }

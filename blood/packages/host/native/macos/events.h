@@ -5,7 +5,7 @@
 #import <Foundation/Foundation.h>
 
 // The kinds live.blood reads in an event's head.
-enum { EV_MESSAGE = 1, EV_LOADED = 2, EV_ENDED = 3, EV_NAVIGATED = 4, EV_PAGE_READ = 5 };
+enum { EV_MESSAGE = 1, EV_LOADED = 2, EV_ENDED = 3, EV_NAVIGATED = 4, EV_PAGE_READ = 5, EV_PDF_PAGE = 6, EV_DROPPED = 7, EV_ENTERED = 8 };
 
 @interface MintEvent : NSObject
 @property (nonatomic) uint64_t kind, view, page, run, at, main, bits, titleLength;

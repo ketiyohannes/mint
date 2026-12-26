@@ -11,6 +11,10 @@
 
 void *blood_mac_nswindow(uint64_t host);
 float blood_ui_ui_scale(uint64_t host);
+uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+
+// Blood's host event kind for a key, as the window would have sent it.
+enum { UI_EVENT_KEY = 7 };
 
 enum { PLACE_VISIBLE = 1, PLACE_OVERLAY = 2 };
 
@@ -34,6 +38,46 @@ uint64_t g_next_view = 1;
 static NSMutableDictionary<NSNumber *, MintSlot *> *g_slots;
 static NSMutableDictionary<NSNumber *, NSNumber *> *g_by_slot;
 static uint64_t g_generation = 0;
+static NSArray<NSNumber *> *g_chord_keys, *g_chord_mods;
+
+// ---- app shortcuts while a native view has the keyboard ----
+
+static uint32_t mods_of(NSEventModifierFlags f) {
+    uint32_t m = 0;
+    if (f & NSEventModifierFlagCommand) m |= 1u;
+    if (f & NSEventModifierFlagShift) m |= 2u;
+    if (f & NSEventModifierFlagOption) m |= 4u;
+    if (f & NSEventModifierFlagControl) m |= 8u;
+    return m;
+}
+
+bool mint_slots_forward_chord(uint64_t host, NSEvent *e) {
+    if (e.type != NSEventTypeKeyDown || host == 0 || g_chord_keys.count == 0) return false;
+    NSString *plain = e.charactersIgnoringModifiers.lowercaseString;
+    if (plain.length != 1) return false;
+    uint32_t ch = [plain characterAtIndex:0];
+    uint32_t mods = mods_of(e.modifierFlags);
+    for (NSUInteger i = 0; i < g_chord_keys.count; i++) {
+        if (g_chord_keys[i].unsignedIntValue != ch || g_chord_mods[i].unsignedIntValue != mods) continue;
+        return blood_ui_post_event(host, UI_EVENT_KEY, mods, (int64_t)ch, (int64_t)e.keyCode) == 1;
+    }
+    return false;
+}
+
+void mint_host_views_shortcuts(const uint32_t *keys, size_t nk, const uint32_t *mods, size_t nm) {
+    NSMutableArray *k = [NSMutableArray array], *m = [NSMutableArray array];
+    for (size_t i = 0; i < nk && i < nm; i++) { [k addObject:@(keys[i])]; [m addObject:@(mods[i])]; }
+    g_chord_keys = k;
+    g_chord_mods = m;
+}
+
+// A drop over a view must reach mint, so no view of ours may take it first: WKWebView would load a
+// dropped file in its page, and a text view would insert dropped text. AppKit gives a drop to the
+// deepest registered view, so the window's own registration (drops.m) gets it once these are off.
+static void refuse_drops(NSView *v) {
+    if (v.registeredDraggedTypes.count) [v unregisterDraggedTypes];
+    for (NSView *s in v.subviews) refuse_drops(s);
+}
 
 static void on_window_close(NSNotification *n) {
     NSWindow *w = n.object;
@@ -67,6 +111,7 @@ void mint_slots_frame(MintSlot *s, NSView *content) {
     [rounder addSubview:content];
     s.clipper = clipper;
     s.rounder = rounder;
+    refuse_drops(clipper);
 }
 
 bool mint_slots_taken(uint32_t slot) { return g_by_slot[@(slot)] != nil; }
@@ -150,6 +195,8 @@ static bool place_one(MintSlot *v, uint64_t host, NSView *root, const float *n, 
         v.host = host;
         [v hostChanged];
         v.clipper.mintParents++;
+        // A view may register again when it joins a window.
+        refuse_drops(v.clipper);
         moved = true;
     } else if (!in_order(root, v.clipper, overlay)) {
         [v.clipper removeFromSuperview];
@@ -180,6 +227,10 @@ static bool place_one(MintSlot *v, uint64_t host, NSView *root, const float *n, 
 uint64_t mint_host_place(const uint64_t *windows, size_t nw, const uint32_t *counts, size_t nc, const uint32_t *slots, size_t ns,
                          const float *numbers, size_t nn, const uint32_t *flags, size_t nf) {
     @autoreleasepool {
+        for (size_t w = 0; w < nw; w++) {
+            NSWindow *win = windows[w] ? (__bridge NSWindow *)blood_mac_nswindow(windows[w]) : nil;
+            if (win) mint_drops_window(win, windows[w]);
+        }
         if (!g_slots.count) return 0;
         uint64_t changed = 0;
         uint64_t gen = ++g_generation;
