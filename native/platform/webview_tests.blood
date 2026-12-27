@@ -277,6 +277,9 @@ test "the sandbox page reaches no network: fetches break its content policy and 
     }
 }
 
+priv const PYODIDE_READY_WAIT_MS: u64 = 15000
+priv const PYODIDE_RUN_WAIT_MS: u64 = 90000
+
 priv fn web_test_run(slot: u32, id: str, language: mint.model.CodeLanguage, code: str, tests: str, timeout_ms: u64, wait_ms: u64) -> Option<mint.model.CodeRunResult> needs { WebHost } {
     assert WebHost.send(RUNNER_HANDLE, slot, std.bytes.of_str(run_message(id, language, code, tests, timeout_ms)).view_of()) == 1
     let seen = web_test_wait(RUNNER_HANDLE, slot, wait_ms, { m => runner_message(m) is .Some(.Result { id: got, .. }) && got == id })
@@ -310,14 +313,19 @@ test "the code runner runs JavaScript with its tests, and stops a runaway loop a
     }
 }
 
+// Loading Pyodide compiles about 10 MB of WebAssembly, which takes well over the runner's default
+// 30 s on a busy machine. The budget covers the test's own bounded waits (15 s for the page, 90 s
+// for the run) and a margin, so a page or a run that hangs still fails on its own assert first.
+@timeout(secs: 135)
 test "the code runner runs Python in Pyodide, with no network and no Python on the machine needed" {
     provide { WebHost } {
         let slot: u32 = 44
         assert WebHost.mount(RUNNER_HANDLE, slot, WEB_RUNNER, std.bytes.of_str(WEB_TEST_ROOT).view_of(), std.bytes.of_str(RUNNER_PAGE).view_of()) == 1
-        let _ = web_test_wait(RUNNER_HANDLE, slot, 15000, { m => runner_message(m) == .Some(.Ready) })
+        let ready = web_test_wait(RUNNER_HANDLE, slot, PYODIDE_READY_WAIT_MS, { m => runner_message(m) == .Some(.Ready) })
+        assert ready.any({ m => runner_message(m) == .Some(.Ready) })
         let code = "def scale(v, k):\n    print('scaling', v)\n    return [x * k for x in v]\n"
         let tests = "def test_basic():\n    assert scale([1, 2], 3) == [3, 6], 'scale([1, 2], 3) should be [3, 6]'\n\ndef test_wrong():\n    assert scale([1], 2) == [3], 'one entry'\n"
-        let .Some(r) = web_test_run(slot, "py1", .Python, code, tests, 20000, 90000) else { assert false; return }
+        let .Some(r) = web_test_run(slot, "py1", .Python, code, tests, 20000, PYODIDE_RUN_WAIT_MS) else { assert false; return }
         assert r.error.is_none() && r.ok
         assert r.tests.len() == 2 && r.tests[0].name == "test_basic" && r.tests[0].pass
         assert !r.tests[1].pass && r.tests[1].message == .Some("AssertionError: one entry")
