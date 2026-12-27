@@ -1,22 +1,451 @@
 namespace mint.ui
 
-// Stickies over the reader. Owned by U7.
+// What floats over the study screen (Popovers.tsx): the selection bar, side chats, sticky notes
+// and the glossary term form, with the on-screen state they share (`StickyLocal`) and their
+// messages (`StickyMsg`). Each window is non-modal and moves by its head; the page behind stays
+// usable. Owned by U7.
+//
+// Paths: the layer is `root/marks`; the sticky note `marks/note/frame/panel` (`head`, `quote`,
+// `input`, `save`, `delete`, `close`); the side chat and the term form are in their own files.
 
-/// The annotation whose sticky is open for editing, by id.
+/// A side chat's width, and its size once made bigger (Popovers.tsx `POP_W`, `BIG_W`, `BIG_H`).
+pub const SIDE_W: f32 = 380.0
+pub const SIDE_BIG_W: f32 = 760.0
+pub const SIDE_BIG_H: f32 = 860.0
+/// Hosted text boxes of the floating windows, clear of the other units' slots.
+pub const SIDE_SLOT: u32 = mint.platform.SLOT_TEXT_FIRST + 25
+pub const NOTE_SLOT: u32 = mint.platform.SLOT_TEXT_FIRST + 26
+pub const TERM_SLOT: u32 = mint.platform.SLOT_TEXT_FIRST + 27
+/// The text boxes' keys.
+pub const SIDE_BOX: str = "side-chat-input"
+pub const NOTE_BOX: str = "sticky-note-input"
+pub const TERM_BOX: str = "term-definition"
+/// The sticky note's placeholder.
+pub const NOTE_PLACEHOLDER: str = "Your note, in your own words…"
+/// Room kept between a window and the screen's edge.
+priv const FLOAT_MARGIN: f32 = 24.0
+
+/// Which floating window a drag moves.
+@derive(std.Eq, Copy, Show)
+pub enum Floater {
+    Side,
+    Note,
+    Term,
+}
+
+/// The study screen's floating windows and selection, as the learner leaves them.
 @derive(std.Eq)
 pub struct StickyLocal {
+    /// The annotation whose sticky note is open, by id.
     pub editing: Option<str>,
+    pub note_at: (f32, f32) = sticky_origin(),
+    /// A note was asked for from the selection bar: it opens once the app has made it.
+    pub note_wanted: bool = false,
+    pub side: Option<SideChat> = .None,
+    pub term: Option<TermForm> = .None,
+    /// Where the selection bar points, for the selection it was placed for.
+    pub bar: Option<BarAt> = .None,
+    /// A drag over a PDF page and what it selects.
+    pub page_sel: Option<PageSel> = .None,
+    /// Where the open PDF's marks sit, for source `page_marks_source`; `page_marks_key` is what
+    /// they were found from.
+    pub page_marks: Vec<PageMark> = [],
+    pub page_marks_source: str = "",
+    pub page_marks_key: str = "",
+    /// The main window's size, the pointer's last place and the reader column's place, as last
+    /// laid out: floating windows open beside what they are about.
+    pub vp: (f32, f32) = sticky_vp(),
+    pub pointer: (f32, f32) = sticky_origin(),
+    pub reader_at: Option<ui.Rect> = .None,
+    /// The diagram asks and the notes made that have been acted on.
+    pub ask_seen: u64 = 0,
+    pub created_seen: u64 = 0,
+    /// Counts the windows opened, so each has its own key.
+    pub opened: u64 = 0,
+    /// Where a window was when a drag of its head began.
+    pub drag_from: (f32, f32) = sticky_origin(),
+}
+
+priv fn sticky_origin() -> (f32, f32) {
+    (0.0, 0.0)
+}
+
+/// The main window's size until it is first laid out.
+priv fn sticky_vp() -> (f32, f32) {
+    (1440.0, 920.0)
 }
 
 @derive(std.Eq)
 pub enum StickyMsg {
+    /// Opens the sticky note of annotation `id` (a "✎" pin, a note just made).
     Edit(str),
     Close,
+    NoteSave,
+    NoteDelete,
+    /// A "?" pin: the side chat of that thread.
+    PinThread(str),
+    /// Opens a side chat on `anchor`, in thread `thread_id` when it has one.
+    OpenSide { anchor: mint.model.Anchor, thread_id: Option<str> },
+    SideSend,
+    SideSuggest(str),
+    SideStop,
+    /// Escape: pins a side chat that has a thread as a sticky, else closes it.
+    SideEscape,
+    SideClose,
+    SideExpand,
+    SideSaveNote,
+    SideDelete,
+    SideBack,
+    /// A floating window's head dragged: `start` when the drag begins, then how far it went.
+    Move { which: Floater, start: bool, dx: f32, dy: f32 },
+    Bar(BarAction),
+    TermName(str),
+    TermSubmit,
+    TermClose,
+    /// The pointer over a PDF page, as fractions of it (page 1-based).
+    PageDown { page: u64, x: f32, y: f32 },
+    PageMove { page: u64, x: f32, y: f32 },
+    PageUp { page: u64, x: f32, y: f32 },
 }
 
-priv fn update_sticky(mut s: Screen, move m: StickyMsg) {
+priv fn update_sticky(mut s: Screen, move m: StickyMsg, mut cmds: ui.Cmds<Msg>) {
     match move m {
-        .Edit(id) => s.sticky.editing = .Some(id),
+        .Edit(id) => open_note(mut s, id),
         .Close => s.sticky.editing = .None,
+        .NoteSave => {
+            if s.sticky.editing is .Some(id) {
+                let text = text_value(s.text, NOTE_BOX)
+                app_update(mut s, .Marks(.SetText { id: id.clone(), text }), mut cmds)
+            }
+            s.sticky.editing = .None
+        },
+        .NoteDelete => {
+            if s.sticky.editing is .Some(id) {
+                app_update(mut s, .Marks(.Remove(id.clone())), mut cmds)
+            }
+            s.sticky.editing = .None
+        },
+        .PinThread(id) => {
+            let .Some(d) = marks_class(s) else {
+                return
+            }
+            if d.state.threads.find({ t => t.id == id }) is .Some(t) {
+                open_side(mut s, t.anchor.clone(), .Some(id), pointer_rect(s), mut cmds)
+            }
+        },
+        .OpenSide { anchor, thread_id } => open_side(mut s, anchor, thread_id, pointer_rect(s), mut cmds),
+        .SideSend => {
+            let text = text_value(s.text, SIDE_BOX).trim()
+            if side_send(mut s, text, mut cmds) {
+                set_text(mut s.text, SIDE_BOX, "")
+            }
+        },
+        .SideSuggest(text) => {
+            let _ = side_send(mut s, text, mut cmds)
+        },
+        .SideStop => {
+            if marks_open_thread(s) is .Some(id) {
+                app_update(mut s, .Marks(.StopThread(id)), mut cmds)
+            }
+        },
+        .SideEscape => {
+            pin_side(mut s, mut cmds)
+            s.sticky.side = .None
+        },
+        .SideClose => s.sticky.side = .None,
+        .SideExpand => {
+            let vp = s.sticky.vp
+            if s.sticky.side.clone() is .Some(side) {
+                let grow = !side.expanded
+                let at = if grow { place_expanded(vp, side.x, side.y) } else { (side.x, side.y) }
+                s.sticky.side = .Some(SideChat { expanded: grow, x: at.0, y: at.1, ..side })
+            }
+        },
+        .SideSaveNote => {
+            if s.sticky.side.clone() is .Some(side) && side.thread_id is .Some(id) && !side.saved {
+                app_update(mut s, .Notes(.FromThread(id.clone())), mut cmds)
+                s.sticky.side = .Some(SideChat { saved: true, ..side })
+            }
+        },
+        .SideDelete => {
+            if marks_open_thread(s) is .Some(id) {
+                s.sticky.side = .None
+                app_update(mut s, .DeleteChat(id), mut cmds)
+            }
+        },
+        .SideBack => {
+            let .Some(side) = s.sticky.side.clone() else {
+                return
+            }
+            let .Some(d) = marks_class(s) else {
+                return
+            }
+            let thread: Option<mint.model.Thread> = if side.thread_id is .Some(id) { d.state.threads.find({ t => t.id == id }) } else { .None }
+            if side_parent(d, side, thread) is .Some(parent) {
+                open_side(mut s, parent.anchor.clone(), .Some(parent.id.clone()), .Some(ui.Rect.new(side.x, side.y, 0.0, 0.0)), mut cmds)
+            }
+        },
+        .Move { which, start, dx, dy } => move_floater(mut s, which, start, dx, dy),
+        .Bar(action) => bar_action(mut s, action, mut cmds),
+        .TermName(t) => {
+            if s.sticky.term.clone() is .Some(form) {
+                s.sticky.term = .Some(TermForm { term: t, ..form })
+            }
+        },
+        .TermSubmit => {
+            let .Some(form) = s.sticky.term.clone() else {
+                return
+            }
+            let definition = text_value(s.text, TERM_BOX)
+            if form.term.trim().is_empty() || definition.trim().is_empty() || term_checking(s) {
+                return
+            }
+            s.sticky.term = .Some(TermForm { closing_at: 0, ..form.clone() })
+            app_update(mut s, .Notes(.ProposeTerm { term: form.term.clone(), definition, anchor: .Some(form.anchor.clone()) }), mut cmds)
+        },
+        .TermClose => {
+            s.sticky.term = .None
+            app_update(mut s, .Notes(.ClearTerm), mut cmds)
+        },
+        .PageDown { page, x, y } => {
+            let source_id = if s.reader.doc is .Some(d) { d.source_id.clone() } else { "" }
+            let seq = if s.sticky.page_sel is .Some(p) { p.seq + 1 } else { 1 }
+            s.sticky.page_sel = .Some(PageSel { source_id, page, from: (x, y), to: (x, y), dragging: true, seq })
+            s.sticky.bar = .None
+            // A selection in the text elsewhere goes: one selection at a time.
+            update_text(mut s, .ClearSelection)
+        },
+        .PageMove { page, x, y } => page_drag_to(mut s, page, x, y, true),
+        .PageUp { page, x, y } => page_drag_to(mut s, page, x, y, false),
+    }
+}
+
+priv fn page_drag_to(mut s: Screen, page: u64, x: f32, y: f32, dragging: bool) {
+    let .Some(sel) = s.sticky.page_sel.clone() else {
+        return
+    }
+    if sel.page != page {
+        return
+    }
+    let moved = std.f32.abs(sel.to.0 - x) > 0.0005 || std.f32.abs(sel.to.1 - y) > 0.0005
+    if !moved && dragging {
+        return
+    }
+    let tiny = std.f32.abs(sel.from.0 - x) < 0.002 && std.f32.abs(sel.from.1 - y) < 0.002
+    if !dragging && tiny {
+        // A click, not a drag: whatever was selected on the pages goes.
+        s.sticky.page_sel = .None
+        s.sticky.bar = .None
+        return
+    }
+    s.sticky.page_sel = .Some(PageSel { to: (x, y), dragging, seq: sel.seq + 1, ..sel })
+}
+
+/// The pointer's place as a rectangle with no size, for a window opened from it.
+priv fn pointer_rect(s: Screen) -> Option<ui.Rect> {
+    .Some(ui.Rect.new(s.sticky.pointer.0, s.sticky.pointer.1, 0.0, 0.0))
+}
+
+/// Where a floating window opens (Popovers.tsx `placeNear`): beside `rect`, inside the reader
+/// column when it fits, always on screen.
+pub fn place_near(s: Screen, rect: Option<ui.Rect>) -> (f32, f32) {
+    let vw = s.sticky.vp.0
+    let vh = s.sticky.vp.1
+    let (left, right): (f32, f32) = if s.sticky.reader_at is .Some(r) { (r.x + 8.0, r.x + r.w - 8.0) } else { (12.0, vw - 12.0) }
+    let .Some(r) = rect else {
+        return (std.num.max(12.0, right - SIDE_W), 120.0)
+    }
+    let x: f32 = if r.x + r.w + 16.0 + SIDE_W <= right {
+        r.x + r.w + 16.0
+    } else if r.x - 16.0 - SIDE_W >= left {
+        r.x - 16.0 - SIDE_W
+    } else {
+        std.num.min(right - SIDE_W, std.num.max(left, r.x + r.w / 2.0 - SIDE_W / 2.0))
+    }
+    // Just below the selection when the window has to cover the text column.
+    let overlaps = x < r.x + r.w && x + SIDE_W > r.x
+    let y: f32 = if overlaps { r.y + r.h + 12.0 } else { r.y - 40.0 }
+    if y + 420.0 > vh {
+        y = if overlaps { std.num.max(64.0, r.y - 432.0) } else { vh - 432.0 }
+    }
+    let wide = right - left >= SIDE_W
+    let min_x = if wide { left } else { 12.0 }
+    let max_x = if wide { right - SIDE_W } else { vw - SIDE_W - 12.0 }
+    (std.num.max(min_x, std.num.min(max_x, x)), std.num.max(64.0, y))
+}
+
+/// Where a side chat goes when it grows (Popovers.tsx `placeExpanded`).
+pub fn place_expanded(vp: (f32, f32), x: f32, y: f32) -> (f32, f32) {
+    let w = std.num.min(SIDE_BIG_W, vp.0 - 2.0 * FLOAT_MARGIN)
+    let h = std.num.min(SIDE_BIG_H, vp.1 - 64.0 - FLOAT_MARGIN)
+    (std.num.max(FLOAT_MARGIN, std.num.min(x, vp.0 - FLOAT_MARGIN - w)), std.num.max(64.0, std.num.min(y, vp.1 - FLOAT_MARGIN - h)))
+}
+
+priv fn move_floater(mut s: Screen, which: Floater, start: bool, dx: f32, dy: f32) {
+    let at: (f32, f32) = match which {
+        .Side => if s.sticky.side is .Some(w) { (w.x, w.y) } else { return },
+        .Note => s.sticky.note_at,
+        .Term => if s.sticky.term is .Some(w) { (w.x, w.y) } else { return },
+    }
+    if start {
+        s.sticky.drag_from = at
+        return
+    }
+    let x = std.num.min(s.sticky.vp.0 - 120.0, std.num.max(0.0, s.sticky.drag_from.0 + dx))
+    let y = std.num.min(s.sticky.vp.1 - 60.0, std.num.max(40.0, s.sticky.drag_from.1 + dy))
+    match which {
+        .Side => {
+            if s.sticky.side.clone() is .Some(w) {
+                s.sticky.side = .Some(SideChat { x, y, ..w })
+            }
+        },
+        .Note => s.sticky.note_at = (x, y),
+        .Term => {
+            if s.sticky.term.clone() is .Some(w) {
+                s.sticky.term = .Some(TermForm { x, y, ..w })
+            }
+        },
+    }
+}
+
+/// The open class, if any.
+priv fn sticky_annotation(s: Screen, id: str) -> Option<mint.model.Annotation> {
+    let d = marks_class(s)?
+    d.state.annotations.find({ a => a.id == id })
+}
+
+priv fn open_note(mut s: Screen, id: str) {
+    // A note made from the selection bar was placed by it; a pin's opens beside the pin.
+    if s.sticky.note_wanted {
+        s.sticky.note_wanted = false
+    } else {
+        s.sticky.note_at = place_near(s, pointer_rect(s))
+    }
+    let text = if sticky_annotation(s, id) is .Some(a) { a.text ?? "" } else { "" }
+    set_text(mut s.text, NOTE_BOX, text)
+    focus_box(mut s.text, NOTE_BOX)
+    s.sticky.editing = .Some(id.clone())
+}
+
+/// A floating window's frame over the whole window, its panel `w` wide at `(x, y)`; `head` is a
+/// drag handle for `which`.
+@inline
+priv fn floating(mut v: ui.View<Msg>, key: str, x: f32, y: f32, w: f32, h: ui.Sizing, max_h: f32, l: Look, body: |mut ui.View<Msg>| -> ()) {
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack(key, ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.col("frame", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y }, style: layer }) { mut v =>
+            let panel = v.style(l.large_shadow(ui.Style {
+                overlay: true,
+                blocks_input: true,
+                bg: .Some(l.surface),
+                border_w: 1.0,
+                border: .Some(l.border_strong),
+                radius: 14.0,
+                clip_children: true,
+            }))
+            v.col("panel", ui.Box { w: .Fixed(w), h, max_h, style: panel }) { mut v =>
+                v.describe_dialog()
+                body(mut v)
+            }
+        }
+    }
+}
+
+/// A floating window's head (`.popover-head`): an icon, a title, then `tools`; dragging it moves
+/// window `which`.
+@inline
+priv fn float_head(mut v: ui.View<Msg>, which: Floater, name: IconName, title: str, l: Look, tools: |mut ui.View<Msg>| -> ()) {
+    v.col("head", ui.Box { w: .Fill }) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center, gap: 6.0, pad: ui.Insets { left: 12.0, right: 8.0 } }) { mut v =>
+            v.on_drag({ e =>
+                let start = e.kind == .Start
+                .Some(Msg.Sticky(.Move { which, start, dx: e.x - e.start_x, dy: e.y - e.start_y }))
+            })
+            icon(mut v, "icon", name, 13.0, l.muted)
+            line_text(mut v, "title", title, type_of(l.muted, 12.5, .Regular), 220.0)
+            v.spacer("spacer", .Fill, .Fixed(1.0))
+            tools(mut v)
+        }
+        v.rect("rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.border) }) })
+    }
+}
+
+/// The quoted passage under a head (`.quote-line`), with its left edge in `edge`.
+priv fn quote_line(mut v: ui.View<Msg>, text: str, edge: ui.Color, l: Look, w: f32, max_h: f32) {
+    v.col("quote", ui.Box { w: .Fill, pad: ui.Insets { left: 12.0, right: 12.0, top: 10.0 } }) { mut v =>
+        let st = v.style(ui.Style { bg: .Some(l.surface_2), radii: .Some(ui.CornerRadii { tl: 0.0, tr: 6.0, br: 6.0, bl: 0.0 }), clip_children: true })
+        v.row("line", ui.Box { w: .Fill, max_h, style: st }) { mut v =>
+            v.rect("edge", ui.Box { w: .Fixed(3.0), h: .Fill, style: v.style(ui.Style { bg: .Some(edge) }) })
+            v.col("text", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                let _ = rich_text_in(mut v, "text", "“${marks_plain(text)}”", f_of_look(l), RichOpts { width: std.num.max(60.0, w - 24.0 - 23.0), size: 12.5, color: .Some(l.fg_2) })
+            }
+        }
+    }
+}
+
+/// `text` with the marks Markdown would read escaped, so a quote shows as written.
+priv fn marks_plain(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == '\\' || c == '`' || c == '*' || c == '_' || c == '$' || c == '[' || c == ']' || c == '#' || c == '<' || c == '>' || c == '|' || c == '~' {
+            out.push("\\")
+        }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+/// A frame for drawing with `l` when only the look is at hand.
+priv fn f_of_look(l: Look) -> Frame {
+    Frame { look: l.clone(), titles: Map.new() }
+}
+
+/// The sticky note of the annotation being edited (`NotePopover`).
+priv fn sticky_window(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    let .Some(id) = s.sticky.editing.clone() else {
+        return
+    }
+    let .Some(a) = sticky_annotation(s, id) else {
+        return
+    }
+    let l = f.look
+    let quote = if a.anchor is .Source { quote, .. } { quote.clone() } else { "" }
+    floating(mut v, "note", s.sticky.note_at.0, s.sticky.note_at.1, SIDE_W, .Hug, 0.0, l) { mut v =>
+        float_head(mut v, .Note, .Note, "Sticky note", l) { mut v =>
+            icon_btn(mut v, "delete", .Trash, 13.0, l, .Ready, Msg.Sticky(.NoteDelete))
+            icon_btn(mut v, "close", .X, 13.0, l, .Ready, Msg.Sticky(.Close))
+        }
+        quote_line(mut v, quote, l.note_color, l, SIDE_W, 72.0)
+        v.col("body", ui.Box { w: .Fill, gap: 8.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            let spec = TextSpec {
+                key: NOTE_BOX,
+                slot: NOTE_SLOT,
+                placeholder: NOTE_PLACEHOLDER,
+                on_run: [Msg.Sticky(.NoteSave)],
+                on_escape: [Msg.Sticky(.Close)],
+            }
+            v.col("input", ui.Box { w: .Fill }) { mut v =>
+                let _ = text_box(mut v, s.text, f, spec, .Fill, 80.0, 220.0)
+            }
+            v.row("actions", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.text("hint", "${mint.app.ShortcutId.SaveSticky.label()} to save", v.style(type_of(l.muted, 12.0, .Regular)))
+                v.spacer("spacer", .Fill, .Fixed(1.0))
+                btn(mut v, "save", "Save", l, .Primary, .Sm, true, Msg.Sticky(.NoteSave))
+            }
+        }
+    }
+}
+
+/// Everything U7 floats over the main window: the sticky note, the term form, the side chat and
+/// the selection bar, in that order from the bottom. Call it after the page and before toasts.
+pub fn marks_layer(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    if s.app.open_class_index().is_none() || s.local.settings_open {
+        return
+    }
+    v.stack("marks", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        sticky_window(s, f, mut v)
+        term_window(s, f, mut v)
+        side_window(s, f, mut v)
+        selection_bar(s, f, mut v)
     }
 }
