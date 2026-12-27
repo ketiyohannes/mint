@@ -1,0 +1,154 @@
+namespace store.keychain_tests
+
+/// The account the round trip keeps its made-up secret under.
+priv const ACCOUNT: str = "anthropic"
+
+/// Whether this run is on GitHub's own throwaway Mac, the one place a test may touch a real
+/// Keychain.
+priv fn throwaway_mac(actions: Option<str>, runner: Option<str>) -> bool {
+    actions == .Some("true") && runner == .Some("github-hosted")
+}
+
+test "only GitHub's own throwaway Mac counts as one" {
+    assert throwaway_mac(.Some("true"), .Some("github-hosted"))
+    assert !throwaway_mac(.None, .None)
+    assert !throwaway_mac(.Some("true"), .None)
+    assert !throwaway_mac(.None, .Some("github-hosted"))
+    assert !throwaway_mac(.Some("true"), .Some("self-hosted"))
+    assert !throwaway_mac(.Some("1"), .Some("github-hosted"))
+    assert !throwaway_mac(.Some("TRUE"), .Some("github-hosted"))
+    assert !throwaway_mac(.Some("true"), .Some(""))
+}
+
+/// The secret kept under `service`, as text, or why there is none.
+priv fn read_back(service: str) -> Result<str, store.KeychainError> needs { store.Keychain } {
+    let r = try store.Keychain.read(service, ACCOUNT)
+    match move r {
+        .Ok(s) => .Ok(s.consume({ b => std.text.from_utf8_slice(b) ?? "" }))
+        .Err(e) => .Err(e)
+    }
+}
+
+priv fn wrote(service: str, text: str) -> bool needs { store.Keychain } {
+    let r = try store.Keychain.write(service, ACCOUNT, std.bytes.of_str(text))
+    r.is_ok()
+}
+
+/// Saves, reads back, replaces, lists, deletes and reads a secret that is gone, under `service`
+/// through the Keychain provided, and answers each step that went wrong. It never asserts, so
+/// whatever happens the caller goes on to delete the item.
+priv fn steps(service: str) -> Vec<str> needs { store.Keychain } {
+    let wrong: Vec<str> = []
+    if !wrote(service, "mint-test-first") { wrong.push("save") }
+    if read_back(service) != .Ok("mint-test-first") { wrong.push("read back") }
+    if !wrote(service, "mint-test-second, longer") { wrong.push("replace") }
+    if read_back(service) != .Ok("mint-test-second, longer") { wrong.push("read the replacement") }
+    if (try store.Keychain.exists(service, ACCOUNT)) != .Ok(true) { wrong.push("exists") }
+    if (try store.Keychain.accounts(service)) != .Ok([ACCOUNT]) { wrong.push("list") }
+    if (try store.Keychain.delete(service, ACCOUNT)).is_err() { wrong.push("delete") }
+    if read_back(service) != .Err(.NotFound) { wrong.push("read after delete") }
+    if (try store.Keychain.exists(service, ACCOUNT)) != .Ok(false) { wrong.push("exists after delete") }
+    if (try store.Keychain.accounts(service)) != .Ok([]) { wrong.push("list after delete") }
+    wrong
+}
+
+/// A service name for this run alone, never the app's.
+priv fn test_service() -> str needs { std.sys.Env, std.sys.Random, std.sys.Clock } {
+    let run = std.sys.Env.var_non_empty("GITHUB_RUN_ID") ?? "local"
+    let noise = std.sys.Random.bytes(8) ?? std.bytes.of_str("${std.sys.Clock.now()}")
+    let name = "com.ketiyohannes.mint.blood.keychain-test.$run."
+    for b in noise { std.text.push_u64(mut name, b.to_u64()) }
+    name
+}
+
+/// Appends one line to the file GitHub names in GITHUB_ENV, which later steps of the job show
+/// in their environment, so the log tells a real run from one that did nothing. Never secret.
+priv fn tell_github(line: str) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = std.sys.Env.var_non_empty("GITHUB_ENV") else { return }
+    let _ = try {
+        let fd = std.sys.Fs.open(path, .Append)?
+        let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))
+        std.sys.Fs.close(move fd)?
+        wrote?
+    }
+}
+
+/// On GitHub's throwaway Mac, runs `steps` under a name of its own, deletes the item again and
+/// answers what went wrong; elsewhere asks the Keychain nothing and answers `.None`.
+priv fn on_throwaway_mac() -> Option<Vec<str>> needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, store.Keychain } {
+    if !throwaway_mac(std.sys.Env.var("GITHUB_ACTIONS"), std.sys.Env.var("RUNNER_ENVIRONMENT")) { return .None }
+    let service = test_service()
+    let wrong = steps(service)
+    let _ = try store.Keychain.delete(service, ACCOUNT)
+    if (try store.Keychain.exists(service, ACCOUNT)) != .Ok(false) { wrong.push("left behind") }
+    if wrong.is_empty() {
+        tell_github("MINT_REAL_KEYCHAIN_TEST=passed: saved, read back, replaced, listed and deleted under $service")
+    } else {
+        tell_github("MINT_REAL_KEYCHAIN_TEST=failed: ${std.text.join(wrong, ", ")} under $service")
+    }
+    .Some(wrong)
+}
+
+test "the live Keychain keeps, replaces, lists and deletes a key, on GitHub's throwaway Mac and nowhere else" {
+    provide { std.sys.Host, store.KeychainSys, store.Keychain.Live } {
+        let r = on_throwaway_mac()
+        assert r == .None || r == .Some([])
+    }
+}
+
+priv fn env(pairs: [(str, str)]) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from(pairs)? }
+
+test "off GitHub's throwaway Mac the round trip asks the Keychain nothing" {
+    let cases = [
+        env([])?,
+        env([("GITHUB_ACTIONS", "true")])?,
+        env([("RUNNER_ENVIRONMENT", "github-hosted")])?,
+        env([("GITHUB_ACTIONS", "true"), ("RUNNER_ENVIRONMENT", "self-hosted")])?,
+    ]
+    let kc = store.FakeKeychain.new()
+    provide { std.sys.Host } {
+        for e in cases {
+            provide { std.sys.Env.Fixed(e.clone()), store.Keychain.Fake(kc.share()) } {
+                assert on_throwaway_mac() == .None
+            }
+        }
+    }
+    assert kc.reads() == 0
+    assert kc.count() == 0
+    kc.close()
+}
+
+test "on GitHub's throwaway Mac the round trip passes on a working Keychain, fails on a refusing one, and leaves nothing" {
+    let github = env([("GITHUB_ACTIONS", "true"), ("RUNNER_ENVIRONMENT", "github-hosted")])?
+    let kc = store.FakeKeychain.new()
+    provide { std.sys.Host } {
+        provide { std.sys.Env.Fixed(github.clone()), store.Keychain.Fake(kc.share()) } {
+            assert on_throwaway_mac() == .Some([])
+        }
+        assert kc.reads() == 3
+        assert kc.count() == 0
+        kc.refuse(.Some(.Locked))
+        provide { std.sys.Env.Fixed(github.clone()), store.Keychain.Fake(kc.share()) } {
+            let r = on_throwaway_mac()
+            assert r is .Some(wrong) && wrong.contains("save") && wrong.contains("left behind")
+        }
+    }
+    kc.close()
+}
+
+// The wipes are checked on the fake's own buffers, which only this namespace can reach.
+namespace store
+
+test "the fake Keychain's bytes are zero once a key is replaced, deleted or the fake ends" {
+    let s = FakeState {}
+    let first = fake_keep(mut s, "svc", "anthropic", std.bytes.of_str("sk-one"))
+    assert first.is_empty()
+    let replaced = fake_keep(mut s, "svc", "anthropic", std.bytes.of_str("sk-second"))
+    assert zeroed(replaced, 6)
+    let .Some(deleted) = fake_delete(mut s, "svc", "anthropic") else { assert false; return }
+    assert zeroed(deleted, 9)
+    assert fake_delete(mut s, "svc", "anthropic").is_none()
+    let _ = fake_keep(mut s, "svc", "anthropic", std.bytes.of_str("sk-third"))
+    let ended = fake_end(move s)
+    assert ended.len() == 1 && zeroed(ended[0], 8)
+}

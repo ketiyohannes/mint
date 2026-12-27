@@ -107,16 +107,45 @@ Directories later slices will add, none of which exist yet:
 - Workers get copied inputs and send results back as messages. They never own or hold app
   state.
 
-## What the store does not do yet
+## What the store does
 
-The store here is what S01 needs; S04 completes it. Not yet built: the Keychain layer of the
-secret store (the app has `SecretStore.Unavailable`, so saving a key is refused with Electron's
-message), the profile lock, exports, recovery tested by a crash at every step of a save, and the
-store's golden results against Electron. A corrupt class or settings file is reported as
-`store.Corrupt` and left where it is, where Electron renames it to `.corrupt-<time>` and starts
-again; an unreadable interface document is renamed that way when the state thread starts. An
-entry of an interface document that mint cannot read is left out and kept on disk, and a document
-a newer mint wrote is shown as defaults and never written in that run.
+- **Durable saves.** Every write of a class file, the settings or an interface document goes
+  through `store.Disk`. `Disk.Live` writes a temporary file beside the old one, flushes it through
+  the drive's own cache (`F_FULLFSYNC`), renames it over the old one and flushes the folder, so a
+  crash at any step leaves the old file or the new one, whole. Each save waits for the drive, about
+  8 ms on KT's Mac (provisional), so the store writes only what changed. The /teach exports, which
+  are made again from the state, use `Disk.save_rebuilt`: the same atomic rename with no flush.
+- **Damaged files.** A file that is not JSON is set aside as `<file>.corrupt-<unix ms>` and mint
+  starts it afresh, as Electron does; a `class.json` set aside makes the class missing. A file that
+  is valid JSON in a shape mint does not know, perhaps from a newer mint, is reported as
+  `store.Corrupt` and never written over. Keys mint does not know survive every save.
+- **Class folders** (`ClassStore`) in Electron's layout, and **settings** (`Settings`) cleaned on
+  read and patched in place.
+- **The profile.** `Profile.pick` chooses the data folder: the shipped app's, a source build's own
+  `mint-blood-dev` beside it, or one named by `MINT_USER_DATA` or `MINT_DATA_DIR`. `Profile.lock`
+  takes the data folder's lock before anything is written there and keeps a second copy out.
+- **Secrets.** `SecretStore.Keychain(profile.keychain())` keeps keys in the Keychain under the
+  profile's own name, over `store.Keychain.Live` and `store.KeychainSys`; tests use
+  `SecretStore.Memory`, and the real Keychain is touched only on GitHub's throwaway Mac.
+- **The /teach exports.** `ClassStore.write_exports(class)` writes MISSION, RESOURCES, GLOSSARY,
+  CURRICULUM, CONTENTS, COURSE, `learning-records/`, `notes/` and `reference/` from the class's
+  state, byte for byte as Electron writes them. A file whose text is unchanged is not written
+  again, and what no longer belongs in the three folders is removed. A link there is unlinked and
+  never followed, so nothing outside the class folder is touched. A crash part way, or a power cut,
+  leaves some exports old, empty or missing, never `class.json` or `state/`, and the next call
+  repairs them. The
+  glossary is sorted as Node's `localeCompare` sorts Latin text, from a table derived from ICU;
+  other scripts sort by code point.
+
+Left to S08 and S09: S08 decides when exports are written (Electron waits 400 ms after a change)
+and cancels them when a class is deleted. S09 wires the profile and its lock before the state
+thread starts, and the Keychain: it provides `store.KeychainSys`, `store.Keychain.Live` and
+`store.SecretStore.Keychain(profile.keychain())`, calls `forget_retired` once at start, and keeps
+every call that reaches the Keychain off the state thread. Until then the app runs on
+`SecretStore.Unavailable`, so saving a key is refused with Electron's message. An unreadable
+interface document is renamed at start by the state thread; an entry of one that mint cannot read
+is left out and kept on disk, and a document a newer mint wrote is shown as defaults and never
+written in that run.
 
 ## Importing from Electron
 
@@ -140,7 +169,17 @@ provides it.
 | `packages/model/{golden,ids,interface,records}_tests.blood` | model types against Electron's recorded answers, ids and stamps both ways, interface state as Electron's `localStorage` kept it (a blank draft goes, a check box that leaves the screen stops being shown, both lesson widths, web pages only), records |
 | `packages/policy/links_tests.blood` | finding links as Electron's links.ts does, replayed from its recorded answers |
 | `packages/policy/*_tests.blood` | web address policy: golden, hostile, oracle and parity cases |
-| `packages/store/store_tests.blood` | disk, documents, class folders, settings and the in-memory secret store |
+| `packages/store/classes_tests.blood` | class folders in Electron's layout, files set aside or reported, late writes that never revive a class, unreadable folders |
+| `packages/store/crash_tests.blood` | a crash at every step of a save leaves the old file or the new; a save that does not flush is caught |
+| `packages/store/electron_tests.blood` | class folders Electron wrote open, are edited, and keep their meaning and unknown keys |
+| `packages/store/exports_tests.blood` | the /teach exports against Electron's recorded answers, unchanged files left alone, nothing left behind, a crash at every step and an empty export repaired, no name leaving the class folder, links unlinked and never followed |
+| `packages/store/settings_tests.blood` | settings cleaned and patched as Electron's `SettingsStore.update` answers, in order |
+| `packages/store/profile_tests.blood` | the profile folders, the lock, links where the lock goes, the lock across processes |
+| `packages/store/secrets_tests.blood` | keys read once and held, refusals, retired keys, one key per profile, wiped bytes |
+| `packages/store/keychain_tests.blood` | the live Keychain round trip, only on GitHub's throwaway Mac |
+| `packages/learning/learning_tests.blood` | mastery, reviews and independence against Electron's recorded answers |
+| `packages/learning/{contents,curriculum,quick}_tests.blood` | contents lists, plans and quick courses validated as Electron validates them |
+| `packages/model/slug_tests.blood` | `slugify` and `js_lower` as Electron's |
 | `packages/services/jobs_tests.blood` | job keys and reports |
 | `packages/services/answers_tests.blood` | every request answered exactly once over random command sequences (seeded) |
 | `packages/services/refusals_tests.blood` | a command naming nothing known is refused with its reason and changes nothing |
@@ -170,6 +209,11 @@ provides it.
 | `app/hooks_tests.blood` | the scripted provider, the held disk save, what a failed job shows, a child's environment and folder |
 | `app/started_tests.blood` | interface state from one run is on the desk in the next; an unreadable document is kept aside |
 | `packages/testhost/testhost_tests.blood` | step mapping, blank-frame detection, guard on a null host |
+
+Two tables are generated from Node's own Unicode data: `packages/model/slug_table.blood` by
+`node packages/model/slug_table.mjs` and `packages/learning/letters_table.blood` by
+`node packages/learning/letters_table.mjs`. Each script takes `--check`, which fails when the
+committed table differs from what this Node gives.
 
 The threaded tests prove by order, not by speed: a save, a lock or a child is held until the test
 has seen what it must. A clock only caps how long a failing run waits, or is mint's own deadline,

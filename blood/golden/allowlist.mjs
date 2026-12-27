@@ -2,6 +2,8 @@
 // on every input the unit tests gave it; "tests" keeps only the calls a test file makes itself,
 // for functions whose other callers pass state that a single run makes up (paths, times, ids).
 // "html" answers are stored as a tree of elements and text, so markup formatting is not compared.
+// To replay a function on more inputs than the tests give it, list them in
+// blood/golden/inputs/<module path>.mjs (see blood/scripts/golden --help), not here.
 
 export const MODULES = [
   { path: 'src/main/sources/net.ts', fns: ['dispositionFileName', 'isPrivateAddress', 'domainOf', 'isDomainAllowed'] },
@@ -13,6 +15,13 @@ export const MODULES = [
     fns: ['collapseWhitespace', 'truncateLabel', 'formatTimestamp', 'splitLongText', 'normalizeSections', 'chunkIntoParts', 'wordCount', 'toAgentMarkdown', 'titleFromFileName']
   },
   { path: 'src/main/sources/expand.ts', consts: ['READABLE_EXTENSIONS'] },
+  { path: 'src/main/store/fsutil.ts', fns: ['slugify'] },
+  // Written from a 400 ms timer, so the states the unit tests export depend on timing: only the
+  // fixed inputs in blood/golden/inputs/src/main/store/exports.mjs are replayed.
+  {
+    path: 'src/main/store/exports.ts',
+    fns: ['missionMd', 'curriculumMd', 'contentsMd', 'quickCourseMd', 'resourcesMd', 'glossaryMd', 'recordFileName', 'recordMd', 'noteFileName', 'noteMd'].map((name) => ({ name, from: 'tests' }))
+  },
   {
     path: 'src/main/learning/engine.ts',
     fns: ['emptyProgress', 'isMastered', 'requireChecks', 'recomputeProgress', 'nextTopicId', 'reviewsDue', 'applyCheck', 'applyReviewOutcome', 'computeIndependence', 'appendHistory'],

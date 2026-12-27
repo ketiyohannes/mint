@@ -1,0 +1,700 @@
+namespace store.exports_tests
+
+// The /teach exports written through the store, a class folder in and its files out, compared
+// byte for byte with what Electron's exports.ts made of the same records, as blood/scripts/golden
+// recorded it from blood/golden/inputs/src/main/store/exports.mjs.
+
+priv const ELECTRON: str = "packages/model/testdata/electron"
+
+priv fn parse(t: str) -> std.json.Value { std.json.Value.parse(t) ?? std.json.Value.Null }
+
+priv fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "<missing>" }
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")? }
+    let _ = try { std.sys.write_text(path, text)? }
+}
+
+/// What Electron's exports.ts answered. Read here rather than through the test-only `replay`
+/// package, which the store's registry row does not list.
+priv fn recorded() -> std.json.Value needs { std.sys.Fs } {
+    let start = std.sys.Fs.resolve(".") ?? "."
+    loop (dir: str = start.clone()) {
+        let path = std.path.join(dir, "golden/answers/src/main/store/exports.json")
+        if exists(path) { return parse(read(path)) }
+        let up = std.path.parent(dir) ?? ""
+        if up.is_empty() || up == dir { return std.json.Value.Null }
+        continue(up)
+    }
+}
+
+/// Every recorded call of `name`, each `{ args, returns }`.
+priv fn cases(golden: std.json.Value, name: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let fns = golden.get_view("functions") ?? std.json.Value.Null
+    let f = fns.get_view(name) ?? std.json.Value.Null
+    let list = f.get_view("cases") ?? std.json.Value.Null
+    for i in 0..list.len() { out.push((list.at_view(i) ?? std.json.Value.Null).to_owned()) }
+    out
+}
+
+priv fn arg(c: std.json.Value, i: u64) -> std.json.Value {
+    let args = c.get_view("args") ?? std.json.Value.Null
+    (args.at_view(i) ?? std.json.Value.Null).to_owned()
+}
+
+priv fn returned(c: std.json.Value) -> str { (c.get_view("returns") ?? std.json.Value.Null).as_str() ?? "<no text>" }
+
+priv fn list_of(items: Vec<std.json.Value>) -> std.json.Value {
+    let texts: Vec<str> = []
+    for v in items { texts.push(v.encode()) }
+    parse("[${std.text.join(texts, ",")}]")
+}
+
+/// The text `name` returned for exactly these arguments, by meaning, or `.None` when nothing
+/// was recorded for them.
+priv fn answer(golden: std.json.Value, name: str, args: Vec<std.json.Value>) -> Option<str> {
+    let want = list_of(args)
+    for c in cases(golden, name) {
+        if model.same_meaning(c.get_view("args") ?? std.json.Value.Null, want) { return .Some(returned(c)) }
+    }
+    .None
+}
+
+priv fn id_of(meta: std.json.Value) -> model.Id<model.id.Class> {
+    let raw = (meta.get_view("id") ?? std.json.Value.Null).as_str() ?? "missing"
+    model.Id.of<model.id.Class>(raw)
+}
+
+/// A class folder under `root` holding `meta` as its `class.json`.
+priv fn folder(root: str, meta: std.json.Value) -> model.Id<model.id.Class> needs { std.sys.Fs } {
+    let id = id_of(meta)
+    write(std.path.join(store.ClassStore.open(root).dir(id), "class.json"), meta.encode())
+    id
+}
+
+priv fn put(root: str, id: model.Id<model.id.Class>, file: str, v: std.json.Value) needs { std.sys.Fs } {
+    write(std.path.join(std.path.join(store.ClassStore.open(root).dir(id), "state"), "$file.json"), v.encode())
+}
+
+/// A class every case of a function with no class of its own is written into.
+priv fn fixture() -> std.json.Value {
+    parse("{\"id\":\"class_fixture\",\"title\":\"Fixture\",\"createdAt\":\"2026-01-05T09:00:00.000Z\",\"updatedAt\":\"2026-01-05T09:00:00.000Z\",\"stage\":\"active\",\"mode\":\"course\",\"mission\":{\"topic\":\"\",\"why\":\"\",\"successLooksLike\":[],\"constraints\":[],\"outOfScope\":[]},\"intake\":{\"timeline\":\"\",\"timePerWeek\":\"\",\"sessionLength\":\"\",\"priorExperience\":\"\",\"preferences\":\"\",\"materialsMode\":\"own\"},\"trustedDomains\":[],\"hue\":200}")
+}
+
+/// Every file of the class folder but `class.json`, `state/` and `sources/`, by its path with
+/// `/` between folders.
+priv fn exported(dir: str) -> std.OrderedMap<str, str> needs { std.sys.Fs } {
+    let out: std.OrderedMap<str, str> = std.OrderedMap.new()
+    walk(dir, "", mut out)
+    out
+}
+
+priv fn walk(dir: str, rel: str, mut out: std.OrderedMap<str, str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(if rel.is_empty() { dir.clone() } else { std.path.join(dir, rel) }) ?? []
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        let path = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        if path == "class.json" || path == "state" || path == "sources" { continue }
+        if e.kind == .Dir { walk(dir, path, mut out) } else { out.insert(path.clone(), read(std.path.join(dir, path))) }
+    }
+}
+
+/// Writes the exports of the one class under `root` and answers what the folder then holds.
+priv fn exports_of(root: str, id: model.Id<model.id.Class>) -> std.OrderedMap<str, str> needs { std.sys.Fs, store.Disk } fails {
+    store.DiskError, store.Corrupt, store.NoClass
+} {
+    let cs = store.ClassStore.open(root)
+    cs.write_exports(id)?
+    exported(cs.dir(id))
+}
+
+/// The recorded case's text and the file the store wrote for it, both shown when they differ.
+priv fn same_file(files: std.OrderedMap<str, str>, path: str, want: str) needs { std.test.Asserts } {
+    let got = files.get_cloned(path) ?? "<no $path>"
+    std.r#test.assert_msg(got == want, "$path\n--- written\n$got\n--- Electron\n$want")
+}
+
+/// Every case of a function whose arguments are a class folder: written as one, its export
+/// compared with what Electron returned.
+priv fn each_case(root: str, golden: std.json.Value, name: str, file: str) -> u64 needs { std.sys.Fs, store.Disk, std.test.Asserts } fails {
+    store.DiskError, store.Corrupt, store.NoClass
+} {
+    let n: u64 = 0
+    for c in cases(golden, name) {
+        let at = std.path.join(root, "$name-$n")
+        n += 1
+        let id = match name {
+            "missionMd" => folder(at, arg(c, 0))
+            "resourcesMd" => {
+                let id = folder(at, arg(c, 0))
+                put(at, id, "sources", arg(c, 1))
+                put(at, id, "proposals", arg(c, 2))
+                id
+            }
+            "glossaryMd" => {
+                let id = folder(at, arg(c, 0))
+                put(at, id, "glossary", arg(c, 1))
+                id
+            }
+            "curriculumMd" => {
+                let id = folder(at, fixture())
+                put(at, id, "curriculum", arg(c, 0))
+                put(at, id, "sources", arg(c, 1))
+                id
+            }
+            "contentsMd" => {
+                let id = folder(at, arg(c, 0))
+                put(at, id, "contents", arg(c, 1))
+                put(at, id, "sources", arg(c, 2))
+                id
+            }
+            _ => {
+                let id = folder(at, fixture())
+                put(at, id, "quickCourse", arg(c, 0))
+                id
+            }
+        }
+        same_file(exports_of(at, id)?, file, returned(c))
+    }
+    n
+}
+
+/// Only the files under `prefix`.
+priv fn under(files: std.OrderedMap<str, str>, prefix: str) -> std.OrderedMap<str, str> {
+    let out: std.OrderedMap<str, str> = std.OrderedMap.new()
+    files.for_each { k, v => if k.starts_with(prefix) { out.insert(k.clone(), v.clone()) } }
+    out
+}
+
+/// Each list of records Electron was given, written as `records.json`: `learning-records/` then
+/// holds exactly the files Electron named, each with its text.
+priv fn record_lists(root: str, golden: std.json.Value) -> u64 needs { std.sys.Fs, store.Disk, std.test.Asserts } fails { store.DiskError, store.Corrupt, store.NoClass } {
+    let lists: Vec<str> = []
+    for c in cases(golden, "recordMd") {
+        let l = arg(c, 1).encode()
+        if !lists.contains(l) { lists.push(l) }
+    }
+    for i in 0..lists.len() {
+        let list = parse(lists[i])
+        let at = std.path.join(root, "records-$i")
+        let id = folder(at, fixture())
+        put(at, id, "records", list)
+        let files = under(exports_of(at, id)?, "learning-records/")
+        assert files.len() == list.len()
+        for k in 0..list.len() {
+            let r = (list.at_view(k) ?? std.json.Value.Null).to_owned()
+            let name = answer(golden, "recordFileName", [r.clone()]) ?? "<no name>"
+            same_file(files, name, answer(golden, "recordMd", [r, list.clone()]) ?? "<no text>")
+        }
+    }
+    lists.len()
+}
+
+/// Every note Electron was given, in one `notes.json`: `notes/` and `reference/` then hold
+/// exactly the files Electron named, each with its text.
+priv fn all_notes(root: str, golden: std.json.Value) -> u64 needs { std.sys.Fs, store.Disk, std.test.Asserts } fails { store.DiskError, store.Corrupt, store.NoClass } {
+    let notes: Vec<std.json.Value> = []
+    for c in cases(golden, "noteMd") { notes.push(arg(c, 0)) }
+    let at = std.path.join(root, "notes")
+    let id = folder(at, fixture())
+    put(at, id, "notes", list_of(notes))
+    let files = exports_of(at, id)?
+    assert under(files, "notes/").len() + under(files, "reference/").len() == notes.len()
+    let kinds: Vec<str> = []
+    for c in cases(golden, "noteMd") {
+        let name = answer(golden, "noteFileName", [arg(c, 0)]) ?? "<no name>"
+        same_file(files, name, returned(c))
+        let kind = name.split("/")[0].clone()
+        if !kinds.contains(kind) { kinds.push(kind) }
+    }
+    assert kinds.len() == 2
+    notes.len()
+}
+
+/// The state file `name` of the class folder `dir`, or `fallback` when there is none.
+priv fn state(dir: str, name: str, fallback: str) -> std.json.Value needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(dir, "state"), "$name.json")
+    parse(if exists(path) { read(path) } else { fallback.clone() })
+}
+
+/// Electron's class folder `name`, copied whole under `root`.
+priv fn electron_folder(root: str, name: str) -> model.Id<model.id.Class> needs { std.sys.Fs } {
+    let from = std.path.join(ELECTRON, name)
+    let id = folder(root, parse(read(std.path.join(from, "class.json"))))
+    let dir = store.ClassStore.open(root).dir(id)
+    for sub in ["state", "sources"] { copy(std.path.join(from, sub), std.path.join(dir, sub)) }
+    id
+}
+
+priv fn copy(from: str, to: str) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(from) ?? [] {
+        let src = std.path.join(from, e.name)
+        let dst = std.path.join(to, e.name)
+        if e.kind == .Dir { copy(src, dst) } else { write(dst, read(src)) }
+    }
+}
+
+/// What Electron's `writeExportsUnlocked` writes for the folder, from the recorded answers: every
+/// file by path with its text. A file whose arguments were never recorded reads `<not recorded>`.
+priv fn electron_exports(golden: std.json.Value, dir: str) -> std.OrderedMap<str, str> needs { std.sys.Fs } {
+    let missing = "<not recorded>"
+    let meta = parse(read(std.path.join(dir, "class.json")))
+    let sources = state(dir, "sources", "[]")
+    let out: std.OrderedMap<str, str> = std.OrderedMap.new()
+    out.insert("MISSION.md", answer(golden, "missionMd", [meta.clone()]) ?? missing)
+    out.insert("RESOURCES.md", answer(golden, "resourcesMd", [meta.clone(), sources.clone(), state(dir, "proposals", "[]")]) ?? missing)
+    out.insert("GLOSSARY.md", answer(golden, "glossaryMd", [meta.clone(), state(dir, "glossary", "[]")]) ?? missing)
+    let curriculum = state(dir, "curriculum", "null")
+    if !curriculum.is_null() { out.insert("CURRICULUM.md", answer(golden, "curriculumMd", [curriculum, sources.clone()]) ?? missing) }
+    let quick = state(dir, "quickCourse", "null")
+    if !quick.is_null() { out.insert("COURSE.md", answer(golden, "quickCourseMd", [quick]) ?? missing) }
+    let contents = state(dir, "contents", "null")
+    if !contents.is_null() { out.insert("CONTENTS.md", answer(golden, "contentsMd", [meta.clone(), contents, sources.clone()]) ?? missing) }
+    let records = state(dir, "records", "[]")
+    for i in 0..records.len() {
+        let r = (records.at_view(i) ?? std.json.Value.Null).to_owned()
+        out.insert(answer(golden, "recordFileName", [r.clone()]) ?? missing, answer(golden, "recordMd", [r, records.clone()]) ?? missing)
+    }
+    let notes = state(dir, "notes", "[]")
+    for i in 0..notes.len() {
+        let n = (notes.at_view(i) ?? std.json.Value.Null).to_owned()
+        out.insert(answer(golden, "noteFileName", [n.clone()]) ?? missing, answer(golden, "noteMd", [n]) ?? missing)
+    }
+    out
+}
+
+/// Electron's folder `name` exported by the store holds exactly the files Electron writes for it.
+priv fn whole_folder(root: str, golden: std.json.Value, name: str) -> std.OrderedMap<str, str> needs { std.sys.Fs, store.Disk, std.test.Asserts } fails {
+    store.DiskError, store.Corrupt, store.NoClass
+} {
+    let at = std.path.join(root, name)
+    let id = electron_folder(at, name)
+    let got = exports_of(at, id)?
+    let want = electron_exports(golden, store.ClassStore.open(at).dir(id))
+    let names: Vec<str> = []
+    want.for_each { k, v =>
+        names.push(k.clone())
+        same_file(got, k, v)
+    }
+    got.for_each { k, _ => std.r#test.assert_msg(names.contains(k), "$name: $k is not among Electron's exports") }
+    got
+}
+
+priv fn teach_files(root: str) needs { std.sys.Fs, store.Disk, std.test.Asserts } fails { store.DiskError, store.Corrupt, store.NoClass } {
+    let golden = recorded()
+    assert golden.get_view("module") == .Some(std.json.Value.Str { value: "src/main/store/exports.ts" })
+    assert each_case(root, golden, "missionMd", "MISSION.md")? >= 9
+    assert each_case(root, golden, "resourcesMd", "RESOURCES.md")? >= 9
+    assert each_case(root, golden, "glossaryMd", "GLOSSARY.md")? >= 18
+    assert each_case(root, golden, "curriculumMd", "CURRICULUM.md")? >= 4
+    assert record_lists(root, golden)? >= 2
+    assert all_notes(root, golden)? >= 8
+    let course = whole_folder(root, golden, "course")?
+    for f in ["MISSION.md", "CURRICULUM.md", "RESOURCES.md", "GLOSSARY.md"] { assert course.get_view(f).is_some() }
+    assert under(course, "learning-records/").len() >= 1 && under(course, "notes/").len() >= 2
+    for name in ["bare", "older"] { let _ = whole_folder(root, golden, name)? }
+}
+
+test "[F-021.1] MISSION, CURRICULUM, RESOURCES, GLOSSARY, learning-records/, notes/ and reference/ are written as Electron writes them" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-exports")?
+        let r: Option<()> = try teach_files(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+priv fn mode_files(root: str) needs { std.sys.Fs, store.Disk, std.test.Asserts } fails { store.DiskError, store.Corrupt, store.NoClass } {
+    let golden = recorded()
+    assert each_case(root, golden, "contentsMd", "CONTENTS.md")? >= 3
+    assert each_case(root, golden, "quickCourseMd", "COURSE.md")? >= 21
+    let simple = whole_folder(root, golden, "simple")?
+    assert simple.get_view("CONTENTS.md").is_some() && simple.get_view("COURSE.md").is_none()
+    let quick = whole_folder(root, golden, "quick")?
+    assert quick.get_view("COURSE.md").is_some() && quick.get_view("CONTENTS.md").is_none()
+    // Each goes again once its list or course is gone; a plan's file stays, as in Electron.
+    for (name, file, gone) in [("simple", "CONTENTS.md", "contents"), ("quick", "COURSE.md", "quickCourse"), ("course", "CURRICULUM.md", "curriculum")] {
+        let at = std.path.join(root, "gone-$name")
+        let id = electron_folder(at, name)
+        let cs = store.ClassStore.open(at)
+        cs.write_exports(id)?
+        let _ = try { std.sys.Fs.remove(std.path.join(std.path.join(cs.dir(id), "state"), "$gone.json"))? }
+        let after = exports_of(at, id)?
+        assert after.get_view(file).is_some() == (name == "course")
+    }
+}
+
+test "[F-021.2] CONTENTS for a simple class and COURSE for a quick course are written as Electron writes them" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-modes")?
+        let r: Option<()> = try mode_files(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+/// The real disk, writing down the path of every save, flushed or not.
+priv layer Saves(move log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): store.Disk needs { store.Disk } {
+    fn save(path: str, bytes: [u8]) fails { store.DiskError } {
+        store.Disk.save(path, bytes)?
+        std.sync.Shared.with_mutex(log) { mut l => l.push(path.clone()) }
+    }
+    fn save_rebuilt(path: str, bytes: [u8]) fails { store.DiskError } {
+        store.Disk.save_rebuilt(path, bytes)?
+        std.sync.Shared.with_mutex(log) { mut l => l.push(path.clone()) }
+    }
+    ..
+}
+
+priv fn saved(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>) -> Vec<str> {
+    let out: Vec<str> = []
+    std.sync.Shared.with_mutex(log) { mut l =>
+        for p in l { out.push(p.clone()) }
+        l.clear()
+    }
+    out
+}
+
+priv fn edit_state(dir: str, name: str, from: str, to: str) needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(dir, "state"), "$name.json")
+    write(path, read(path).replace(from, to))
+}
+
+priv fn only_changes(root: str, log: std.sync.Shared<std.sync.Mutex<Vec<str>>>) needs { std.sys.Fs, store.Disk } fails {
+    store.DiskError, store.Corrupt, store.NoClass
+} {
+    let id = electron_folder(root, "course")
+    let cs = store.ClassStore.open(root)
+    let dir = cs.dir(id)
+    write(std.path.join(dir, "my-plan.txt"), "mine")
+    let meta = read(std.path.join(dir, "class.json"))
+    let first = exports_of(root, id)?
+    assert saved(log).len() == first.len() - 1
+    let notes = under(first, "notes/")
+    assert notes.len() == 2 && under(first, "learning-records/").len() == 1
+
+    assert exports_of(root, id)? == first
+    assert saved(log).is_empty()
+
+    edit_state(dir, "notes", "\"title\": \"My summary\"", "\"title\": \"My renamed summary\"")
+    write(std.path.join(dir, "notes/mine.md"), "a learner's own file")
+    write(std.path.join(dir, "notes/old/deep.md"), "left by an earlier note")
+    write(std.path.join(dir, "reference/stale.md"), "no reference note now")
+    let renamed = exports_of(root, id)?
+    let wrote = saved(log)
+    assert wrote.len() == 1 && wrote[0].contains("/notes/my-renamed-summary-")
+    let left = under(renamed, "notes/")
+    let new_name = "notes/${wrote[0].split("/notes/")[1]}"
+    assert left.len() == 2 && left.get_view(new_name).is_some()
+    left.for_each { k, _ => assert !k.starts_with("notes/my-summary-") && k != "notes/mine.md" && !k.starts_with("notes/old") }
+    assert !exists(std.path.join(dir, "notes/old")) && !exists(std.path.join(dir, "reference"))
+
+    write(std.path.join(std.path.join(dir, "state"), "records.json"), "[]")
+    edit_state(dir, "glossary", "Eigenspace", "Eigen space")
+    let fewer = exports_of(root, id)?
+    let again = saved(log)
+    assert again.len() == 1 && again[0].ends_with("/GLOSSARY.md")
+    assert under(fewer, "learning-records/").is_empty() && !exists(std.path.join(dir, "learning-records"))
+    assert fewer.get_cloned("my-plan.txt") == .Some("mine")
+    assert read(std.path.join(dir, "class.json")) == meta
+}
+
+test "exports rewrite only the files whose text changed and leave nothing behind of a renamed or deleted note or record" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-exports-diff")?
+        let log = std.sync.Shared.new_mutex<Vec<str>>([])
+        let r: Option<()> = provide { Saves(log.share()) } { try only_changes(dir.path(), log) }
+        std.sync.Shared.release_mutex(move log)
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+priv fn gone_class(root: str) -> bool needs { std.sys.Fs, store.Disk } {
+    let cs = store.ClassStore.open(root)
+    let id = model.Id.of<model.id.Class>("class_gone")
+    let refused = try {
+        cs.write_exports(id)?
+        false
+    } catch {
+        store.NoClass { class } => class == id
+        store.DiskError { .. } => false
+        store.Corrupt { .. } => false
+    }
+    refused && !exists(cs.dir(id)) && (std.sys.Fs.list(root) ?? []).is_empty()
+}
+
+test "the exports of a class that is gone fail NoClass and write nothing" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-exports-gone")?
+        let ok = gone_class(dir.path())
+        dir.close()?
+        assert ok
+    }
+}
+
+/// The real disk until `left` saves, folders made and removals have happened; then every one
+/// fails, as if mint had stopped there.
+priv layer CrashAfter(move left: std.sync.Shared<std.sync.Mutex<u64>>): store.Disk needs { store.Disk } {
+    fn save(path: str, bytes: [u8]) fails { store.DiskError } {
+        if !step(left) { fail store.DiskError { path: path.clone() } }
+        store.Disk.save(path, bytes)?
+    }
+    fn save_rebuilt(path: str, bytes: [u8]) fails { store.DiskError } {
+        if !step(left) { fail store.DiskError { path: path.clone() } }
+        store.Disk.save_rebuilt(path, bytes)?
+    }
+    fn make_dir(path: str) fails { store.DiskError } {
+        if !step(left) { fail store.DiskError { path: path.clone() } }
+        store.Disk.make_dir(path)?
+    }
+    fn remove_tree(path: str) fails { store.DiskError } {
+        if !step(left) { fail store.DiskError { path: path.clone() } }
+        store.Disk.remove_tree(path)?
+    }
+    ..
+}
+
+priv fn step(left: std.sync.Shared<std.sync.Mutex<u64>>) -> bool {
+    std.sync.Shared.with_mutex(left) { mut n =>
+        let go = n > 0
+        if go { n -= 1 }
+        go
+    }
+}
+
+/// Electron's course with the exports of its first state, then a renamed note, a deleted
+/// record, a changed glossary and mission, and a quick course: every kind of change at once.
+priv fn stale(root: str) -> model.Id<model.id.Class> needs { std.sys.Fs, store.Disk } {
+    let id = electron_folder(root, "course")
+    let cs = store.ClassStore.open(root)
+    let _: Option<()> = try cs.write_exports(id)
+    let dir = cs.dir(id)
+    edit_state(dir, "notes", "\"title\": \"My summary\"", "\"title\": \"Renamed\"")
+    write(std.path.join(std.path.join(dir, "state"), "records.json"), "[]")
+    edit_state(dir, "glossary", "Eigenspace", "Eigen space")
+    write(std.path.join(dir, "class.json"), read(std.path.join(dir, "class.json")).replace("\"Linear algebra\"", "\"Linear algebra, again\""))
+    write(std.path.join(std.path.join(dir, "state"), "quickCourse.json"), read(std.path.join(ELECTRON, "quick/state/quickCourse.json")))
+    id
+}
+
+/// `class.json` and every file under `state/`, by path.
+priv fn kept(dir: str) -> std.OrderedMap<str, str> needs { std.sys.Fs } {
+    let out: std.OrderedMap<str, str> = std.OrderedMap.new()
+    out.insert("class.json", read(std.path.join(dir, "class.json")))
+    for e in std.sys.Fs.list(std.path.join(dir, "state")) ?? [] { out.insert(e.name.clone(), read(std.path.join(dir, "state/${e.name}"))) }
+    out
+}
+
+priv fn crash_at(root: str, k: u64, want: std.OrderedMap<str, str>) -> bool needs { std.sys.Fs, store.Disk, std.test.Asserts } {
+    let at = std.path.join(root, "crash-$k")
+    let id = stale(at)
+    let cs = store.ClassStore.open(at)
+    let before = kept(cs.dir(id))
+    let left = std.sync.Shared.new_mutex(k)
+    let r: Option<()> = provide { CrashAfter(left.share()) } { try cs.write_exports(id) }
+    std.sync.Shared.release_mutex(move left)
+    let done = r.is_some()
+    let untouched = kept(cs.dir(id)) == before
+    let repaired: Option<std.OrderedMap<str, str>> = try exports_of(at, id)
+    let whole = repaired is .Some(files) && files == want
+    std.r#test.assert_msg(untouched && whole, "crash after $k steps: untouched $untouched, repaired $whole")
+    done
+}
+
+priv fn crashes(root: str) -> u64 needs { std.sys.Fs, store.Disk, std.test.Asserts } fails { store.DiskError, store.Corrupt, store.NoClass } {
+    let clean = std.path.join(root, "clean")
+    let id = stale(clean)
+    let want = exports_of(clean, id)?
+    assert want.get_view("COURSE.md").is_some() && under(want, "learning-records/").is_empty()
+    // After a power cut an export may be empty, as it is not flushed: the next write fills it.
+    let dir = store.ClassStore.open(clean).dir(id)
+    let empty: Vec<str> = []
+    want.for_each { k, _ => if k.ends_with(".md") { empty.push(k.clone()) } }
+    for k in empty { write(std.path.join(dir, k), "") }
+    assert exports_of(clean, id)? == want
+    loop (k: u64 = 0) {
+        if crash_at(root, k, want) || k > 64 { return k }
+        continue(k + 1)
+    }
+}
+
+test "a crash part way through the exports never touches class.json or state, and the next write repairs every export, also one left empty" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-exports-crash")?
+        let r: Option<u64> = try crashes(dir.path())
+        dir.close()?
+        assert r is .Some(steps) && steps > 3 && steps <= 64
+    }
+}
+
+priv fn escapes(root: str) needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.Corrupt, store.NoClass } {
+    let at = std.path.join(root, "inside")
+    let id = folder(at, fixture())
+    let rec = "{\"id\":\"lr_N\",\"number\":N,\"slug\":\"SLUG\",\"title\":\"t\",\"body\":\"b\",\"evidence\":\"\",\"kind\":\"understanding\",\"createdAt\":\"2026-01-05T09:00:00.000Z\"}"
+    let list: Vec<str> = []
+    let slugs = ["../../../../outside", "a\\u0000b", "x/../y", "..", "fine", "/rooted", "two//slashes/./here"]
+    for i in 0..slugs.len() { list.push(rec.replace("N", "${i + 1}").replace("SLUG", slugs[i])) }
+    put(at, id, "records", parse("[${std.text.join(list, ",")}]"))
+    let files = under(exports_of(at, id)?, "learning-records/")
+    let names: Vec<str> = []
+    files.for_each { k, _ => names.push(k.clone()) }
+    assert names == ["learning-records/0005-fine.md", "learning-records/0006-/rooted.md", "learning-records/0007-two/slashes/here.md"]
+    let top: Vec<str> = []
+    for e in std.sys.Fs.list(root) ?? [] { top.push(e.name.clone()) }
+    assert top == ["inside"]
+    assert (std.sys.Fs.list(std.path.join(at, "classes")) ?? []).len() == 1
+}
+
+test "a record whose file name would leave its folder is left out, and the others are written" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-exports-escape")?
+        let r: Option<()> = try escapes(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+/// Every file under `dir`, by path, read through no link: what a learner keeps outside the class.
+priv fn tree(dir: str) -> std.OrderedMap<str, str> needs { std.sys.Fs } {
+    let out: std.OrderedMap<str, str> = std.OrderedMap.new()
+    tree_into(dir, "", mut out)
+    out
+}
+
+priv fn tree_into(dir: str, rel: str, mut out: std.OrderedMap<str, str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(if rel.is_empty() { dir.clone() } else { std.path.join(dir, rel) }) ?? []
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for e in entries {
+        let path = if rel.is_empty() { e.name.clone() } else { "$rel/${e.name}" }
+        match e.kind {
+            .Dir => tree_into(dir, path, mut out)
+            .Symlink => out.insert(path.clone(), "<link>")
+            _ => out.insert(path.clone(), read(std.path.join(dir, path)))
+        }
+    }
+}
+
+priv fn is_link(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try std.sys.Fs.lstat(path)
+    st is .Some(s) && s.kind is .Symlink
+}
+
+/// No link stands anywhere under `dir`.
+priv fn no_links(dir: str) -> bool needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Symlink { return false }
+        if e.kind is .Dir && !no_links(path) { return false }
+    }
+    true
+}
+
+/// A class with a note, a reference note and three records, one of them in a folder of its own.
+priv fn linked_class(at: str) -> model.Id<model.id.Class> needs { std.sys.Fs } {
+    let id = folder(at, fixture())
+    let rec = "{\"id\":\"lr_N\",\"number\":N,\"slug\":\"SLUG\",\"title\":\"t\",\"body\":\"b\",\"evidence\":\"\",\"kind\":\"understanding\",\"createdAt\":\"2026-01-05T09:00:00.000Z\"}"
+    let list: Vec<str> = []
+    let slugs = ["x", "y", "kept/in-a-folder"]
+    for i in 0..slugs.len() { list.push(rec.replace("N", "${i + 1}").replace("SLUG", slugs[i])) }
+    put(at, id, "records", parse("[${std.text.join(list, ",")}]"))
+    let note = "{\"id\":\"note_ID\",\"classId\":\"class_fixture\",\"kind\":\"KIND\",\"title\":\"TITLE\",\"body\":\"Mine.\",\"authoredBy\":\"learner\",\"createdAt\":\"2026-01-05T09:00:00.000Z\",\"updatedAt\":\"2026-01-05T09:00:00.000Z\"}"
+    let a = note.replace("ID", "aaaaaa").replace("KIND", "note").replace("TITLE", "Summary")
+    let b = note.replace("ID", "bbbbbb").replace("KIND", "reference").replace("TITLE", "Paper")
+    put(at, id, "notes", parse("[$a,$b]"))
+    id
+}
+
+priv fn links(root: str) needs { std.sys.Fs, store.Disk, std.test.Asserts } fails { store.DiskError, store.Corrupt, store.NoClass, std.sys.IoError } {
+    let clean = std.path.join(root, "clean")
+    let want = exports_of(clean, linked_class(clean))?
+
+    let outside = std.path.join(root, "outside")
+    write(std.path.join(outside, "vault/mine.md"), "a learner's own note")
+    write(std.path.join(outside, "vault/summary-aaaaaa.md"), "the learner's version, named like an export")
+    write(std.path.join(outside, "vault/inner/deep.md"), "deeper")
+    write(std.path.join(outside, "deep/in-a-folder.md"), "named like the record in a folder")
+    write(std.path.join(outside, "deep/other.md"), "beside it")
+    write(std.path.join(outside, "record.md"), "a file an export's name links to")
+    write(std.path.join(outside, "stray.md"), "a file a stray link points to")
+    write(std.path.join(outside, "course.md"), "a file COURSE.md links to")
+    write(std.path.join(outside, "mission.md"), "a file MISSION.md links to")
+    let before = tree(outside)
+
+    let at = std.path.join(root, "class")
+    let id = linked_class(at)
+    let dir = store.ClassStore.open(at).dir(id)
+    std.sys.Fs.make_dir_all(std.path.join(dir, "learning-records/0002-y.md"))?
+    write(std.path.join(dir, "learning-records/0002-y.md/inner.txt"), "a folder where an export goes")
+    std.sys.Fs.symlink(std.path.join(outside, "vault"), std.path.join(dir, "notes"))?
+    std.sys.Fs.symlink(std.path.join(outside, "nothing-here"), std.path.join(dir, "reference"))?
+    std.sys.Fs.symlink(std.path.join(outside, "deep"), std.path.join(dir, "learning-records/0003-kept"))?
+    std.sys.Fs.symlink(std.path.join(outside, "record.md"), std.path.join(dir, "learning-records/0001-x.md"))?
+    std.sys.Fs.symlink(std.path.join(outside, "stray.md"), std.path.join(dir, "learning-records/stray.md"))?
+    std.sys.Fs.symlink(std.path.join(outside, "course.md"), std.path.join(dir, "COURSE.md"))?
+    std.sys.Fs.symlink(std.path.join(outside, "mission.md"), std.path.join(dir, "MISSION.md"))?
+
+    let got = exports_of(at, id)?
+    std.r#test.assert_msg(tree(outside) == before, "a file outside the class folder changed")
+    assert got == want
+    assert no_links(dir) && !is_link(std.path.join(dir, "COURSE.md")) && !exists(std.path.join(dir, "COURSE.md"))
+    assert read(std.path.join(outside, "course.md")) == "a file COURSE.md links to"
+}
+
+test "a link in the export folders or at an export is unlinked and never followed, so nothing outside the class folder changes" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-exports-links")?
+        let r: Option<()> = try links(dir.path())
+        dir.close()?
+        assert r.is_some()
+    }
+}
+
+/// The real disk, which cannot say what stands at a path holding `blind`.
+priv layer Blind(blind: str): store.Disk needs { store.Disk } {
+    fn entry(path: str) -> store.EntryKind fails { store.DiskError } {
+        if path.contains(blind) { fail store.DiskError { path: path.clone() } }
+        store.Disk.entry(path)?
+    }
+    ..
+}
+
+priv fn refused(cs: store.ClassStore, id: model.Id<model.id.Class>) -> Option<str> needs { store.Disk } {
+    try {
+        cs.write_exports(id)?
+        .None
+    } catch {
+        store.DiskError { path } => .Some(path)
+        store.NoClass { .. } => .None
+        store.Corrupt { .. } => .None
+    }
+}
+
+priv fn unsure(root: str) -> bool needs { std.sys.Fs, store.Disk, std.test.Asserts } {
+    let id = linked_class(root)
+    let cs = store.ClassStore.open(root)
+    let dir = cs.dir(id)
+    write(std.path.join(dir, "notes/unknown.md"), "the disk cannot say what this is")
+    write(std.path.join(dir, "CONTENTS.md/mine.txt"), "a folder named like an export, at the top")
+    let failed = provide { Blind("unknown") } { refused(cs, id) }
+    std.r#test.assert_msg(failed is .Some(p) && p.ends_with("notes/unknown.md"), "an entry the disk cannot describe fails the call")
+    assert read(std.path.join(dir, "notes/unknown.md")) == "the disk cannot say what this is"
+    assert read(std.path.join(dir, "CONTENTS.md/mine.txt")) == "a folder named like an export, at the top"
+    assert exists(std.path.join(dir, "notes/summary-aaaaaa.md")) && exists(std.path.join(dir, "MISSION.md"))
+    let _ = try { std.sys.Fs.remove(std.path.join(dir, "MISSION.md"))? }
+    write(std.path.join(dir, "MISSION.md/mine.txt"), "a folder where MISSION.md goes")
+    let blocked = refused(cs, id)
+    blocked is .Some(p) && p.ends_with("MISSION.md") && read(std.path.join(dir, "MISSION.md/mine.txt")) == "a folder where MISSION.md goes"
+}
+
+test "an entry the disk cannot describe, or a folder at the top of the class where an export goes, is left alone and fails the call" {
+    provide { std.sys.Host, store.Disk.Live } {
+        let dir = std.r#test.TempDir.with_prefix("mint-store-exports-unsure")?
+        let ok = unsure(dir.path())
+        dir.close()?
+        assert ok
+    }
+}

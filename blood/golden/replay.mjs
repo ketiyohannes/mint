@@ -5,17 +5,8 @@ import path from 'node:path'
 import { vi } from 'vitest'
 import { MODULES, fnSpec } from './allowlist.mjs'
 import { fixClock } from './clock.mjs'
-import { REPO, decode, encode, tidy } from './serialize.mjs'
-
-// New ids count up in the order async work happens to run, which can change between runs; within
-// one input they are renamed in order of first use, so the same input always reads the same.
-function canonicalIds(text) {
-  const seen = new Map()
-  return text.replace(/\b([a-z]+)_([0-9a-f]{8}0000)\b/g, (id, prefix) => {
-    if (!seen.has(id)) seen.set(id, prefix + '_' + String(seen.size + 1).padStart(12, '0'))
-    return seen.get(id)
-  })
-}
+import { loadInputs } from './inputs.mjs'
+import { REPO, canonicalIds, decode, encode, tidy } from './serialize.mjs'
 
 function records() {
   const dir = process.env.GOLDEN_RECORD_DIR
@@ -118,6 +109,7 @@ function layout(file) {
 export async function replay(env) {
   fixClock()
   const by = records()
+  const extra = await loadInputs()
   const out = process.env.GOLDEN_OUT
   for (const m of MODULES.filter((x) => (x.env ?? 'node') === env)) {
     const mod = await import(path.join(REPO, m.path))
@@ -125,12 +117,19 @@ export async function replay(env) {
     for (const c of m.consts ?? []) file.constants[c] = encode(mod[c])
     const cases = async (key, from, call) => {
       const rec = by[m.path + '#' + key]
-      const inputs = [...(rec?.[from === 'tests' ? 'tests' : 'any'] ?? new Map())].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      const recorded = rec?.[from === 'tests' ? 'tests' : 'any'] ?? new Map()
+      const inputs = [...recorded].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      // Extra inputs go after the recorded ones, so adding one never moves a recorded case.
+      for (const x of extra.get(m.path + '#' + key) ?? []) {
+        if (recorded.has(x.text)) throw new Error('golden: ' + x.at + ' repeats a recorded case')
+        inputs.push([x.text, x.args, x.at])
+      }
       const list = []
       let unreplayable = 0
-      for (const [text, args] of inputs) {
+      for (const [text, args, at] of inputs) {
         // An instance was only named when recorded, so it cannot be rebuilt; a job's harness is swapped for a Demo one.
         if (text.includes('"$":"instance"') && !(m.jobs && !JSON.stringify(args.slice(1)).includes('"$":"instance"'))) {
+          if (at) throw new Error('golden: ' + at + ' holds an instance of a class, which replay cannot rebuild')
           unreplayable++
           continue
         }
@@ -157,10 +156,18 @@ export async function replay(env) {
       for (const [name, schema] of Object.entries(mod))
         if (name.endsWith('Schema') && typeof schema?.safeParse === 'function') {
           file.constants[name] = toStrictJsonSchema(schema)
-          await cases(name + '.safeParse', 'any', async ([input]) => {
+          const check = (input) => {
             const r = schema.safeParse(input)
             return encode(r.success ? { accepts: r.data } : { refuses: r.error.issues.map((i) => ({ path: i.path, code: i.code, message: i.message })) })
-          })
+          }
+          await cases(name + '.safeParse', 'any', async ([input]) => check(input))
+          // Raw JSON text, read the way mint reads a harness's output (TextDecoder: bad bytes become
+          // U+FFFD, a leading BOM is dropped), then parsed. "throws" means JSON.parse refused it.
+          if (extra.has(m.path + '#' + name + '.fromText'))
+            await cases(name + '.fromText', 'any', async ([bytes]) => {
+              const parsed = await answer(() => JSON.parse(new TextDecoder().decode(bytes)))
+              return parsed.throws ? parsed : check(parsed.returns)
+            })
         }
     }
     const target = path.join(out, m.path.replace(/\.tsx?$/, '.json'))

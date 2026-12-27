@@ -5,6 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { MODULES } from './allowlist.mjs'
+import { loadInputs } from './inputs.mjs'
 import { REPO } from './serialize.mjs'
 
 const usage = () => `usage: blood/scripts/golden [--check]
@@ -15,6 +16,14 @@ function again on every distinct input, with the clock, random numbers and ids f
 the answers under blood/golden/answers/, one JSON file per module, plus answers/index.json with
 the number of cases per function and the functions the tests never called. HTML answers are kept
 as elements and text, and KaTeX as its TeX, so formatting is not compared.
+
+To add inputs the tests do not give, write blood/golden/inputs/<module path>.mjs, for example
+inputs/src/main/store/fsutil.mjs for src/main/store/fsutil.ts. Its default export maps a function
+name to a list of inputs, each the list of arguments: export default { slugify: [['A b', 10], ['c']] }
+calls slugify('A b', 10) and slugify('c'). They are answered after the recorded ones, by the same
+code. For a schema, XSchema.safeParse takes values and XSchema.fromText one raw JSON text (a string,
+or a Uint8Array for bytes that are not UTF-8); its answer "throws" when JSON.parse refuses the text.
+An unknown module or function, or an input that repeats another or a recorded case, stops the run.
 
 --check  Regenerate into a temporary folder and fail on any difference from blood/golden/answers.
          A changed answer means today's app changed; regenerate and get the change reviewed.
@@ -90,8 +99,9 @@ function explain(savedFile, newFile) {
   return (lines.length > 20 ? [...lines.slice(0, 20), '  and ' + (lines.length - 20) + ' more'] : lines).join('\n')
 }
 
-export function golden(argv) {
+export async function golden(argv) {
   const check = argv.includes('--check')
+  await loadInputs()
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'mint-golden-'))
   try {
     const rec = path.join(work, 'calls')
@@ -135,7 +145,7 @@ if (unknown.length) {
   process.exit(2)
 }
 try {
-  process.exit(golden(argv))
+  process.exit(await golden(argv))
 } catch (e) {
   console.error('golden: ' + e.message)
   process.exit(1)

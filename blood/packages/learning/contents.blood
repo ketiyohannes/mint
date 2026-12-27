@@ -1,0 +1,64 @@
+/// Turning the list a model wrote of what a simple class's materials contain into the class's
+/// contents. Ported from Electron's `src/main/learning/contents.ts`: every item has a title no
+/// other item has, ids are unique and kept while a title stays (the chat that explains an item
+/// is found by its id), and references point at real sources and sections.
+namespace learning
+
+/// The list as the model wrote it, already checked against its schema by `agents`.
+@derive(Eq, Show, std.Json)
+pub struct RawContents {
+    pub summary: str
+    pub items: Vec<learning.RawContentsItem>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RawContentsItem {
+    pub title: str
+    pub summary: str
+    pub sources: Vec<learning.RawContentsRef>
+}
+
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct RawContentsRef {
+    pub source_id: str
+    pub section: str
+}
+
+/// More than this is a table of contents, not a list to pick from.
+priv const MAX_ITEMS: u64 = 60
+priv const MAX_REFS: u64 = 3
+
+/// The class's contents at `now_ms` from the model's list; an item keeps the id it had in
+/// `previous` while its title stays.
+pub fn validate_contents(raw: learning.RawContents, sources: [learning.SourceIndex], previous: Option<model.Contents>, now_ms: i64) -> model.Contents {
+    let previous_ids: Map<str, str> = Map.new()
+    if previous is .Some(p) {
+        for it in p.items { previous_ids.insert(model.js_lower(it.title), "${it.id.text()}") }
+    }
+    let by_id: Map<str, u64> = Map.new()
+    for i in 0..sources.len() { by_id.insert("${sources[i].id.text()}", i) }
+    let used: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    let items: Vec<model.ContentsItem> = []
+    for r in raw.items {
+        if items.len() >= MAX_ITEMS { break }
+        let title = model.squash(r.title, 120)
+        let key = model.js_lower(title)
+        if title.is_empty() || seen.contains(key) { continue }
+        seen.insert(key.clone())
+        let id = unique_id(previous_ids.lookup(key) ?? model.slugify(title, 40), mut used)
+        let refs: Vec<model.SourceRef> = []
+        for x in r.sources {
+            let .Some(i) = by_id.lookup(model.js_trim(x.source_id)) else { continue }
+            let s = sources[i]
+            let section = learning.match_section(x.section, s.section_labels) ?? s.section_labels.get_cloned(0) ?? ""
+            let twice = false
+            for y in refs { if y.source_id == s.id && y.section == section { twice = true } }
+            if !twice { refs.push(model.SourceRef { source_id: s.id.clone(), section }) }
+            if refs.len() >= MAX_REFS { break }
+        }
+        items.push(model.ContentsItem { id: model.Id.of<model.id.Item>(id), title, summary: model.squash(r.summary, 400), sources: refs })
+    }
+    model.Contents { updated_at: model.Stamp.from_unix_ms(now_ms), summary: model.squash(raw.summary, 600), items }
+}

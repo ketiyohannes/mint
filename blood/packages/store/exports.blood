@@ -1,0 +1,659 @@
+/// The /teach exports: Markdown mint writes into each class folder from its state, so the folder
+/// stays a workspace the learner can open and read. State stays the source of truth; mint owns
+/// these files and writes over them, as Electron does.
+///
+/// ```text
+/// classes/<id>/MISSION.md, RESOURCES.md, GLOSSARY.md   always
+/// classes/<id>/CURRICULUM.md                         once there is a plan; never removed
+/// classes/<id>/CONTENTS.md                           a simple class's list, while there is one
+/// classes/<id>/COURSE.md                             a quick course, while there is one
+/// classes/<id>/learning-records/<nnnn>-<slug>.md     one per learning record
+/// classes/<id>/notes/<slug>-<id>.md, reference/..    one per note, by its kind
+/// ```
+namespace store
+
+/// One file of the exports: its path in the class folder, with `/` between folders, and its text.
+priv struct Export {
+    path: str
+    text: str
+}
+
+/// The folders the exports own entirely: anything in them that is not an export is removed.
+priv const EXPORT_FOLDERS: [str; 3] = ["learning-records", "notes", "reference"]
+
+/// Writes the class's exports from what is on disk, as Electron's `writeExportsUnlocked` does: a
+/// file whose text is unchanged is not written again, and what no longer belongs in the three
+/// export folders is removed, so a renamed note leaves nothing behind. A record whose file name
+/// would hold `..` or a NUL is left out, so no name leaves the class folder (Electron refuses
+/// it and stops part way). A link in the export folders, or at an export, is unlinked and never
+/// followed, so nothing outside the class folder is written, listed or removed. Every file that
+/// can be written is; the first that cannot fails the call with `DiskError` once the rest are
+/// done.
+///
+/// Exports are saved with `Disk.save_rebuilt`, atomic but not flushed, since they are made again
+/// from the state; nothing here writes `class.json` or `state/`. A crash part way leaves some
+/// exports old, missing or stale, and a power cut may leave one empty; the next call starts
+/// again from the state and repairs them all. Fails `NoClass`, writing nothing, for a class that
+/// is gone.
+pub fn ClassStore.write_exports(cs: store.ClassStore, class: model.Id<model.id.Class>) needs { store.Disk } fails {
+    store.DiskError, store.Corrupt, store.NoClass
+} {
+    let meta = cs.meta(class)?.value
+    let sources = cs.state<Vec<model.SourceMeta>>(class, .Sources, [])?.value
+    let proposals = cs.state<Vec<model.SourceProposal>>(class, .Proposals, [])?.value
+    let curriculum = cs.state<Option<model.Curriculum>>(class, .Curriculum, .None)?.value
+    let contents = cs.state<Option<model.Contents>>(class, .Contents, .None)?.value
+    let quick = cs.state<Option<model.QuickCourse>>(class, .QuickCourse, .None)?.value
+    let glossary = cs.state<Vec<model.GlossaryTerm>>(class, .Glossary, [])?.value
+    let records = cs.state<Vec<model.LearningRecord>>(class, .Records, [])?.value
+    let notes = cs.state<Vec<model.NoteDoc>>(class, .Notes, [])?.value
+
+    let files: Vec<store.Export> = []
+    files.push(store.Export { path: "MISSION.md", text: mission_md(meta) })
+    files.push(store.Export { path: "RESOURCES.md", text: resources_md(meta, sources, proposals) })
+    files.push(store.Export { path: "GLOSSARY.md", text: glossary_md(meta, glossary) })
+    if curriculum is .Some(c) { files.push(store.Export { path: "CURRICULUM.md", text: curriculum_md(c, sources) }) }
+    let gone: Vec<str> = []
+    if quick is .Some(q) { files.push(store.Export { path: "COURSE.md", text: quick_course_md(q) }) } else { gone.push("COURSE.md") }
+    if contents is .Some(c) { files.push(store.Export { path: "CONTENTS.md", text: contents_md(meta, c, sources) }) } else { gone.push("CONTENTS.md") }
+    for r in records {
+        if safe_path(record_file_name(r)) is .Some(path) { files.push(store.Export { path, text: record_md(r, records) }) }
+    }
+    for n in notes {
+        if safe_path(note_file_name(n)) is .Some(path) { files.push(store.Export { path, text: note_md(n) }) }
+    }
+
+    let dir = cs.dir(class)
+    let first: Option<store.DiskError> = .None
+    for f in files {
+        if f.path.contains("/") && !cs.has(class) { fail store.NoClass { class: class.clone() } }
+        keep_first(mut first, try write_export(dir, f))
+    }
+    for name in gone { keep_first(mut first, try remove_file(std.path.join(dir, name))) }
+    let keep: Set<str> = Set.new()
+    let folders: Set<str> = Set.new()
+    for f in files {
+        let _ = keep.insert(std.text.lower(f.path))
+        let parts = f.path.split("/")
+        let at: str = ""
+        for i in 0..parts.len() - 1 {
+            if i > 0 { at.push("/") }
+            at.push(parts[i])
+            let _ = folders.insert(std.text.lower(at))
+        }
+    }
+    for name in EXPORT_FOLDERS { sweep(dir, name, keep, folders, mut first) }
+    if move first is .Some(e) { fail e }
+}
+
+priv fn keep_first(mut first: Option<store.DiskError>, move r: Result<(), store.DiskError>) {
+    if move r is .Err(e) { keep_error(mut first, move e) }
+}
+
+priv fn keep_error(mut first: Option<store.DiskError>, move e: store.DiskError) {
+    if first.is_none() { first = .Some(e) }
+}
+
+/// Writes one export unless the file holds its text already. Inside the export folders, every
+/// folder on the way must be a real one: a link, a file or anything else standing there is
+/// removed first, a link by unlinking it, and so is a folder where the file goes. Nothing is
+/// written, read or removed through a link. At the top of the class folder, which is not
+/// mint's alone, a folder where the file goes fails the write. The caller checks first that the
+/// class still has its `class.json`, so a late write never brings a deleted class back.
+priv fn write_export(dir: str, f: store.Export) needs { store.Disk } fails { store.DiskError } {
+    let parts = f.path.split("/")
+    let at = dir.clone()
+    for i in 0..parts.len() - 1 {
+        at = std.path.join(at, parts[i])
+        match store.Disk.entry(at)? {
+            .Folder => {}
+            .Missing => store.Disk.make_dir(at)?
+            _ => {
+                store.Disk.remove_tree(at)?
+                store.Disk.make_dir(at)?
+            }
+        }
+    }
+    let path = std.path.join(dir, f.path)
+    match store.Disk.entry(path)? {
+        .File => {
+            if store.Disk.lookup_text(path)? is .Some(old) {
+                if old == f.text && !old.contains("\u{FFFD}") { return }
+            }
+        }
+        .Missing => {}
+        .Link => {}
+        _ => {
+            if parts.len() == 1 { fail store.DiskError { path } }
+            store.Disk.remove_tree(path)?
+        }
+    }
+    store.Disk.save_rebuilt(path, std.bytes.of_str(f.text))?
+}
+
+/// Removes a file or a link at `path`, a link by unlinking it; anything else there is the
+/// learner's and stays.
+priv fn remove_file(path: str) needs { store.Disk } fails { store.DiskError } {
+    let kind = store.Disk.entry(path)?
+    if kind == .File || kind == .Link { store.Disk.remove_tree(path)? }
+}
+
+/// Removes what in the export folder `rel` is neither an export file nor a real folder holding
+/// one, and the folder itself when it holds none. A link is unlinked, never followed, so nothing
+/// outside the class folder is listed or removed. An entry the disk cannot describe is left as
+/// it is, and its `DiskError` kept in `first`. Names are compared without case, as macOS's disks
+/// compare them.
+priv fn sweep(dir: str, rel: str, keep: Set<str>, folders: Set<str>, mut first: Option<store.DiskError>) needs { store.Disk } {
+    let path = std.path.join(dir, rel)
+    let k = match try store.Disk.entry(path) {
+        .Ok(k) => k
+        .Err(e) => {
+            keep_error(mut first, move e)
+            return
+        }
+    }
+    if k == .Missing { return }
+    if k != .Folder || !folders.contains(std.text.lower(rel)) {
+        keep_first(mut first, try store.Disk.remove_tree(path))
+        return
+    }
+    let list = match try store.Disk.list(path) {
+        .Ok(l) => l
+        .Err(e) => {
+            keep_error(mut first, move e)
+            return
+        }
+    }
+    for name in list {
+        let child = "$rel/$name"
+        let low = std.text.lower(child)
+        let at = std.path.join(dir, child)
+        let c = match try store.Disk.entry(at) {
+            .Ok(c) => c
+            .Err(e) => {
+                keep_error(mut first, move e)
+                continue
+            }
+        }
+        if c == .File && keep.contains(low) { continue }
+        if c == .Folder && folders.contains(low) {
+            sweep(dir, child, keep, folders, mut first)
+            continue
+        }
+        keep_first(mut first, try store.Disk.remove_tree(at))
+    }
+}
+
+/// `rel` with empty and `.` parts dropped, as Node's `path.join` drops them, or `.None` when it
+/// holds `..` (which Electron's `writeExport` refuses) or a NUL.
+priv fn safe_path(rel: str) -> Option<str> {
+    if rel.contains("..") || rel.contains("\u{0}") { return .None }
+    let parts: Vec<str> = []
+    for p in rel.split("/") {
+        if !p.is_empty() && p != "." { parts.push(p.clone()) }
+    }
+    if parts.is_empty() { return .None }
+    .Some(std.text.join(parts, "/"))
+}
+
+/// Electron's `list`: one line per item, or `- (none yet)`.
+priv fn list_md(items: [str]) -> str {
+    if items.is_empty() { return "- (none yet)" }
+    let lines: Vec<str> = []
+    for i in items { lines.push("- $i") }
+    std.text.join(lines, "\n")
+}
+
+priv fn or_text(s: str, fallback: str) -> str { if s.is_empty() { fallback.clone() } else { s.clone() } }
+
+priv fn mission_md(meta: model.ClassMeta) -> str {
+    let m = meta.mission
+    let constraints: Vec<str> = []
+    for c in m.constraints { if !c.is_empty() { constraints.push(c.clone()) } }
+    if !meta.intake.time_per_week.is_empty() { constraints.push("Time: ${meta.intake.time_per_week}") }
+    if !meta.intake.timeline.is_empty() { constraints.push("Timeline: ${meta.intake.timeline}") }
+    let topic = or_text(m.topic, meta.title)
+    let why = or_text(m.why, "(not stated yet)")
+    "# Mission: $topic\n\n## Why\n$why\n\n## Success looks like\n${list_md(m.success_looks_like)}\n\n## Constraints\n${list_md(constraints)}\n\n## Out of scope\n${list_md(m.out_of_scope)}\n"
+}
+
+/// The title of the source with that id, or the id when the source is gone.
+priv fn source_title(sources: [model.SourceMeta], id: model.Id<model.id.Source>) -> str {
+    for s in sources { if s.id == id { return s.title.clone() } }
+    id.text().to_owned()
+}
+
+/// `Title (section); Title (section)`.
+priv fn refs_md(refs: [model.SourceRef], sources: [model.SourceMeta]) -> str {
+    let out: Vec<str> = []
+    for r in refs { out.push("${source_title(sources, r.source_id)} (${r.section})") }
+    std.text.join(out, "; ")
+}
+
+priv fn curriculum_md(c: model.Curriculum, sources: [model.SourceMeta]) -> str {
+    let lines: Vec<str> = ["# Curriculum (v${c.version})", "", c.summary.clone(), ""]
+    if c.project is .Some(p) {
+        lines.push("**Project:** ${p.title}: ${p.deliverable}")
+        lines.push("")
+    }
+    if !c.cadence.is_empty() {
+        lines.push("**Cadence:** ${c.cadence}")
+        lines.push("")
+    }
+    if !c.assumptions.is_empty() {
+        lines.push("## Assumptions")
+        for a in c.assumptions { lines.push("- $a") }
+        lines.push("")
+    }
+    for i in 0..c.milestones.len() {
+        let m = c.milestones[i]
+        lines.push("## Milestone ${i + 1}: ${m.title}")
+        lines.push("Deliverable: ${m.deliverable}")
+        lines.push("")
+        for t in m.topics {
+            lines.push("### ${t.title}")
+            lines.push(t.objective.clone())
+            if !t.prerequisites.is_empty() {
+                let ids: Vec<str> = []
+                for p in t.prerequisites { ids.push(p.text().to_owned()) }
+                lines.push("- Prerequisites: ${std.text.join(ids, ", ")}")
+            }
+            if !t.sources.is_empty() { lines.push("- Read: ${refs_md(t.sources, sources)}") }
+            if !t.practice.is_empty() { lines.push("- Practice: ${t.practice}") }
+            if !t.gate.is_empty() { lines.push("- Gate: ${t.gate}") }
+            lines.push("")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn contents_md(meta: model.ClassMeta, c: model.Contents, sources: [model.SourceMeta]) -> str {
+    let items: Vec<str> = []
+    for i in c.items {
+        let line = "- **${i.title}**: ${i.summary}"
+        if !i.sources.is_empty() { line.push("\n  Read: ${refs_md(i.sources, sources)}") }
+        items.push(line)
+    }
+    let list = if items.is_empty() { "(nothing listed yet)" } else { std.text.join(items, "\n") }
+    "# ${meta.title} Contents\n\n${c.summary}\n\n$list\n"
+}
+
+/// `s.replace(/\s+/g, ' ')`, with JavaScript's white space.
+priv fn one_line(s: str) -> str {
+    let out: str = ""
+    let space = false
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if model.is_js_space(d.c) {
+            if !space { out.push(" ") }
+            space = true
+        } else {
+            out.push(s[i..i + d.len])
+            space = false
+        }
+        i += d.len
+    }
+    out
+}
+
+priv fn quick_course_md(c: model.QuickCourse) -> str {
+    let parts: Vec<str> = []
+    for i in 0..c.sections.len() {
+        let s = c.sections[i]
+        let body = s.body.clone() ?? "(not written yet)"
+        parts.push("## ${i + 1}. ${s.title}\n\n$body")
+    }
+    "# ${c.title}\n\n${c.summary}\n\n_${model.reading_time(c.minutes)} to read. Written by mint from this request: ${one_line(c.request)}_\n\n${std.text.join(parts, "\n\n")}\n"
+}
+
+priv fn kind_text(k: model.SourceKind) -> str {
+    match k {
+        .Pdf => "pdf"
+        .Web => "web"
+        .Youtube => "youtube"
+        .Markdown => "markdown"
+        .Text => "text"
+        .Docx => "docx"
+        .Html => "html"
+    }
+}
+
+priv fn resources_md(meta: model.ClassMeta, sources: [model.SourceMeta], proposals: [model.SourceProposal]) -> str {
+    let entries: Vec<str> = []
+    for s in sources {
+        let url = s.url.clone() ?? ""
+        let name = if url.is_empty() { s.title.clone() } else { "[${s.title}]($url)" }
+        let by = if s.origin == .User { "yours" } else { "found by mint" }
+        let line = "- $name (${kind_text(s.kind)}, $by)"
+        let why = s.why.clone() ?? ""
+        if !why.is_empty() { line.push("\n  $why") }
+        entries.push(line)
+    }
+    let knowledge = if entries.is_empty() { "- (no sources yet)" } else { std.text.join(entries, "\n") }
+    let domains: Vec<str> = []
+    for d in meta.trusted_domains { domains.push("- $d") }
+    let rejected: Vec<str> = []
+    for p in proposals { if p.status == .Rejected { rejected.push("- ${p.title} (${p.domain})") } }
+    let tail = if rejected.is_empty() { "" } else { "\n## Rejected suggestions\n${std.text.join(rejected, "\n")}\n" }
+    "# ${meta.title} Resources\n\n## Knowledge\n$knowledge\n\n## Trusted domains\n${std.text.join(domains, "\n")}\n$tail"
+}
+
+priv fn glossary_md(meta: model.ClassMeta, terms: [model.GlossaryTerm]) -> str {
+    let order: Vec<(u64, Vec<u64>)> = []
+    for i in 0..terms.len() { order.push((i, collation_key(terms[i].term))) }
+    order.sort_by { a, b => collate(a.1, b.1) }
+    let entries: Vec<str> = []
+    for o in order {
+        let t = terms[o.0]
+        let entry = "**${t.term}**:\n${t.definition}"
+        if !t.avoid.is_empty() { entry.push("\n_Avoid_: ${std.text.join(t.avoid, ", ")}") }
+        entries.push(entry)
+    }
+    let body = if entries.is_empty() { "(none yet)" } else { std.text.join(entries, "\n\n") }
+    "# ${meta.title} Glossary\n\nTerms you have shown you understand, in your own words.\n\n## Terms\n\n$body\n"
+}
+
+/// `String(n).padStart(4, '0')`.
+priv fn pad4(n: u64) -> str {
+    let s = "$n"
+    let out: str = ""
+    for _ in s.len()..4 { out.push("0") }
+    out.push(s)
+    out
+}
+
+priv fn record_file_name(r: model.LearningRecord) -> str { "learning-records/${pad4(r.number)}-${r.slug}.md" }
+
+priv fn record_md(r: model.LearningRecord, all: [model.LearningRecord]) -> str {
+    let status: str = ""
+    if r.superseded_by is .Some(by) {
+        for x in all {
+            if x.id == by {
+                status = "---\nstatus: superseded by LR-${pad4(x.number)}\n---\n\n"
+                break
+            }
+        }
+    }
+    let evidence = if r.evidence.is_empty() { "" } else { "\n## Evidence\n${r.evidence}\n" }
+    "$status# ${r.title}\n\n${r.body}\n$evidence"
+}
+
+priv fn note_file_name(n: model.NoteDoc) -> str {
+    let folder = if n.kind == .Reference { "reference" } else { "notes" }
+    let id: str = n.id.text().to_owned()
+    let tail: str = if id.len() > 6 { id[id.len() - 6..id.len()].clone() } else { id }
+    "$folder/${model.slugify(n.title, 48)}-$tail.md"
+}
+
+priv fn note_md(n: model.NoteDoc) -> str { "# ${n.title}\n\n${n.body}\n" }
+
+/// `a.localeCompare(b)` for two `collation_key`s, as Node's ICU orders text in Latin script:
+/// letters first, then accents, then lower case before upper, with white space, punctuation,
+/// symbols and digits before letters where ICU puts them. Outside `COLLATION_RANGES` (other
+/// scripts, most symbols, emoji) a character sorts by its code point after lowercasing, after
+/// every Latin letter, where ICU has an order of its own. Also ordered otherwise than by ICU: ŀ,
+/// ʧ, ʨ, ʩ and the combining letters U+0363 to U+036F, and a term that starts with a combining
+/// mark.
+priv fn collate(a: [u64], b: [u64]) -> Ordering {
+    for level in 0..3 {
+        let by = collate_level(a, b, level)
+        if by != .Equal { return by }
+    }
+    .Equal
+}
+
+/// One level of the comparison: primary weights (`level` 0), secondary (1) or tertiary (2),
+/// leaving out the zero weights of combining marks at the primary level.
+priv fn collate_level(a: [u64], b: [u64], level: u64) -> Ordering {
+    let i: u64 = 0
+    let j: u64 = 0
+    loop {
+        while i < a.len() && weight(a[i], level) == 0 { i += 1 }
+        while j < b.len() && weight(b[j], level) == 0 { j += 1 }
+        if i == a.len() || j == b.len() { break }
+        let x = weight(a[i], level)
+        let y = weight(b[j], level)
+        if x != y { return x.cmp(y) }
+        i += 1
+        j += 1
+    }
+    let left = i < a.len()
+    let right = j < b.len()
+    if left == right { .Equal } else if left { .Greater } else { .Less }
+}
+
+priv fn weight(e: u64, level: u64) -> u64 {
+    match level {
+        0 => e >> 16
+        1 => (e >> 8) & 0xFF
+        _ => (e >> 4) & 0xF
+    }
+}
+
+/// The collation elements of `s`, each `COLLATION_CES`'s layout widened to 64 bits, with each run
+/// of combining marks put in canonical order, as ICU does before it compares.
+priv fn collation_key(s: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in s.chars() { push_elements(mut out, c) }
+    for i in 1..out.len() {
+        let cur = out[i]
+        let rank = cur & 0xF
+        if rank == 0 { continue }
+        let j = i
+        while j > 0 && (out[j - 1] & 0xF) > rank {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = cur
+    }
+    out
+}
+
+/// Code points the table covers, as first and last; `COLLATION_AT` holds them in this order.
+priv const COLLATION_RANGES: [(u32, u32); 6] = [(0x00, 0x7F), (0xA0, 0x36F), (0x1E00, 0x1EFF), (0x2000, 0x205E), (0x20AC, 0x20AC), (0xFB00, 0xFB06)]
+
+priv const UNSUPPORTED: u32 = 0x7FFFFFFF
+
+/// The secondary weight of a letter with no accent.
+priv const COMMON: u64 = 32
+
+/// Where a character outside the table starts: after every primary weight in it.
+priv const BEYOND_TABLE: u64 = 0x10000
+
+priv fn collation_at(c: u32) -> u32 {
+    let at: u64 = 0
+    for r in COLLATION_RANGES {
+        if c >= r.0 && c <= r.1 { return COLLATION_AT[at + (c - r.0).to_u64()] }
+        at += (r.1 - r.0).to_u64() + 1
+    }
+    UNSUPPORTED
+}
+
+priv fn push_elements(mut out: Vec<u64>, c: u32) {
+    let at = collation_at(c)
+    if at == UNSUPPORTED {
+        let ch = std.text.from_scalar(c)
+        let lower = model.js_lower(ch)
+        let tertiary: u64 = if lower == ch { 2 } else { 4 }
+        for l in lower.chars() { out.push(((BEYOND_TABLE + l.to_u64()) << 16) | (COMMON << 8) | (tertiary << 4)) }
+        return
+    }
+    if at >> 31 == 1 {
+        push_elements(mut out, (at >> 14) & 0x3FF)
+        push_elements(mut out, 0x2FF + ((at >> 7) & 0x7F))
+        if at & 0x7F != 0 { push_elements(mut out, 0x2FF + (at & 0x7F)) }
+        return
+    }
+    let start = (at >> 8).to_u64()
+    for k in start..start + (at & 0xFF).to_u64() { out.push(COLLATION_CES[k].to_u64()) }
+}
+
+// Collation table: derived from Node v26.8.2's ICU 78.3 (CLDR 48.0), checked by the
+// glossary cases in blood/golden/inputs/src/main/store/exports.mjs.
+
+/// What each code point of `COLLATION_RANGES` sorts as: `UNSUPPORTED`; or, with the top bit set,
+/// a base code point (bits 14 to 23) and one or two marks (U+02FF plus bits 7 to 13, and 0 to 6);
+/// or the first of its collation elements in `COLLATION_CES` (bits 8 up) and how many (bits 0 to 7).
+priv const COLLATION_AT: [u32; 1207] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 257, 513,
+    769, 1025, 1280, 1280, 1280, 1280, 1280, 1280, 1280, 1280, 1280, 1280,
+    1280, 1280, 1280, 1280, 1280, 1280, 1280, 1280, 1281, 1537, 1793, 2049,
+    2305, 2561, 2817, 3073, 3329, 3585, 3841, 4097, 4353, 4609, 4865, 5121,
+    5377, 5633, 5889, 6145, 6401, 6657, 6913, 7169, 7425, 7681, 7937, 8193,
+    8449, 8705, 8961, 9217, 9473, 9729, 9985, 10241, 10497, 10753, 11009, 11265,
+    11521, 11777, 12033, 12289, 12545, 12801, 13057, 13313, 13569, 13825, 14081, 14337,
+    14593, 14849, 15105, 15361, 15617, 15873, 16129, 16385, 16641, 16897, 17153, 17409,
+    17665, 17921, 18177, 18433, 18689, 18945, 19201, 19457, 19713, 19969, 20225, 20481,
+    20737, 20993, 21249, 21505, 21761, 22017, 22273, 22529, 22785, 23041, 23297, 23553,
+    23809, 24065, 24321, 24577, 24833, 25089, 25345, 25600, 25601, 25857, 26113, 26369,
+    26625, 26881, 27137, 27393, 27649, 27905, 28161, 28417, 28673, 28928, 28929, 29185,
+    29441, 29697, 29953, 30209, 30465, 30721, 30977, 31233, 31489, 31745, 32001, 32257,
+    32515, 33283, 34051, 34817, 2148548736, 2148548864, 2148548992, 2148549120, 2148549760, 2148550016, 35074, 2148586496,
+    2148614272, 2148614400, 2148614528, 2148615296, 2148679808, 2148679936, 2148680064, 2148680832, 35585, 2148762112, 2148778112, 2148778240,
+    2148778368, 2148778496, 2148779136, 35841, 36098, 2148876416, 2148876544, 2148876672, 2148877440, 2148942080, 36609, 36866,
+    2149073024, 2149073152, 2149073280, 2149073408, 2149074048, 2149074304, 37378, 2149110784, 2149138560, 2149138688, 2149138816, 2149139584,
+    2149204096, 2149204224, 2149204352, 2149205120, 37889, 2149286400, 2149302400, 2149302528, 2149302656, 2149302784, 2149303424, 38145,
+    38402, 2149400704, 2149400832, 2149400960, 2149401728, 2149466368, 38913, 2149467264, 2148549248, 2149073536, 2148549504, 2149073792,
+    2148553856, 2149078144, 2148581632, 2149105920, 2148581760, 2149106048, 2148582400, 2149106688, 2148583040, 2149107328, 2148599424, 2149123712,
+    39170, 39682, 2148614784, 2149139072, 2148615040, 2149139328, 2148615168, 2149139456, 2148619392, 2149143680, 2148615808, 2149140096,
+    2148647296, 2149171584, 2148647808, 2149172096, 2148647936, 2149172224, 2148652032, 2149176320, 2148663680, 2149187968, 40194, 40706,
+    2148680192, 2149204480, 2148680320, 2149204608, 2148680576, 2149204864, 2148684928, 2149209216, 2148680704, 41217, 41474, 41986,
+    2148696448, 2149220736, 2148717568, 2149241856, 42497, 2148729088, 2149253376, 2148733952, 2149258240, 2148730496, 2149254784, 2147483647,
+    2147483647, 42754, 43266, 2148761856, 2149286144, 2148766720, 2149291008, 2148763264, 2149287552, 43778, 44289, 44545,
+    2148778624, 2149302912, 2148778880, 2149303168, 2148779520, 2149303808, 44802, 45314, 2148827392, 2149351680, 2148832256, 2149356544,
+    2148828800, 2149353088, 2148843776, 2149368064, 2148843904, 2149368192, 2148848640, 2149372928, 2148845184, 2149369472, 2148865024, 2149389312,
+    2148861568, 2149385856, 45825, 46081, 2148876800, 2149401088, 2148876928, 2149401216, 2148877184, 2149401472, 2148877696, 2149401984,
+    2148877824, 2149402112, 2148881536, 2149405824, 2148909440, 2149433728, 2148942208, 2149466496, 2148942976, 2148958464, 2149482752, 2148959232,
+    2149483520, 2148959872, 2149484160, 46337, 46593, 46849, 47105, 47361, 47617, 47873, 48129, 48385,
+    48641, 48897, 49153, 49409, 49665, 49922, 50433, 50689, 50945, 51201, 51457, 51713,
+    51969, 52225, 52481, 52737, 52993, 53249, 53505, 53761, 54017, 54273, 54529, 54785,
+    2148781568, 2149305856, 55041, 55297, 55553, 55809, 56065, 56321, 56577, 56833, 57089, 57345,
+    57601, 57857, 58113, 2148879872, 2149404160, 58369, 58625, 58881, 59137, 59393, 59649, 59905,
+    60161, 60417, 60673, 60929, 61185, 61441, 61698, 62209, 62465, 62721, 62977, 63233,
+    63491, 64259, 65027, 65794, 66306, 66818, 67330, 67842, 68354, 2148550272, 2149074560, 2148681344,
+    2149205632, 2148779648, 2149303936, 2148877952, 2149402240, 2148877445, 2149401733, 2148877442, 2149401730, 2148877453, 2149401741, 2148877441,
+    2149401729, 68865, 2148549765, 2149074053, 2148549637, 2149073925, 2150728320, 2151252608, 69121, 69377, 2148648576, 2149172864,
+    2148714112, 2149238400, 2148783232, 2149307520, 2148783237, 2149307525, 2154677888, 2158265984, 2149222016, 63490, 64258, 65026,
+    2148647168, 2149171456, 69633, 69889, 2148761728, 2149286016, 2148550018, 2149074306, 2150727936, 2151252224, 2151022848, 2151547136,
+    2148550656, 2149074944, 2148550912, 2149075200, 2148616192, 2149140480, 2148616448, 2149140736, 2148681728, 2149206016, 2148681984, 2149206272,
+    2148780032, 2149304320, 2148780288, 2149304576, 2148829184, 2149353472, 2148829440, 2149353728, 2148878336, 2149402624, 2148878592, 2149402880,
+    2148848512, 2149372800, 2148864896, 2149389184, 70145, 70401, 2148664960, 2149189248, 70657, 70913, 71169, 71425,
+    71681, 71937, 2148549632, 2149073920, 2148619264, 2149143552, 2148779141, 2149303429, 2148778501, 2149302789, 2148779008, 2149303296,
+    2148779013, 2149303301, 2148942464, 2149466752, 72193, 72449, 72705, 72961, 73218, 73730, 74241, 74497,
+    74753, 75009, 75265, 75521, 75777, 76033, 76289, 76545, 76801, 77057, 77313, 77569,
+    77825, 78081, 78337, 78593, 78849, 79105, 79361, 79617, 79873, 80129, 80385, 80641,
+    80897, 81153, 81409, 81665, 81921, 82177, 82433, 82689, 82945, 83201, 83457, 83713,
+    83969, 84225, 84481, 84737, 84993, 85249, 85505, 85761, 86017, 86273, 86529, 86785,
+    87041, 87297, 87553, 87809, 88065, 88321, 88577, 88833, 89089, 89345, 89601, 89857,
+    90113, 90369, 90625, 90881, 91137, 91393, 91649, 91905, 92161, 92417, 92673, 92929,
+    93185, 93441, 93697, 93953, 94209, 94465, 94721, 94977, 95233, 95489, 95745, 96001,
+    96257, 96513, 96769, 97025, 97281, 97537, 97793, 98049, 98305, 98561, 98817, 99073,
+    99329, 99585, 99841, 100097, 100353, 100609, 100865, 65026, 101121, 101377, 61698, 2147483647,
+    2147483647, 2147483647, 101634, 102146, 102657, 102913, 103169, 103425, 103681, 103937, 104193, 104449,
+    104705, 104961, 105217, 105473, 105729, 105985, 106241, 106497, 106753, 107009, 107265, 107521,
+    107777, 108033, 108289, 108545, 108801, 109057, 109313, 109569, 109825, 110081, 110337, 110593,
+    110849, 111105, 111361, 111617, 111873, 112129, 112385, 112641, 112897, 113153, 113409, 113665,
+    113921, 114177, 114433, 114689, 114945, 115201, 115457, 115713, 115969, 116225, 116481, 116737,
+    116993, 117249, 117505, 117761, 118017, 118273, 118529, 118785, 119041, 119297, 119553, 119809,
+    120065, 120321, 120577, 120833, 121089, 121345, 121601, 121857, 122113, 122369, 122625, 122881,
+    123137, 123393, 123649, 123905, 124161, 124417, 124673, 124929, 125185, 125441, 125697, 125953,
+    126209, 126465, 126721, 126977, 64001, 127233, 127233, 127489, 127745, 128001, 127233, 128257,
+    128513, 128769, 129025, 129025, 129025, 129025, 128769, 129281, 129025, 129025, 129025, 129025,
+    129025, 129537, 129793, 130049, 130305, 130561, 130817, 131073, 131329, 129025, 129025, 129025,
+    129025, 131585, 131841, 129025, 132097, 132353, 132609, 129025, 132865, 39425, 133121, 133121,
+    36353, 133377, 129025, 129025, 129025, 127233, 127233, 127233, 124161, 124417, 133633, 128257,
+    133890, 134401, 127233, 129025, 129025, 129025, 127233, 127233, 127233, 129025, 129025, 134656,
+    127233, 127233, 127233, 129025, 129025, 129025, 129025, 127233, 134657, 129025, 129025, 127233,
+    134913, 135169, 135169, 134913, 135425, 135681, 134913, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647,
+    2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2147483647, 2148553472, 2149077760, 2148566016, 2149090304,
+    2148569600, 2149093888, 2148571392, 2149095680, 2148586498, 2149110786, 2148598784, 2149123072, 2148602368, 2149126656, 2148604160, 2149128448,
+    2148602880, 2149127168, 2148603648, 2149127936, 2148614785, 2149139073, 2148614786, 2149139074, 2148620032, 2149144320, 2148620416, 2149144704,
+    2148619271, 2149143559, 2148631552, 2149155840, 2148647552, 2149171840, 2148664320, 2149188608, 2148667904, 2149192192, 2148664448, 2149188736,
+    2148668416, 2149192704, 2148669312, 2149193600, 2148685952, 2149210240, 2148680834, 2149205122, 2148712704, 2149236992, 2148717056, 2149241344,
+    2148718848, 2149243136, 2148733440, 2149257728, 2148733445, 2149257733, 2148735232, 2149259520, 2148734720, 2149259008, 2148745472, 2149269760,
+    2148746240, 2149270528, 2148749824, 2149274112, 2148762624, 2149286912, 2148766208, 2149290496, 2148768000, 2149292288, 2148767488, 2149291776,
+    2148778498, 2149302786, 2148778505, 2149302793, 2148778625, 2149302913, 2148778626, 2149302914, 2148794624, 2149318912, 2148795392, 2149319680,
+    2148828160, 2149352448, 2148831744, 2149356032, 2148831749, 2149356037, 2148833536, 2149357824, 2148844544, 2149368832, 2148848128, 2149372416,
+    2148843784, 2149368072, 2148845192, 2149369480, 2148848136, 2149372424, 2148860928, 2149385216, 2148864512, 2149388800, 2148866304, 2149390592,
+    2148865792, 2149390080, 2148881024, 2149405312, 2148882560, 2149406848, 2148882176, 2149406464, 2148876802, 2149401090, 2148876937, 2149401225,
+    2148893184, 2149417472, 2148897280, 2149421568, 2148909184, 2149433472, 2148909312, 2149433600, 2148910208, 2149434496, 2148910080, 2149434368,
+    2148913664, 2149437952, 2148926464, 2149450752, 2148926592, 2149450880, 2148942848, 2149467136, 2148958592, 2149482880, 2148962816, 2149487104,
+    2148964608, 2149488896, 2149193984, 2149385344, 2149434752, 2149467520, 135938, 2153759744, 136449, 136705, 136962, 137473,
+    2148553216, 2149077504, 2148549888, 2149074176, 2148548994, 2149073282, 2148548993, 2149073281, 2148549002, 2149073290, 2148548996, 2149073284,
+    2148553219, 2149077507, 2148549506, 2149073794, 2148549505, 2149073793, 2148549514, 2149073802, 2148549508, 2149073796, 2148553223, 2149077511,
+    2148618752, 2149143040, 2148615424, 2149139712, 2148614656, 2149138944, 2148614530, 2149138818, 2148614529, 2149138817, 2148614538, 2149138826,
+    2148614532, 2149138820, 2148618755, 2149143043, 2148680960, 2149205248, 2148684288, 2149208576, 2148782592, 2149306880, 2148779264, 2149303552,
+    2148778370, 2149302658, 2148778369, 2149302657, 2148778378, 2149302666, 2148778372, 2149302660, 2148782595, 2149306883, 2148781570, 2149305858,
+    2148781569, 2149305857, 2148781578, 2149305866, 2148781572, 2149305860, 2148781604, 2149305892, 2148880896, 2149405184, 2148877568, 2149401856,
+    2148879874, 2149404162, 2148879873, 2149404161, 2148879882, 2149404170, 2148879876, 2149404164, 2148879908, 2149404196, 2148941952, 2149466240,
+    2148946432, 2149470720, 2148943104, 2149467392, 2148942336, 2149466624, 137730, 138242, 138753, 139009, 139265, 139521,
+    139777, 139777, 139777, 139777, 139777, 139777, 139777, 25601, 139777, 139777, 139777, 140032,
+    140032, 140032, 140032, 140032, 140033, 140289, 140545, 140801, 141057, 141313, 141569, 141825,
+    142081, 142337, 142593, 142849, 143105, 143361, 143617, 143873, 144129, 144385, 144641, 144897,
+    145153, 145410, 145923, 146689, 146945, 147201, 147456, 147456, 147456, 147456, 147456, 25601,
+    147457, 147713, 147969, 148226, 148739, 149505, 149762, 150275, 151041, 151297, 151553, 151809,
+    152066, 152577, 152833, 153089, 153345, 153601, 153857, 154113, 154369, 154625, 154881, 155138,
+    155650, 156162, 156673, 156929, 157185, 157441, 157697, 157953, 158209, 158465, 158721, 158977,
+    159233, 159489, 159745, 148228, 160001, 160257, 160513, 160769, 161025, 161281, 161537, 161793,
+    162050, 162562, 163074, 162307, 163587, 164354, 164866
+]
+
+/// Collation elements: primary weight (bits 16 up), secondary (8 to 15), tertiary (4 to 7) and,
+/// for a combining mark, the rank of its canonical combining class (bits 0 to 3).
+priv const COLLATION_CES: [u32; 646] = [
+    73760, 139296, 204832, 270368, 335904, 532512, 1515552, 2760736, 4268064, 11083808, 4333600, 4136992,
+    2564128, 2957344, 3022880, 3809312, 9969696, 1253408, 794656, 1843232, 4005920, 11345952, 11411488, 11477024,
+    11542560, 11608096, 11673632, 11739168, 11804704, 11870240, 11935776, 1450016, 1318944, 10231840, 10297376, 10362912,
+    1646624, 3743776, 12001344, 12329024, 12656704, 12918848, 13443136, 14229568, 14426176, 14950464, 15409216, 15736896,
+    16130112, 16326720, 16982080, 17113152, 17571904, 17965120, 18161728, 18423872, 19144768, 19734592, 20389952, 20914240,
+    21176384, 21307456, 21372992, 21766208, 3088416, 4071456, 3153952, 5906464, 663584, 5709856, 12001312, 12328992,
+    12656672, 12918816, 13443104, 14229536, 14426144, 14950432, 15409184, 15736864, 16130080, 16326688, 16982048, 17113120,
+    17571872, 17965088, 18161696, 18423840, 19144736, 19734560, 20389920, 20914208, 21176352, 21307424, 21372960, 21766176,
+    3219488, 10493984, 3285024, 10625056, 532576, 1581088, 11018272, 11149344, 10952736, 11214880, 10559520, 3547168,
+    6168608, 9838624, 12001376, 2826272, 10428448, 9904160, 5972000, 9773088, 10035232, 11477056, 11542592, 5775392,
+    24125472, 3612704, 1908768, 6365216, 11411520, 17571936, 2891808, 11411504, 10756144, 11608112, 11411504, 10756144,
+    11477040, 11542576, 10756144, 11608112, 1712160, 12003392, 13445184, 12919360, 10166304, 17571904, 20241, 22421568,
+    19146784, 19146784, 12003360, 13445152, 12919328, 10100768, 17571872, 20241, 22421536, 12918848, 22033, 12918816,
+    22033, 14950464, 22033, 14950432, 22033, 15474720, 15409232, 15736912, 15409200, 15736880, 18358304, 16326720,
+    22033, 16326688, 22033, 23011376, 17113136, 17506368, 17506336, 17573952, 13445184, 17573920, 13445152, 19931200,
+    19931168, 19144992, 12460064, 12525632, 12591168, 12591136, 22749248, 22749216, 17702976, 12787776, 12787744, 13115456,
+    13180992, 13246528, 13246496, 21766192, 21176368, 13574208, 13639744, 13705280, 14360640, 14360608, 14688320, 14819392,
+    15081504, 15671360, 15605824, 16195648, 16195616, 16457760, 16850976, 20717632, 17244224, 17309728, 17768512, 14884928,
+    14884896, 18030656, 18030624, 18489408, 22618176, 22618144, 19472448, 19537952, 20062240, 20127808, 20127776, 20193344,
+    20848704, 20979776, 21569600, 21569568, 21831744, 21831712, 22159424, 22224960, 22224928, 22290464, 22552608, 22683712,
+    22683680, 19734576, 19144752, 22487072, 23601184, 23666720, 23732256, 23797792, 12918864, 21766224, 18197, 12918864,
+    21766192, 18197, 12918832, 21766192, 18197, 16326736, 15736912, 16326736, 15736880, 16326704, 15736880, 17113168,
+    15736912, 17113168, 15736880, 17113136, 15736880, 13574176, 14622784, 14622752, 15081536, 22487104, 21700672, 21700640,
+    17309760, 13312032, 17899584, 17899552, 21897280, 21897248, 16719904, 17440800, 20258848, 15802400, 12918832, 12329008,
+    18161712, 17965104, 12066848, 12722240, 12722208, 16457792, 19996704, 19275808, 22093856, 22880320, 22880288, 12460096,
+    20455488, 21110848, 13508672, 13508640, 15867968, 15867936, 18292800, 18292768, 18554944, 18554912, 21504064, 21504032,
+    12132384, 12197920, 12263456, 12525600, 17702944, 12853280, 13115424, 13180960, 13770784, 13639712, 13836320, 13705248,
+    13901856, 13967392, 14032928, 15999008, 14688288, 14491680, 14557216, 14819360, 14164000, 20520992, 15147040, 15212576,
+    15605792, 15671328, 15540256, 16523296, 16588832, 16654368, 16785440, 20717600, 20783136, 17047584, 17244192, 17375264,
+    17178656, 17768480, 17637408, 17834016, 18096160, 18620448, 18685984, 18751520, 18817056, 18882592, 18948128, 19013664,
+    18489376, 19079200, 19210272, 19472416, 16064544, 19603488, 19669024, 20324384, 20193312, 20455456, 20848672, 20979744,
+    21110816, 21241888, 16916512, 21438496, 21962784, 22028320, 22159392, 22356000, 22814752, 23207968, 23535648, 23863328,
+    23928864, 12394528, 14098464, 14753824, 15015968, 15933472, 16261152, 16392224, 18227232, 23404576, 23470112, 13049888,
+    12984352, 16326704, 19144752, 16326704, 21766192, 23994400, 24059936, 20586528, 20652064, 14950496, 15147072, 15736928,
+    18423904, 18620480, 18751552, 19079232, 21176416, 21373024, 6496288, 6561824, 15278112, 23011360, 15343648, 23142432,
+    23273504, 22945824, 23339040, 6627360, 6692896, 6758432, 6823968, 6889504, 6955040, 7020576, 7086112, 7151648,
+    7217184, 7282720, 7348256, 7413792, 7479328, 10821664, 10887200, 7544864, 7610400, 7675936, 7741472, 7807008,
+    7872544, 6037536, 6103072, 6234144, 6430752, 5840928, 6299680, 7938080, 8003616, 14819424, 16326752, 19144800,
+    21307488, 23208000, 8069152, 8134688, 8200224, 8265760, 8331296, 8396832, 8462368, 8527904, 8593440, 23076896,
+    8658976, 8724512, 8790048, 8855584, 8921120, 8986656, 9052192, 9117728, 9183264, 9248800, 9314336, 9379872,
+    9445408, 9510944, 9576480, 9642016, 9707552, 17429, 17173, 17941, 19733, 21013, 22293, 17685,
+    19989, 18965, 22549, 18453, 19477, 21269, 22805, 23061, 23317, 16661, 16917, 21270,
+    21524, 23571, 23826, 24082, 24340, 24596, 24852, 25108, 20498, 20754, 25364, 25620,
+    25876, 26132, 16404, 26385, 21777, 26644, 18709, 18965, 17173, 26905, 27158, 21527,
+    21272, 27416, 27672, 12001328, 23142448, 19341344, 19406880, 19146816, 19146816, 13377568, 16326736, 16326736,
+    16326704, 16326704, 21045312, 21045280, 21635136, 21635104, 532544, 860192, 860224, 925728, 991264, 1056800,
+    1122336, 3481632, 729120, 2564384, 2564640, 2564896, 2565152, 2760992, 2761248, 2761504, 2761760, 4530208,
+    4595744, 4661280, 4726816, 1843264, 1843248, 1843248, 1843248, 1843248, 1843248, 4792352, 401440, 466976,
+    4399136, 4464672, 5054496, 5054512, 5054512, 5054512, 5054512, 5054512, 5120032, 5120048, 5120048, 5120048,
+    5120048, 5120048, 5185568, 2629664, 2695200, 5251104, 1515568, 1515568, 1777696, 598048, 5316640, 5447712,
+    5578784, 5644320, 4857888, 10756128, 3350560, 3416096, 1646640, 1646640, 1646640, 1515568, 1515568, 1646640,
+    4202528, 3678240, 4923424, 4988960, 3874848, 1384480, 5513248, 3940384, 10690592, 1187872, 5382176, 1974304,
+    2039840, 2105376, 2170912, 2236448, 2301984, 2367520, 2433056, 2498592, 11280416, 14229552, 14229552, 14229552,
+    15409200, 14229552, 16326704, 14229552, 14229552, 16326704, 19146784, 19736608, 19144752, 19734576
+]

@@ -1,0 +1,179 @@
+namespace store.crash_tests
+
+// Every save the store makes, cut by a power loss before and after each write, sync and rename
+// it does, on Blood's simulated disk. After the crash the file must read as the old text or the
+// new, whole, and the store must open it and save again.
+
+priv const ROOT: str = "/mint"
+
+/// What one sweep saves.
+@derive(Copy, Eq, Show)
+priv enum Save {
+    /// `class.json`, over the one there.
+    Meta
+    /// A state file that exists, keeping a key mint does not know.
+    State
+    /// The first state file of a class, which makes its `state` folder.
+    FirstState
+    /// The settings, keeping a key mint does not know.
+    Settings
+    /// A source: its original, `content.md` and `doc.json`.
+    Source
+}
+
+priv fn algebra() -> model.Id<model.id.Class> { model.Id.of<model.id.Class>("algebra") }
+
+priv fn sid() -> model.Id<model.id.Source> { model.Id.of<model.id.Source>("src_1") }
+
+priv fn cs() -> store.ClassStore { store.ClassStore.open(ROOT) }
+
+priv fn at(ms: i64) -> model.Stamp { model.Stamp.from_unix_ms(ms) }
+
+priv fn source() -> model.SourceDoc {
+    model.SourceDoc {
+        meta: model.SourceMeta { id: sid(), class_id: algebra(), kind: .Text, title: "Notes", origin: .User, added_at: at(0), word_count: 2, section_count: 0 }
+        sections: []
+    }
+}
+
+priv fn original() -> Vec<u8> { b"%PDF-1" }
+
+priv fn durable(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write_durable(path, std.bytes.of_str(text), .Stable)?
+}
+
+priv fn setup_for(what: store.crash_tests.Save) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = cs().dir(algebra())
+    durable(std.path.join(dir, "class.json"), std.json.encode(model.ClassMeta.new(algebra(), "Old", at(0), [], 0.0)))?
+    match what {
+        .State => durable(std.path.join(dir, "state/independenceHistory.json"), "[{\"at\":\"1970-01-01T00:00:00.000Z\",\"score\":0.25,\"future\":1}]")?
+        .Settings => durable(std.path.join(ROOT, "settings.json"), "{\"theme\":\"midnight\",\"beta\":1}")?
+        .Meta | .FirstState | .Source => {}
+    }
+}
+
+priv fn history(move points: Vec<f64>) -> store.Doc<Vec<model.ScorePoint>> needs { store.Disk } fails { store.DiskError, store.Corrupt, store.NoClass } {
+    let d = cs().state<Vec<model.ScorePoint>>(algebra(), .IndependenceHistory, [])?
+    for p in points { d.value.push(model.ScorePoint { at: at(1), score: p }) }
+    d
+}
+
+priv fn save(what: store.crash_tests.Save) needs { store.Disk } fails { store.DiskError, store.Corrupt, store.NoClass } {
+    match what {
+        .Meta => {
+            let m = cs().meta(algebra())?
+            m.value.title = "New"
+            m.save()?
+        }
+        .State | .FirstState => {
+            let d = history([0.75])?
+            d.save()?
+        }
+        .Settings => {
+            let s = store.Settings.open(ROOT)?
+            s.patch(model.SettingsPatch { theme: .Some(.Palette(.Sepia)) })?
+        }
+        .Source => { let _ = cs().save_source(source(), "# Notes\n", .Some(store.Original { bytes: original(), ext: "pdf" }))? }
+    }
+}
+
+priv fn run_for(what: store.crash_tests.Save) needs { store.Disk } fails { std.sys.IoError } {
+    let r: Option<()> = try save(what)
+    if r.is_none() { fail std.sys.io(.Invalid, ROOT) }
+}
+
+priv fn scores(d: store.Doc<Vec<model.ScorePoint>>) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for p in d.value { out.push(p.score) }
+    out
+}
+
+/// The old text or the new, whole, and the store saves again over whatever the crash left.
+priv fn recovered(what: store.crash_tests.Save) -> bool needs { std.sys.Fs, store.Disk } fails { store.DiskError, store.Corrupt, store.NoClass } {
+    if cs().list()? != [algebra()] { return false }
+    match what {
+        .Meta => {
+            let m = cs().meta(algebra())?
+            if m.value.title != "Old" && m.value.title != "New" { return false }
+            m.value.title = "Again"
+            m.save()?
+            cs().meta(algebra())?.value.title == "Again"
+        }
+        .State | .FirstState => {
+            let d = history([])?
+            let got = scores(d)
+            let old: Vec<f64> = if what == .State { [0.25] } else { [] }
+            let new = old.clone()
+            new.push(0.75)
+            if got != old && got != new { return false }
+            if what == .State && !(std.sys.Fs.read_text(d.path()) ?? "").contains("\"future\"") { return false }
+            d.value.push(model.ScorePoint { at: at(2), score: 0.5 })
+            d.save()?
+            let again = scores(history([])?)
+            got.push(0.5)
+            again == got
+        }
+        .Settings => {
+            let s = store.Settings.open(ROOT)?
+            let theme = s.get().theme
+            if theme != model.ThemePref.Palette(.Midnight) && theme != model.ThemePref.Palette(.Sepia) { return false }
+            s.patch(model.SettingsPatch { claude_model: .Some("again") })?
+            let text = std.sys.Fs.read_text(std.path.join(ROOT, "settings.json")) ?? ""
+            store.Settings.open(ROOT)?.get().claude_model == "again" && text.contains("\"beta\"")
+        }
+        .Source => {
+            let dir = std.path.join(cs().dir(algebra()), "sources/src_1")
+            if cs().source(algebra(), sid())? is .Some(doc) {
+                if doc.meta.original_file != .Some("sources/src_1/original.pdf") { return false }
+                if (std.sys.Fs.read(std.path.join(dir, "original.pdf")) ?? []) != original() { return false }
+                if (std.sys.Fs.read_text(std.path.join(dir, "content.md")) ?? "") != "# Notes\n" { return false }
+            }
+            let _ = cs().save_source(source(), "# Again\n", .None)?
+            cs().source(algebra(), sid())?.is_some()
+        }
+    }
+}
+
+priv fn verify_for(what: store.crash_tests.Save) -> bool needs { std.sys.Fs, store.Disk } {
+    let r: Option<bool> = try recovered(what)
+    r ?? false
+}
+
+priv layer Sweep(move what: store.crash_tests.Save): std.sim.CutSweepTarget needs { std.sys.Fs, store.Disk } {
+    fn setup() fails { std.sys.IoError } { setup_for(what)? }
+    fn run() fails { std.sys.IoError } { run_for(what)? }
+    fn verify() -> bool fails { std.sys.IoError } { verify_for(what) }
+}
+
+priv fn swept(what: store.crash_tests.Save) -> std.sim.CutSweep needs { std.sim.Disk, std.sys.Fs, store.Disk } fails { std.sys.IoError } {
+    provide { Sweep(what) } { std.sim.sim_fs_cut_sweep()? }
+}
+
+test "[F-020.2] a crash at any step of a save leaves the old file or the new, and the store opens it and saves again" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, store.Disk.Live } {
+        for what in [Save.Meta, .State, .FirstState, .Settings, .Source] {
+            let sweep = swept(what)?
+            assert sweep.baseline()
+            assert sweep.passed()
+            assert sweep.edges() >= 4
+        }
+    }
+}
+
+/// The disk with saves that rename a temp file over the old one and flush nothing.
+priv layer NoSync: store.Disk needs { std.sys.Fs, store.Disk } {
+    fn save(path: str, bytes: [u8]) fails { store.DiskError } {
+        let r = try { std.sys.Fs.write_atomic(path, bytes)? }
+        if r.is_err() { fail store.DiskError { path: path.clone() } }
+    }
+    ..
+}
+
+test "the crash sweep catches a save that does not flush" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, store.Disk.Live, NoSync } {
+        let sweep = swept(.Meta)?
+        assert sweep.baseline()
+        assert !sweep.passed()
+    }
+}

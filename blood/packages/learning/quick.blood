@@ -1,0 +1,383 @@
+/// Quick courses: the plan a model wrote made into a course to write, the parts written so far
+/// given to the writer of the next one, and each written part cleaned. Ported from Electron's
+/// `src/main/learning/quick.ts`.
+namespace learning
+
+/// A quick-course plan as the model wrote it, already checked against its schema by `agents`.
+@derive(Eq, Show, std.Json)
+pub struct RawQuickPlan {
+    pub title: str
+    pub summary: str
+    pub minutes: f64
+    pub sections: Vec<learning.RawQuickPart>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct RawQuickPart {
+    pub title: str
+    pub covers: str
+    pub minutes: f64
+}
+
+priv const MAX_SECTIONS: u64 = 14
+/// One part is one model turn: longer than this and the turn gets unreliable.
+priv const MAX_SECTION_MINUTES: f64 = 25.0
+/// A part's text, at most (far beyond what its reading time needs).
+priv const MAX_BODY: u64 = 80_000
+/// How many characters of the parts already written the writer of the next part gets.
+pub const MAX_PRIOR_CONTEXT: u64 = 24_000
+priv const QUICK_MIN_MINUTES: f64 = 3.0
+priv const QUICK_MAX_MINUTES: f64 = 240.0
+
+priv fn clamp(n: f64, lo: f64, hi: f64) -> f64 { std.num.min(hi, std.num.max(lo, n)) }
+
+/// The reading time a learner asked for (`Number(value)`), as a whole number of minutes in
+/// range, or none when they left it open.
+pub fn clean_minutes(n: f64) -> Option<f64> {
+    if !model.is_finite(n) || !(n > 0.0) { return .None }
+    .Some(model.js_round(clamp(n, QUICK_MIN_MINUTES, QUICK_MAX_MINUTES)))
+}
+
+/// A course to write at `now_ms` from the model's plan, or none when no part has a title: at
+/// most 14 parts, each short enough to write in one turn, adding up to the course's reading
+/// time, which is what the learner asked for when the parts allow it.
+pub fn validate_quick_plan(raw: learning.RawQuickPlan, request: str, asked: Option<f64>, now_ms: i64) -> Option<model.QuickCourse> {
+    let parts: Vec<learning.RawQuickPart> = []
+    for s in raw.sections {
+        if parts.len() >= MAX_SECTIONS { break }
+        let title = model.squash(s.title, 120)
+        if title.is_empty() { continue }
+        let minutes = if model.is_finite(s.minutes) && s.minutes > 0.0 { s.minutes } else { 5.0 }
+        parts.push(learning.RawQuickPart { title, covers: model.squash(s.covers, 800), minutes })
+    }
+    if parts.is_empty() { return .None }
+    let planned: f64 = 0.0
+    for p in parts { planned += p.minutes }
+    let chosen = asked ?? (if model.is_finite(raw.minutes) && raw.minutes > 0.0 { raw.minutes } else { planned })
+    let total = clamp(chosen, QUICK_MIN_MINUTES, std.num.min(QUICK_MAX_MINUTES, parts.len().to_f64() * MAX_SECTION_MINUTES))
+    let scale = total / planned
+    let sections: Vec<model.QuickSection> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let minutes = model.js_round(clamp(p.minutes * scale, 1.0, MAX_SECTION_MINUTES))
+        sections.push(model.QuickSection { id: model.Id.of<model.id.Part>("p${i + 1}"), title: p.title.clone(), covers: p.covers.clone(), minutes })
+    }
+    let longest: u64 = 0
+    let sum: f64 = 0.0
+    for i in 0..sections.len() {
+        if sections[i].minutes > sections[longest].minutes { longest = i }
+        sum += sections[i].minutes
+    }
+    sections[longest].minutes = clamp(sections[longest].minutes + model.js_round(total) - sum, 1.0, MAX_SECTION_MINUTES)
+    let minutes: f64 = 0.0
+    for s in sections { minutes += s.minutes }
+    let title = first_of(model.squash(raw.title, 100), model.squash(request, 60), "Quick course")
+    let now = model.Stamp.from_unix_ms(now_ms)
+    .Some(model.QuickCourse {
+        title,
+        summary: model.squash(raw.summary, 500),
+        request: model.clip_trimmed(request, 4000),
+        minutes,
+        sections,
+        status: .Writing,
+        created_at: now.clone(),
+        updated_at: now
+    })
+}
+
+priv fn first_of(a: str, b: str, c: str) -> str {
+    if !a.is_empty() { return a.clone() }
+    if !b.is_empty() { return b.clone() }
+    c.clone()
+}
+
+/// A written part as it is stored: mint shows the part's title itself, so a heading the model
+/// opened with is dropped, and the text is bounded.
+pub fn clean_section_body(text: str) -> str {
+    let t = model.js_trim(text)
+    let hashes: u64 = 0
+    while hashes < t.len() && t.byte(hashes) == '#' { hashes += 1 }
+    if hashes >= 1 && hashes <= 6 && hashes < t.len() && t.byte(hashes) == ' ' {
+        if (try t.find_from("\n", hashes)) is .Ok(nl) {
+            let end = nl
+            while end < t.len() && t.byte(end) == '\n' { end += 1 }
+            t = t[end..].clone()
+        }
+    }
+    model.js_trim(model.clip(t, MAX_BODY))
+}
+
+/// The parts before `index` that have text and no tool-call markup, for the writer of the next
+/// part, within about `max_chars` UTF-16 units: all of them when they fit, else the part just
+/// before kept as whole as it can be and the older ones clipped at both ends to an equal share.
+pub fn earlier_parts_context(sections: [model.QuickSection], index: u64, max_chars: u64) -> str {
+    let nums: Vec<u64> = []
+    let titles: Vec<str> = []
+    let bodies: Vec<str> = []
+    for i in 0..std.num.min(index, sections.len()) {
+        let body = model.js_trim(sections[i].body ?? "")
+        if body.is_empty() || learning.has_tool_call_markup(body) { continue }
+        nums.push(i + 1)
+        titles.push(sections[i].title.clone())
+        bodies.push(body)
+    }
+    let n = nums.len()
+    if n == 0 { return "" }
+    let whole: Vec<str> = []
+    for k in 0..n { whole.push(part_text(nums[k], titles[k], bodies[k])) }
+    let full = std.text.join(whole, "\n\n")
+    if model.utf16_len(full) <= max_chars { return full }
+    let overhead: i64 = (n.to_i64() - 1) * 2
+    for k in 0..n { overhead += model.utf16_len(part_text(nums[k], titles[k], "")).to_i64() }
+    let budget = std.num.max(0, max_chars.to_i64() - overhead)
+    if budget == 0 { return "" }
+    let last = n - 1
+    if last == 0 { return part_text(nums[0], titles[0], clip_ends(bodies[0], budget, 0.25)) }
+    let older_raw: i64 = 0
+    for k in 0..last { older_raw += model.utf16_len(bodies[k]).to_i64() }
+    let prev_len = model.utf16_len(bodies[last]).to_i64()
+    let prev_budget = std.num.min(prev_len, std.num.max((budget.to_f64() * 0.45).floor().to_i64(), budget - older_raw))
+    let older_budget = std.num.max(0, budget - prev_budget)
+    let per_older = (older_budget.to_f64() / last.to_f64()).floor().to_i64()
+    let parts: Vec<str> = []
+    for k in 0..last {
+        let b = if model.utf16_len(bodies[k]).to_i64() <= per_older { bodies[k].clone() } else { clip_ends(bodies[k], per_older, 0.6) }
+        parts.push(part_text(nums[k], titles[k], b))
+    }
+    let b = if prev_len <= prev_budget { bodies[last].clone() } else { clip_ends(bodies[last], prev_budget, 0.2) }
+    parts.push(part_text(nums[last], titles[last], b))
+    std.text.join(parts, "\n\n")
+}
+
+priv fn part_text(num: u64, title: str, body: str) -> str { "### Part $num: $title\n\n$body" }
+
+/// The opening and ending of a long part within `limit` UTF-16 units, cut at word edges, with
+/// `head_ratio` of the room for the opening.
+priv fn clip_ends(text: str, limit: i64, head_ratio: f64) -> str {
+    if model.utf16_len(text).to_i64() <= limit { return text.clone() }
+    let marker = "\n\n[…]\n\n"
+    let marker_len = model.utf16_len(marker).to_i64()
+    if limit <= marker_len + 40 { return last_units(text, std.num.max(0, limit).to_u64()) }
+    let avail = limit - marker_len
+    let head_len = (avail.to_f64() * head_ratio).floor().to_i64()
+    let tail_len = avail - head_len
+    let raw_head = if head_len > 0 { model.clip(text, head_len.to_u64()) } else { "" }
+    let head = if raw_head.is_empty() { "" } else { first_of(drop_last_word(raw_head), raw_head, "") }
+    let raw_tail = last_units(text, tail_len.to_u64())
+    let tail = first_of(drop_first_word(raw_tail), raw_tail, "")
+    if head.is_empty() { "…$tail" } else { "$head$marker$tail" }
+}
+
+/// `text.slice(-n)`: the last `n` UTF-16 units, and all of it when `n` is 0, as JavaScript
+/// reads `-0`. A character that would be split in half is left out whole.
+priv fn last_units(text: str, n: u64) -> str {
+    if n == 0 { return text.clone() }
+    let total = model.utf16_len(text)
+    if n >= total { return text.clone() }
+    let skip = total - n
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < text.len() && units < skip {
+        let d = std.text.decode_char(text, i)
+        units += if d.c >= 0x10000 { 2 } else { 1 }
+        i += d.len
+    }
+    text[i..].clone()
+}
+
+/// `s.replace(/\s+\S*$/, '')`: the last run of white space and the word after it dropped.
+priv fn drop_last_word(s: str) -> str {
+    let end = s.len()
+    while end > 0 {
+        let at = s.floor_char_boundary(end - 1)
+        if model.is_js_space(std.text.decode_char(s, at).c) { break }
+        end = at
+    }
+    if end == 0 { return s.clone() }
+    while end > 0 {
+        let at = s.floor_char_boundary(end - 1)
+        if !model.is_js_space(std.text.decode_char(s, at).c) { break }
+        end = at
+    }
+    s[..end].clone()
+}
+
+/// `s.replace(/^\S+\s+/, '')`: a first word and the white space after it dropped.
+priv fn drop_first_word(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if model.is_js_space(d.c) { break }
+        i += d.len
+    }
+    if i == 0 || i == s.len() { return s.clone() }
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !model.is_js_space(d.c) { break }
+        i += d.len
+    }
+    s[i..].clone()
+}
+
+/// True when the text holds the markup a model writes when it tries to call a tool on a turn
+/// with none (`<invoke name="Read"><parameter ...>`), outside code blocks and code spans.
+pub fn has_tool_call_markup(text: str) -> bool {
+    if !text.contains("<") { return false }
+    tool_call_markup(strip_code(text))
+}
+
+/// The prose of some Markdown: fenced blocks and inline code spans taken out, as Electron's
+/// stripCode takes them out.
+priv fn strip_code(markdown: str) -> str {
+    let out: Vec<str> = []
+    let fence: u8 = 0
+    let fence_len: u64 = 0
+    for line in markdown.split("\n") {
+        let trimmed = trim_start(line)
+        let run = leading_run(trimmed, if fence == 0 { if trimmed.starts_with("~") { '~' } else { '`' } } else { fence })
+        if fence == 0 {
+            if run >= 3 && trimmed.byte(0) == '`' && !trimmed[run..].contains("`") {
+                fence = '`'
+                fence_len = run
+            } else if run >= 3 && trimmed.byte(0) == '~' {
+                fence = '~'
+                fence_len = run
+            } else {
+                out.push(strip_spans(line))
+            }
+        } else if run >= fence_len && model.js_trim(trimmed[run..]).is_empty() {
+            fence = 0
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn leading_run(s: str, c: u8) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == c { n += 1 }
+    n
+}
+
+/// `s.trimStart()`, with JavaScript's idea of white space.
+priv fn trim_start(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !model.is_js_space(d.c) { break }
+        i += d.len
+    }
+    s[i..].clone()
+}
+
+/// `line.replace(/(`+)[^\n]*?\1/g, '')`: at each run of backticks the longest delimiter that
+/// is closed further on wins, closed at its nearest repeat.
+priv fn strip_spans(line: str) -> str {
+    if !line.contains("`") { return line.clone() }
+    let out: str = ""
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) != '`' {
+            let d = std.text.decode_char(line, i)
+            out.push(line[i..i + d.len])
+            i += d.len
+            continue
+        }
+        let run = leading_run(line[i..], '`')
+        let closed = false
+        let g = run
+        while g > 0 {
+            if ticks_from(line, i + g, g) is .Some(j) {
+                i = j + g
+                closed = true
+                break
+            }
+            g -= 1
+        }
+        if !closed {
+            out.push("`")
+            i += 1
+        }
+    }
+    out
+}
+
+/// The first place at or after `from` where `g` backticks follow one another.
+priv fn ticks_from(line: str, from: u64, g: u64) -> Option<u64> {
+    let k = from
+    while k < line.len() {
+        if line.byte(k) != '`' {
+            k += 1
+            continue
+        }
+        let n = leading_run(line[k..], '`')
+        if n >= g { return .Some(k) }
+        k += n
+    }
+    .None
+}
+
+priv fn is_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+/// Whether `s` holds `word` at `at`, ignoring ASCII case.
+priv fn word_at(s: str, at: u64, word: str) -> bool {
+    if at + word.len() > s.len() { return false }
+    for k in 0..word.len() {
+        if std.text.ascii_lower(s.byte(at + k)) != word.byte(k) { return false }
+    }
+    true
+}
+
+priv fn ends_word(s: str, at: u64) -> bool { at >= s.len() || !is_word(s.byte(at)) }
+
+/// Past a `<` at `at`, where the tag's name starts: after an `antml:` prefix when there is one.
+priv fn tag_name(s: str, at: u64) -> u64 { if word_at(s, at + 1, "antml:") { at + 7 } else { at + 1 } }
+
+priv fn skip_space(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !model.is_js_space(d.c) { break }
+        i += d.len
+    }
+    i
+}
+
+/// Electron's TOOL_CALL_MARKUP, case-insensitive: an opening `function_calls` or `tool_call`
+/// tag, or an `invoke` tag with a quoted `name` followed somewhere by a `parameter` tag or a
+/// closing `invoke`.
+priv fn tool_call_markup(s: str) -> bool {
+    let last_close: Option<u64> = .None
+    for i in 0..s.len() {
+        if s.byte(i) != '<' { continue }
+        let k = tag_name(s, i)
+        if word_at(s, k, "parameter") && ends_word(s, k + 9) { last_close = .Some(i) }
+        if i + 1 < s.len() && s.byte(i + 1) == '/' {
+            let m = if word_at(s, i + 2, "antml:") { i + 8 } else { i + 2 }
+            if word_at(s, m, "invoke>") { last_close = .Some(i) }
+        }
+    }
+    for i in 0..s.len() {
+        if s.byte(i) != '<' { continue }
+        let k = tag_name(s, i)
+        for w in ["function_calls", "tool_call"] {
+            if word_at(s, k, w) && ends_word(s, k + w.len()) && (try s.find_from(">", k + w.len())).is_ok() { return true }
+        }
+        if !(word_at(s, k, "invoke") && ends_word(s, k + 6)) { continue }
+        let .Some(close) = last_close else { continue }
+        let m = k + 6
+        let tag_end = s.find_from(">", m) ?? s.len()
+        for q in m..tag_end {
+            if !word_at(s, q, "name") || is_word(s.byte(q - 1)) { continue }
+            let r = skip_space(s, q + 4)
+            if r >= s.len() || s.byte(r) != '=' { continue }
+            r = skip_space(s, r + 1)
+            if r >= s.len() || (s.byte(r) != '"' && s.byte(r) != '\'') { continue }
+            let t = r + 1
+            while t < s.len() && s.byte(t) != '"' && s.byte(t) != '\'' { t += 1 }
+            if t >= s.len() || t == r + 1 { continue }
+            let .Ok(gt) = try s.find_from(">", t + 1) else { continue }
+            if gt + 1 <= close { return true }
+        }
+    }
+    false
+}

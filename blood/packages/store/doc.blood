@@ -3,8 +3,10 @@
 /// keys back over every write with `model.keep_unknown`.
 namespace store
 
-/// A file that exists and is not the record it should be: unreadable JSON, or the wrong
-/// shape. It is reported, never overwritten, so nothing the learner had is lost.
+/// A file that exists, is JSON and is not the record it should be: one a newer mint may have
+/// written. It is reported and never overwritten, so nothing the learner had is lost. A file
+/// that is not JSON at all is set aside instead (`Disk.set_aside`), and is reported as
+/// `Corrupt` only when even that fails.
 @derive(Eq, Show)
 pub struct Corrupt {
     pub path: str
@@ -16,8 +18,12 @@ pub struct Doc<T> {
     priv path: str
     /// The file as read, or as last saved; `.None` while it does not exist.
     priv raw: Option<std.json.Value>
-    /// `value` as it was read, encoded: what `keep_unknown` compares the edit with.
+    /// `value` as it was read, encoded: what `keep_unknown` compares the edit with. Unused
+    /// while `raw` is `.None`.
     priv known: std.json.Value
+    /// The class the file belongs to and the path of its `class.json`; `.None` for a file of
+    /// no class, such as the settings.
+    priv owner: Option<(model.Id<model.id.Class>, str)>
     pub value: T
 }
 
@@ -30,44 +36,66 @@ priv fn value_of<T: std.Json>(x: T) -> std.json.Value {
     std.json.Value.parse(std.json.encode(x)) ?? std.json.Value.Null
 }
 
-/// The text of `path` parsed as JSON, or `.None` when there is no such file.
-priv fn read_json(path: str) -> Option<std.json.Value> needs { store.Disk } fails { store.DiskError, store.Corrupt } {
-    if !store.Disk.exists(path) { return .None }
-    let text = store.Disk.read_text(path)?
-    let parsed = try { std.json.Value.parse(text)? }
-    let .Ok(v) = move parsed else { fail store.Corrupt { path: path.clone(), why: "not JSON" } }
-    .Some(v)
+/// The file at `path` as text and as JSON, or `.None` when there is none. A file that is not
+/// JSON is set aside and reads as none; when it cannot be set aside it is reported as corrupt,
+/// so it is never written over.
+priv fn read_json(path: str) -> Option<(str, std.json.Value)> needs { store.Disk } fails { store.DiskError, store.Corrupt } {
+    let .Some(text) = store.Disk.lookup_text(path)? else { return .None }
+    let parsed: Option<std.json.Value> = try std.json.Value.parse(text)
+    if move parsed is .Some(v) { return .Some((move text, move v)) }
+    let kept = try { store.Disk.set_aside(path)? }
+    if kept.is_err() { fail store.Corrupt { path: path.clone(), why: "not JSON, and it could not be set aside" } }
+    .None
+}
+
+/// The record in `path`, or `.None` when there is no such file or it was set aside.
+priv fn read_doc<T: std.Json>(path: str, move owner: Option<(model.Id<model.id.Class>, str)>) -> Option<store.Doc<T>> needs { store.Disk } fails {
+    store.DiskError, store.Corrupt
+} {
+    let .Some((text, raw)) = read_json(path)? else { return .None }
+    let decoded = try { std.json.decode<T>(text)? }
+    let .Ok(value) = move decoded else { fail store.Corrupt { path: path.clone(), why: "not the record mint keeps there" } }
+    let known = value_of(value)
+    .Some(store.Doc { path: path.clone(), raw: .Some(raw), known, owner, value })
+}
+
+/// A document for a file that is not there yet.
+priv fn new_doc<T>(path: str, move owner: Option<(model.Id<model.id.Class>, str)>, move value: T) -> store.Doc<T> {
+    store.Doc { path: path.clone(), raw: .None, known: std.json.Value.Null, owner, value }
 }
 
 /// Reads `path` as a `T`, or `fallback` when the file does not exist yet.
-pub fn Doc.read<T: std.Json>(path: str, move fallback: T) -> store.Doc<T> needs { store.Disk } fails { store.DiskError, store.Corrupt } {
-    let .Some(raw) = read_json(path)? else {
-        let known = value_of(fallback)
-        return store.Doc { path: path.clone(), raw: .None, known, value: fallback }
+priv fn read_or<T: std.Json>(path: str, move owner: Option<(model.Id<model.id.Class>, str)>, move fallback: T) -> store.Doc<T> needs { store.Disk } fails {
+    store.DiskError, store.Corrupt
+} {
+    match read_doc<T>(path, owner.clone())? {
+        .Some(d) => d
+        .None => new_doc(path, move owner, move fallback)
     }
-    let decoded = try { std.json.decode<T>(raw.encode())? }
-    let .Ok(value) = move decoded else { fail store.Corrupt { path: path.clone(), why: "not the record mint keeps there" } }
-    let known = value_of(value)
-    store.Doc { path: path.clone(), raw: .Some(raw), known, value }
 }
 
-/// A `Doc` read by a reader of its own, such as the settings' `sanitize`.
-priv fn doc_of<T: std.Json>(path: str, move raw: Option<std.json.Value>, move value: T) -> store.Doc<T> {
-    let known = value_of(value)
-    store.Doc { path: path.clone(), raw, known, value }
+/// Writes `value`, with every key of the file mint does not know put back where it was. A file
+/// of a class is written only while the class has its `class.json`: a class deleted, or set
+/// aside as corrupt, is never brought back by a late save.
+pub fn Doc.save<T: std.Json>(mut d: store.Doc<T>) needs { store.Disk } fails { store.DiskError, store.NoClass } {
+    if d.owner is .Some((class, meta)) {
+        if !store.Disk.exists(meta) { fail store.NoClass { class: class.clone() } }
+        if d.raw.is_none() { store.Disk.make_dir(std.path.parent(d.path) ?? ".")? }
+    }
+    write_doc(mut d)?
 }
 
-/// Writes `value`, with every key of the file mint does not know put back where it was. The
-/// parent folder must exist.
-pub fn Doc.save<T: std.Json>(mut d: store.Doc<T>) needs { store.Disk } fails { store.DiskError } {
+/// Writes `d` as it is, with no check of its class. `raw` and `known` change only once the
+/// file is on disk, so a failed write leaves `d` describing the file as it still is.
+priv fn write_doc<T: std.Json>(mut d: store.Doc<T>) needs { store.Disk } fails { store.DiskError } {
     let after = value_of(d.value)
     let merged = match d.raw {
         .Some(r) => model.keep_unknown(r, d.known, after)
         .None => after.clone()
     }
-    let text = merged.encode()
-    let pretty = std.json.format_pretty(text) ?? text
-    store.Disk.save(d.path, std.bytes.of_str(pretty))?
+    let out = std.bytes.Bytes.new()
+    std.json.encode_pretty_into(merged, std.json.PrettyOptions {}, mut out)
+    store.Disk.save(d.path, out)?
     d.raw = .Some(merged)
     d.known = after
 }
