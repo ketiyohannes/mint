@@ -133,6 +133,16 @@ int32_t mint_host_frame(uint64_t handle, uint32_t slot, float *out, size_t n) {
     return 1;
 }
 
+// Brings the window holding `handle` to the front and makes it key. 1 done, 0 no such window.
+uint32_t mint_host_front(uint64_t handle) {
+    @autoreleasepool {
+        NSWindow *w = metal_view(handle).window;
+        if (!w) return 0;
+        [w makeKeyAndOrderFront:nil];
+        return 1;
+    }
+}
+
 // What a click at (x, y), y-down, lands on: 0 nothing, 1 Blood's own view, 2 + slot a hosted slot.
 uint64_t mint_host_hit(uint64_t handle, float x, float y) {
     @autoreleasepool {
