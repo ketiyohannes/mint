@@ -1,0 +1,145 @@
+namespace mint.app
+
+// Setup through the hooks `class_created`, `send`, `plan_after_intake`, `set_class_mode` and
+// `remove_source` call, with no test standing in for them.
+
+const SETUP_OWNER_NO_FILES: str = "No readable files found (PDF, Markdown, text, HTML or Word)."
+
+test "a class without materials is set up when it is made, with nothing to import" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.Setup(.StartEmpty(.Course)))
+        assert d.state.setup.pending.is_empty()
+        let c = class_of(d)
+        assert c.import.is_none()
+        assert d.state.open_class_id == .Some(c.meta.id.clone())
+        assert !d.state.toasts.any { t => t.text == SETUP_OWNER_NO_FILES }
+    }
+}
+
+test "a quick class writes its course from the first message sent in it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.Setup(.StartEmpty(.Quick)))
+        d.send(.Send("Teach me binary search"))
+        let c = class_of(d)
+        let .Some(course) = c.state.quick_course.clone() else {
+            assert false
+            return
+        }
+        assert course.status == .Ready
+        assert course.minutes == 12.0
+        assert c.meta.title == course.title
+        // The next message is an ordinary question about the course.
+        d.send(.Send("Why halve it?"))
+        assert last_message(d).widget.is_none()
+        assert class_of(d).state.quick_course == .Some(course)
+    }
+}
+
+test "a class from links imports them as soon as it is made" {
+    let article = provide { std.sys.SystemFs } { setup_article() }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        imports_unknown_is_404()
+        imports_answer_text(IMPORTS_ARTICLE, "text/html; charset=utf-8", article)
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.Setup(.OpenLinks))
+        d.send(.Setup(.SetLinksDraft(IMPORTS_ARTICLE)))
+        d.send(.Setup(.SubmitLinks))
+        let c = class_of(d)
+        assert c.state.sources.len() == 1
+        assert c.meta.title == mint.learning.clip(c.state.sources[0].title, 80)
+        assert c.meta.class_mode() == .Course
+        assert !d.state.toasts.any { t => t.text == SETUP_OWNER_NO_FILES }
+    }
+}
+
+test "a course without materials looks for trusted sources once its intake is answered" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.Setup(.StartEmpty(.Course)))
+        d.send(.Send("I want to learn linear algebra"))
+        let card = last_message(d)
+        let thread_id = d.state.open_thread_id.clone() ?? ""
+        d.send(.AnswerWidget { thread_id, message_id: card.id.clone(), answer: .SkipQuestions })
+        let .Some(t) = d.state.open_thread() else {
+            assert false
+            return
+        }
+        assert t.messages.any { m => m.text == TRUSTED_SEARCH_MESSAGE }
+        assert last_message(d).widget == .Some(mint.model.Widget.Sources)
+        assert class_of(d).state.proposals.any { p => p.status == .Proposed }
+    }
+}
+
+test "a Simple class answers its first message without an intake" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.Setup(.ChooseFolder(.Simple)))
+        d.send(.Setup(.FolderPicked(FOLDER)))
+        assert class_of(d).state.contents.is_some()
+        d.send(.Send("What is a vector space?"))
+        let reply = last_message(d)
+        assert reply.role == .Tutor
+        assert !(reply.widget is .Some(mint.model.Widget.Questions { .. }))
+        assert class_of(d).meta.stage == .Intake
+    }
+}
+
+test "removing the last material of a Simple class clears its list" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.Setup(.ChooseFolder(.Simple)))
+        d.send(.Setup(.FolderPicked(FOLDER)))
+        let ids: Vec<str> = []
+        for m in class_of(d).state.sources {
+            ids.push(m.id.clone())
+        }
+        d.send(.Imports(.RemoveSource(ids[0].clone())))
+        assert class_of(d).state.contents is .Some(c) && !c.items.is_empty()
+        d.send(.Imports(.RemoveSource(ids[1].clone())))
+        assert class_of(d).state.contents.is_none()
+    }
+}
+
+test "the class menu's mode switch lists a Simple class and refuses a quick course" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        d.send(.Shell(.SetClassMode(.Simple)))
+        let c = class_of(d)
+        assert c.meta.class_mode() == .Simple
+        assert c.state.contents.is_some()
+        // The plan is kept for a switch back.
+        assert c.state.curriculum.is_some()
+        d.state.toasts = []
+        d.send(.Shell(.SetClassMode(.Quick)))
+        assert setup_toasts(d) == [MODE_CHANGE_MESSAGE]
+    }
+}
+
+test "a plan changed from the Lessons tab is not announced in a chat" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let before = last_message(d)
+        d.send(.Setup(.SetPlanDraft("More practice on proofs")))
+        d.send(.Setup(.RevisePlan))
+        assert last_message(d).id == before.id
+        assert setup_toasts(d).contains(PLAN_UPDATED_MESSAGE)
+    }
+}
