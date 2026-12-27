@@ -148,3 +148,112 @@ test "picked folders are marked, so the class is named as the original names it"
         assert marked == ["/m/Linear_Algebra.v2/", "/m/eigen-vectors_notes.pdf", "/m/gone.md"]
     }
 }
+
+/// A start alert that keeps each title and body it is shown.
+priv layer StartAlert.Recorded(seen: std.sync.Channel<(str, str)>): StartAlert {
+    fn alert(title: str, body: str) {
+        if seen.send((title.clone(), body.clone())) is .Err(_) {}
+    }
+}
+
+/// The alerts `seen` got, oldest first.
+priv fn start_alerts(seen: std.sync.Channel<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    while seen.try_recv() is .Ok(a) {
+        out.push(a)
+    }
+    out
+}
+
+test "a data folder the desktop app wrote stops the start with the alert the original shows" {
+    let seen: std.sync.Channel<(str, str)> = std.sync.Channel.new(8)
+    defer std.sync.Channel.release(move seen)
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture, StartAlert.Recorded(seen) } {
+        std.sys.Env.Test.set(mint.store.DATA_DIR_ENV, "/desktop")
+        std.sys.Fs.make_dir_all("/desktop")?
+        std.sys.write_text("/desktop/secrets.json", "{}")?
+        assert data_dir().is_none()
+        assert start_alerts(seen) == [("mint could not start", mint.store.FOREIGN_PROFILE_MESSAGE)]
+        // The terminal still gets the reason, for a binary started from one.
+        assert std.sys.Stdio.Capture.stderr_text()? == "mint: ${mint.store.FOREIGN_PROFILE_MESSAGE}\n"
+        // With no folder to fall back on, the alert says that too.
+        std.sys.Env.Test.set(mint.store.DATA_DIR_ENV, "")
+        assert data_dir().is_none()
+        assert start_alerts(seen) == [("mint could not start", "There is no data folder: set HOME or ${mint.store.DATA_DIR_ENV}.")]
+        // A folder of its own starts without a word.
+        std.sys.Env.Test.set(mint.store.DATA_DIR_ENV, "/native")
+        assert data_dir().is_some()
+        assert start_alerts(seen).is_empty()
+    }
+}
+
+test "a second copy on the same data folder stops with an alert instead of only a line on stderr" {
+    let seen: std.sync.Channel<(str, str)> = std.sync.Channel.new(8)
+    defer std.sync.Channel.release(move seen)
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, StartAlert.Recorded(seen) } {
+        let dir = mint.store.DataDir.open("/native")?
+        let .Some(first) = claim_data_dir(dir) else {
+            assert false
+            return
+        }
+        assert start_alerts(seen).is_empty()
+        let again = claim_data_dir(dir)
+        let refused = again.is_none()
+        if move again is .Some(fd) {
+            std.sys.Fs.close_quiet(move fd)
+        }
+        std.sys.Fs.close_quiet(move first)
+        assert refused
+        assert start_alerts(seen) == [("mint could not start", mint.store.ALREADY_RUNNING_MESSAGE)]
+    }
+}
+
+/// Turns the window loop `n` times, as `run_window` turns it; `false` once it stopped.
+priv fn lifecycle_turns(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, n: u64) -> bool needs { ui.WindowHost } {
+    for _ in 0..n {
+        if !r.next(mut s, shell, { w, st, mut v => draw_window(w, st, mut v) }, mint.ui.update) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the main window is declared visible.
+priv fn lifecycle_main_shown(s: mint.ui.Screen) -> bool {
+    main_window_spec(s).kind is .Standard { visible: true, .. }
+}
+
+test "closing the main window hides it and puts the lesson back; mint runs on until the Dock brings it back or macOS quits it" {
+    provide { std.sys.Clock.Fixed, ui.WindowHost } {
+        let s = booted_screen()
+        s.app.windows.lesson_detached = true
+        let r = ui.app.Runner.open_headless<Win, mint.ui.Msg>(.Scale1x)
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        assert lifecycle_turns(mut r, mut s, 6)
+        assert r.is_open(Win.Main) && r.is_open(Win.Lesson) && lifecycle_main_shown(s)
+        // The main window's close button, as the macOS shell reports it.
+        let posted = false
+        let _ = r.with_window(Win.Main, { mut sh => posted = sh.post_event(ui.engine.EV_QUIT, 0, 0, 0) })
+        assert posted
+        assert lifecycle_turns(mut r, mut s, 6)
+        assert s.app.windows.main_hidden && !lifecycle_main_shown(s)
+        // The lesson is back in the main window, and no window is left on its own.
+        assert !s.app.windows.lesson_detached && !r.is_open(Win.Lesson)
+        assert s.app.outbox.any { q => q is .Io(.Windows(.Save(f))) && f.open.is_empty() }
+        // Hidden, not gone: the Dock's reopen still has a window to reach, and the app runs on.
+        assert r.is_open(Win.Main)
+        mint.ui.lifecycle_turn(mut r, Win.Main, mut s, 0)
+        assert lifecycle_turns(mut r, mut s, 3)
+        assert s.app.windows.main_hidden
+        // A click on the Dock icon.
+        mint.ui.lifecycle_turn(mut r, Win.Main, mut s, mint.ui.LIFECYCLE_REOPEN)
+        assert !s.app.windows.main_hidden && lifecycle_main_shown(s)
+        assert lifecycle_turns(mut r, mut s, 3)
+        assert r.is_open(Win.Main) && !r.is_open(Win.Lesson)
+        // ⌘Q ends the loop, whether the window shows or not.
+        mint.ui.lifecycle_turn(mut r, Win.Main, mut s, mint.ui.LIFECYCLE_QUIT)
+        assert !lifecycle_turns(mut r, mut s, 1)
+        r.close()
+    }
+}

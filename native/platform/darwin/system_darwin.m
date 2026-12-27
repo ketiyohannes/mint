@@ -1,8 +1,10 @@
 // macOS itself, for Settings and the focus timer: whether the system draws dark (followed live, for
 // the System theme), whether mint is the active app (a block end notifies only when it is not), the
-// focus chime, and opening the data folder in Finder. Called from the window loop on the main
-// thread (`mint.ui.SystemSys`).
+// focus chime, and opening the data folder in Finder. Also the app's life: the alert a failed start
+// shows, and the quit and Dock reopen requests the window loop acts on. Called from the window loop
+// on the main thread (`mint.ui.SystemSys`).
 #import "host_darwin.h"
+#import <objc/runtime.h>
 #include <stdatomic.h>
 
 // -1 until the first read; then 0 or 1, refreshed whenever macOS announces an appearance change,
@@ -101,5 +103,82 @@ int32_t mint_system_open_folder(const uint8_t *path, size_t n) {
         BOOL dir = NO;
         if (p.length == 0 || ![[NSFileManager defaultManager] fileExistsAtPath:p isDirectory:&dir] || !dir) return 0;
         return [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:p isDirectory:YES]] ? 1 : 0;
+    }
+}
+
+// Shows a modal alert and waits for OK: the start failed before any window opened, and a binary
+// launched from Finder has no other way to say why (`dialog.showErrorBox` in the Electron app).
+int32_t mint_system_alert(const uint8_t *title, size_t title_n, const uint8_t *body, size_t body_n) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        // A binary started outside its bundle has no Dock icon, and its alert would open behind.
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        if (@available(macOS 14.0, *)) {
+            [NSApp activate];
+        } else {
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.alertStyle = NSAlertStyleCritical;
+        alert.messageText = string_of(title, title_n);
+        alert.informativeText = string_of(body, body_n);
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return 1;
+    }
+}
+
+// What macOS asked of the app since the window loop last looked, as `MINT_APP_*` bits. The
+// toolkit turns a quit into a close of every window and drops the Dock's reopen, so once the
+// main window hides on close, neither would reach mint: its app delegate is wrapped to note them.
+enum { MINT_APP_QUIT = 1u, MINT_APP_REOPEN = 2u };
+static atomic_uint g_app_events;
+static IMP g_should_terminate;
+static IMP g_cmd_quit;
+static IMP g_should_reopen;
+
+static void note_app_event(unsigned bit) {
+    atomic_fetch_or(&g_app_events, bit);
+    mint_wake_poke();
+}
+
+// ⌘Q, the Dock's Quit, logging out.
+static NSApplicationTerminateReply mint_should_terminate(id self, SEL cmd, NSApplication *sender) {
+    note_app_event(MINT_APP_QUIT);
+    return ((NSApplicationTerminateReply (*)(id, SEL, NSApplication *))g_should_terminate)(self, cmd, sender);
+}
+
+// The app menu's Quit item, and ⌘Q through it.
+static void mint_cmd_quit(id self, SEL cmd, id sender) {
+    note_app_event(MINT_APP_QUIT);
+    ((void (*)(id, SEL, id))g_cmd_quit)(self, cmd, sender);
+}
+
+// A click on the Dock icon, or a launch of the app while it runs.
+static BOOL mint_should_reopen(id self, SEL cmd, NSApplication *sender, BOOL visible) {
+    note_app_event(MINT_APP_REOPEN);
+    return ((BOOL (*)(id, SEL, NSApplication *, BOOL))g_should_reopen)(self, cmd, sender, visible);
+}
+
+static IMP wrap_method(Class cls, SEL sel, IMP wrapper) {
+    Method m = class_getInstanceMethod(cls, sel);
+    return m ? method_setImplementation(m, wrapper) : NULL;
+}
+
+// Wraps the delegate once it exists: the toolkit sets it when its first window opens.
+static void wrap_app_delegate(void) {
+    static bool wrapped;
+    if (wrapped || !NSApp || !NSApp.delegate) return;
+    wrapped = true;
+    Class cls = object_getClass(NSApp.delegate);
+    g_should_terminate = wrap_method(cls, @selector(applicationShouldTerminate:), (IMP)mint_should_terminate);
+    g_cmd_quit = wrap_method(cls, NSSelectorFromString(@"cmdQuit:"), (IMP)mint_cmd_quit);
+    g_should_reopen = wrap_method(cls, @selector(applicationShouldHandleReopen:hasVisibleWindows:), (IMP)mint_should_reopen);
+}
+
+uint32_t mint_system_app_events(void) {
+    @autoreleasepool {
+        wrap_app_delegate();
+        return atomic_exchange(&g_app_events, 0u);
     }
 }

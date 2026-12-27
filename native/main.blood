@@ -27,7 +27,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
         let flag = std.sys.Env.arg(0) ?? ""
         if flag == "--smoke" {
             // The smoke run keeps the key in memory: it must never read or write the Keychain.
-            return provide { ui.desktop.CredentialHost.Memory, mint.sources.PdfKitSys, mint.sources.PdfReader.Native, ui.WindowHost, std.os.Libc, mint.platform.WakeSys } { smoke(std.sys.Env.arg(1)) }
+            return provide { ui.desktop.CredentialHost.Memory, mint.sources.PdfKitSys, mint.sources.PdfReader.Native, ui.WindowHost, std.os.Libc, mint.platform.WakeSys, StartAlert.Silent } { smoke(std.sys.Env.arg(1)) }
         }
         if flag == "--probe-api" {
             return probe_api()
@@ -36,7 +36,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
             // `Keychain.Live` keeps the Keychain it was provided with; everything inside sees the
             // in-memory copy.
             provide { Keychain.Live } {
-                provide { ui.desktop.CredentialHost.Memory, mint.sources.PdfKitSys, mint.sources.PdfReader.Native, mint.platform.NativeHost, mint.ui.TextHost, mint.ui.SystemSys, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost, std.os.Libc, mint.platform.WakeSys } { run_window() }
+                provide { ui.desktop.CredentialHost.Memory, mint.sources.PdfKitSys, mint.sources.PdfReader.Native, mint.platform.NativeHost, mint.ui.TextHost, mint.ui.SystemSys, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost, std.os.Libc, mint.platform.WakeSys } {
+                    provide { StartAlert.Dialog } { run_window() }
+                }
             }
         }
     }
@@ -57,13 +59,21 @@ priv fn say(line: str) needs { std.sys.Stdio } {
 // ---------------------------------------------------------------------------------------------
 
 priv fn shell(s: mint.ui.Screen, mut sh: ui.app.Shell<Win, mint.ui.Msg>) {
+    sh.window_with(Win.Main, "mint", main_window_spec(s))
+    // As on macOS, closing the main window leaves mint running in the Dock: the window hides, and
+    // the Dock brings it back (`mint.ui.lifecycle_turn`). The window loop never quits on its own.
+    sh.on_close(mint.ui.Msg.App(.Windows(.HideMain)))
+    mint.ui.popout_shell(s, mut sh, Win.Lesson, Win.Panel)
+}
+
+/// The main window, hidden while it is closed.
+priv fn main_window_spec(s: mint.ui.Screen) -> ui.app.WindowSpec {
     let look = mint.ui.look_for(s.app.settings.theme, s.system_dark)
-    sh.window_with(Win.Main, "mint", ui.app.WindowSpec {
-        kind: .Standard { initial_size: ui.app.Size.new(1440.0, 920.0), min: .Some(ui.app.Size.new(1040.0, 680.0)) },
+    ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(1440.0, 920.0), min: .Some(ui.app.Size.new(1040.0, 680.0)), visible: !s.app.windows.main_hidden },
         theme: look.kit(),
         capacity: 16384,
-    })
-    mint.ui.popout_shell(s, mut sh, Win.Lesson, Win.Panel)
+    }
 }
 
 /// Draws window `w`; the detached windows run the same interface in another view.
@@ -320,20 +330,12 @@ priv fn keychain_refusal(key: str) -> Option<str> needs { Keychain, ui.desktop.C
     .None
 }
 
-priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, http.Client, Keychain, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.desktop.Host, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.ui.SystemSys, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost, std.os.Libc, mint.platform.WakeSys } {
+priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, http.Client, Keychain, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.desktop.Host, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.ui.SystemSys, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost, std.os.Libc, mint.platform.WakeSys, StartAlert } {
     let .Some(dir) = data_dir() else {
         return 1
     }
-    // One copy of the app per data folder: a second would write over the first one's files.
-    let lock = try { dir.claim()? } catch {
-        mint.store.AlreadyRunning { .. } => {
-            std.sys.Stdio.eprintln("mint: ${mint.store.ALREADY_RUNNING_MESSAGE}")
-            return 1
-        },
-        std.sys.IoError { kind, path } => {
-            std.sys.Stdio.eprintln("mint: the data folder could not be locked (${kind} at ${path}).")
-            return 1
-        },
+    let .Some(lock) = claim_data_dir(dir) else {
+        return 1
     }
     defer std.sys.Fs.close_quiet(move lock)
     {
@@ -346,6 +348,8 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
         s.app.updates = mint.app.updates_at_start(dir.root, std.sys.Clock.wall())
         let p = mint.app.Pipes.new()
         let r = ui.app.Runner.open<Win, mint.ui.Msg>()
+        // Closing the main window hides it; mint quits when macOS asks (`mint.ui.lifecycle_turn`).
+        r.set_quit_policy(.Explicit)
         let fonts = fonts_dir()
         // The text boxes and code editors draw in the same font files as the rest of the window.
         s.text.fonts = fonts.clone()
@@ -438,8 +442,58 @@ priv fn resources_at(fonts: str, sandbox: str) -> Resources needs { std.sys.Fs }
     Resources { fonts: count, sandbox: pages }
 }
 
+/// The title of the alert a failed start shows (`failStart` in `src/main/index.ts`).
+priv const START_FAILED_TITLE: str = "mint could not start"
+
+/// Tells the learner why mint could not start. Launched from Finder, mint has no terminal to print
+/// to, and would otherwise vanish without a word.
+priv service StartAlert {
+    fn alert(title: str, body: str)
+}
+
+/// A modal macOS alert, for the window.
+priv layer StartAlert.Dialog: StartAlert needs { mint.ui.SystemSys } {
+    fn alert(title: str, body: str) {
+        let _ = mint.ui.SystemSys.alert(std.bytes.of_str(title).view_of(), std.bytes.of_str(body).view_of())
+    }
+}
+
+/// Nothing: the smoke run is headless and reports on stdout.
+priv layer StartAlert.Silent: StartAlert {
+    fn alert(title: str, body: str) {}
+}
+
+/// The lock that keeps the data folder this copy's own, or `None` after saying why it cannot be had.
+/// One copy of the app per data folder: a second would write over the first one's files.
+priv fn claim_data_dir(dir: mint.store.DataDir) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Stdio, StartAlert } {
+    try {
+        .Some(dir.claim()?)
+    } catch {
+        mint.store.AlreadyRunning { .. } => {
+            fail_start(mint.store.ALREADY_RUNNING_MESSAGE)
+            .None
+        },
+        std.sys.IoError { kind, path } => {
+            fail_start("The data folder could not be locked (${kind} at ${path}).")
+            .None
+        },
+    }
+}
+
+/// Prints why mint could not start and shows it in an alert.
+priv fn fail_start(why: str) needs { std.sys.Stdio, StartAlert } {
+    std.sys.Stdio.eprintln("mint: $why")
+    StartAlert.alert(START_FAILED_TITLE, why)
+}
+
+/// `None`, after `fail_start(why)`.
+priv fn refuse_data_dir(why: str) -> Option<mint.store.DataDir> needs { std.sys.Stdio, StartAlert } {
+    fail_start(why)
+    .None
+}
+
 /// The data folder `DataDir.locate` finds, or `None` after saying why there is none.
-priv fn data_dir() -> Option<mint.store.DataDir> needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+priv fn data_dir() -> Option<mint.store.DataDir> needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, StartAlert } {
     try {
         .Some(mint.store.DataDir.locate()?)
     } catch {
@@ -448,11 +502,6 @@ priv fn data_dir() -> Option<mint.store.DataDir> needs { std.sys.Env, std.sys.Fs
         mint.store.Error.InvalidId { .. } | mint.store.Error.ClassGone { .. } => refuse_data_dir("There is no data folder."),
         std.sys.IoError { kind, path } => refuse_data_dir("The data folder could not be read (${kind} at ${path})."),
     }
-}
-
-priv fn refuse_data_dir(why: str) -> Option<mint.store.DataDir> needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("mint: $why")
-    .None
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -718,7 +767,7 @@ priv fn journey(mut k: Smoke, p: mint.app.Pipes, folder: str) -> Option<str> nee
     .None
 }
 
-priv fn smoke(folder_arg: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, http.Client, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.WindowHost, std.sys.Process, std.os.Libc, mint.platform.WakeSys } {
+priv fn smoke(folder_arg: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, http.Client, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.WindowHost, std.sys.Process, std.os.Libc, mint.platform.WakeSys, StartAlert } {
     {
         // Found as the window finds them, from the binary's path: in an app bundle, its own Resources.
         let (fonts, sandbox) = (fonts_dir(), sandbox_dir())
