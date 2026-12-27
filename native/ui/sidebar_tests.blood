@@ -1,0 +1,127 @@
+namespace mint.ui
+
+// The sidebar, its menus and the window's shortcuts, driven through the scene.
+
+/// Presses `key` with `mods`, as the keyboard does.
+priv fn chord(mut r: Rig, k: ui.KeyIn, mods: ui.Mods) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    r.scene.input_with(mut r.screen, .Key { key: k, mods }, draw, on)
+    drain(mut r)
+    redraw(mut r)
+}
+
+/// Presses a shortcut's keys.
+priv fn shortcut(mut r: Rig, id: mint.app.ShortcutId) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let c = id.combo()
+    chord(mut r, c.key, c.mods)
+}
+
+test "the brand and the hide button sit clear of the traffic lights" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = rig()
+        let .Some(brand) = r.scene.rect_of(id_of(["root", "main", "sidebar", "head", "brand"])) else {
+            assert false
+            return
+        }
+        let .Some(hide) = r.scene.rect_of(id_of(["root", "main", "sidebar", "head", "hide"])) else {
+            assert false
+            return
+        }
+        assert hide.x >= LIGHTS_INSET && brand.x >= LIGHTS_INSET
+        assert brand.x > hide.x + hide.w
+        assert hide.y + hide.h <= HEAD_HEIGHT
+    }
+}
+
+test "each window shortcut does its job" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = chat_rig()?
+        let chat = r.screen.app.open_thread_id.clone()
+        assert chat.is_some()
+        shortcut(mut r, .NewChat)
+        assert r.screen.app.open_thread_id is .None
+        shortcut(mut r, .NextChat)
+        assert r.screen.app.open_thread_id == chat
+        shortcut(mut r, .NewChat)
+        shortcut(mut r, .PreviousChat)
+        assert r.screen.app.open_thread_id == chat
+        shortcut(mut r, .ToggleSidebar)
+        assert r.screen.app.prefs.sidebar_hidden && !shows(r, ["root", "main", "sidebar"])
+        shortcut(mut r, .ToggleSidebar)
+        assert !r.screen.app.prefs.sidebar_hidden
+        shortcut(mut r, .TogglePanel)
+        assert !r.screen.app.prefs.panel.open && !shows(r, ["root", "main", "workspace", "panel"])
+        shortcut(mut r, .TogglePanel)
+        assert r.screen.app.prefs.panel.open
+        shortcut(mut r, .Settings)
+        assert r.screen.local.settings_open
+        chord(mut r, .Escape, ui.Mods {})
+        assert !r.screen.local.settings_open
+        shortcut(mut r, .Shortcuts)
+        assert r.screen.local.settings_open
+    }
+}
+
+test "the new-class menu opens from the plus button, starts a course from a folder and closes on Escape" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = rig()
+        click(mut r, ["root", "main", "sidebar", "new-class"])
+        assert r.screen.overlay.menu == .Some(NEW_CLASS_MENU)
+        for k in ["course", "links", "topic", "simple", "quick"] {
+            expect_shown(r, ["root", NEW_CLASS_MENU, "frame", "panel", k.clone()])
+        }
+        chord(mut r, .Escape, ui.Mods {})
+        assert r.screen.overlay.menu is .None
+        click(mut r, ["root", "main", "sidebar", "new-class"])
+        click(mut r, ["root", NEW_CLASS_MENU, "frame", "panel", "course"])
+        assert r.screen.local.picking_folder
+        // A click outside the menu closes it.
+        send(mut r, .Overlay(.OpenMenu(NEW_CLASS_MENU)))
+        r.scene.input_with(mut r.screen, .Down { x: 900.0, y: 600.0 }, draw, on)
+        r.scene.input_with(mut r.screen, .Up { x: 900.0, y: 600.0 }, draw, on)
+        assert r.screen.overlay.menu is .None
+    }
+}
+
+test "the class menu renames on Enter, switches the mode and asks before deleting" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = chat_rig()?
+        let id = r.screen.app.loaded[0].meta.id.clone()
+        let menu = class_menu_key(id)
+        send(mut r, .Overlay(.OpenMenu(menu.clone())))
+        assert r.screen.overlay.draft == r.screen.app.loaded[0].meta.title
+        expect_shown(r, ["root", menu.clone(), "frame", "panel", "rename", "name"])
+        send(mut r, .Overlay(.SetDraft("  Graphics maths  ")))
+        chord(mut r, .Enter, ui.Mods {})
+        assert r.screen.overlay.menu is .None
+        assert r.screen.app.loaded[0].meta.title == "Graphics maths"
+        assert r.screen.app.classes[0].title == "Graphics maths"
+        // Escape leaves the name as it was.
+        send(mut r, .Overlay(.OpenMenu(menu.clone())))
+        send(mut r, .Overlay(.SetDraft("Something else")))
+        chord(mut r, .Escape, ui.Mods {})
+        assert r.screen.app.loaded[0].meta.title == "Graphics maths"
+        send(mut r, .Overlay(.OpenMenu(menu.clone())))
+        press(mut r, ["root", menu.clone(), "frame", "panel", "mode", "seg", "s1"])
+        assert r.screen.app.loaded[0].meta.class_mode() == .Simple
+        send(mut r, .Overlay(.OpenMenu(menu.clone())))
+        press(mut r, ["root", menu.clone(), "frame", "panel", "delete"])
+        assert r.screen.local.confirm is .Some(c) && c.text == delete_class_question("Graphics maths")
+        expect_shown(r, ["root", "confirm", "center", "panel", "buttons", "yes"])
+    }
+}
+
+test "the hidden sidebar leaves a reopen button after the traffic lights" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = rig()
+        click(mut r, ["root", "main", "sidebar", "head", "hide"])
+        assert r.screen.app.prefs.sidebar_hidden
+        let .Some(at) = r.scene.rect_of(id_of(["root", "reopen", "show"])) else {
+            assert false
+            return
+        }
+        assert at.x == REOPEN_LEFT && at.y == REOPEN_TOP
+        click(mut r, ["root", "reopen", "show"])
+        assert !r.screen.app.prefs.sidebar_hidden
+        assert !shows(r, ["root", "reopen", "show"])
+    }
+}

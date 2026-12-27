@@ -1,28 +1,81 @@
 namespace mint.ui
 
-// What sits over the window: confirmations and toasts. Owned by U1.
+// What sits over the window: the sidebar's reopen button, the open menu (new class, class
+// options, theme), the confirm dialog and the toasts. `confirm_dialog` draws the button and the
+// menu layer too, since `draw` calls it after the main row. At most one menu is open, named by `OverlayLocal.menu`.
+
+/// The new-class menu under the sidebar's "+" button.
+pub const NEW_CLASS_MENU: str = "new-class"
+/// The theme popover over the sidebar foot.
+pub const THEME_MENU: str = "theme"
+
+/// The key of class `id`'s options menu.
+pub fn class_menu_key(id: str) -> str {
+    "class/$id"
+}
+
+/// Which menu is open, by its key, and the class name typed in the class menu.
+@derive(std.Eq)
+pub struct OverlayLocal {
+    pub menu: Option<str>,
+    pub draft: str = "",
+}
+
+@derive(std.Eq)
+pub enum OverlayMsg {
+    OpenMenu(str),
+    CloseMenu,
+    /// The class name field changed.
+    SetDraft(str),
+    /// Enter in the class name field: rename the open class to the draft and close.
+    SubmitRename,
+    /// A mode picked in the class menu.
+    PickMode(mint.model.ClassMode),
+    /// Delete class, from the class menu: close it and ask first.
+    AskDeleteClass,
+}
+
+priv fn update_overlay(mut s: Screen, move m: OverlayMsg) {
+    match move m {
+        .OpenMenu(key) => {
+            s.overlay.draft = match s.app.open_class_index() {
+                .Some(ci) => s.app.loaded[ci].meta.title.clone(),
+                .None => "",
+            }
+            s.overlay.menu = .Some(key)
+        }
+        .CloseMenu => s.overlay.menu = .None,
+        .SetDraft(text) => s.overlay.draft = text,
+        .SubmitRename => {
+            s.overlay.menu = .None
+            mint.app.update_shell(mut s.app, .RenameClass(s.overlay.draft.clone()))
+        }
+        .PickMode(mode) => {
+            s.overlay.menu = .None
+            mint.app.update_shell(mut s.app, .SetClassMode(mode))
+        }
+        .AskDeleteClass => {
+            s.overlay.menu = .None
+            if s.app.open_class_index() is .Some(ci) {
+                let meta = s.app.loaded[ci].meta.clone()
+                s.local.confirm = .Some(Confirm { text: delete_class_question(meta.title), yes: "Delete", action: .DeleteClass(meta.id.clone()) })
+            }
+        }
+    }
+}
 
 priv fn confirm_dialog(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    sidebar_reopen(s, f, mut v)
+    open_menu(s, f, mut v)
     let .Some(c) = s.local.confirm.clone() else {
         return
     }
     let l = f.look
-    // A modal over the whole window: the scrim takes clicks (cancel) and Escape cancels.
-    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, if l.dark { 0.56 } else { 0.36 })) })
-    v.stack("confirm", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
-        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
-        v.on_click(Msg.CancelAsk)
-        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
-            let card = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(l.surface), border_w: 1.0, border: .Some(l.border), radius: 10.0, pad: ui.Insets.all(20.0) })
-            v.col("panel", ui.Box { w: .Fixed(420.0), gap: 14.0, style: card }) { mut v =>
-                v.describe_dialog()
-                v.key(.Escape, ui.Mods {}, Msg.CancelAsk)
-                v.text("text", c.text, v.style(l.body()))
-                v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
-                    ui.kit.button(mut v, "cancel", "Cancel", button(.Secondary, .Ready), l.kit(), Msg.CancelAsk)
-                    ui.kit.button(mut v, "yes", c.yes, ui.kit.ButtonStyle { kind: .Danger, size: .Sm }, l.kit(), Msg.ConfirmAsk)
-                }
-            }
+    dialog_layer(mut v, "confirm", l, Msg.CancelAsk) { mut v =>
+        v.text("text", c.text, v.style(type_of(l.fg, 13.0, .Regular)))
+        v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 4.0 } }) { mut v =>
+            btn(mut v, "cancel", "Cancel", l, .Default, .Sm, true, Msg.CancelAsk)
+            btn(mut v, "yes", c.yes, l, .Danger, .Sm, true, Msg.ConfirmAsk)
         }
     }
 }
@@ -32,34 +85,174 @@ priv fn toasts(s: Screen, f: Frame, mut v: ui.View<Msg>) {
         return
     }
     let l = f.look
-    v.col("toasts", ui.Box { h: .Fill, gap: 8.0, align: .End, justify: .End, style: v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets.all(16.0) }) }) { mut v =>
+    v.col("toasts", ui.Box { w: .Fill, h: .Fill, gap: 8.0, align: .End, justify: .End, pad: ui.Insets.all(18.0), style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
         for i in 0..s.app.toasts.len() {
             let t = s.app.toasts[i].clone()
-            let tone = if t.kind == .Error { l.bad } else { l.accent }
-            let card = v.style(ui.Style { bg: .Some(l.raised), border_w: 1.0, border: .Some(tone), radius: 8.0, pad: ui.Insets.xy(12.0, 8.0), overlay: true, blocks_input: false })
-            v.row_ix(i, ui.Box { w: .Hug, max_w: 420.0, gap: 10.0, align: .Center, style: card }) { mut v =>
-                v.text("text", t.text, v.style(ink(l.text, 13.0, ui.FACE_REGULAR)))
-                v.button_styled("dismiss", "×", v.style(l.chip()), Msg.App(.DismissToast(t.id)))
-            }
+            toast_card(mut v, i, t.text, l, t.kind == .Error, Msg.App(.DismissToast(t.id)))
         }
     }
 }
 
-/// Which menu is open, by its key (the new-class menu, a class's menu); at most one is.
-@derive(std.Eq)
-pub struct OverlayLocal {
-    pub menu: Option<str>,
-}
-
-@derive(std.Eq)
-pub enum OverlayMsg {
-    OpenMenu(str),
-    CloseMenu,
-}
-
-priv fn update_overlay(mut s: Screen, move m: OverlayMsg) {
-    match move m {
-        .OpenMenu(key) => s.overlay.menu = .Some(key),
-        .CloseMenu => s.overlay.menu = .None,
+/// The menu named by `s.overlay.menu`, if any.
+priv fn open_menu(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    let .Some(key) = s.overlay.menu.clone() else {
+        return
     }
+    if key == NEW_CLASS_MENU {
+        new_class_menu(s, f, mut v)
+    } else if key == THEME_MENU {
+        theme_menu(s, f, mut v)
+    } else if s.app.open_class_index() is .Some(ci) && key == class_menu_key(s.app.loaded[ci].meta.id) {
+        class_menu(s, f, ci, mut v)
+    }
+}
+
+/// One way to start a class, as the new-class menu and the welcome screen offer them.
+pub struct ClassKind {
+    pub key: str,
+    pub icon: IconName,
+    /// The menu label.
+    pub label: str,
+    /// The welcome screen's button label.
+    pub short: str,
+    pub hint: str,
+}
+
+/// The ways to start a class, in menu order (`NEW_CLASS_KINDS`).
+pub fn class_kinds() -> Vec<ClassKind> {
+    [
+        ClassKind { key: "course", icon: .FolderPlus, label: "Course from a folder…", short: COURSE_FROM_FOLDER, hint: "A plan of lessons with checks, built on your materials." },
+        ClassKind { key: "links", icon: .Link, label: "Class from links…", short: "Class from links", hint: "Videos, pages, PDFs or documents on the web." },
+        ClassKind { key: "topic", icon: .Lesson, label: "Course without materials", short: "Course without materials", hint: "mint finds trusted sources, then plans the lessons." },
+        ClassKind { key: "simple", icon: .List, label: "Simple class…", short: "Simple class", hint: "Open a paper or a book. mint lists what is in it and explains what you pick." },
+        ClassKind { key: "quick", icon: .Bolt, label: "Quick course", short: "Quick course", hint: "Describe what you want to learn. mint writes a short course to read." },
+    ]
+}
+
+/// What starting a class of kind `key` sends, if the app can start it yet.
+pub fn class_kind_msg(s: Screen, key: str) -> Option<Msg> {
+    if key == "course" {
+        if s.local.picking_folder { .None } else { .Some(Msg.PickFolder) }
+    } else if key == "links" {
+        .Some(Msg.App(.Setup(.OpenLinks)))
+    } else {
+        .None
+    }
+}
+
+priv fn new_class_menu(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    let l = f.look
+    let at = MenuAt { x: 8.0, y: 44.0, w: SIDEBAR_WIDTH - 16.0, gap: 2.0 }
+    menu_layer(mut v, NEW_CLASS_MENU, at, l, Msg.Overlay(.CloseMenu)) { mut v =>
+        for k in class_kinds() {
+            let msg = class_kind_msg(s, k.key)
+            let enabled = msg.is_some()
+            menu_item_tall(mut v, k.key, k.icon, k.label, k.hint, l, enabled, msg.unwrap_or(Msg.Overlay(.CloseMenu)))
+        }
+    }
+}
+
+/// The class menu's left edge: right-aligned under the "…" button at the chat head's right end.
+pub fn class_menu_x(s: Screen, vp_w: f32) -> f32 {
+    std.num.max(8.0, chat_right(s, vp_w) - 10.0 - MENU_WIDTH)
+}
+
+priv fn class_menu(s: Screen, f: Frame, ci: u64, mut v: ui.View<Msg>) {
+    let l = f.look
+    let meta = s.app.loaded[ci].meta.clone()
+    let mode = meta.class_mode()
+    let at = MenuAt.below(class_menu_x(s, v.vp().w), 43.0, MENU_WIDTH)
+    menu_layer(mut v, class_menu_key(meta.id), at, l, Msg.Overlay(.CloseMenu)) { mut v =>
+        v.key(.Enter, ui.Mods {}, Msg.Overlay(.SubmitRename))
+        v.col("rename", ui.Box { gap: 4.0 }) { mut v =>
+            v.text("label", "Class name", v.style(type_of(l.muted, 11.5, .Regular)))
+            text_input(mut v, "name", "Class name", s.overlay.draft, l, .Sm) { move t => Msg.Overlay(.SetDraft(t)) }
+        }
+        // A quick course has no materials to plan lessons from or to list, so it stays what it is.
+        if mode != .Quick {
+            v.col("mode", ui.Box { gap: 4.0 }) { mut v =>
+                v.text("label", "Mode", v.style(type_of(l.muted, 11.5, .Regular)))
+                segments(mut v, "seg", ["Course", "Simple"], if mode == .Simple { 1 } else { 0 }, l) { i => Msg.Overlay(.PickMode(if i == 1 { mint.model.ClassMode.Simple } else { mint.model.ClassMode.Course })) }
+            }
+        }
+        menu_item(mut v, "delete", .Some(.Trash), "Delete class", l, .Danger, true, Msg.Overlay(.AskDeleteClass))
+    }
+}
+
+/// The theme popover (`ThemePopover.tsx`): System, then the light and dark palettes two by two.
+/// Picking one keeps it open, so several can be compared.
+priv fn theme_menu(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    let l = f.look
+    let theme = s.app.settings.theme
+    let at = MenuAt { x: 8.0, y: 51.0, w: 272.0, up: true, gap: 8.0, pad: 10.0 }
+    menu_layer(mut v, THEME_MENU, at, l, Msg.Overlay(.CloseMenu)) { mut v =>
+        theme_item(mut v, "system", .System, theme == .System, l)
+        let groups = [("light", "Light", false), ("dark", "Dark", true)]
+        for g in groups {
+            let picks = mint.model.ThemePref.palettes().filter({ t => t.is_dark_palette() == g.2 })
+            v.col(g.0, ui.Box { gap: 4.0 }) { mut v =>
+                v.row("label", ui.Box { pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+                    v.text("text", std.text.upper(g.1), v.style(type_of(l.muted, 11.0, .Medium)))
+                }
+                let rows = (picks.len() + 1) / 2
+                for r in 0..rows {
+                    v.row_ix(r, ui.Box { gap: 4.0 }) { mut v =>
+                        for k in 0..2u64 {
+                            let i = r * 2 + k
+                            if i < picks.len() {
+                                let t = picks[i]
+                                theme_item(mut v, "c$k", t, theme == t, l)
+                            } else {
+                                v.spacer("c$k", .Fill, .Fixed(28.0))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        v.col("foot", ui.Box { gap: 6.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+            menu_rule(mut v, "rule", l)
+            menu_item(mut v, "settings", .Some(.Settings), "All appearance settings…", l, .Plain, true, Msg.OpenSettings)
+        }
+    }
+}
+
+priv fn theme_item(mut v: ui.View<Msg>, key: str, t: mint.model.ThemePref, on: bool, l: Look) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { l.surface_3 } else { ui.Color.clear() }),
+        hover_bg: .Some(if on { l.surface_3 } else { l.surface_2 }),
+        border_w: if on { 1.0 } else { 0.0 },
+        border: .Some(l.primary),
+        radius: RADIUS_SM,
+    })
+    v.row(key, ui.Box { h: .Fixed(28.0), align: .Center, gap: 7.0, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+        v.on_click(Msg.App(.SetTheme(t)))
+        theme_dot(mut v, "dot", t)
+        line_text(mut v, "label", palette_label(t), type_of(l.fg, 12.0, .Regular), if on { 70.0 } else { 88.0 })
+        if on {
+            v.space()
+            icon(mut v, "check", .Check, 11.0, l.primary)
+        }
+    }
+}
+
+/// A 14-point swatch: the palette's accent in its background, or System's light and dark halves.
+priv fn theme_dot(mut v: ui.View<Msg>, key: str, t: mint.model.ThemePref) {
+    let edge = ui.Color.srgb(128, 128, 128, 0.35)
+    if t == .System {
+        let light = palette_of(.Light).bg
+        let dark = palette_of(.Dark).bg
+        let st = v.style(ui.Style { bg: .Some(light), radius: 7.0, border_w: 1.0, border: .Some(edge), clip_children: true })
+        v.stack(key, ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: st }) { mut v =>
+            v.tris([ui.engine.tri_solid(14.0, 0.0, 14.0, 14.0, 0.0, 14.0, dark, 1.0, ui.engine.NO_CLIP, 0)])
+        }
+        v.decorative()
+        return
+    }
+    let p = palette_of(t)
+    let st = v.style(ui.Style { bg: .Some(p.bg), radius: 7.0, border_w: 1.0, border: .Some(p.border_strong) })
+    v.row(key, ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.rect("accent", ui.Box { w: .Fixed(5.0), h: .Fixed(5.0), style: v.style(ui.Style { bg: .Some(p.accent), radius: 2.5 }) })
+    }
+    v.decorative()
 }

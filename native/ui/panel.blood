@@ -1,14 +1,180 @@
 namespace mint.ui
 
-// The panel beside the chat and its tabs; each tab's page is routed by `panel_page`. Owned by U1.
+// The panel beside the chat (`.side-panel`): a head with the tab track, the split toggle and pop
+// out, then the tab's page from `panel_page`. Split, the page shares the panel with a second tab
+// under its own compact head, across or stacked, with a divider that drags the share.
+//
+// Paths: the head is `panel/head` (tabs in `panel/head/tabs/<tab>`); unsplit, the page sits
+// straight in `panel` (`panel/sources`, `panel/lessons`); split, in `panel/split/a` and
+// `panel/split/b`.
 
-pub fn panel(s: Screen, f: Frame, ci: u64, mut v: ui.View<Msg>) {
-    let l = f.look
-    let _ = ci
-    let active: u64 = if s.app.prefs.panel.tab == .Lessons { 1 } else { 0 }
-    v.col("panel", ui.Box { w: .Fixed(360.0), h: .Fill, gap: 10.0, style: v.style(ui.Style { bg: .Some(l.sidebar), pad: ui.Insets.all(12.0) }) }) { mut v =>
-        ui.kit.tabs(mut v, "tabs", ["Sources", "Lessons"], active, .Underline, l.kit()) { i => Msg.App(.SetPanelTab(if i == 1 { mint.model.PanelTab.Lessons } else { mint.model.PanelTab.Sources })) }
-        panel_page(if active == 1 { .Lessons } else { .Sources }, s, f, mut v)
+/// The tabs the panel offers now, in order.
+pub fn panel_tabs(s: Screen) -> Vec<mint.model.PanelTab> {
+    let study = s.app.settings.lesson_view != .Dock && class_mode_now(s) == .Course
+    let all: Vec<mint.model.PanelTab> = [.Sources, .Lessons, .Study, .Browser, .Notes]
+    all.filter({ t => study || t != .Study })
+}
+
+priv fn class_mode_now(s: Screen) -> mint.model.ClassMode {
+    match s.app.open_class_index() {
+        .Some(ci) => s.app.loaded[ci].meta.class_mode(),
+        .None => .Course,
     }
 }
 
+/// A tab's label and icon; the guide tab is named for how the class teaches.
+pub fn tab_face(tab: mint.model.PanelTab, mode: mint.model.ClassMode) -> (str, IconName) {
+    match tab {
+        .Sources => ("Sources", .Book),
+        .Lessons => match mode {
+            .Course => ("Lessons", .Lesson),
+            .Simple => ("Contents", .List),
+            .Quick => ("Course", .Article),
+        },
+        .Study => ("Study", .Study),
+        .Browser => ("Browser", .Globe),
+        .Notes => ("Notes", .Notebook),
+    }
+}
+
+/// A tab's key in a tab track.
+pub fn tab_key(tab: mint.model.PanelTab) -> str {
+    match tab {
+        .Sources => "sources",
+        .Lessons => "lessons",
+        .Study => "study",
+        .Browser => "browser",
+        .Notes => "notes",
+    }
+}
+
+pub fn panel(s: Screen, f: Frame, ci: u64, w: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let _ = ci
+    let first = panel_shown(s) && s.app.prefs.swapped
+    let tab = s.app.prefs.panel.tab
+    let second = mint.app.split_tab(s.app.prefs)
+    v.col("panel", ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { bg: .Some(l.bg), clip_children: true }) }) { mut v =>
+        panel_head(s, f, first, mut v)
+        if second is .Some(b) {
+            split_body(s, f, tab, b, mut v)
+        } else {
+            panel_page(tab, s, f, mut v)
+        }
+    }
+}
+
+priv fn panel_head(s: Screen, f: Frame, first: bool, mut v: ui.View<Msg>) {
+    let l = f.look
+    let mode = class_mode_now(s)
+    let tabs = panel_tabs(s)
+    let tab = s.app.prefs.panel.tab
+    let second = mint.app.split_tab(s.app.prefs)
+    let items: Vec<TabItem> = tabs.map({ t =>
+        let face = tab_face(t, mode)
+        TabItem {
+            key: tab_key(t),
+            label: face.0,
+            icon: .Some(face.1),
+            state: if t == tab { .Active } else if second == .Some(t) { .Beside } else { .Plain },
+        }
+    })
+    let row_dir = if s.app.prefs.split is .Some(sp) { sp.direction == .Row } else { true }
+    let st = v.style(ui.Style { bg: .Some(l.bg) })
+    v.row("head", ui.Box { h: .Fixed(HEAD_HEIGHT), align: .Center, gap: 4.0, pad: ui.Insets { left: head_inset(s, first), right: 10.0 }, style: st }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 100000.0, 1.0), fill: l.border, pin_y: .End })
+        tab_track(mut v, "tabs", items, l, .Full) { i => Msg.App(.Shell(.ShowTab { pane: .First, tab: tabs[i] })) }
+        v.space()
+        let window_w = v.vp().w.to_f64()
+        icon_btn(mut v, "split-toggle", if row_dir { .SplitH } else { .SplitV }, 15.0, l, IconState.on_if(second.is_some()), Msg.App(.Shell(.ToggleSplit { window_w })))
+        icon_btn(mut v, "pop-out", .PopOut, 15.0, l, .Ready, Msg.App(.Windows(.Detach(.Panel))))
+    }
+}
+
+/// The split height of the second tab's head (`--split-head`).
+pub const SPLIT_HEAD: f32 = 38.0
+
+priv fn split_body(s: Screen, f: Frame, a: mint.model.PanelTab, b: mint.model.PanelTab, mut v: ui.View<Msg>) {
+    let l = f.look
+    let .Some(sp) = s.app.prefs.split else {
+        return
+    }
+    let across = sp.direction == .Row
+    let ratio = mint.app.clamp_ratio(sp.ratio).to_f32()
+    let flip_icon: IconName = if across { .SplitV } else { .SplitH }
+    let hit = SPLITTER_HIT
+    let vp = v.vp()
+    let inner = panel_width(s, vp.w) - (hit - 1.0) / 2.0
+    let left = if s.app.prefs.swapped { workspace_left(s) } else { vp.w - inner }
+    let body_h = vp.h - HEAD_HEIGHT
+    if across {
+        v.row("split", ui.Box { h: .Fill }) { mut v =>
+            let a_w = std.num.max(0.0, (inner * ratio).floor() - (hit - 1.0) / 2.0)
+            v.col("a", ui.Box { w: .Fixed(a_w), h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                panel_page(a, s, f, mut v)
+            }
+            split_divider(mut v, l, true, left, inner)
+            v.col("b", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                split_head(s, f, b, flip_icon, mut v)
+                panel_page(b, s, f, mut v)
+            }
+        }
+    } else {
+        v.col("split", ui.Box { h: .Fill }) { mut v =>
+            let a_h = std.num.max(0.0, (body_h * ratio).floor() - (hit - 1.0) / 2.0)
+            v.col("a", ui.Box { h: .Fixed(a_h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                panel_page(a, s, f, mut v)
+            }
+            split_divider(mut v, l, false, HEAD_HEIGHT, body_h)
+            v.col("b", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                split_head(s, f, b, flip_icon, mut v)
+                panel_page(b, s, f, mut v)
+            }
+        }
+    }
+}
+
+/// The line between the halves; dragging it sets the share of the split body that starts at
+/// `origin` and is `size` points long, across or down.
+priv fn split_divider(mut v: ui.View<Msg>, l: Look, across: bool, origin: f32, size: f32) {
+    let hit = SPLITTER_HIT
+    let mid = (hit - 1.0) / 2.0
+    let hot = v.hover_within(v.scope_id().child("divider"))
+    let ink_color = if hot { l.border_strong } else { l.border }
+    let b = if across { ui.Box { w: .Fixed(hit), h: .Fill } } else { ui.Box { h: .Fixed(hit) } }
+    v.row("divider", b) { mut v =>
+        let line = if across { ui.Rect.new(mid, 0.0, 1.0, 100000.0) } else { ui.Rect.new(0.0, mid, 100000.0, 1.0) }
+        let _ = v.paint_rect(ui.PaintRect { at: line, fill: ink_color })
+        v.on_drag({ e =>
+            if e.kind == .Start {
+                return .None
+            }
+            .Some(Msg.App(.Shell(.SetSplitRatio(split_ratio(if across { e.x } else { e.y }, origin, size)))))
+        })
+    }
+}
+
+/// The share of a split body from `origin`, `size` long, that ends at `pointer`.
+pub fn split_ratio(pointer: f32, origin: f32, size: f32) -> f64 {
+    if size <= 0.0 {
+        return 0.5
+    }
+    mint.app.clamp_ratio(((pointer - origin) / size).to_f64())
+}
+
+priv fn split_head(s: Screen, f: Frame, b: mint.model.PanelTab, flip_icon: IconName, mut v: ui.View<Msg>) {
+    let l = f.look
+    let mode = class_mode_now(s)
+    let tabs = panel_tabs(s)
+    let items: Vec<TabItem> = tabs.map({ t =>
+        let face = tab_face(t, mode)
+        TabItem { key: tab_key(t), label: face.0, icon: .Some(face.1), state: if t == b { .Active } else { .Plain } }
+    })
+    v.row("split-head", ui.Box { h: .Fixed(SPLIT_HEAD), align: .Center, gap: 4.0, pad: ui.Insets { left: 8.0, right: 6.0 }, style: v.style(ui.Style { bg: .Some(l.bg) }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 100000.0, 1.0), fill: l.border, pin_y: .End })
+        tab_track(mut v, "tabs", items, l, .Compact) { i => Msg.App(.Shell(.ShowTab { pane: .Second, tab: tabs[i] })) }
+        v.space()
+        icon_btn(mut v, "split-dir", flip_icon, 14.0, l, .Ready, Msg.App(.Shell(.FlipSplit)))
+        icon_btn(mut v, "split-close", .X, 13.0, l, .Ready, Msg.App(.Shell(.SetSplit(.None))))
+    }
+}

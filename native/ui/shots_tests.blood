@@ -1,0 +1,242 @@
+namespace mint.ui
+
+// The shell drawn headless at the original's window size (1440 × 920, 1x) into `out/shots`, to set
+// beside the Electron app's `.shots`. Each frame is read back and the parts this unit draws (the
+// sidebar, the pane heads, menus and dialogs) are searched for the toolkit kit's red: its accent
+// (#dc2626) and the fill its buttons derive from it on a dark window. mint never draws them (D4).
+
+priv const SHOTS: str = "out/shots"
+priv const FONTS: str = "assets/fonts"
+
+@derive(std.Eq, Copy)
+priv enum ShotWin {
+    Main,
+}
+
+priv fn shot_shell(s: Screen, mut sh: ui.app.Shell<ShotWin, Msg>) {
+    let look = look_for(s.app.settings.theme, s.system_dark)
+    sh.window_with(ShotWin.Main, "mint", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(1440.0, 920.0), min: .None },
+        theme: look.kit(),
+        capacity: 16384,
+    })
+}
+
+/// Draws `s` and saves it as `out/shots/<name>.png`, returning the path.
+priv fn shoot(mut s: Screen, name: str) -> str needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<ShotWin, Msg>(.Scale1x)
+    r.set_idle_wait_ms(0)
+    fill_faces(mut r, face_fills(FONTS, s.app.settings.font, s.app.settings.mono_font))
+    for _ in 0..4 {
+        let _ = r.next(mut s, shot_shell, { _w, st, mut v => draw(st, mut v) }, update)
+    }
+    let path = "$SHOTS/$name.png"
+    let ok = false
+    let _ = r.with_window(ShotWin.Main, { mut sh => ok = sh.screenshot(path) })
+    r.close()
+    assert ok
+    path
+}
+
+/// The kit's reds: its accent, and the fill a kit button takes from it on a dark window.
+priv const KIT_REDS: [(i64, i64, i64); 2] = [(220, 38, 38), (155, 31, 37)]
+
+/// How many pixels of the PNG `bytes`, inside `regions` (window points at 1x), are one of the
+/// kit's reds, within a few steps per channel.
+priv fn kit_red_pixels(bytes: [u8], regions: [ui.Rect]) -> u64 {
+    let .Ok(img) = try image.decode(bytes, image.Caps.default()) else {
+        assert false
+        return 0
+    }
+    let w = img.w.to_u64()
+    let n: u64 = 0
+    for at in regions {
+        let x0 = std.num.max(0.0, at.x).to_u64()
+        let y0 = std.num.max(0.0, at.y).to_u64()
+        let x1 = std.num.min(w, (at.x + at.w).to_u64())
+        let y1 = std.num.min(img.h.to_u64(), (at.y + at.h).to_u64())
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = (y * w + x) * 4
+                let r = img.pixels[i].to_i64()
+                let g = img.pixels[i + 1].to_i64()
+                let b = img.pixels[i + 2].to_i64()
+                for k in KIT_REDS {
+                    if (r - k.0).abs() <= 12 && (g - k.1).abs() <= 12 && (b - k.2).abs() <= 12 {
+                        n += 1
+                    }
+                }
+            }
+        }
+    }
+    n
+}
+
+/// The parts of a frame this unit draws: the sidebar, the pane heads and the split head, and
+/// whatever floats over the window. Pages and the chat belong to other units.
+priv fn own_regions(s: Screen) -> Vec<ui.Rect> {
+    let all = ui.Rect.new(0.0, 0.0, 1440.0, 920.0)
+    if s.app.open_class_id.is_none() || s.local.confirm.is_some() {
+        return [all]
+    }
+    let out: Vec<ui.Rect> = [ui.Rect.new(0.0, 0.0, 1440.0, HEAD_HEIGHT + SPLIT_HEAD)]
+    if !s.app.prefs.sidebar_hidden {
+        out.push(ui.Rect.new(0.0, 0.0, SIDEBAR_WIDTH, 920.0))
+    }
+    if s.overlay.menu.is_some() {
+        out.push(ui.Rect.new(class_menu_x(s, 1440.0), 40.0, MENU_WIDTH, 320.0))
+    }
+    out
+}
+
+/// A saved frame and the parts of it this unit draws.
+priv struct Shot {
+    path: str,
+    regions: Vec<ui.Rect>,
+}
+
+/// Saves `s` as `name` and keeps it in `shots` for the kit red check.
+priv fn take(mut s: Screen, name: str, mut shots: Vec<Shot>) needs { ui.WindowHost } {
+    let path = shoot(mut s, name)
+    shots.push(Shot { path, regions: own_regions(s) })
+}
+
+test "the welcome screen, its menus and the theme popover draw in mint's colours" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        let shots: Vec<Shot> = []
+        let r = rig()
+        assert r.screen.app.booted
+        take(mut r.screen, "welcome", mut shots)
+        send(mut r, .Overlay(.OpenMenu(NEW_CLASS_MENU)))
+        take(mut r.screen, "new-class-menu", mut shots)
+        send(mut r, .Overlay(.OpenMenu(THEME_MENU)))
+        take(mut r.screen, "theme-menu", mut shots)
+        for shot in shots {
+            let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read(shot.path)? }
+            assert kit_red_pixels(bytes.view_of(), shot.regions) == 0
+        }
+    }
+}
+
+test "the workspace, its class menu, split view, hidden sidebar and three palettes draw in mint's colours" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        let shots: Vec<Shot> = []
+        let r = chat_rig()?
+        take(mut r.screen, "workspace", mut shots)
+        let id = r.screen.app.loaded[0].meta.id.clone()
+        send(mut r, .Overlay(.OpenMenu(class_menu_key(id))))
+        take(mut r.screen, "class-menu", mut shots)
+        send(mut r, .Overlay(.CloseMenu))
+        let t = r.screen.app.loaded[0].state.threads[0].clone()
+        send(mut r, .Ask(Confirm { text: delete_chat_question(t.title), yes: "Delete", action: .DeleteChat(t.id.clone()) }))
+        take(mut r.screen, "sidebar-delete", mut shots)
+        send(mut r, .CancelAsk)
+        app(mut r, .Shell(.ToggleSplit { window_w: 1440.0 }))
+        take(mut r.screen, "split", mut shots)
+        app(mut r, .Shell(.SetSplit(.None)))
+        app(mut r, .Shell(.ResetPanelWidth))
+        app(mut r, .Shell(.ToggleSidebar))
+        take(mut r.screen, "sidebar-hidden", mut shots)
+        app(mut r, .Shell(.ToggleSidebar))
+        app(mut r, .Shell(.SetPanelOpen(false)))
+        take(mut r.screen, "main-without-panel", mut shots)
+        app(mut r, .Shell(.SetPanelOpen(true)))
+        for t in [mint.model.ThemePref.Dusk, mint.model.ThemePref.Sepia, mint.model.ThemePref.Midnight] {
+            app(mut r, .SetTheme(t))
+            take(mut r.screen, "workspace-${std.text.lower(palette_label(t))}", mut shots)
+        }
+        for shot in shots {
+            let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read(shot.path)? }
+            assert kit_red_pixels(bytes.view_of(), shot.regions) == 0
+        }
+    }
+}
+
+priv struct Sheet {
+    look: Look,
+}
+
+priv fn sheet_shell(_s: Sheet, mut sh: ui.app.Shell<ShotWin, Msg>) {
+    sh.window_with(ShotWin.Main, "icons", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(720.0, 420.0), min: .None },
+        theme: look_for(.Light, false).kit(),
+        capacity: 8192,
+    })
+}
+
+priv fn sheet_draw(s: Sheet, mut v: ui.View<Msg>) {
+    let l = s.look
+    let all = all_icons()
+    let per_row: u64 = 12
+    let rows = (all.len() + per_row - 1) / per_row
+    v.col("sheet", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.all(16.0), style: v.style(ui.Style { bg: .Some(l.bg) }) }) { mut v =>
+        for r in 0..rows {
+            v.row_ix(r, ui.Box { gap: 8.0 }) { mut v =>
+                for k in 0..per_row {
+                    let i = r * per_row + k
+                    if i < all.len() {
+                        v.col_ix(k, ui.Box { w: .Fixed(48.0), align: .Center, gap: 4.0 }) { mut v =>
+                            icon(mut v, "big", all[i], 32.0, l.fg)
+                            icon(mut v, "small", all[i], 16.0, l.fg)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn sheet_update(mut _s: Sheet, move _m: Msg, mut _c: ui.Cmds<Msg>) {}
+
+test "every icon draws on a sheet" {
+    provide { ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        let s = Sheet { look: look_for(.Light, false) }
+        let r = ui.app.Runner.open_headless<ShotWin, Msg>(.Retina2x)
+        r.set_idle_wait_ms(0)
+        for _ in 0..4 {
+            let _ = r.next(mut s, sheet_shell, { _w, st, mut v => sheet_draw(st, mut v) }, sheet_update)
+        }
+        let ok = false
+        let _ = r.with_window(ShotWin.Main, { mut sh => ok = sh.screenshot("$SHOTS/icons.png") })
+        r.close()
+        assert ok
+    }
+}
+
+priv fn kit_shell(s: Sheet, mut sh: ui.app.Shell<ShotWin, Msg>) {
+    sh.window_with(ShotWin.Main, "kit", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(320.0, 120.0), min: .None },
+        theme: s.look.kit(),
+        capacity: 1024,
+    })
+}
+
+priv fn kit_draw(s: Sheet, mut v: ui.View<Msg>) {
+    v.col("kit", ui.Box { h: .Fill, pad: ui.Insets.all(24.0), style: v.style(ui.Style { bg: .Some(s.look.bg) }) }) { mut v =>
+        ui.kit.button(mut v, "go", "Send", ui.kit.ButtonStyle { kind: .Primary, size: .Lg }, s.look.kit(), Msg.CancelAsk)
+    }
+}
+
+test "the kit red scan finds a kit button on a light and a dark window" {
+    provide { std.sys.MemFs, ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        for t in [mint.model.ThemePref.Light, mint.model.ThemePref.Dusk] {
+            let s = Sheet { look: look_for(t, false) }
+            let r = ui.app.Runner.open_headless<ShotWin, Msg>(.Scale1x)
+            r.set_idle_wait_ms(0)
+            for _ in 0..4 {
+                let _ = r.next(mut s, kit_shell, { _w, st, mut v => kit_draw(st, mut v) }, sheet_update)
+            }
+            let path = "$SHOTS/kit-${std.text.lower(palette_label(t))}.png"
+            let ok = false
+            let _ = r.with_window(ShotWin.Main, { mut sh => ok = sh.screenshot(path) })
+            r.close()
+            assert ok
+            let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read(path)? }
+            assert kit_red_pixels(bytes.view_of(), [ui.Rect.new(0.0, 0.0, 320.0, 120.0)]) > 50
+        }
+    }
+}

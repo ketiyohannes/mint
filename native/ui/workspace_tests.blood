@@ -1,0 +1,106 @@
+namespace mint.ui
+
+// The workspace driven as a pointer does: clicks land by position, not by id, so a control that
+// another one covers or swallows shows up here.
+
+/// Moves to, presses and releases the pointer at the middle of the control at `path`.
+priv fn click(mut r: Rig, path: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let .Some(at) = r.scene.rect_of(id_of(path)) else {
+        assert false
+        return
+    }
+    let x = at.x + at.w / 2.0
+    let y = at.y + at.h / 2.0
+    r.scene.input_with(mut r.screen, .Move { x, y }, draw, on)
+    r.scene.input_with(mut r.screen, .Down { x, y }, draw, on)
+    r.scene.input_with(mut r.screen, .Up { x, y }, draw, on)
+    drain(mut r)
+    redraw(mut r)
+}
+
+/// Presses `key` alone, as the keyboard does.
+priv fn key(mut r: Rig, k: ui.KeyIn) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    r.scene.input_with(mut r.screen, .Key { key: k }, draw, on)
+    drain(mut r)
+    redraw(mut r)
+}
+
+/// A rig with a Demo course from the test folder and one chat open in it, started from the
+/// sidebar's "New chat" with a click.
+priv fn chat_rig() -> Rig needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } fails { std.sys.IoError } {
+    put_folder()?
+    let r = rig()
+    app(mut r, .SetProvider(.Demo))
+    send(mut r, .FolderPicked(.Some(FOLDER)))
+    click(mut r, ["root", "main", "sidebar", "classes", "#0", "chats", "new-chat"])
+    app(mut r, .Send("I want to understand eigenvectors for graphics."))
+    r
+}
+
+test "clicking the Lessons tab shows the lessons and keeps the open chat" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = chat_rig()?
+        let chat = r.screen.app.open_thread_id.clone()
+        assert chat.is_some()
+        click(mut r, ["root", "main", "workspace", "panel", "head", "tabs", "lessons"])
+        assert r.screen.app.prefs.panel.tab == .Lessons
+        assert r.screen.app.open_thread_id == chat
+        expect_shown(r, ["root", "main", "workspace", "panel", "lessons"])
+        // A lone key after the click presses only a control that took keyboard focus.
+        key(mut r, .Space)
+        key(mut r, .Enter)
+        assert r.screen.app.open_thread_id == chat
+    }
+}
+
+/// Drags the control at `path` from its middle to `x` across.
+priv fn drag_to(mut r: Rig, path: [str], x: f32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let .Some(at) = r.scene.rect_of(id_of(path)) else {
+        assert false
+        return
+    }
+    let y = at.y + at.h / 2.0
+    r.scene.input_with(mut r.screen, .Down { x: at.x + at.w / 2.0, y }, draw, on)
+    r.scene.input_with(mut r.screen, .Move { x, y }, draw, on)
+    r.scene.input_with(mut r.screen, .Up { x, y }, draw, on)
+    drain(mut r)
+    redraw(mut r)
+}
+
+test "dragging the splitter stops at the panel's least width and at the chat's" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = chat_rig()?
+        // The test window is 1280 wide, so the workspace is 1032 and the panel at most 611.
+        let splitter: Vec<str> = ["root", "main", "workspace", "splitter"]
+        drag_to(mut r, splitter, 300.0)
+        assert r.screen.app.prefs.panel_width == .Some(611.0)
+        drag_to(mut r, splitter, 1270.0)
+        assert r.screen.app.prefs.panel_width == .Some(mint.app.MIN_PANEL)
+        drag_to(mut r, splitter, 800.0)
+        assert r.screen.app.prefs.panel_width == .Some(479.0)
+        // Swapped, the panel is on the left and grows to the right.
+        app(mut r, .Shell(.SwapPanel))
+        drag_to(mut r, splitter, 700.0)
+        assert r.screen.app.prefs.panel_width == .Some(452.0)
+    }
+}
+
+test "the split head picks the second tab, flips the direction and closes the split" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = chat_rig()?
+        click(mut r, ["root", "main", "workspace", "panel", "head", "split-toggle"])
+        assert mint.app.split_tab(r.screen.app.prefs) == .Some(.Browser)
+        let head: Vec<str> = ["root", "main", "workspace", "panel", "split", "b", "split-head"]
+        expect_shown(r, at(head, ["tabs", "notes"]))
+        click(mut r, at(head, ["tabs", "notes"]))
+        assert mint.app.split_tab(r.screen.app.prefs) == .Some(.Notes)
+        // Picking the first half's tab in the second swaps the halves.
+        click(mut r, at(head, ["tabs", "sources"]))
+        assert r.screen.app.prefs.panel.tab == .Notes && mint.app.split_tab(r.screen.app.prefs) == .Some(.Sources)
+        click(mut r, at(head, ["split-dir"]))
+        assert r.screen.app.prefs.split is .Some(sp) && sp.direction == .Column
+        click(mut r, at(head, ["split-close"]))
+        assert mint.app.split_tab(r.screen.app.prefs) is .None
+        expect_shown(r, ["root", "main", "workspace", "panel", "notes-page"])
+    }
+}

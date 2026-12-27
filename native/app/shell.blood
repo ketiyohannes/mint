@@ -1,28 +1,425 @@
 namespace mint.app
 
-// The window frame: sidebar, panel side and split, kept in `State.prefs`. Owned by U1.
+// The window frame: the sidebar, the panel's side, width, tabs and split, kept in `State.prefs`;
+// stepping through the chats; renaming the open class; and every keyboard shortcut, defined here
+// once (`src/renderer/src/lib/shortcuts.ts`): views bind them from `ShortcutId.combo`, and Settings
+// lists them from `shortcut_groups`.
 
-@derive(std.Eq, Copy)
+@derive(std.Eq)
 pub enum ShellMsg {
     ToggleSidebar,
     SetPanelOpen(bool),
+    /// Shows or hides the panel; a panel in its own window comes back instead.
+    TogglePanel,
     /// Moves the panel to the other side of the chat.
     SwapPanel,
+    /// The width the splitter was dragged or stepped to; kept within `MIN_PANEL` and above.
     SetPanelWidth(f64),
+    /// Back to `DEFAULT_PANEL` (double-click or Home on the splitter).
+    ResetPanelWidth,
     /// A second panel tab beside or below the first; `None` closes it.
     SetSplit(Option<mint.model.SplitPrefs>),
+    /// Opens the split (Browser as the second tab, or Notes when Browser is first) or closes it.
+    /// Side by side needs room, so a narrow panel widens for a window `window_w` wide.
+    ToggleSplit { window_w: f64 },
+    /// Beside becomes below and back.
+    FlipSplit,
+    /// The first half's share of the split panel, kept within 0.2 to 0.8.
+    SetSplitRatio(f64),
+    /// Shows a tab in one half of the panel; the tab the other half shows swaps over.
+    ShowTab { pane: PanelPane, tab: mint.model.PanelTab },
+    /// The next (1) or previous (-1) chat of the open class, in the sidebar's order, wrapping.
+    StepChat(i64),
+    /// A new name for the open class (the class menu's field); blank names are ignored.
+    RenameClass(str),
+    /// How the open class teaches (the class menu's Mode segment).
+    SetClassMode(mint.model.ClassMode),
+}
+
+/// The two halves of a split panel: the first is the panel's own tab, the second the split's.
+@derive(std.Eq, Copy, Show)
+pub enum PanelPane {
+    First,
+    Second,
 }
 
 @derive(std.Eq, Show, Copy)
 pub struct ShellState {}
 
-priv fn update_shell(mut s: State, move m: ShellMsg) {
+/// The panel's width before any drag.
+pub const DEFAULT_PANEL: f64 = 560.0
+/// The narrowest the panel gets.
+pub const MIN_PANEL: f64 = 340.0
+/// The narrowest the chat gets beside the panel.
+pub const MIN_CHAT: f64 = 420.0
+/// How far one arrow key moves the splitter.
+pub const PANEL_STEP: f64 = 24.0
+/// How far one arrow key moves the split divider.
+pub const SPLIT_STEP: f64 = 0.05
+/// The split's share limits.
+pub const SPLIT_MIN: f64 = 0.2
+pub const SPLIT_MAX: f64 = 0.8
+
+pub fn update_shell(mut s: State, move m: ShellMsg) {
     match move m {
         .ToggleSidebar => s.prefs.sidebar_hidden = !s.prefs.sidebar_hidden,
         .SetPanelOpen(open) => s.prefs.panel.open = open,
+        .TogglePanel => {
+            if s.windows.panel_detached {
+                s.windows.panel_detached = false
+                s.prefs.panel.open = true
+            } else {
+                s.prefs.panel.open = !s.prefs.panel.open
+            }
+        },
         .SwapPanel => s.prefs.swapped = !s.prefs.swapped,
-        .SetPanelWidth(width) => s.prefs.panel_width = .Some(width),
+        .SetPanelWidth(width) => s.prefs.panel_width = .Some(std.num.max(MIN_PANEL, width.round())),
+        .ResetPanelWidth => s.prefs.panel_width = .None,
         .SetSplit(split) => s.prefs.split = split,
+        .ToggleSplit { window_w } => toggle_split(mut s, window_w),
+        .FlipSplit => {
+            if s.prefs.split is .Some(sp) {
+                s.prefs.split = .Some(mint.model.SplitPrefs { direction: if sp.direction == .Row { .Column } else { .Row }, ..sp })
+            }
+        },
+        .SetSplitRatio(ratio) => {
+            if s.prefs.split is .Some(sp) {
+                s.prefs.split = .Some(mint.model.SplitPrefs { ratio: clamp_ratio(ratio), ..sp })
+            }
+        },
+        .ShowTab { pane, tab } => show_tab(mut s, pane, tab),
+        .StepChat(step) => step_chat(mut s, step),
+        .RenameClass(title) => rename_class(mut s, title),
+        .SetClassMode(mode) => set_class_mode(mut s, mode),
     }
     s.prefs_changed()
+}
+
+/// The second tab the panel shows, if it is split; a split onto the panel's own tab shows nothing.
+pub fn split_tab(prefs: mint.model.UiPrefs) -> Option<mint.model.PanelTab> {
+    let .Some(sp) = prefs.split else {
+        return .None
+    }
+    if sp.tab == prefs.panel.tab { .None } else { .Some(sp.tab) }
+}
+
+priv fn toggle_split(mut s: State, window_w: f64) {
+    if split_tab(s.prefs).is_some() {
+        s.prefs.split = .None
+        return
+    }
+    let other: mint.model.PanelTab = if s.prefs.panel.tab == .Browser { .Notes } else { .Browser }
+    let direction: mint.model.SplitDirection = if s.prefs.split is .Some(sp) { sp.direction } else { .Row }
+    let ratio = if s.prefs.split is .Some(sp) { clamp_ratio(sp.ratio) } else { 0.5 }
+    s.prefs.split = .Some(mint.model.SplitPrefs { tab: other, direction, ratio })
+    s.prefs.panel.open = true
+    if direction == .Row {
+        let wide = std.num.min(820.0, (window_w * 0.55).round())
+        let now = s.prefs.panel_width ?? DEFAULT_PANEL
+        if wide > now {
+            s.prefs.panel_width = .Some(wide)
+        }
+    }
+}
+
+priv fn show_tab(mut s: State, pane: PanelPane, tab: mint.model.PanelTab) {
+    let second = split_tab(s.prefs)
+    s.prefs.panel.open = true
+    match pane {
+        .First => {
+            if second == .Some(tab) && s.prefs.split is .Some(sp) {
+                s.prefs.split = .Some(mint.model.SplitPrefs { tab: s.prefs.panel.tab, ..sp })
+            }
+            s.prefs.panel.tab = tab
+        },
+        .Second => {
+            if tab == s.prefs.panel.tab && second is .Some(b) {
+                s.prefs.panel.tab = b
+            }
+            if s.prefs.split is .Some(sp) {
+                s.prefs.split = .Some(mint.model.SplitPrefs { tab, ..sp })
+            } else {
+                s.prefs.split = .Some(mint.model.SplitPrefs { tab })
+            }
+        },
+    }
+}
+
+/// The share kept within `SPLIT_MIN` and `SPLIT_MAX`.
+pub fn clamp_ratio(ratio: f64) -> f64 {
+    std.num.clamp(ratio, SPLIT_MIN, SPLIT_MAX)
+}
+
+/// The widest the panel gets in a workspace `workspace_w` wide: the chat keeps `MIN_CHAT` and the
+/// splitter its point.
+pub fn max_panel_width(workspace_w: f64) -> f64 {
+    std.num.max(MIN_PANEL, (workspace_w - MIN_CHAT - 1.0).floor())
+}
+
+/// The panel's width on screen: the saved width, or the default, within what the workspace allows.
+/// The saved width itself stays, for a wider window later.
+pub fn panel_width_in(saved: Option<f64>, workspace_w: f64) -> f64 {
+    std.num.min(max_panel_width(workspace_w), std.num.max(MIN_PANEL, saved ?? DEFAULT_PANEL)).round()
+}
+
+/// The chats the sidebar lists for a class: its general chats, the most recently used first.
+pub fn sidebar_chats(d: ClassData) -> Vec<mint.model.Thread> {
+    let out: Vec<mint.model.Thread> = []
+    for t in d.state.threads {
+        if t.anchor is .General {
+            out.push(t.clone())
+        }
+    }
+    out.sort_by { a, b => b.updated_at.cmp(a.updated_at) }
+    out
+}
+
+/// The chat `step` places after `current` in `chats`, wrapping; from no chat, the first or last.
+pub fn chat_after(chats: [mint.model.Thread], current: Option<str>, step: i64) -> Option<str> {
+    let n = chats.len()
+    if n == 0 || step == 0 {
+        return .None
+    }
+    let at: Option<u64> = if current is .Some(id) { chats.find_index({ t => t.id == id }) } else { .None }
+    let next: u64 = if at is .Some(i) {
+        let k = (i.to_i64() + step) % n.to_i64()
+        (if k < 0 { k + n.to_i64() } else { k }).to_u64()
+    } else if step > 0 {
+        0
+    } else {
+        n - 1
+    }
+    .Some(chats[next].id.clone())
+}
+
+priv fn step_chat(mut s: State, step: i64) {
+    let .Some(ci) = s.open_class_index() else {
+        return
+    }
+    let chats = sidebar_chats(s.loaded[ci])
+    if chat_after(chats, s.open_thread_id, step) is .Some(id) {
+        s.open_thread_id = .Some(id)
+    }
+}
+
+priv fn rename_class(mut s: State, title: str) {
+    let name = title.trim()
+    if name.is_empty() {
+        return
+    }
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    if d.meta.title != name {
+        d.meta.title = name.clone()
+        touch(mut d, s.now)
+        save_meta(mut s, d)
+    }
+    put_class(mut s, move d)
+    refresh_dirty(mut s)
+}
+
+priv fn set_class_mode(mut s: State, mode: mint.model.ClassMode) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    if d.meta.class_mode() != mode {
+        d.meta.mode = .Some(mode)
+        touch(mut d, s.now)
+        save_meta(mut s, d)
+    }
+    put_class(mut s, move d)
+    refresh_dirty(mut s)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Keyboard shortcuts
+// ---------------------------------------------------------------------------------------------
+
+/// Every shortcut with keys of its own.
+@derive(std.Eq, Copy, Show)
+pub enum ShortcutId {
+    ToggleSidebar,
+    NewChat,
+    NextChat,
+    PreviousChat,
+    TogglePanel,
+    Settings,
+    Shortcuts,
+    FoldLesson,
+    RunTests,
+    ExpandCode,
+    CheckAnswer,
+    SaveSticky,
+    Bold,
+    Italic,
+    Underline,
+    Undo,
+    Redo,
+}
+
+/// A key with the modifiers held exactly.
+@derive(std.Eq, Copy, Show)
+pub struct Combo {
+    pub key: ui.KeyIn,
+    pub mods: ui.Mods,
+}
+
+priv fn cmd(ch: u32) -> Combo {
+    Combo { key: .Char { ch }, mods: ui.Mods { cmd: true } }
+}
+
+/// The keys of a shortcut.
+pub fn ShortcutId.combo(id: ShortcutId) -> Combo {
+    match id {
+        .ToggleSidebar => cmd('b'),
+        .NewChat => cmd('n'),
+        .NextChat => Combo { key: .Tab, mods: ui.Mods { ctrl: true } },
+        .PreviousChat => Combo { key: .Tab, mods: ui.Mods { ctrl: true, shift: true } },
+        .TogglePanel => cmd('\\'),
+        .Settings => cmd(','),
+        .Shortcuts => cmd('/'),
+        .FoldLesson => cmd('l'),
+        .RunTests => Combo { key: .Enter, mods: ui.Mods { cmd: true } },
+        .ExpandCode => Combo { key: .Char { ch: 'e' }, mods: ui.Mods { cmd: true, shift: true } },
+        .CheckAnswer => Combo { key: .Enter, mods: ui.Mods { cmd: true } },
+        .SaveSticky => Combo { key: .Enter, mods: ui.Mods { cmd: true } },
+        .Bold => cmd('b'),
+        .Italic => cmd('i'),
+        .Underline => cmd('u'),
+        .Undo => cmd('z'),
+        .Redo => Combo { key: .Char { ch: 'z' }, mods: ui.Mods { cmd: true, shift: true } },
+    }
+}
+
+/// A combo as macOS writes it: "⌃⇧⌘Z".
+pub fn Combo.label(c: Combo) -> str {
+    let out = ""
+    if c.mods.ctrl {
+        out.push("⌃")
+    }
+    if c.mods.opt {
+        out.push("⌥")
+    }
+    if c.mods.shift {
+        out.push("⇧")
+    }
+    if c.mods.cmd {
+        out.push("⌘")
+    }
+    out.push(key_name(c.key))
+    out
+}
+
+priv fn key_name(k: ui.KeyIn) -> str {
+    match k {
+        .Tab => "Tab",
+        .Enter => "↵",
+        .Escape => "Esc",
+        .Backspace => "⌫",
+        .Space => "Space",
+        .Delete => "⌦",
+        .Home => "Home",
+        .End => "End",
+        .PageUp => "Page Up",
+        .PageDown => "Page Down",
+        .Left => "←",
+        .Right => "→",
+        .Up => "↑",
+        .Down => "↓",
+        .F { n } => "F$n",
+        .Char { ch } => upper_char(ch),
+        .Hotkey { .. } => "",
+    }
+}
+
+priv fn upper_char(ch: u32) -> str {
+    let c = if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch }
+    let out = ""
+    std.text.push_scalar(mut out, c)
+    out
+}
+
+/// The keys of a shortcut as Settings and button titles write them.
+pub fn ShortcutId.label(id: ShortcutId) -> str {
+    id.combo().label()
+}
+
+/// One line of the shortcuts list.
+@derive(std.Eq, Show)
+pub struct ShortcutRow {
+    pub keys: str,
+    pub label: str,
+}
+
+/// A titled group of the shortcuts list.
+@derive(std.Eq, Show)
+pub struct ShortcutGroup {
+    pub title: str,
+    pub rows: Vec<ShortcutRow>,
+}
+
+priv fn row(keys: str, label: str) -> ShortcutRow {
+    ShortcutRow { keys: keys.clone(), label: label.clone() }
+}
+
+priv fn plain(k: ui.KeyIn) -> str {
+    Combo { key: k, mods: ui.Mods {} }.label()
+}
+
+/// The list Settings shows, in the Electron app's five groups.
+pub fn shortcut_groups() -> Vec<ShortcutGroup> {
+    [
+        ShortcutGroup {
+            title: "Anywhere",
+            rows: [
+                row(ShortcutId.NewChat.label(), "New chat in the open class"),
+                row("${ShortcutId.NextChat.label()}, ${ShortcutId.PreviousChat.label()}", "Next or previous chat"),
+                row(ShortcutId.ToggleSidebar.label(), "Show or hide the sidebar"),
+                row(ShortcutId.TogglePanel.label(), "Show or hide the panel"),
+                row(ShortcutId.FoldLesson.label(), "Fold or unfold the open lesson"),
+                row(ShortcutId.Settings.label(), "Settings"),
+                row(ShortcutId.Shortcuts.label(), "This list"),
+                row(plain(.Escape), "Leave Settings, close a menu, put a side chat away"),
+            ],
+        },
+        ShortcutGroup {
+            title: "Chat",
+            rows: [
+                row("/", "Go to the prompt box and list the tools"),
+                row(plain(.Enter), "Send"),
+                row(Combo { key: .Enter, mods: ui.Mods { shift: true } }.label(), "New line"),
+                row(plain(.Up), "Bring back your last message (in an empty box)"),
+                row(plain(.Escape), "Stop the reply"),
+                row("${plain(.Up)} ${plain(.Down)}, Tab", "Move through the tools list, pick a tool"),
+            ],
+        },
+        ShortcutGroup {
+            title: "Questions from the tutor",
+            rows: [
+                row("1–9", "Pick an option"),
+                row("${plain(.Left)} ${plain(.Right)}", "Previous or next question"),
+                row(plain(.Enter), "Submit, on the last question"),
+            ],
+        },
+        ShortcutGroup {
+            title: "Code",
+            rows: [
+                row(ShortcutId.RunTests.label(), "Run the tests of an exercise"),
+                row(ShortcutId.ExpandCode.label(), "Open the code in a larger editor, or put it back"),
+                row("Tab", "Indent"),
+            ],
+        },
+        ShortcutGroup {
+            title: "Lessons, sources and notes",
+            rows: [
+                row(ShortcutId.CheckAnswer.label(), "Check your answer in a lesson"),
+                row("⌘ scroll", "Zoom a PDF"),
+                row(ShortcutId.SaveSticky.label(), "Save a sticky note"),
+                row("${ShortcutId.Bold.label()}, ${ShortcutId.Italic.label()}, ${ShortcutId.Underline.label()}", "Bold, italic and underline in a note"),
+                row("${ShortcutId.Undo.label()}, ${ShortcutId.Redo.label()}", "Undo and redo in a note"),
+                row("⌘ click", "Open a link in a note"),
+            ],
+        },
+    ]
 }
