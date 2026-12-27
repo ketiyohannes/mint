@@ -1,0 +1,1345 @@
+namespace mint.ui
+
+// A note body in the shape of the original's editor (Tiptap's starter kit with headings 1 to 3,
+// highlight, alignment, sub- and superscript, task lists and formulas), read from and written
+// to the same HTML, so notes written in either app open in the other unchanged.
+//
+// The native text view holds paragraphs, not a tree, so the body travels to it as `NoteLine`s:
+// each paragraph with the quotes and list items around it.
+
+// Inline marks, in the order the original nests them (outermost first, after the link).
+pub const NOTE_MARK_BOLD: u64 = 1
+pub const NOTE_MARK_CODE: u64 = 2
+pub const NOTE_MARK_ITALIC: u64 = 4
+pub const NOTE_MARK_STRIKE: u64 = 8
+pub const NOTE_MARK_UNDERLINE: u64 = 16
+pub const NOTE_MARK_HIGHLIGHT: u64 = 32
+pub const NOTE_MARK_SUB: u64 = 64
+pub const NOTE_MARK_SUP: u64 = 128
+priv const NOTE_MARK_COUNT: u64 = 8
+priv const NOTE_MARK_TAGS: str = "strong code em s u mark sub sup"
+
+/// A run of a paragraph: text in one set of marks, a formula, or a line break.
+@derive(std.Eq, Show, std.Json)
+pub struct NoteRun {
+    /// The text, or a formula's TeX source.
+    pub text: str = "",
+    pub math: bool = false,
+    /// A display formula (`$$...$$`).
+    pub display: bool = false,
+    /// A hard line break (Shift-Enter).
+    pub br: bool = false,
+    /// `NOTE_MARK_*` bits.
+    pub marks: u64 = 0,
+    /// The address the run links to; empty when it is no link.
+    pub href: str = "",
+}
+
+@derive(std.Eq, Show)
+pub enum NoteNode {
+    /// `align` is "", "left", "center", "right" or "justify".
+    Para { align: str, runs: Vec<NoteRun> },
+    Heading { level: u8, align: str, runs: Vec<NoteRun> },
+    Code { lang: str, text: str },
+    Rule,
+    Quote(Vec<NoteNode>),
+    Bullet(Vec<NoteItem>),
+    Ordered { start: u64, items: Vec<NoteItem> },
+    Tasks(Vec<NoteItem>),
+}
+
+/// A list item: a paragraph, then any blocks under it. `checked` is for task items.
+@derive(std.Eq, Show)
+pub struct NoteItem {
+    pub checked: bool = false,
+    pub blocks: Vec<NoteNode>,
+}
+
+/// A quote or list a paragraph sits in. Paragraphs of one quote or list share its `group`, and
+/// those of one list item share its `item`.
+@derive(std.Eq, Show, std.Json)
+pub struct NoteLevel {
+    /// "quote", "bullet", "ordered" or "task".
+    pub kind: str,
+    pub group: u64,
+    pub item: u64 = 0,
+    pub checked: bool = false,
+    /// The number of an ordered list's first item.
+    pub start: u64 = 1,
+}
+
+/// A paragraph of the text view.
+@derive(std.Eq, Show, std.Json)
+pub struct NoteLine {
+    /// Outermost first.
+    pub levels: Vec<NoteLevel> = [],
+    /// "p", "h1", "h2", "h3", "code" or "hr".
+    pub kind: str = "p",
+    pub align: str = "",
+    /// A code block's language; its lines share `block`.
+    pub lang: str = "",
+    pub block: u64 = 0,
+    pub runs: Vec<NoteRun> = [],
+}
+
+/// An empty note: one empty paragraph.
+pub fn empty_note() -> Vec<NoteNode> {
+    let out: Vec<NoteNode> = [NoteNode.Para { align: "", runs: [] }]
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading HTML
+// ---------------------------------------------------------------------------------------------
+
+priv enum Dom {
+    Text(str),
+    El { tag: str, attrs: Vec<(str, str)>, kids: Vec<Dom> },
+}
+
+priv struct Open {
+    tag: str,
+    attrs: Vec<(str, str)>,
+    kids: Vec<Dom>,
+}
+
+priv fn note_is_void(tag: str) -> bool {
+    tag == "br" || tag == "hr" || tag == "input" || tag == "img" || tag == "wbr" || tag == "meta" || tag == "link" || tag == "col"
+}
+
+priv fn note_is_name_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':'
+}
+
+priv fn note_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12
+}
+
+priv fn note_lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn note_hex(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        return .Some((b - '0').to_u32())
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some((b - 'a').to_u32() + 10)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some((b - 'A').to_u32() + 10)
+    }
+    .None
+}
+
+/// `text` with its character references replaced.
+priv fn note_decode(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '&' {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        while end < text.len() && end - i < 12 && text.byte(end) != ';' && text.byte(end) != '&' {
+            end += 1
+        }
+        if end >= text.len() || text.byte(end) != ';' {
+            i += 1
+            continue
+        }
+        let name = text[i + 1..end]
+        let code: Option<u32> = if name == "amp" {
+            .Some(38)
+        } else if name == "lt" {
+            .Some(60)
+        } else if name == "gt" {
+            .Some(62)
+        } else if name == "quot" {
+            .Some(34)
+        } else if name == "apos" {
+            .Some(39)
+        } else if name == "nbsp" {
+            .Some(0xA0)
+        } else if name == "copy" {
+            .Some(0xA9)
+        } else if name == "reg" {
+            .Some(0xAE)
+        } else if name == "times" {
+            .Some(0xD7)
+        } else if name == "hellip" {
+            .Some(0x2026)
+        } else if name == "ndash" {
+            .Some(0x2013)
+        } else if name == "mdash" {
+            .Some(0x2014)
+        } else if name == "lsquo" {
+            .Some(0x2018)
+        } else if name == "rsquo" {
+            .Some(0x2019)
+        } else if name == "ldquo" {
+            .Some(0x201C)
+        } else if name == "rdquo" {
+            .Some(0x201D)
+        } else if name.starts_with("#x") || name.starts_with("#X") {
+            note_number(name[2..name.len()], 16)
+        } else if name.starts_with("#") {
+            note_number(name[1..name.len()], 10)
+        } else {
+            .None
+        }
+        if code is .Some(c) {
+            out.push(text[from..i])
+            std.text.push_scalar(mut out, if c == 0 || c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) { 0xFFFD } else { c })
+            i = end + 1
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+priv fn note_number(digits: str, base: u32) -> Option<u32> {
+    if digits.is_empty() || digits.len() > 7 {
+        return .None
+    }
+    let n: u32 = 0
+    for k in 0..digits.len() {
+        let .Some(d) = note_hex(digits.byte(k)) else {
+            return .None
+        }
+        if d >= base {
+            return .None
+        }
+        n = n * base + d
+    }
+    .Some(n)
+}
+
+priv fn note_attr(attrs: [(str, str)], name: str) -> Option<str> {
+    for (k, v) in attrs {
+        if k == name {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+/// Closes the innermost open element into its parent.
+priv fn note_close_top(mut stack: Vec<Open>) {
+    if stack.len() < 2 {
+        return
+    }
+    let top = stack.pop() ?? Open { tag: "", attrs: [], kids: [] }
+    let parent = stack.len() - 1
+    stack[parent].kids.push(Dom.El { tag: top.tag, attrs: top.attrs, kids: top.kids })
+}
+
+/// The element tree of `html`, inside a root element. Lenient: an unknown or stray end tag is
+/// dropped, and elements left open are closed at the end.
+priv fn note_dom(html: str) -> Vec<Dom> {
+    let stack: Vec<Open> = [Open { tag: "", attrs: [], kids: [] }]
+    let i: u64 = 0
+    let text_from: u64 = 0
+    // Text inside <pre> keeps a leading newline the HTML parser would drop; Tiptap never writes one.
+    while i < html.len() {
+        if html.byte(i) != '<' || i + 1 >= html.len() {
+            i += 1
+            continue
+        }
+        let next = html.byte(i + 1)
+        let closing = next == '/'
+        let name_at = if closing { i + 2 } else { i + 1 }
+        if next == '!' {
+            if text_from < i {
+                let last = stack.len() - 1
+                stack[last].kids.push(Dom.Text(note_decode(html[text_from..i])))
+            }
+            let end = if html[i..html.len()].starts_with("<!--") { (try html.find_from("-->", i + 4)).ok().map({ move e => e + 3 }) } else { (try html.find_from(">", i)).ok().map({ move e => e + 1 }) }
+            i = end ?? html.len()
+            text_from = i
+            continue
+        }
+        if name_at >= html.len() || !((html.byte(name_at) >= 'a' && html.byte(name_at) <= 'z') || (html.byte(name_at) >= 'A' && html.byte(name_at) <= 'Z')) {
+            i += 1
+            continue
+        }
+        if text_from < i {
+            let last = stack.len() - 1
+            stack[last].kids.push(Dom.Text(note_decode(html[text_from..i])))
+        }
+        let j = name_at
+        while j < html.len() && note_is_name_byte(html.byte(j)) {
+            j += 1
+        }
+        let tag = note_lower(html[name_at..j].clone())
+        let attrs: Vec<(str, str)> = []
+        // Attributes, up to the end of the tag.
+        while j < html.len() && html.byte(j) != '>' {
+            let b = html.byte(j)
+            if note_is_space(b) || b == '/' {
+                j += 1
+                continue
+            }
+            let k = j
+            while j < html.len() && !note_is_space(html.byte(j)) && html.byte(j) != '=' && html.byte(j) != '>' && html.byte(j) != '/' {
+                j += 1
+            }
+            let name = note_lower(html[k..j].clone())
+            while j < html.len() && note_is_space(html.byte(j)) {
+                j += 1
+            }
+            let value = ""
+            if j < html.len() && html.byte(j) == '=' {
+                j += 1
+                while j < html.len() && note_is_space(html.byte(j)) {
+                    j += 1
+                }
+                if j < html.len() && (html.byte(j) == '"' || html.byte(j) == '\'') {
+                    let q = html.byte(j)
+                    let v = j + 1
+                    j = v
+                    while j < html.len() && html.byte(j) != q {
+                        j += 1
+                    }
+                    value = note_decode(html[v..j])
+                    if j < html.len() {
+                        j += 1
+                    }
+                } else {
+                    let v = j
+                    while j < html.len() && !note_is_space(html.byte(j)) && html.byte(j) != '>' {
+                        j += 1
+                    }
+                    value = note_decode(html[v..j])
+                }
+            }
+            if !name.is_empty() && note_attr(attrs, name).is_none() {
+                attrs.push((name, value))
+            }
+        }
+        i = if j < html.len() { j + 1 } else { html.len() }
+        text_from = i
+        if closing {
+            let found = false
+            for k in 1..stack.len() {
+                if stack[k].tag == tag {
+                    found = true
+                }
+            }
+            if found {
+                while stack.len() > 1 && stack[stack.len() - 1].tag != tag {
+                    note_close_top(mut stack)
+                }
+                note_close_top(mut stack)
+            }
+            continue
+        }
+        // The implied end tags the original's HTML parser applies to what Tiptap writes.
+        if tag == "p" || tag == "ul" || tag == "ol" || tag == "pre" || tag == "blockquote" || tag == "hr" || tag == "div" || (tag.len() == 2 && tag.starts_with("h") && tag.byte(1) >= '1' && tag.byte(1) <= '6') {
+            if stack.len() > 1 && stack[stack.len() - 1].tag == "p" {
+                note_close_top(mut stack)
+            }
+        }
+        if tag == "li" {
+            let k = stack.len() - 1
+            let at = k
+            let seek = true
+            while seek && at > 0 {
+                let t = stack[at].tag.clone()
+                if t == "li" || t == "ul" || t == "ol" {
+                    seek = false
+                } else {
+                    at -= 1
+                }
+            }
+            if at > 0 && stack[at].tag == "li" {
+                while stack.len() > at {
+                    note_close_top(mut stack)
+                }
+            }
+        }
+        if note_is_void(tag) {
+            let last = stack.len() - 1
+            stack[last].kids.push(Dom.El { tag, attrs, kids: [] })
+        } else {
+            stack.push(Open { tag, attrs, kids: [] })
+        }
+    }
+    if text_from < html.len() {
+        let last = stack.len() - 1
+        stack[last].kids.push(Dom.Text(note_decode(html[text_from..html.len()])))
+    }
+    while stack.len() > 1 {
+        note_close_top(mut stack)
+    }
+    let root = stack.pop() ?? Open { tag: "", attrs: [], kids: [] }
+    root.kids
+}
+
+priv fn note_text_content(nodes: [Dom]) -> str {
+    let out = ""
+    for n in nodes {
+        match n {
+            .Text(t) => out.push(t),
+            .El { kids, .. } => out.push(note_text_content(kids)),
+        }
+    }
+    out
+}
+
+/// The alignment in a `style="text-align: ..."` attribute, as the original's alignment reads it.
+priv fn note_align_of(attrs: [(str, str)]) -> str {
+    let style = note_lower(note_attr(attrs, "style") ?? "")
+    for part in style.split(";") {
+        let kv = part.split(":")
+        if kv.len() == 2 && kv[0].trim() == "text-align" {
+            let a = kv[1].trim()
+            if a == "left" || a == "center" || a == "right" || a == "justify" {
+                return a.clone()
+            }
+        }
+    }
+    ""
+}
+
+/// The mark an inline tag sets, if any.
+priv fn note_tag_mark(tag: str) -> u64 {
+    if tag == "strong" || tag == "b" {
+        NOTE_MARK_BOLD
+    } else if tag == "code" {
+        NOTE_MARK_CODE
+    } else if tag == "em" || tag == "i" {
+        NOTE_MARK_ITALIC
+    } else if tag == "s" || tag == "del" || tag == "strike" {
+        NOTE_MARK_STRIKE
+    } else if tag == "u" {
+        NOTE_MARK_UNDERLINE
+    } else if tag == "mark" {
+        NOTE_MARK_HIGHLIGHT
+    } else if tag == "sub" {
+        NOTE_MARK_SUB
+    } else if tag == "sup" {
+        NOTE_MARK_SUP
+    } else {
+        0
+    }
+}
+
+/// Adds a mark as the original's schema does: code takes no other mark.
+priv fn note_add_mark(marks: u64, mark: u64) -> u64 {
+    if (marks & NOTE_MARK_CODE) != 0 {
+        return marks
+    }
+    if mark == NOTE_MARK_CODE {
+        return NOTE_MARK_CODE
+    }
+    marks | mark
+}
+
+priv fn note_link_allowed(href: str) -> bool {
+    let h = note_lower(href.trim())
+    let colon = (try h.find_from(":", 0)).ok()
+    let .Some(c) = colon else {
+        return true
+    }
+    // A colon after a slash, a question mark or a hash is part of a relative address.
+    for k in 0..c {
+        let b = h.byte(k)
+        if b == '/' || b == '?' || b == '#' {
+            return true
+        }
+    }
+    let scheme = h[0..c]
+    scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "ftp" || scheme == "ftps" || scheme == "tel" || scheme == "callto" || scheme == "sms" || scheme == "cid" || scheme == "xmpp"
+}
+
+/// Appends text as the original's parser does outside code blocks: runs of spaces collapse to
+/// one, and a space is dropped at a paragraph's start, after a line break or after a space.
+priv fn note_push_text(mut runs: Vec<NoteRun>, text: str, marks: u64, href: str) {
+    let t = ""
+    let space = false
+    for c in text.chars() {
+        if c == 32 || c == 9 || c == 10 || c == 13 || c == 12 {
+            if !space {
+                t.push(" ")
+            }
+            space = true
+        } else {
+            std.text.push_scalar(mut t, c)
+            space = false
+        }
+    }
+    if t.starts_with(" ") {
+        let drop = if runs.is_empty() { true } else { runs[runs.len() - 1].br || (!runs[runs.len() - 1].math && runs[runs.len() - 1].text.ends_with(" ")) }
+        if drop {
+            t = t[1..t.len()].clone()
+        }
+    }
+    if t.is_empty() {
+        return
+    }
+    let n = runs.len()
+    if n > 0 && !runs[n - 1].math && !runs[n - 1].br && runs[n - 1].marks == marks && runs[n - 1].href == href {
+        runs[n - 1].text.push(t)
+        return
+    }
+    runs.push(NoteRun { text: t, marks, href: href.clone() })
+}
+
+/// Ends a paragraph: trailing spaces of its last text go, as in the original.
+priv fn note_finish_runs(mut runs: Vec<NoteRun>) {
+    let n = runs.len()
+    if n == 0 || runs[n - 1].math || runs[n - 1].br {
+        return
+    }
+    let t = runs[n - 1].text.clone()
+    let end = t.len()
+    while end > 0 && note_is_space(t.byte(end - 1)) {
+        end -= 1
+    }
+    if end == 0 {
+        let _ = runs.pop() ?? NoteRun {}
+    } else if end < t.len() {
+        runs[n - 1].text = t[0..end].clone()
+    }
+}
+
+priv fn note_inline_into(mut runs: Vec<NoteRun>, node: Dom, marks: u64, href: str) {
+    match node {
+        .Text(t) => note_push_text(mut runs, t, marks, href),
+        .El { tag, attrs, kids } => {
+            if tag == "br" {
+                runs.push(NoteRun { br: true, marks, href: href.clone() })
+                return
+            }
+            if tag == "span" && note_attr(attrs, "data-math").is_some() {
+                let latex = note_attr(attrs, "data-latex") ?? note_text_content(kids)
+                let display = note_attr(attrs, "data-display") == .Some("true")
+                runs.push(NoteRun { text: latex, math: true, display, marks, href: href.clone() })
+                return
+            }
+            if tag == "input" || tag == "img" || tag == "script" || tag == "style" || tag == "label" {
+                return
+            }
+            let link = href.clone()
+            if tag == "a" {
+                if note_attr(attrs, "href") is .Some(h) && note_link_allowed(h) {
+                    link = h.clone()
+                }
+            }
+            let m = note_tag_mark(tag)
+            let inner = if m != 0 { note_add_mark(marks, m) } else { marks }
+            // Code keeps no other mark, the link included.
+            if (inner & NOTE_MARK_CODE) != 0 {
+                link = ""
+            }
+            for k in kids {
+                note_inline_into(mut runs, k, inner, link)
+            }
+        },
+    }
+}
+
+priv fn note_is_block_tag(tag: str) -> bool {
+    tag == "p" || tag == "h1" || tag == "h2" || tag == "h3" || tag == "h4" || tag == "h5" || tag == "h6" || tag == "ul" || tag == "ol" || tag == "li" || tag == "blockquote" || tag == "pre" || tag == "hr" || tag == "div" || tag == "section" || tag == "article" || tag == "table" || tag == "tr" || tag == "td" || tag == "th" || tag == "tbody" || tag == "thead"
+}
+
+priv fn note_flush_inline(mut out: Vec<NoteNode>, mut pending: Vec<NoteRun>) {
+    note_finish_runs(mut pending)
+    if !pending.is_empty() {
+        out.push(NoteNode.Para { align: "", runs: std.mem.replace(mut pending, []) })
+    }
+}
+
+priv fn note_blocks_into(mut out: Vec<NoteNode>, nodes: [Dom]) {
+    let pending: Vec<NoteRun> = []
+    for n in nodes {
+        let .El { tag, attrs, kids } = n else {
+            note_inline_into(mut pending, n, 0, "")
+            continue
+        }
+        if !note_is_block_tag(tag) {
+            note_inline_into(mut pending, n, 0, "")
+            continue
+        }
+        note_flush_inline(mut out, mut pending)
+        if tag == "p" || tag == "h1" || tag == "h2" || tag == "h3" {
+            let runs: Vec<NoteRun> = []
+            for k in kids {
+                note_inline_into(mut runs, k, 0, "")
+            }
+            note_finish_runs(mut runs)
+            let align = note_align_of(attrs)
+            if tag == "p" {
+                out.push(NoteNode.Para { align, runs })
+            } else {
+                out.push(NoteNode.Heading { level: tag.byte(1) - '0', align, runs })
+            }
+        } else if tag == "ul" || tag == "ol" {
+            let items: Vec<NoteItem> = []
+            for k in kids {
+                if k is .El { tag: kt, attrs: ka, kids: kk } && kt == "li" {
+                    items.push(note_item_of(ka, kk))
+                }
+            }
+            if items.is_empty() {
+                continue
+            }
+            if tag == "ol" {
+                let start = note_number((note_attr(attrs, "start") ?? "1").trim(), 10) ?? 1
+                out.push(NoteNode.Ordered { start: start.to_u64(), items })
+            } else if note_attr(attrs, "data-type") == .Some("taskList") {
+                out.push(NoteNode.Tasks(items))
+            } else {
+                out.push(NoteNode.Bullet(items))
+            }
+        } else if tag == "blockquote" {
+            let inner: Vec<NoteNode> = []
+            note_blocks_into(mut inner, kids)
+            if inner.is_empty() {
+                inner = empty_note()
+            }
+            out.push(NoteNode.Quote(inner))
+        } else if tag == "pre" {
+            let lang = ""
+            for k in kids {
+                if k is .El { tag: kt, attrs: ka, .. } && kt == "code" && lang.is_empty() {
+                    for c in (note_attr(ka, "class") ?? "").split(" ") {
+                        if c.starts_with("language-") && lang.is_empty() {
+                            lang = c["language-".len()..c.len()].clone()
+                        }
+                    }
+                }
+            }
+            out.push(NoteNode.Code { lang, text: note_text_content(kids) })
+        } else if tag == "hr" {
+            out.push(NoteNode.Rule)
+        } else {
+            note_blocks_into(mut out, kids)
+        }
+    }
+    note_flush_inline(mut out, mut pending)
+}
+
+/// `blocks` after an empty paragraph.
+priv fn note_lead_para(move blocks: Vec<NoteNode>) -> Vec<NoteNode> {
+    let out: Vec<NoteNode> = [NoteNode.Para { align: "", runs: [] }]
+    for b in move blocks {
+        out.push(b)
+    }
+    out
+}
+
+/// A list item, starting with a paragraph as the original's schema requires.
+priv fn note_item_of(attrs: [(str, str)], kids: [Dom]) -> NoteItem {
+    let blocks: Vec<NoteNode> = []
+    note_blocks_into(mut blocks, kids)
+    let starts_para = blocks.len() > 0 && (if blocks[0] is .Para { .. } { true } else { false })
+    if !starts_para {
+        blocks = note_lead_para(move blocks)
+    }
+    NoteItem { checked: note_attr(attrs, "data-checked") == .Some("true"), blocks }
+}
+
+/// The note body of `html`, as the original's editor reads it.
+pub fn parse_note_html(html: str) -> Vec<NoteNode> {
+    let out: Vec<NoteNode> = []
+    note_blocks_into(mut out, note_dom(html))
+    if out.is_empty() {
+        return empty_note()
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing HTML
+// ---------------------------------------------------------------------------------------------
+
+priv fn note_escape(mut out: str, text: str, attr: bool) {
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        let rep = if b == '&' {
+            "&amp;"
+        } else if b == '<' {
+            "&lt;"
+        } else if b == '>' {
+            "&gt;"
+        } else if b == '"' && attr {
+            "&quot;"
+        } else if b == 0xC2 && i + 1 < text.len() && text.byte(i + 1) == 0xA0 {
+            "&nbsp;"
+        } else {
+            ""
+        }
+        if rep.is_empty() {
+            i += 1
+            continue
+        }
+        out.push(text[from..i])
+        out.push(rep)
+        i += if b == 0xC2 { 2 } else { 1 }
+        from = i
+    }
+    out.push(text[from..text.len()])
+}
+
+priv fn note_mark_tag(bit_index: u64) -> str {
+    NOTE_MARK_TAGS.split(" ")[bit_index].clone()
+}
+
+/// The marks of a run, outermost first: the link (as index `NOTE_MARK_COUNT`), then the rest.
+priv fn note_mark_list(r: NoteRun) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    if !r.href.is_empty() {
+        out.push((NOTE_MARK_COUNT, r.href.clone()))
+    }
+    for k in 0..NOTE_MARK_COUNT {
+        if (r.marks & (1 << k)) != 0 {
+            out.push((k, ""))
+        }
+    }
+    out
+}
+
+priv fn note_open_mark(mut out: str, mark: (u64, str)) {
+    let (k, href) = mark
+    if k == NOTE_MARK_COUNT {
+        out.push("<a target=\"_blank\" rel=\"noopener noreferrer nofollow\" href=\"")
+        note_escape(mut out, href, true)
+        out.push("\">")
+    } else {
+        out.push("<${note_mark_tag(k)}>")
+    }
+}
+
+priv fn note_close_mark(mut out: str, mark: (u64, str)) {
+    let (k, _) = mark
+    out.push(if k == NOTE_MARK_COUNT { "</a>" } else { "</${note_mark_tag(k)}>" })
+}
+
+/// Runs as the original writes them: a mark stays open across runs that share it.
+priv fn note_runs_html(mut out: str, runs: [NoteRun]) {
+    let active: Vec<(u64, str)> = []
+    for r in runs {
+        let want = note_mark_list(r)
+        let keep: u64 = 0
+        while keep < active.len() && keep < want.len() && active[keep] == want[keep] {
+            keep += 1
+        }
+        while active.len() > keep {
+            let m = active.pop() ?? (0, "")
+            note_close_mark(mut out, m)
+        }
+        for k in keep..want.len() {
+            note_open_mark(mut out, want[k].clone())
+            active.push(want[k].clone())
+        }
+        if r.br {
+            out.push("<br>")
+        } else if r.math {
+            let d = if r.display { "true" } else { "false" }
+            out.push("<span latex=\"")
+            note_escape(mut out, r.text, true)
+            out.push("\" display=\"$d\" data-math=\"\" data-latex=\"")
+            note_escape(mut out, r.text, true)
+            out.push("\" data-display=\"$d\">")
+            note_escape(mut out, r.text, false)
+            out.push("</span>")
+        } else {
+            note_escape(mut out, r.text, false)
+        }
+    }
+    while !active.is_empty() {
+        let m = active.pop() ?? (0, "")
+        note_close_mark(mut out, m)
+    }
+}
+
+priv fn note_align_attr(align: str) -> str {
+    if align.is_empty() { "" } else { " style=\"text-align: $align;\"" }
+}
+
+priv fn note_nodes_html(mut out: str, nodes: [NoteNode]) {
+    for n in nodes {
+        match n {
+            .Para { align, runs } => {
+                out.push("<p${note_align_attr(align)}>")
+                note_runs_html(mut out, runs)
+                out.push("</p>")
+            },
+            .Heading { level, align, runs } => {
+                out.push("<h$level${note_align_attr(align)}>")
+                note_runs_html(mut out, runs)
+                out.push("</h$level>")
+            },
+            .Code { lang, text } => {
+                out.push(if lang.is_empty() { "<pre><code>" } else { "<pre><code class=\"language-" })
+                if !lang.is_empty() {
+                    note_escape(mut out, lang, true)
+                    out.push("\">")
+                }
+                note_escape(mut out, text, false)
+                out.push("</code></pre>")
+            },
+            .Rule => out.push("<hr>"),
+            .Quote(inner) => {
+                out.push("<blockquote>")
+                note_nodes_html(mut out, inner)
+                out.push("</blockquote>")
+            },
+            .Bullet(items) => {
+                out.push("<ul>")
+                for it in items {
+                    out.push("<li>")
+                    note_nodes_html(mut out, it.blocks)
+                    out.push("</li>")
+                }
+                out.push("</ul>")
+            },
+            .Ordered { start, items } => {
+                out.push(if start == 1 { "<ol>" } else { "<ol start=\"$start\">" })
+                for it in items {
+                    out.push("<li>")
+                    note_nodes_html(mut out, it.blocks)
+                    out.push("</li>")
+                }
+                out.push("</ol>")
+            },
+            .Tasks(items) => {
+                out.push("<ul data-type=\"taskList\">")
+                for it in items {
+                    let c = if it.checked { "true" } else { "false" }
+                    let input = if it.checked { "<input type=\"checkbox\" checked=\"checked\">" } else { "<input type=\"checkbox\">" }
+                    out.push("<li data-checked=\"$c\" data-type=\"taskItem\"><label>$input<span></span></label><div>")
+                    note_nodes_html(mut out, it.blocks)
+                    out.push("</div></li>")
+                }
+                out.push("</ul>")
+            },
+        }
+    }
+}
+
+/// `nodes` as the original's editor writes them (`editor.getHTML()`).
+pub fn note_html(nodes: [NoteNode]) -> str {
+    let out = ""
+    note_nodes_html(mut out, nodes)
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Paragraphs for the text view
+// ---------------------------------------------------------------------------------------------
+
+priv struct NoteIds {
+    next: u64 = 1,
+}
+
+priv fn NoteIds.take(mut ids: NoteIds) -> u64 {
+    let n = ids.next
+    ids.next += 1
+    n
+}
+
+priv fn note_lines_into(mut out: Vec<NoteLine>, nodes: [NoteNode], levels: [NoteLevel], mut ids: NoteIds) {
+    let lv: Vec<NoteLevel> = []
+    for l in levels {
+        lv.push(l.clone())
+    }
+    for n in nodes {
+        match n {
+            .Para { align, runs } => out.push(NoteLine { levels: lv.clone(), kind: "p", align: align.clone(), runs: runs.clone() }),
+            .Heading { level, align, runs } => out.push(NoteLine { levels: lv.clone(), kind: "h$level", align: align.clone(), runs: runs.clone() }),
+            .Code { lang, text } => {
+                let block = ids.take()
+                for line in text.split("\n") {
+                    let runs: Vec<NoteRun> = []
+                    if !line.is_empty() {
+                        runs.push(NoteRun { text: line.clone() })
+                    }
+                    out.push(NoteLine { levels: lv.clone(), kind: "code", lang: lang.clone(), block, runs })
+                }
+            },
+            .Rule => out.push(NoteLine { levels: lv.clone(), kind: "hr" }),
+            .Quote(inner) => {
+                let deeper = lv.clone()
+                deeper.push(NoteLevel { kind: "quote", group: ids.take() })
+                note_lines_into(mut out, inner, deeper, mut ids)
+            },
+            .Bullet(items) => note_items_lines(mut out, items, lv, "bullet", 1, mut ids),
+            .Ordered { start, items } => note_items_lines(mut out, items, lv, "ordered", start, mut ids),
+            .Tasks(items) => note_items_lines(mut out, items, lv, "task", 1, mut ids),
+        }
+    }
+}
+
+priv fn note_items_lines(mut out: Vec<NoteLine>, items: [NoteItem], levels: [NoteLevel], kind: str, start: u64, mut ids: NoteIds) {
+    let group = ids.take()
+    for it in items {
+        let deeper: Vec<NoteLevel> = []
+        for l in levels {
+            deeper.push(l.clone())
+        }
+        deeper.push(NoteLevel { kind: kind.clone(), group, item: ids.take(), checked: it.checked, start })
+        note_lines_into(mut out, it.blocks, deeper, mut ids)
+    }
+}
+
+/// The paragraphs of a note body, for the text view.
+pub fn note_lines(nodes: [NoteNode]) -> Vec<NoteLine> {
+    let out: Vec<NoteLine> = []
+    let ids = NoteIds {}
+    let none: Vec<NoteLevel> = []
+    note_lines_into(mut out, nodes, none, mut ids)
+    out
+}
+
+priv fn note_same_level(a: NoteLevel, b: NoteLevel) -> bool {
+    a.kind == b.kind && a.group == b.group
+}
+
+/// The blocks of `lines`, all of which sit in the first `depth` levels of the first line.
+priv fn note_build(lines: [NoteLine], depth: u64) -> Vec<NoteNode> {
+    let out: Vec<NoteNode> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.levels.len() <= depth {
+            if line.kind == "code" {
+                let text = ""
+                let j = i
+                while j < lines.len() && lines[j].levels.len() <= depth && lines[j].kind == "code" && lines[j].block == line.block {
+                    if j > i {
+                        text.push("\n")
+                    }
+                    for r in lines[j].runs {
+                        if r.br {
+                            text.push("\n")
+                        } else {
+                            text.push(r.text)
+                        }
+                    }
+                    j += 1
+                }
+                out.push(NoteNode.Code { lang: line.lang.clone(), text })
+                i = j
+                continue
+            }
+            if line.kind == "hr" {
+                out.push(NoteNode.Rule)
+            } else if line.kind == "h1" || line.kind == "h2" || line.kind == "h3" {
+                out.push(NoteNode.Heading { level: line.kind.byte(1) - '0', align: line.align.clone(), runs: line.runs.clone() })
+            } else {
+                out.push(NoteNode.Para { align: line.align.clone(), runs: line.runs.clone() })
+            }
+            i += 1
+            continue
+        }
+        let level = line.levels[depth].clone()
+        let j = i
+        while j < lines.len() && lines[j].levels.len() > depth && note_same_level(lines[j].levels[depth], level) {
+            j += 1
+        }
+        let group = lines[i..j]
+        if level.kind == "quote" {
+            let inner = note_build(group, depth + 1)
+            out.push(NoteNode.Quote(if inner.is_empty() { empty_note() } else { inner }))
+        } else {
+            let items: Vec<NoteItem> = []
+            let a: u64 = 0
+            while a < group.len() {
+                let item = group[a].levels[depth].item
+                let b = a
+                while b < group.len() && group[b].levels[depth].item == item {
+                    b += 1
+                }
+                let blocks = note_build(group[a..b], depth + 1)
+                let starts_para = blocks.len() > 0 && (if blocks[0] is .Para { .. } { true } else { false })
+                if !starts_para {
+                    blocks = note_lead_para(move blocks)
+                }
+                items.push(NoteItem { checked: group[a].levels[depth].checked, blocks })
+                a = b
+            }
+            if level.kind == "ordered" {
+                out.push(NoteNode.Ordered { start: level.start, items })
+            } else if level.kind == "task" {
+                out.push(NoteNode.Tasks(items))
+            } else {
+                out.push(NoteNode.Bullet(items))
+            }
+        }
+        i = j
+    }
+    out
+}
+
+/// A note body from the text view's paragraphs.
+pub fn note_from_lines(lines: [NoteLine]) -> Vec<NoteNode> {
+    let out = note_build(lines, 0)
+    if out.is_empty() {
+        return empty_note()
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text
+// ---------------------------------------------------------------------------------------------
+
+/// Whether the body holds nothing (`editor.isEmpty`): a single empty paragraph.
+pub fn note_is_empty(nodes: [NoteNode]) -> bool {
+    nodes.len() == 1 && (if nodes[0] is .Para { runs, .. } { runs.is_empty() } else { false })
+}
+
+priv fn note_runs_text(mut out: str, runs: [NoteRun]) {
+    for r in runs {
+        if r.br {
+            out.push("\n")
+        } else if r.math {
+            let fence = if r.display { "$$$$" } else { "$$" }
+            out.push("$fence${r.text}$fence")
+        } else {
+            out.push(r.text)
+        }
+    }
+}
+
+priv fn note_text_lines(mut out: Vec<str>, nodes: [NoteNode]) {
+    for n in nodes {
+        match n {
+            .Para { runs, .. } | .Heading { runs, .. } => {
+                let t = ""
+                note_runs_text(mut t, runs)
+                for l in t.split("\n") {
+                    out.push(l.clone())
+                }
+            },
+            .Code { text, .. } => {
+                for l in text.split("\n") {
+                    out.push(l.clone())
+                }
+            },
+            .Rule => {},
+            .Quote(inner) => note_text_lines(mut out, inner),
+            .Bullet(items) | .Tasks(items) | .Ordered { items, .. } => {
+                for it in items {
+                    note_text_lines(mut out, it.blocks)
+                }
+            },
+        }
+    }
+}
+
+priv fn note_js_trim(s: str) -> str {
+    let chars: Vec<u32> = []
+    for c in s.chars() {
+        let u: u32 = c
+        chars.push(u)
+    }
+    let a: u64 = 0
+    let b = chars.len()
+    while a < b && mint.store.is_js_space(chars[a]) {
+        a += 1
+    }
+    while b > a && mint.store.is_js_space(chars[b - 1]) {
+        b -= 1
+    }
+    let out = ""
+    for k in a..b {
+        std.text.push_scalar(mut out, chars[k])
+    }
+    out
+}
+
+priv fn note_take_chars(s: str, n: u64) -> str {
+    let out = ""
+    let k: u64 = 0
+    for c in s.chars() {
+        if k >= n {
+            return out
+        }
+        std.text.push_scalar(mut out, c)
+        k += 1
+    }
+    out
+}
+
+/// The first non-blank line of the body, at most 80 characters: an untitled note's title.
+/// Formulas read as `$...$`, as in the original's text of a note.
+pub fn note_first_line(nodes: [NoteNode]) -> str {
+    let lines: Vec<str> = []
+    note_text_lines(mut lines, nodes)
+    for l in lines {
+        let t = note_js_trim(l)
+        if !t.is_empty() {
+            return note_take_chars(t, 80)
+        }
+    }
+    ""
+}
+
+/// A part of a note's plain text: words, or a formula's TeX source.
+@derive(std.Eq, Show)
+pub struct NotePlain {
+    pub text: str,
+    pub math: bool = false,
+}
+
+priv fn note_plain_into(mut out: str, nodes: [NoteNode]) {
+    for n in nodes {
+        match n {
+            .Para { runs, .. } | .Heading { runs, .. } => {
+                for r in runs {
+                    if r.br {
+                        out.push(" ")
+                    } else if r.math {
+                        out.push("\u{1}${r.text}\u{1}")
+                    } else {
+                        out.push(r.text)
+                    }
+                }
+                out.push(" ")
+            },
+            .Code { text, .. } => {
+                out.push(text)
+                out.push(" ")
+            },
+            .Rule => out.push(" "),
+            .Quote(inner) => {
+                note_plain_into(mut out, inner)
+                out.push(" ")
+            },
+            .Bullet(items) | .Tasks(items) | .Ordered { items, .. } => {
+                for it in items {
+                    note_plain_into(mut out, it.blocks)
+                    out.push(" ")
+                }
+            },
+        }
+    }
+}
+
+/// `body` of a Markdown note without its markup, as the original's list shows it.
+priv fn note_markdown_plain(body: str) -> str {
+    let out = ""
+    let marked = false
+    for c in body.chars() {
+        let markup = c == '#' || c == '>' || c == '*' || c == '_' || c == '`' || c == '~' || c == '[' || c == ']' || c == '(' || c == ')' || c == '$' || c == '|' || c == '-'
+        if markup {
+            if !marked {
+                out.push(" ")
+            }
+            marked = true
+        } else {
+            std.text.push_scalar(mut out, c)
+            marked = false
+        }
+    }
+    note_js_trim(mint.store.collapse_js_space(out))
+}
+
+/// The plain text of a note, for the list's snippets and search; formulas sit between `\u{1}`.
+priv fn note_plain_marked(note: mint.model.NoteDoc) -> str {
+    if note.format != .Some(.Html) {
+        return note_markdown_plain(note.body)
+    }
+    let out = ""
+    note_plain_into(mut out, parse_note_html(note.body))
+    note_js_trim(mint.store.collapse_js_space(out))
+}
+
+/// The text search looks in: words and formula sources.
+pub fn note_search_text(note: mint.model.NoteDoc) -> str {
+    note_plain_marked(note).replace("\u{1}", "")
+}
+
+/// The list's preview of a note: its first 200 characters, formulas apart.
+pub fn note_snippet(note: mint.model.NoteDoc) -> Vec<NotePlain> {
+    let text = note_take_chars(note_plain_marked(note), 200)
+    let out: Vec<NotePlain> = []
+    let k: u64 = 0
+    for part in text.split("\u{1}") {
+        if !part.is_empty() {
+            out.push(NotePlain { text: part.clone(), math: k % 2 == 1 })
+        }
+        k += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Markdown notes
+// ---------------------------------------------------------------------------------------------
+
+priv fn note_runs_of(spans: [Inline]) -> Vec<NoteRun> {
+    let runs: Vec<NoteRun> = []
+    for sp in spans {
+        match sp {
+            .Text { text, ink, link } => {
+                let m: u64 = 0
+                if ink.code {
+                    m = NOTE_MARK_CODE
+                } else {
+                    if ink.bold {
+                        m = m | NOTE_MARK_BOLD
+                    }
+                    if ink.italic {
+                        m = m | NOTE_MARK_ITALIC
+                    }
+                    if ink.strike {
+                        m = m | NOTE_MARK_STRIKE
+                    }
+                }
+                let href = if ink.code || !note_link_allowed(link) { "" } else { link.clone() }
+                note_push_text(mut runs, text, m, href)
+            },
+            .Math(tex) => runs.push(NoteRun { text: tex.trim().clone(), math: true }),
+            .Cite(c) => note_push_text(mut runs, "[[cite:${c.source_id}|${c.section}|${c.quote}]]", 0, ""),
+            .Offer { tool, arg } => note_push_text(mut runs, "[[offer:$tool|$arg]]", 0, ""),
+            .Highlight(id) => note_push_text(mut runs, "[[highlight:$id]]", 0, ""),
+            .Set { param, value } => note_push_text(mut runs, "[[set:$param=$value]]", 0, ""),
+        }
+    }
+    note_finish_runs(mut runs)
+    runs
+}
+
+/// List items from `blocks[at..]` at `depth`, up to the first block that is not a deeper or
+/// equal item of the same kind. Returns the list and where it ends.
+priv fn note_md_list(blocks: [Block], at: u64, depth: u8) -> (NoteNode, u64) {
+    let ordered = if blocks[at] is .Item { marker, .. } { marker != "•" } else { false }
+    let start: u64 = if blocks[at] is .Item { marker, .. } && ordered { (note_number(note_digits(marker), 10) ?? 1).to_u64() } else { 1 }
+    let items: Vec<NoteItem> = []
+    let i = at
+    while i < blocks.len() {
+        let .Item { marker, depth: d, spans } = blocks[i].clone() else {
+            break
+        }
+        if d < depth || (d == depth && (marker != "•") != ordered) {
+            break
+        }
+        if d > depth {
+            let (sub, next) = note_md_list(blocks, i, d)
+            if items.is_empty() {
+                items.push(NoteItem { blocks: empty_note() })
+            }
+            let last = items.len() - 1
+            items[last].blocks.push(sub)
+            i = next
+            continue
+        }
+        let item_blocks: Vec<NoteNode> = [NoteNode.Para { align: "", runs: note_runs_of(spans) }]
+        items.push(NoteItem { blocks: item_blocks })
+        i += 1
+    }
+    (if ordered { NoteNode.Ordered { start, items } } else { NoteNode.Bullet(items) }, i)
+}
+
+priv fn note_digits(marker: str) -> str {
+    let end: u64 = 0
+    while end < marker.len() && marker.byte(end) >= '0' && marker.byte(end) <= '9' {
+        end += 1
+    }
+    marker[0..end].clone()
+}
+
+priv fn note_join(parts: [str], sep: str) -> str {
+    let out = ""
+    for p in parts {
+        if !out.is_empty() {
+            out.push(sep)
+        }
+        out.push(p)
+    }
+    out
+}
+
+/// A Markdown note (written by the tutor, or before notes were rich) as the original's editor
+/// opens it.
+pub fn markdown_note(body: str) -> Vec<NoteNode> {
+    let blocks = parse(body)
+    let out: Vec<NoteNode> = []
+    let i: u64 = 0
+    while i < blocks.len() {
+        let b = blocks[i].clone()
+        match b {
+            .Para(spans) => out.push(NoteNode.Para { align: "", runs: note_runs_of(spans) }),
+            .Heading { level, spans } => {
+                if level <= 3 {
+                    out.push(NoteNode.Heading { level, align: "", runs: note_runs_of(spans) })
+                } else {
+                    out.push(NoteNode.Para { align: "", runs: note_runs_of(spans) })
+                }
+            },
+            .Item { depth, .. } => {
+                let (list, next) = note_md_list(blocks, i, depth)
+                out.push(list)
+                i = next
+                continue
+            },
+            .Quote(spans) => {
+                // Consecutive quoted lines are one quote.
+                let inner: Vec<NoteNode> = [NoteNode.Para { align: "", runs: note_runs_of(spans) }]
+                while i + 1 < blocks.len() && (if blocks[i + 1] is .Quote(_) { true } else { false }) {
+                    i += 1
+                    if blocks[i] is .Quote(more) {
+                        inner.push(NoteNode.Para { align: "", runs: note_runs_of(more) })
+                    }
+                }
+                out.push(NoteNode.Quote(inner))
+            },
+            .Code { lang, text } => out.push(NoteNode.Code { lang: lang.clone(), text: text.clone() }),
+            .Math(tex) => {
+                let runs: Vec<NoteRun> = [NoteRun { text: tex.trim().clone(), math: true, display: true }]
+                out.push(NoteNode.Para { align: "", runs })
+            },
+            .Table { head, rows, .. } => {
+                for row in table_plain(head, rows) {
+                    let line = ""
+                    for cell in row {
+                        line.push(cell)
+                    }
+                    out.push(NoteNode.Para { align: "", runs: note_runs_of(parse_inline(line)) })
+                }
+            },
+            .Array { rows, .. } => {
+                let text = ""
+                for row in rows {
+                    if !text.is_empty() {
+                        text.push("\n")
+                    }
+                    text.push(note_join(row, ", "))
+                }
+                out.push(NoteNode.Code { lang: "array", text })
+            },
+            .Rule => out.push(NoteNode.Rule),
+        }
+        i += 1
+    }
+    if out.is_empty() {
+        return empty_note()
+    }
+    out
+}
+
+/// The body the editor opens for a note: its HTML, or its Markdown converted.
+pub fn note_body_of(note: mint.model.NoteDoc) -> Vec<NoteNode> {
+    if note.format == .Some(.Html) {
+        parse_note_html(note.body)
+    } else {
+        markdown_note(note.body)
+    }
+}
