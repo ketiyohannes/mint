@@ -1,0 +1,75 @@
+namespace mint.ui
+
+// How long the window loop may sleep before its next turn. The loop wakes on its own for input,
+// for `Cmds.after` timers (toasts, debounces, the focus timer's tick) and when the wake pipe is
+// poked (worker results, native view callbacks). What is left is work the loop does by the clock
+// or by looking at a native view: those set a deadline or a short tick here, and only while they
+// are under way.
+
+/// The longest sleep with nothing due: the toolkit's own idle wait. It only bounds a wake that went
+/// missing.
+pub const LOOP_IDLE_MS: u64 = ui.app.DEFAULT_IDLE_WAIT_MS
+/// One frame: while the loop asks a native view for what it is doing (a code run's answer).
+pub const LOOP_ACTIVE_MS: u64 = 16
+/// While a Copy button reads "Copied", whose age the text view shim keeps.
+pub const LOOP_COPIED_MS: u64 = 100
+
+/// Worker results go in no sooner than this after the window last drew. Woken by each one, the loop
+/// would otherwise draw a result one or two frames after the frame before it (the update check's
+/// right after its timer's), when CoreAnimation may still hold both drawables; it then makes a third
+/// full-window one (20 MB) and keeps it for good. Three frames, the spacing the old 50 ms poll gave.
+pub const LOOP_RESULT_GAP_NS: u64 = 50_000_000
+
+/// How long results that are waiting at monotonic time `now_ns` are held, the window having last
+/// drawn at `drawn_ns`; 0 when they go in now.
+pub fn results_hold_ms(drawn_ns: u64, now_ns: u64) -> u64 {
+    if drawn_ns == 0 || now_ns < drawn_ns || now_ns - drawn_ns >= LOOP_RESULT_GAP_NS {
+        return 0
+    }
+    (drawn_ns + LOOP_RESULT_GAP_NS - now_ns + 999_999) / 1_000_000
+}
+
+/// How long the window loop may wait for input at wall time `now_ns`. 0 when a turn must follow at
+/// once, `LOOP_IDLE_MS` when nothing is due.
+pub fn loop_wait_ms(s: Screen, now_ns: i64) -> u64 {
+    // The slash list opened above the composer: its view takes the list's keys on the next turn,
+    // before the learner's next key reaches it.
+    if s.text.respec {
+        return 0
+    }
+    if web_busy(s) {
+        return LOOP_ACTIVE_MS
+    }
+    let wait = LOOP_IDLE_MS
+    if s.text.copied.is_some() {
+        wait = LOOP_COPIED_MS
+    }
+    let deadlines: Vec<i64> = []
+    // A lit quote goes out, the PDF's pages are drawn again at the settled zoom, an accepted
+    // term's form closes.
+    if s.reader.flash is .Some(fl) {
+        deadlines.push(fl.until)
+        deadlines.push(fl.block_until)
+    }
+    if pdf_settle_at(s) is .Some(at) {
+        deadlines.push(at)
+    }
+    if s.sticky.term is .Some(form) && form.closing_at > 0 {
+        deadlines.push(form.closing_at)
+    }
+    // A detached window that kept still has its place written; the quiet update check runs.
+    for x in s.app.windows.seen {
+        deadlines.push((x.since_ns + mint.app.WINDOWS_SETTLE_NS).to_i64())
+    }
+    if s.app.updates.setup.is_some() && s.app.updates.next_check_ns > 0 {
+        deadlines.push(s.app.updates.next_check_ns.to_i64())
+    }
+    for at in deadlines {
+        if at > now_ns {
+            // Rounded up, so the turn lands on or after the deadline.
+            let ms = ((at - now_ns + 999_999) / 1_000_000).to_u64()
+            wait = std.num.min(wait, ms)
+        }
+    }
+    wait
+}

@@ -27,9 +27,11 @@ pub fn Pipes.release(move p: Pipes) {
 /// written at once), then stops them. Every write queued by then is made before this returns: the
 /// requests stop coming, model work is cancelled (a request in flight ends at once, see
 /// `model_worker`), the IO worker drains its queue of writes, and only then do results close.
+/// Each result pokes the window loop (`mint.platform.WakeSys`) once it is sent, so the loop wakes for it
+/// instead of polling.
 /// Inline, so `body` runs on the caller's thread with the caller's services (the window's among them).
 @inline
-pub fn with_workers(dir: mint.store.DataDir, p: Pipes, body: () -> ()) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+pub fn with_workers(dir: mint.store.DataDir, p: Pipes, body: () -> ()) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process, mint.platform.WakeSys } {
     scope {
         let io_task = fork { io_worker(dir, p.io, p.results) }
         let m1 = fork { model_worker(p.model, p.results, p.board) }
@@ -56,7 +58,7 @@ pub const QUIT_GRACE_NS: u64 = 3_000_000_000
 /// write past the grace is dropped, so a stuck disk cannot keep the app from quitting. Results
 /// nobody reads any more are dropped. Link imports fetch here too: the store has one writer, and
 /// a fetch is bounded by `safe_fetch`'s time limits, so writes queued behind one wait at most that.
-pub fn io_worker(dir: mint.store.DataDir, jobs: std.sync.Channel<IoRequest>, results: std.sync.Channel<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client } {
+pub fn io_worker(dir: mint.store.DataDir, jobs: std.sync.Channel<IoRequest>, results: std.sync.Channel<Msg>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, mint.platform.WakeSys } {
     let closed_at: Option<u64> = .None
     while (try jobs.recv()).ok() is .Some(request) {
         if jobs.is_closed() {
@@ -67,6 +69,7 @@ pub fn io_worker(dir: mint.store.DataDir, jobs: std.sync.Channel<IoRequest>, res
             }
         }
         if results.send(run_io(dir, request)) is .Err(_) {}
+        let _ = mint.platform.WakeSys.poke()
     }
 }
 
@@ -77,16 +80,17 @@ priv fn is_import(request: IoRequest) -> bool {
 /// Runs model work until `jobs` closes. Stream text goes to `results` as it arrives. Each request's
 /// HTTP calls go through `StoppableClient`, so Stop and shutdown end a request that is waiting on
 /// the network, not only at the runtime's next look at its `CancelSource`.
-pub fn model_worker(jobs: std.sync.Channel<ModelRequest>, results: std.sync.Channel<Msg>, board: Shared<Mutex<CancelBoard>>) needs { std.tasks.Tasks, http.Client, ui.desktop.CredentialHost, std.sys.Process } {
+pub fn model_worker(jobs: std.sync.Channel<ModelRequest>, results: std.sync.Channel<Msg>, board: Shared<Mutex<CancelBoard>>) needs { std.tasks.Tasks, http.Client, ui.desktop.CredentialHost, std.sys.Process, mint.platform.WakeSys } {
     while (try jobs.recv()).ok() is .Some(request) {
         with_cancel(board, request_key(request)) { cancel => run_stoppable(request, cancel, results) }
     }
 }
 
-priv fn run_stoppable(request: ModelRequest, cancel: std.tasks.CancelSource, results: std.sync.Channel<Msg>) needs { std.tasks.Tasks, http.Client, ui.desktop.CredentialHost, std.sys.Process } {
+priv fn run_stoppable(request: ModelRequest, cancel: std.tasks.CancelSource, results: std.sync.Channel<Msg>) needs { std.tasks.Tasks, http.Client, ui.desktop.CredentialHost, std.sys.Process, mint.platform.WakeSys } {
     provide { mint.agent.StoppableClient(cancel) } {
         run_model(request, cancel) { move m =>
             if results.send(m) is .Err(_) {}
+            let _ = mint.platform.WakeSys.poke()
         }
     }
 }

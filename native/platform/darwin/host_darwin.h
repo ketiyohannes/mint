@@ -11,3 +11,7 @@
 // Nil when no window has that handle. Its size follows the slot; add subviews with
 // `NSViewWidthSizable | NSViewHeightSizable` so they follow it too.
 NSView *mint_host_content(uint64_t handle, uint32_t slot);
+
+// Wakes the window loop (`wake_darwin.m`): call it after leaving something for Blood to read on
+// its next turn that arrived without input, such as a page's message. Safe from any thread.
+int32_t mint_wake_poke(void);

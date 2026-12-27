@@ -5,9 +5,11 @@
 #import "host_darwin.h"
 #include <stdatomic.h>
 
-// -1 until the first read; then 0 or 1, refreshed whenever macOS announces an appearance change.
+// -1 until the first read; then 0 or 1, refreshed whenever macOS announces an appearance change,
+// which also wakes the window loop so the System theme follows at once.
 static atomic_int g_dark = -1;
 static id g_observer;
+static id g_zone_observer;
 
 // The appearance macOS shows in, from the global defaults it writes on every switch (also in
 // Auto mode, where it follows the time of day). Read from the preferences rather than from
@@ -33,6 +35,15 @@ static void observe_appearance(void) {
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(__unused NSNotification *note) {
                     atomic_store(&g_dark, read_dark());
+                    mint_wake_poke();
+                }];
+    // The focus timer follows the time zone, which the window loop reads on its turns.
+    g_zone_observer = [[NSNotificationCenter defaultCenter]
+        addObserverForName:NSSystemTimeZoneDidChangeNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(__unused NSNotification *note) {
+                    mint_wake_poke();
                 }];
 }
 

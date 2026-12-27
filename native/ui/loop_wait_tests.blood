@@ -1,0 +1,84 @@
+namespace mint.ui
+
+/// A booted window with no classes, at wall time `loop_wait_now()`.
+priv fn loop_wait_screen() -> Screen {
+    let s = Screen.new(mint.app.State.new(std.time.Timestamp { ns: loop_wait_now() }), false, "/data")
+    let boot = mint.app.Boot { settings: mint.model.Settings.defaults(), settings_read: true, has_key: false, classes: [], seed: 1, problems: [] }
+    let c: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, .App(.Booted(boot)), mut c)
+    s
+}
+
+priv fn loop_wait_now() -> i64 {
+    1_800_000_000_000_000_000
+}
+
+test "with nothing due the window loop sleeps the toolkit's whole idle wait" {
+    let s = loop_wait_screen()
+    assert loop_wait_ms(s, loop_wait_now()) == LOOP_IDLE_MS
+    // At least a minute: idle wake-ups stay well under one a second.
+    assert LOOP_IDLE_MS >= 60_000
+}
+
+test "a slash list that just opened turns the loop again at once, so its keys reach the view first" {
+    let s = loop_wait_screen()
+    respec(mut s.text)
+    assert loop_wait_ms(s, loop_wait_now()) == 0
+}
+
+test "a code run waiting on the runner ticks the loop every frame, and stops when it ends" {
+    let s = loop_wait_screen()
+    s.expand.send.push(Msg.CloseSettings)
+    assert loop_wait_ms(s, loop_wait_now()) == LOOP_ACTIVE_MS
+    s.expand.send = []
+    assert loop_wait_ms(s, loop_wait_now()) == LOOP_IDLE_MS
+}
+
+test "a Copy button reading Copied ticks the loop until it reads Copy again" {
+    let s = loop_wait_screen()
+    s.text.copied = .Some("print(1)")
+    assert loop_wait_ms(s, loop_wait_now()) == LOOP_COPIED_MS
+}
+
+test "a lit quote wakes the loop when it goes out, and not after" {
+    let s = loop_wait_screen()
+    let now = loop_wait_now()
+    s.reader.flash = .Some(Flash { source_id: "src_1", until: now + 2_600_000_000, block_until: now + 2_200_000_000 })
+    assert loop_wait_ms(s, now) == 2200
+    assert loop_wait_ms(s, now + 2_200_000_000) == 400
+    // Rounded up: the turn never lands before the deadline.
+    assert loop_wait_ms(s, now + 2_599_999_000) == 1
+    assert loop_wait_ms(s, now + 2_600_000_000) == LOOP_IDLE_MS
+}
+
+test "a zoomed PDF wakes the loop once the zoom settles, to draw its pages sharp" {
+    let s = loop_wait_screen()
+    let now = loop_wait_now()
+    s.reader.doc = .Some(PdfDoc { source_id: "src_1", handle: 0, sizes: [(612.0, 792.0)] })
+    s.reader.zoomed_at = now
+    assert loop_wait_ms(s, now) == 140
+    assert loop_wait_ms(s, now + 200_000_000) == LOOP_IDLE_MS
+}
+
+test "the quiet update check wakes the loop when it is due" {
+    let s = loop_wait_screen()
+    let now = loop_wait_now()
+    s.app.updates.next_check_ns = (now + 15_000_000_000).to_u64()
+    // Without an installed bundle there is no check to make.
+    assert loop_wait_ms(s, now) == LOOP_IDLE_MS
+    s.app.updates.setup = .Some(mint.app.UpdatesSetup { bundle: "/Applications/mint.app", feed: "https://example.com/feed", staging: "/tmp/s", home: "/Users/a", app_dirs: [] })
+    assert loop_wait_ms(s, now) == 15_000
+}
+
+test "worker results go in three frames after the window last drew, held until then" {
+    // Nothing drawn yet: they go in at once.
+    assert results_hold_ms(0, 5) == 0
+    let at: u64 = 9_000_000_000
+    assert results_hold_ms(at, at) == 50
+    // A frame after the last: CoreAnimation may still hold both drawables.
+    assert results_hold_ms(at, at + 17_000_000) == 33
+    // Rounded up, so the held ones never go in early.
+    assert results_hold_ms(at, at + 49_000_001) == 1
+    assert results_hold_ms(at, at + LOOP_RESULT_GAP_NS) == 0
+    assert results_hold_ms(at, at + 2_000_000_000) == 0
+}

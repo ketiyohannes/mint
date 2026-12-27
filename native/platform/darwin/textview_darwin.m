@@ -137,6 +137,13 @@ static unichar closer_of(unichar open) {
 
 @implementation MintTextView
 
+// A new event wakes the window loop, which reads the events on its next turn: not every change
+// comes with input that would wake it (a drop, an autocorrection, a menu command).
+- (void)setEvents:(uint32_t)events {
+    if (events & ~_events) mint_wake_poke();
+    _events = events;
+}
+
 - (BOOL)isCode { return (self.flags & FLAG_CODE) != 0; }
 
 - (unichar)charAt:(NSInteger)i {

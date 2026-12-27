@@ -70,6 +70,13 @@ workers. Each model request gets its own `CancelSource` on the cancel board, so 
 closing the app reach the runtime mid-request. On close, requests stop, model work is cancelled, and the IO worker
 finishes every queued write before the app exits.
 
+The window loop sleeps until something is due rather than polling. Input and `Cmds.after` timers end its wait; so does
+a poke (`platform/wake.blood`), an AppKit event the toolkit drops without a message, which the workers send after each
+result and the native view shims after each callback that leaves the loop something to read (a page's message, a text view's change, a page load).
+`mint.ui.loop_wait_ms` (`ui/loop_wait.blood`) sets the rest: a deadline for work done by the clock (a lit quote, a
+zoomed PDF's sharp pages, an accepted term's form, the update check) and a one-frame tick only while a code run waits
+on its web view. With nothing due the loop sleeps the toolkit's full idle wait.
+
 ### Boot
 
 Settings and each class are read on their own. A class that cannot be read is hidden and named in a toast; settings

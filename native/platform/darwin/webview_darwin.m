@@ -133,16 +133,39 @@ static NSString *resolve_path(NSString *root, NSString *url) {
 @property(nonatomic) uint32_t loads;
 @property(nonatomic) uint32_t denied;
 @property(nonatomic) uint32_t dropped;
+// A browser view's address, title and progress are watched (`BROWSER_WATCHED`) while this is set.
+@property(nonatomic) BOOL watching;
 @end
+
+// What the Browser tab shows of its view (`mint_web_info`). A change wakes the window loop, which
+// reads the view only on its turns.
+static NSArray<NSString *> *BROWSER_WATCHED(void) {
+    return @[ @"URL", @"title", @"loading", @"canGoBack", @"canGoForward", @"estimatedProgress" ];
+}
 
 @implementation MintWeb
 
+// Every message and load wakes the window loop: Blood reads them on its next turn.
 - (void)push:(NSString *)text {
     if (text.length > MAX_MESSAGE || self.inbox.count >= MAX_INBOX) {
         self.dropped++;
         return;
     }
     [self.inbox addObject:text];
+    mint_wake_poke();
+}
+
+- (void)setLoads:(uint32_t)loads {
+    _loads = loads;
+    mint_wake_poke();
+}
+
+- (void)observeValueForKeyPath:(NSString *)path ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
+    (void)path;
+    (void)object;
+    (void)change;
+    (void)context;
+    mint_wake_poke();
 }
 
 - (void)userContentController:(WKUserContentController *)controller didReceiveScriptMessage:(WKScriptMessage *)message {
@@ -231,12 +254,20 @@ static int32_t copy_out(NSString *s, uint8_t *out, size_t cap, uint64_t *len) {
     return 1;
 }
 
+// Stops watching the view of `w` before it goes.
+static void forget_view(MintWeb *w) {
+    if (!w.watching) return;
+    for (NSString *key in BROWSER_WATCHED()) [w.view removeObserver:w forKeyPath:key];
+    w.watching = NO;
+}
+
 static MintWeb *web_at(uint64_t handle, uint32_t slot) {
     MintWeb *w = webs()[web_key(handle, slot)];
     if (!w) return nil;
     // A window that closed took its slot views along (`mint_host_drop`): the web view goes too.
     if (handle != 0 && !w.view.superview) {
         [w.view.configuration.userContentController removeScriptMessageHandlerForName:@"mint"];
+        forget_view(w);
         [webs() removeObjectForKey:web_key(handle, slot)];
         return nil;
     }
@@ -256,9 +287,14 @@ static WKWebView *make_view(MintWeb *w, NSRect frame) {
     [cfg.userContentController addScriptMessageHandler:w name:@"mint"];
     WKWebView *v = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
     v.navigationDelegate = w;
-    if (w.kind == KIND_BROWSER) mint_browser_adopt(v);
+    if (w.kind == KIND_BROWSER) {
+        mint_browser_adopt(v);
+        for (NSString *key in BROWSER_WATCHED()) [v addObserver:w forKeyPath:key options:0 context:NULL];
+        w.watching = YES;
+    }
     return v;
 }
+
 
 // Makes the view of (handle, slot) and loads `page` in it, or leaves the one there. Sandboxed kinds
 // load `mint-sandbox://app/<page>` from `root`; a browser loads `page` as a URL when it is not empty.
@@ -301,6 +337,7 @@ int32_t mint_web_unmount(uint64_t handle, uint32_t slot) {
         [w.view stopLoading];
         [w.view.configuration.userContentController removeScriptMessageHandlerForName:@"mint"];
         [w.view removeFromSuperview];
+        forget_view(w);
         [webs() removeObjectForKey:web_key(handle, slot)];
         return 1;
     }
