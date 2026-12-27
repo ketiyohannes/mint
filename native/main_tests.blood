@@ -207,3 +207,53 @@ test "a second copy on the same data folder stops with an alert instead of only 
         assert start_alerts(seen) == [("mint could not start", mint.store.ALREADY_RUNNING_MESSAGE)]
     }
 }
+
+/// Turns the window loop `n` times, as `run_window` turns it; `false` once it stopped.
+priv fn lifecycle_turns(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, n: u64) -> bool needs { ui.WindowHost } {
+    for _ in 0..n {
+        if !r.next(mut s, shell, { w, st, mut v => draw_window(w, st, mut v) }, mint.ui.update) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether the main window is declared visible.
+priv fn lifecycle_main_shown(s: mint.ui.Screen) -> bool {
+    main_window_spec(s).kind is .Standard { visible: true, .. }
+}
+
+test "closing the main window hides it and puts the lesson back; mint runs on until the Dock brings it back or macOS quits it" {
+    provide { std.sys.Clock.Fixed, ui.WindowHost } {
+        let s = booted_screen()
+        s.app.windows.lesson_detached = true
+        let r = ui.app.Runner.open_headless<Win, mint.ui.Msg>(.Scale1x)
+        r.set_quit_policy(.Explicit)
+        r.set_idle_wait_ms(0)
+        assert lifecycle_turns(mut r, mut s, 6)
+        assert r.is_open(Win.Main) && r.is_open(Win.Lesson) && lifecycle_main_shown(s)
+        // The main window's close button, as the macOS shell reports it.
+        let posted = false
+        let _ = r.with_window(Win.Main, { mut sh => posted = sh.post_event(ui.engine.EV_QUIT, 0, 0, 0) })
+        assert posted
+        assert lifecycle_turns(mut r, mut s, 6)
+        assert s.app.windows.main_hidden && !lifecycle_main_shown(s)
+        // The lesson is back in the main window, and no window is left on its own.
+        assert !s.app.windows.lesson_detached && !r.is_open(Win.Lesson)
+        assert s.app.outbox.any { q => q is .Io(.Windows(.Save(f))) && f.open.is_empty() }
+        // Hidden, not gone: the Dock's reopen still has a window to reach, and the app runs on.
+        assert r.is_open(Win.Main)
+        mint.ui.lifecycle_turn(mut r, Win.Main, mut s, 0)
+        assert lifecycle_turns(mut r, mut s, 3)
+        assert s.app.windows.main_hidden
+        // A click on the Dock icon.
+        mint.ui.lifecycle_turn(mut r, Win.Main, mut s, mint.ui.LIFECYCLE_REOPEN)
+        assert !s.app.windows.main_hidden && lifecycle_main_shown(s)
+        assert lifecycle_turns(mut r, mut s, 3)
+        assert r.is_open(Win.Main) && !r.is_open(Win.Lesson)
+        // ⌘Q ends the loop, whether the window shows or not.
+        mint.ui.lifecycle_turn(mut r, Win.Main, mut s, mint.ui.LIFECYCLE_QUIT)
+        assert !lifecycle_turns(mut r, mut s, 1)
+        r.close()
+    }
+}
