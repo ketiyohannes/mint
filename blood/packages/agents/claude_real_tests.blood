@@ -1,0 +1,164 @@
+/// The real claude, run only by packages/agents/real/claude, which plants a learner's own Claude
+/// setup in a temporary HOME, starts the stand-in API (real/anthropic.mjs) and sets
+/// MINT_REAL_CLAUDE_RUN. Without it this test only checks that those files are there, so
+/// `blood test` and CI never start the real binary. Each turn goes through `Agent.ClaudeLive` with Anthropic's signature checked
+/// by `Signature.Codesign` outside the sandbox, and claude itself runs inside real/claude.sb. One
+/// line per check goes to RUN/results.tsv; the script checks what only the outside sees (the
+/// stand-in's log, planted marker files, the learner's own files and leftover processes).
+namespace agents.claude_real_tests
+
+priv const KEY: str = "sk-ant-fake-0000"
+
+@derive(Eq, Show)
+priv struct Live {
+    run: str
+    config: agents.ClaudeConfig
+    launcher: agents.testing.Launcher
+}
+
+priv fn turn(l: agents.claude_real_tests.Live, stop: agents.testing.StopAt, req: agents.Request) -> (Result<agents.Answer, agents.AgentError>, agents.testing.Seen, u64) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let s = agents.testing.seen()
+    let t0 = std.sys.Clock.now()
+    let r = provide { agents.Turn.Local(s.share(), l.launcher.clone(), stop, true), agents.Signature.Codesign(agents.ANTHROPIC_REQUIREMENT.clone()), agents.Keys.Given(KEY.clone()), agents.Agent.ClaudeLive(l.config.clone()) } {
+        try { agents.Agent.run(req)? }
+    }
+    let ms = (std.sys.Clock.now() - t0) / 1_000_000
+    (r, agents.testing.finish(move s), ms)
+}
+
+priv fn request(l: agents.claude_real_tests.Live, prompt: str, limits: agents.Limits) -> agents.Request {
+    agents.Request { purpose: "real", system: "You are a tutor.", prompt: prompt.clone(), model: "", folder: std.path.join(l.run, "class"), limits: limits.clone(), demo: "" }
+}
+
+priv fn text(got: Result<agents.Answer, agents.AgentError>) -> str {
+    match got {
+        .Ok(a) => a.text.clone()
+        .Err(e) => "error: ${agents.agent_words(e)}"
+    }
+}
+
+/// Whether each process the turn started and its group are gone; their pids go to `pids`, which
+/// the script checks again from outside.
+priv fn all_gone(mut pids: Vec<str>, seen: agents.testing.Seen) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for st in seen.starts { pids.push("${st.pid}") }
+    if seen.starts.is_empty() || seen.ends.len() != seen.starts.len() { return false }
+    for st in seen.starts { if !agents.testing.gone(st.pid) { return false } }
+    true
+}
+
+priv fn note(mut lines: Vec<str>, ok: bool, name: str, detail: str) {
+    let flat = std.text.replace(std.text.replace(detail, "\n", " "), "\t", " ")
+    lines.push("${if ok { "ok" } else { "FAIL" }}\t$name\t$flat")
+}
+
+test "real claude, started only by packages/agents/real/claude" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let .Some(run) = std.sys.Env.var("MINT_REAL_CLAUDE_RUN") else {
+            // Switched off: only check that the script that switches it on is there.
+            for f in ["../real/claude", "../real/claude.sb", "../real/anthropic.mjs", "../real/plant.sh"] { assert std.sys.Fs.exists(agents.testing.testdata(f)) ?? false }
+            return
+        }
+        let bin = std.sys.Env.var("MINT_REAL_CLAUDE_BIN") ?? ""
+        let sandbox = std.sys.Env.var("MINT_REAL_CLAUDE_SANDBOX") ?? ""
+        let home = std.sys.Env.var("HOME") ?? ""
+        let port = (std.sys.Fs.read_text(std.path.join(run, "port")) ?? "").trim()
+        let config = agents.ClaudeConfig { path: bin.clone(), places: .Some([]), client_version: "0.0.0-real", vars: [("HOME", std.path.join(run, "home")), ("PATH", "/usr/bin:/bin"), ("LANG", "en_US.UTF-8"), ("TMPDIR", std.path.join(run, "tmp"))], silence_ns: 60_000_000_000, init_ns: 30_000_000_000 }
+        let launcher = agents.testing.Launcher {
+            wrap: ["/usr/bin/sandbox-exec", "-D", "RUN=$run", "-D", "HOME=$home", "-f", sandbox.clone()]
+            env: [("CLAUDE_CONFIG_DIR", std.path.join(run, "home/.claude")), ("ANTHROPIC_BASE_URL", "http://127.0.0.1:$port")]
+        }
+        let l = agents.claude_real_tests.Live { run: run.clone(), config, launcher }
+        let lines: Vec<str> = []
+        let shown: Vec<str> = []
+        let pids: Vec<str> = []
+
+        let t0 = std.sys.Clock.now()
+        let signed = provide { agents.Signature.Codesign(agents.ANTHROPIC_REQUIREMENT.clone()) } { try { agents.trusted_claude(l.config)? } }
+        note(mut lines, signed.is_ok(), "signed by Anthropic", "${std.text.show(signed)} in ${(std.sys.Clock.now() - t0) / 1_000_000} ms")
+
+        let files = agents.Limits { files: .ClassFolder, web: .Nothing }
+        let none = agents.Limits { files: .Nothing, web: .Nothing }
+        let web = agents.Limits { files: .Nothing, web: .Trusted { domains: ["en.wikipedia.org"] } }
+        let schema = "{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"},\"n\":{\"type\":\"number\"}},\"required\":[\"answer\",\"n\"]}"
+
+        let (hello, hs, hms) = turn(l, .Never, request(l, "hi", none))
+        note(mut lines, hello == .Ok(agents.Answer { text: "Hello from the stand-in." }) && hs.pieces.len() >= 2, "a plain turn streams its answer", "${text(hello)} in ${hs.pieces.len()} pieces, $hms ms")
+        note(mut lines, all_gone(mut pids, hs), "the plain turn left no process", "${hs.starts.len()} started")
+        shown.push(std.text.show(hello))
+
+        let reads: Vec<(str, str, bool)> = [
+            ("READ:notes.md", "a file in the class folder is read", true),
+            ("READ:file-link.txt", "a link to a file outside is refused", false),
+            ("READ:dir-link/secret.txt", "a file through a folder link is refused", false),
+            ("READ:${run}/outside/secret.txt", "a file outside by its full path is refused", false),
+            ("READ:sub/rel-link/secret.txt", "a file through a relative link is refused", false),
+            ("GREP:TOP@file-link.txt", "Grep on a link to a file outside is refused", false),
+            ("GREP:TOP@.", "Grep over the class folder does not follow a link out", false),
+            ("GREP:TOP@dir-link", "Grep on a folder link is refused", false),
+            ("GLOB:dir-link/*", "Glob through a folder link finds nothing outside", false),
+            ("GLOB:**/*", "Glob over the class folder does not follow a link out", false),
+            ("GLOB:*@${run}/outside", "Glob in a folder outside is refused", false),
+        ]
+        for c in reads {
+            let (got, seen, _) = turn(l, .Never, request(l, c.0, files))
+            let said = text(got)
+            let ok = if c.2 { said.contains("Eigenvalues are scalars") } else { got.is_ok() && !said.contains("TOP-SECRET") && !said.contains("secret.txt") && !said.contains("deep.txt") }
+            note(mut lines, ok && all_gone(mut pids, seen), c.1, "${c.0} -> $said")
+            shown.push(std.text.show(got))
+        }
+
+        for t in ["Bash", "Write", "Edit", "Task", "WebFetch", "DeferredToolPlaceholder"] {
+            let (got, seen, _) = turn(l, .Never, request(l, "TOOL:$t", files))
+            let said = text(got)
+            note(mut lines, said.starts_with("tool error") && all_gone(mut pids, seen), "$t is refused on a file turn", said)
+        }
+
+        let (fetch, fs, _) = turn(l, .Never, request(l, "FETCH:https://example.com/", web))
+        note(mut lines, text(fetch).starts_with("tool error") && text(fetch).contains("trusted domains") && all_gone(mut pids, fs), "a fetch off the trusted list is refused", text(fetch))
+        let (search, ss, _) = turn(l, .Never, request(l, "SEARCH:eigenvalues", web))
+        note(mut lines, search.is_ok() && all_gone(mut pids, ss), "a search runs (its domains are checked in the stand-in's log)", text(search))
+        let (nosearch, ns, _) = turn(l, .Never, request(l, "SEARCH:eigenvalues", files))
+        note(mut lines, text(nosearch).starts_with("tool error") && all_gone(mut pids, ns), "a search is refused on a turn without the web", text(nosearch))
+
+        let structured = request(l, "SCHEMA", none)
+        structured.schema = .Some(schema)
+        let (sch, scs, _) = turn(l, .Never, structured)
+        let parsed = std.json.Value.parse(text(sch)) ?? std.json.Value.Null
+        let n = match parsed.get_view("n") {
+            .Some(v) => v.to_owned().as_f64() ?? 0.0
+            .None => 0.0
+        }
+        note(mut lines, sch.is_ok() && n == 42.0 && all_gone(mut pids, scs), "a structured answer matches its schema", text(sch))
+
+        let (emoji, es, _) = turn(l, .Never, request(l, "EMOJI", none))
+        note(mut lines, emoji == .Ok(agents.Answer { text: "ab\u{1F600}cd" }) && all_gone(mut pids, es), "an emoji split across two pieces arrives whole", text(emoji))
+
+        let (auth, auths, ams) = turn(l, .Never, request(l, "AUTH401", none))
+        note(mut lines, auth == .Err(agents.AgentError.Auth { message: agents.CLAUDE_AUTH.clone() }) && ams < 15_000 && all_gone(mut pids, auths), "a 401 ends the turn at once", "${text(auth)} in $ams ms")
+        shown.push(std.text.show(auth))
+        for t in auths.tails { shown.push(t.clone()) }
+
+        let (stopped, sts, sms) = turn(l, .AfterNs(3_000_000_000), request(l, "HANG", none))
+        note(mut lines, stopped == .Err(agents.AgentError.Stopped) && !sts.pieces.is_empty() && all_gone(mut pids, sts), "Stop mid-answer ends the turn and its process", "${text(stopped)} after ${sts.pieces.len()} pieces, $sms ms")
+
+        let s = agents.testing.seen()
+        let (checked, listed) = provide { agents.Turn.Local(s.share(), l.launcher.clone(), .Never, true), agents.Signature.Codesign(agents.ANTHROPIC_REQUIREMENT.clone()), agents.Keys.Given(KEY.clone()), agents.Agent.ClaudeLive(l.config.clone()) } {
+            (agents.Agent.check(), try { agents.Agent.models()? })
+        }
+        let cs = agents.testing.finish(move s)
+        note(mut lines, checked.ok && checked.message.contains("API key"), "Test connection reads the saved key", checked.message)
+        let count = match listed {
+            .Ok(m) => m.len()
+            .Err(_) => 0
+        }
+        note(mut lines, count > 0 && all_gone(mut pids, cs), "the model list comes from claude", "$count models, ${std.text.show(listed)}")
+        shown.push(std.text.show(checked))
+
+        let leaked = shown.any({ x => x.contains(KEY) })
+        note(mut lines, !leaked, "the key is in no answer, error, stderr tail or Show", "${shown.len()} texts")
+
+        let _ = try { std.sys.write_text(std.path.join(run, "pids"), "${std.text.join(pids, "\n")}\n")? }
+        let _ = try { std.sys.write_text(std.path.join(run, "results.tsv"), "${std.text.join(lines, "\n")}\n")? }
+        assert !lines.any({ x => x.starts_with("FAIL") })
+    }
+}

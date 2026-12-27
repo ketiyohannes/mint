@@ -6,7 +6,8 @@ priv fn request(demo: str) -> agents.Request {
         system: "You are a tutor."
         prompt: "Explain eigenvalues"
         model: ""
-        limits: agents.Limits { files: .ClassFolder { root: "/tmp/class" }, web: .Nothing }
+        folder: "/tmp/class"
+        limits: agents.Limits { files: .ClassFolder, web: .Nothing }
         demo: demo.clone()
     }
 }
@@ -34,12 +35,26 @@ test "Demo streams the job's demo answer and returns it whole" {
     assert heard.pieces == ["Try the next ", "step on your ", "own first, then ", "check it."]
 }
 
+test "Demo says nothing to the learner for a job with a schema, and returns its answer whole" {
+    let req = request("{\"answer\": \"one two three four\"}")
+    req.schema = .Some("{\"type\":\"object\"}")
+    let (r, heard) = run_demo(req, 1000)
+    assert r == .Ok(agents.Answer { text: "{\"answer\": \"one two three four\"}" })
+    assert heard.pieces.is_empty()
+}
+
 test "Demo stops between pieces once its turn is stopped" {
     let (r, heard) = run_demo(request("one two three four five six seven eight nine ten"), 2)
     assert r == .Err(agents.AgentError.Stopped)
     assert heard.pieces == ["one two three ", "four five six "]
     let (before, none) = run_demo(request("one two"), 0)
     assert before == .Err(agents.AgentError.Stopped) && none.pieces.is_empty()
+}
+
+test "Demo says it has no scripted answer when a job gives none" {
+    let (r, heard) = run_demo(request(""), 1000)
+    assert r == .Ok(agents.Answer { text: "Demo mode has no scripted answer for this request." })
+    assert heard.pieces == ["Demo mode has ", "no scripted answer ", "for this request."]
 }
 
 test "Demo says it is offline and offers no models" {
@@ -61,10 +76,16 @@ test "the web limit allows only trusted sites, and no web allows nothing" {
     assert !agents.Web.Nothing.allows(wiki)
 }
 
-test "a failed turn shows the learner what a harness says, and keeps anything else as a cause" {
+// Electron's toIpcError shows every AgentError's message as it is, and userMessage does too.
+test "a failed turn shows the learner its own words, whatever its kind" {
     assert agents.AgentError.Auth { message: "Log in to Claude." }.failure() == model.Failure.Learner { message: "Log in to Claude." }
     assert agents.AgentError.Unavailable { message: "codex is not installed." }.failure().text() == "codex is not installed."
-    assert agents.AgentError.InvalidOutput { message: "bad json" }.failure() == model.Failure.Internal { cause: "bad json" }
+    assert agents.AgentError.Refused { message: "Claude Code 9.9 is not supported." }.failure().text() == "Claude Code 9.9 is not supported."
+    assert agents.AgentError.InvalidOutput { message: agents.UNUSABLE }.failure() == model.Failure.Learner { message: agents.UNUSABLE }
+    assert agents.AgentError.InvalidOutput { message: agents.EMPTY }.failure().text() == "The tutor returned an empty answer. Please try again."
+    assert agents.AgentError.InvalidOutput { message: "Codex returned invalid structured output: Sorry." }.failure().text() == "Codex returned invalid structured output: Sorry."
+    assert agents.AgentError.Failed { message: "Codex turn failed: rate limited" }.failure() == model.Failure.Learner { message: "Codex turn failed: rate limited" }
+    assert agents.AgentError.Failed { message: "Claude Code sent nothing for 5m, so the turn was ended." }.failure().detail() == "Claude Code sent nothing for 5m, so the turn was ended."
 }
 
 test "the test turn starts no process" {
@@ -72,6 +93,20 @@ test "the test turn starts no process" {
     provide { agents.Turn.Script(t.share(), 10) } {
         let r = try { agents.Turn.start(["/usr/bin/true"], [], "/tmp")? }
         assert r is .Err(.Unavailable { .. })
+        let b = std.bytes.Bytes.new()
+        let read = try { agents.Turn.read(agents.ProcId { raw: 0 }, mut b, 1_000_000)? }
+        assert read == .Ok(agents.Read.Closed) && b.is_empty()
     }
     std.sync.Shared.release_mutex(move t)
+}
+
+test "a tail keeps only the last bytes it was given" {
+    let t = agents.Tail.new(8)
+    t.push(b"abc")
+    t.push(b"defgh")
+    assert t.text() == "abcdefgh"
+    t.push(b"ij")
+    assert t.text() == "cdefghij" && t.len() == 8
+    t.push(b"0123456789")
+    assert t.text() == "23456789"
 }

@@ -13,6 +13,16 @@ const REPO_RE = new RegExp(escape(REPO), 'g')
 
 export const tidy = (s) => s.replace(REPO_RE, '<repo>').replace(TMP_RE, '<tmp>')
 
+// New ids count up in the order async work happens to run, which can change between runs; within
+// one input they are renamed in order of first use, so the same input always reads the same.
+export function canonicalIds(text) {
+  const seen = new Map()
+  return text.replace(/\b([a-z]+)_([0-9a-f]{8}0000)\b/g, (id, prefix) => {
+    if (!seen.has(id)) seen.set(id, prefix + '_' + String(seen.size + 1).padStart(12, '0'))
+    return seen.get(id)
+  })
+}
+
 export function encode(v, up = []) {
   if (v === undefined) return { $: 'undefined' }
   if (typeof v === 'number') return Number.isFinite(v) ? (Object.is(v, -0) ? 0 : v) : { $: 'number', v: String(v) }

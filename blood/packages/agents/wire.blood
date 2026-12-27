@@ -1,0 +1,253 @@
+/// The wire both harnesses speak: one JSON object per line over a process's stdio. Bytes are
+/// framed on `\n` before any UTF-8 is decoded, so a read that ends inside a line or inside a
+/// character only waits for more bytes. Nothing here does IO; `agents.drive` feeds it.
+namespace agents
+
+/// The longest line a harness may send. A line with no end must not eat memory, and the largest
+/// real message, a finished turn that repeats every item it made, stays far below this.
+pub const LINE_LIMIT: u64 = 16_777_216
+
+/// One line from a harness, parsed. `raw` is the line as text, for reading a string with its
+/// escapes intact (`agents.Carry`).
+@derive(Eq, Show)
+pub enum Frame {
+    Line { value: std.json.Value, raw: str }
+    /// A line grew past the limit before it ended. What came so far is dropped.
+    TooLong
+}
+
+/// Splits a byte stream into JSON object lines. Blank lines, lines that are not JSON and JSON
+/// that is not an object are skipped, as Electron's jsonrpc.ts skips them. Invalid UTF-8 reads as
+/// U+FFFD, as Node's decoder reads it.
+pub struct Peer {
+    priv pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How far `pending` has been searched for a newline, so a long line is scanned once.
+    priv scanned: u64 = 0
+    priv limit: u64 = agents.LINE_LIMIT
+}
+
+pub fn Peer.new(limit: u64) -> agents.Peer { agents.Peer { limit } }
+
+pub fn Peer.feed(mut p: agents.Peer, bytes: [u8]) { p.pending.push_bytes(bytes) }
+
+/// How many bytes wait for the end of their line.
+pub fn Peer.waiting(p: agents.Peer) -> u64 { p.pending.len() }
+
+/// The next whole line, or `.None` until more bytes arrive.
+pub fn Peer.next(mut p: agents.Peer) -> Option<agents.Frame> {
+    loop {
+        let nl = std.bytes.find_byte(p.pending.view_of(), p.scanned, p.pending.len(), '\n')
+        if nl == p.pending.len() {
+            p.scanned = nl
+            if nl > p.limit {
+                p.pending.clear()
+                p.scanned = 0
+                return .Some(agents.Frame.TooLong)
+            }
+            return .None
+        }
+        if nl > p.limit {
+            p.pending.consume(nl + 1)
+            p.scanned = 0
+            return .Some(agents.Frame.TooLong)
+        }
+        let frame = parse_line(p.pending.view_of()[0..nl])
+        p.pending.consume(nl + 1)
+        p.scanned = 0
+        if frame is .Some(f) { return .Some(f) }
+    }
+}
+
+/// What is left once the stream ended: a last line that had no newline.
+pub fn Peer.finish(mut p: agents.Peer) -> Option<agents.Frame> {
+    if p.pending.len() > p.limit {
+        p.pending.clear()
+        return .Some(agents.Frame.TooLong)
+    }
+    let frame = parse_line(p.pending.view_of())
+    p.pending.clear()
+    p.scanned = 0
+    frame
+}
+
+priv fn parse_line(bytes: [u8]) -> Option<agents.Frame> {
+    let end = bytes.len()
+    if end > 0 && bytes[end - 1] == '\r' { end -= 1 }
+    let raw = std.text.from_utf8_lossy(bytes[0..end])
+    if raw.trim().is_empty() { return .None }
+    let parsed = try { std.json.Value.parse(raw)? }
+    match move parsed {
+        .Ok(value) => if value.is_object() { .Some(agents.Frame.Line { value, raw }) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+/// `s` as a JSON string literal.
+pub fn json_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    std.json.push_str(mut b, s)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// One JSON-RPC message, read the way Codex's app-server dialect writes it: no `jsonrpc` field,
+/// ids that are numbers or strings. An id is kept as its JSON text, to answer with it unchanged.
+@derive(Eq, Show)
+pub enum Rpc {
+    /// The peer asks us something and waits for the answer.
+    Request { id: str, method: str, params: std.json.Value }
+    Notification { method: str, params: std.json.Value }
+    Result { id: str, value: std.json.Value }
+    Error { id: str, code: i64, message: str }
+    /// Neither a method nor an id: skipped.
+    Other
+}
+
+pub const RPC_METHOD_NOT_FOUND: i64 = -32601
+pub const RPC_INTERNAL_ERROR: i64 = -32603
+
+priv fn rpc_id(v: std.json.Value) -> Option<str> {
+    let .Some(id) = v.get_view("id") else { return .None }
+    if id.is_number() || id.is_str() { .Some(std.json.encode(id)) } else { .None }
+}
+
+/// What a message is, as Electron's jsonrpc.ts tells them apart.
+pub fn Rpc.of(v: std.json.Value) -> agents.Rpc {
+    let method: Option<str> = match v.get_view("method") {
+        .Some(m) => m.as_str()
+        .None => .None
+    }
+    let id = rpc_id(v)
+    let params = match v.get_view("params") {
+        .Some(p) => p.to_owned()
+        .None => std.json.Value.Null
+    }
+    match (method, id) {
+        (.Some(m), .Some(i)) => agents.Rpc.Request { id: i, method: m, params }
+        (.Some(m), .None) => agents.Rpc.Notification { method: m, params }
+        (.None, .Some(i)) => {
+            if v.get_view("error") is .Some(e) && e.is_object() {
+                let code = match e.get_view("code") {
+                    .Some(c) => if c.is_number() { c.as_i64() ?? RPC_INTERNAL_ERROR } else { RPC_INTERNAL_ERROR }
+                    .None => RPC_INTERNAL_ERROR
+                }
+                let message = match e.get_view("message") {
+                    .Some(m) => m.as_str() ?? "Unknown error"
+                    .None => "Unknown error"
+                }
+                agents.Rpc.Error { id: i, code, message }
+            } else {
+                let value = match v.get_view("result") {
+                    .Some(r) => r.to_owned()
+                    .None => std.json.Value.Null
+                }
+                agents.Rpc.Result { id: i, value }
+            }
+        }
+        (.None, .None) => agents.Rpc.Other
+    }
+}
+
+/// A request line; `params` is JSON text, empty for none.
+pub fn rpc_request(id: u64, method: str, params: str) -> str {
+    if params.is_empty() { "{\"id\":$id,\"method\":${json_str(method)}}" } else { "{\"id\":$id,\"method\":${json_str(method)},\"params\":$params}" }
+}
+
+/// A notification line; `params` is JSON text, empty for none.
+pub fn rpc_notify(method: str, params: str) -> str {
+    if params.is_empty() { "{\"method\":${json_str(method)}}" } else { "{\"method\":${json_str(method)},\"params\":$params}" }
+}
+
+pub fn rpc_result(id: str, result: str) -> str { "{\"id\":$id,\"result\":$result}" }
+
+pub fn rpc_error(id: str, code: i64, message: str) -> str {
+    "{\"id\":$id,\"error\":{\"code\":$code,\"message\":${json_str(message)}}}"
+}
+
+/// Turns the raw pieces of one streamed string into text. JavaScript cuts strings by UTF-16 unit,
+/// so a harness written in it can end one piece with the first half of a surrogate pair
+/// (`"\ud83d"`) and start the next with the second (`"\ude00"`). Decoded apart, both halves
+/// would become U+FFFD; held back and joined, the character arrives whole.
+pub struct Carry {
+    /// A trailing high-surrogate escape, six bytes, waiting for its pair.
+    priv held: str = ""
+}
+
+pub fn Carry.new() -> agents.Carry { agents.Carry {} }
+
+/// The text of one raw JSON string body (`Cursor.as_str_raw`, escapes intact) that continues
+/// the pieces before it.
+pub fn Carry.take(mut c: agents.Carry, raw: [u8]) -> str {
+    let body = std.mem.take(mut c.held)
+    body.push(std.text.from_utf8_lossy(raw))
+    let n = body.len()
+    if n >= 6 && is_high_escape(body, n - 6) {
+        c.held = body[n - 6..].clone()
+        return decode_body(body[0..n - 6])
+    }
+    decode_body(body)
+}
+
+/// What is left at the end of the stream: a half that never found its pair, as U+FFFD.
+pub fn Carry.flush(mut c: agents.Carry) -> str {
+    let held = std.mem.take(mut c.held)
+    if held.is_empty() { "" } else { decode_body(held) }
+}
+
+/// True when `s[at..at + 6]` is a `\uD800`..`\uDBFF` escape whose backslash is not itself
+/// escaped.
+priv fn is_high_escape(s: str, at: u64) -> bool {
+    if s.byte(at) != '\\' || s.byte(at + 1) != 'u' { return false }
+    let d = s.byte(at + 2) | 0x20u8
+    let e = s.byte(at + 3) | 0x20u8
+    if d != 'd' || !(e == '8' || e == '9' || e == 'a' || e == 'b') { return false }
+    for k in at + 4..at + 6 {
+        let h = s.byte(k) | 0x20u8
+        if !((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f')) { return false }
+    }
+    let slashes: u64 = 0
+    while slashes < at && s.byte(at - 1 - slashes) == '\\' { slashes += 1 }
+    slashes % 2 == 0
+}
+
+/// Decodes a JSON string body; a lone surrogate half reads as U+FFFD.
+priv fn decode_body(body: str) -> str {
+    let quoted: str = "\""
+    quoted.push(body)
+    quoted.push("\"")
+    std.json.decode<str>(quoted) ?? std.text.from_utf8_lossy(std.bytes.of_str(body))
+}
+
+/// `text` without its ANSI colour codes (`ESC [ digits ; letter`), as Electron strips them from
+/// a harness's stderr.
+pub fn strip_ansi(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        if text.byte(i) == 0x1bu8 && i + 1 < n && text.byte(i + 1) == '[' {
+            let j = i + 2
+            while j < n && ((text.byte(j) >= '0' && text.byte(j) <= '9') || text.byte(j) == ';') { j += 1 }
+            if j < n && ((text.byte(j) >= 'a' && text.byte(j) <= 'z') || (text.byte(j) >= 'A' && text.byte(j) <= 'Z')) {
+                i = j + 1
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// How many stderr lines a crash message carries, as Electron keeps them.
+pub const STDERR_LINES: u64 = 20
+
+/// The last `STDERR_LINES` non-blank lines of a stderr tail, colour codes removed.
+pub fn stderr_reason(tail: str) -> str {
+    let lines: Vec<str> = []
+    for line in strip_ansi(tail).split("\n") {
+        let l: str = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        if !l.trim().is_empty() { lines.push(l) }
+    }
+    let from = if lines.len() > STDERR_LINES { lines.len() - STDERR_LINES } else { 0 }
+    std.text.join(lines.slice(from, lines.len()), "\n")
+}

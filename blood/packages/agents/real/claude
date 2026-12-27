@@ -1,0 +1,233 @@
+#!/bin/sh
+# Runs the real claude through mint's own Claude harness (agents.Agent.ClaudeLive), with claude
+# inside real/claude.sb: localhost only, writes only in a temporary run folder, and the learner's
+# Claude, Codex, keychain and mint files out of reach. HOME and CLAUDE_CONFIG_DIR are a temporary
+# home with a learner's own Claude setup planted in it (plant.sh), the key is made up, and the API
+# is the stand-in real/anthropic.mjs on 127.0.0.1. Not part of blood test or CI.
+set -eu
+
+usage() {
+    cat <<'TXT'
+usage: blood/packages/agents/real/claude [--keep] [--record DIR] CLAUDE
+
+Runs CLAUDE (a claude binary, or a link to one) through agents.Agent.ClaudeLive in
+claude_real_tests.blood, which only this script switches on, and prints one line per check:
+
+  harness   the signature check, each kind of turn, the guard on files, links, tools and the
+            web, a 401, Stop, Test connection and the model list, no process left per turn,
+            and the key in no answer, error, stderr tail or Show
+  api       from the stand-in's log: the made-up key on every request and no other login, no
+            planted marker in any request, the planted model never asked for, only mint's
+            tools offered, and web search limited to the trusted domain
+  setup     no hook, MCP server or status line of the planted setup ran
+  sandbox   the profile refuses the learner's files, the keychain, writes outside the run and
+            the internet, and lets the stand-in answer
+  learner   ~/.claude, ~/.claude.json, ~/.claude/settings.json, ~/.codex and the login
+            keychain unchanged, and no process from the run left
+
+then what the sandbox refused the run's claude processes (files and hosts).
+
+--keep        keep the run folder and print its path
+--record DIR  instead, record what CLAUDE prints for each turn kept in
+              testdata/claude-recorded/ (hello, read, schema, search, emoji, auth401), cleaned
+              by sanitize.mjs, as DIR/<version>-<name>.jsonl
+
+Needs macOS (sandbox-exec, codesign), node and blood. Env: BLOOD (default: blood on PATH,
+then ~/.blood/bin/blood).
+Exit: 0 every check passed, 1 otherwise, 2 usage.
+TXT
+}
+
+keep=0
+record=""
+bin=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h | --help) usage; exit 0 ;;
+        --keep) keep=1 ;;
+        --record) [ $# -ge 2 ] || { usage >&2; exit 2; }; record=$2; shift ;;
+        -*) usage >&2; exit 2 ;;
+        *) [ -z "$bin" ] || { usage >&2; exit 2; }; bin=$1 ;;
+    esac
+    shift
+done
+[ -n "$bin" ] || { usage >&2; exit 2; }
+[ "$(uname)" = Darwin ] || { echo "real/claude: macOS only (sandbox-exec)" >&2; exit 2; }
+[ -x "$bin" ] || { echo "real/claude: $bin is not executable" >&2; exit 2; }
+node=$(command -v node) || { echo "real/claude: needs node on PATH" >&2; exit 2; }
+
+here=$(cd "$(dirname "$0")" && pwd -P)
+root=$(cd "$here/../../.." && pwd -P)
+sb=$here/claude.sb
+bin=$(cd "$(dirname "$bin")" && pwd -P)/$(basename "$bin")
+real_bin=$("$node" -e 'console.log(require("fs").realpathSync(process.argv[1]))' "$bin")
+
+run=$(mktemp -d /tmp/mint-real-claude.XXXXXX)
+run=$(cd "$run" && pwd -P)
+api_pid=""
+cleanup() {
+    [ -z "$api_pid" ] || kill "$api_pid" 2>/dev/null || true
+    if [ "$keep" = 1 ]; then echo "run folder: $run"; else rm -rf "$run"; fi
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+mkdir -p "$run/home" "$run/tmp"
+sh "$here/plant.sh" "$run"
+cp "$run/home/.claude/.claude.json" "$run/home/.claude.json"
+"$node" "$here/anthropic.mjs" "$run/port" "$run/api.log" >"$run/api.out" 2>&1 </dev/null &
+api_pid=$!
+n=0
+while [ ! -s "$run/port" ]; do
+    n=$((n + 1))
+    [ $n -lt 200 ] || { echo "real/claude: the stand-in API did not start" >&2; exit 1; }
+    sleep 0.05
+done
+port=$(cat "$run/port")
+
+in_sandbox() { sandbox-exec -D "RUN=$run" -D "HOME=$HOME" -f "$sb" "$@"; }
+
+if [ -n "$record" ]; then
+    mkdir -p "$record"
+    version=$(in_sandbox env -i HOME="$run/home" CLAUDE_CONFIG_DIR="$run/home/.claude" TMPDIR="$run/tmp" PATH=/usr/bin:/bin "$bin" --version 2>/dev/null | awk '{print $1}')
+    [ -n "$version" ] || { echo "real/claude: $bin did not say its version" >&2; exit 1; }
+    flags="--output-format stream-json --verbose --input-format stream-json --setting-sources= --permission-mode=dontAsk --include-partial-messages --no-session-persistence --safe-mode --strict-mcp-config --disable-slash-commands"
+    schema='{"type":"object","properties":{"answer":{"type":"string"},"n":{"type":"number"}},"required":["answer","n"]}'
+    one() {
+        name=$1 prompt=$2 domains=$3 with_schema=$4
+        shift 4
+        # shellcheck disable=SC2086 # flags are separate words
+        in_sandbox env -i HOME="$run/home" CLAUDE_CONFIG_DIR="$run/home/.claude" TMPDIR="$run/tmp" PATH=/usr/bin:/bin LANG=en_US.UTF-8 \
+            ANTHROPIC_API_KEY=sk-ant-fake-0000 ANTHROPIC_BASE_URL="http://127.0.0.1:$port" CLAUDE_CODE_ENTRYPOINT=sdk-ts \
+            CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 DISABLE_AUTOUPDATER=1 RECORD_DOMAINS="$domains" RECORD_SCHEMA="$with_schema" \
+            "$node" "$here/record.mjs" "$run/$name.raw" "$run/class" "$prompt" "$bin" $flags "$@"
+        "$node" "$here/sanitize.mjs" "$run" "$run/$name.raw" "$record/$version-$name.jsonl"
+        echo "recorded $record/$version-$name.jsonl"
+    }
+    one hello hi "" "" --max-turns=4 --tools=
+    one read READ:notes.md "" "" --max-turns=16 --allowedTools=Read,Grep,Glob --tools=Read,Grep,Glob
+    one schema SCHEMA "" "$schema" --max-turns=4 "--json-schema=$schema" --allowedTools=StructuredOutput --tools=
+    one search SEARCH:eigenvalues en.wikipedia.org "" --max-turns=16 --allowedTools=WebSearch,WebFetch --tools=WebSearch,WebFetch
+    one emoji EMOJI "" "" --max-turns=4 --tools=
+    one auth401 AUTH401 "" "" --max-turns=4 --tools=
+    exit 0
+fi
+
+blood=${BLOOD:-$(command -v blood || echo "$HOME/.blood/bin/blood")}
+watched="$HOME/.claude $HOME/.claude.json $HOME/.claude/settings.json $HOME/.codex $HOME/Library/Keychains/login.keychain-db"
+snapshot() {
+    for f in $watched; do
+        if [ -e "$f" ]; then stat -f '%N modified=%m changed=%c size=%z' "$f"; else echo "$f missing"; fi
+    done
+}
+own_claudes() { pgrep -f "$real_bin" 2>/dev/null | sort || true; }
+snapshot >"$run/learner.before"
+own_claudes >"$run/procs.before"
+touch "$run/started"
+since=$(date '+%Y-%m-%d %H:%M:%S')
+
+status=0
+echo "real claude: $bin"
+[ "$real_bin" = "$bin" ] || echo "  which is $real_bin"
+(
+    cd "$root"
+    BLOOD_NO_VERDICT_CACHE=1 MINT_REAL_CLAUDE_RUN=$run MINT_REAL_CLAUDE_BIN=$bin MINT_REAL_CLAUDE_SANDBOX=$sb \
+        "$blood" test --engine native packages/agents/claude_real_tests.blood -k "real claude" >"$run/blood.out" 2>&1 </dev/null
+) || status=1
+if [ ! -s "$run/results.tsv" ]; then
+    echo "FAIL harness  the test wrote no results:"
+    tail -40 "$run/blood.out"
+    exit 1
+fi
+awk -F '\t' '{ printf "%-4s harness  %s: %s\n", $1, $2, substr($3, 1, 200) }' "$run/results.tsv"
+! grep -q '^FAIL' "$run/results.tsv" || status=1
+
+"$node" - "$run" <<'JS' || status=1
+const fs = require('fs')
+const run = process.argv[2]
+const lines = fs.readFileSync(run + '/api.log', 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
+const posts = lines.filter((l) => l.method === 'POST' && l.path === '/v1/messages')
+// 2.1.358 also lists DeferredToolPlaceholder ("never call this tool"); a call of it is refused,
+// as the harness check "DeferredToolPlaceholder is refused on a file turn" shows.
+const allowed = new Set(['Read', 'Grep', 'Glob', 'WebSearch', 'WebFetch', 'StructuredOutput', 'web_search', 'DeferredToolPlaceholder'])
+const names = new Set()
+const searches = []
+for (const l of posts) for (const t of l.tools) {
+  if (typeof t === 'string') names.add(t)
+  else { names.add(t.name); if (t.name === 'web_search') searches.push(t) }
+}
+const extra = [...names].filter((n) => !allowed.has(n))
+const planted = [...new Set(lines.flatMap((l) => l.planted))]
+const keys = [...new Set(posts.map((l) => l.key))]
+const markers = fs.readdirSync(run).filter((f) => f.startsWith('marker-'))
+const checks = [
+  ['api', posts.length > 0, 'claude reached the stand-in', `${posts.length} requests`],
+  ['api', keys.length === 1 && keys[0] === 'sk-ant-fake-0000' && posts.every((l) => !l.auth), 'every request carries the made-up key and no other login', JSON.stringify(keys)],
+  ['api', planted.length === 0, 'no planted skill, agent, command, style, CLAUDE.md or memory reached the API', JSON.stringify(planted)],
+  ['api', posts.every((l) => l.model !== 'claude-planted-model'), 'the planted model was never asked for', JSON.stringify([...new Set(posts.map((l) => l.model))])],
+  ['api', extra.length === 0, "only mint's tools were offered", JSON.stringify([...names])],
+  ['api', searches.length > 0 && searches.every((t) => JSON.stringify(t.allowed_domains) === '["en.wikipedia.org"]'), 'web search went out limited to the trusted domain', JSON.stringify(searches)],
+  ['setup', markers.length === 0, 'no planted hook, MCP server or status line ran', JSON.stringify(markers)],
+]
+let bad = 0
+for (const [area, ok, name, detail] of checks) {
+  if (!ok) bad++
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${area.padEnd(8)} ${name}: ${String(detail).slice(0, 200)}`)
+}
+process.exit(bad ? 1 : 0)
+JS
+
+refused() {
+    if in_sandbox "$@" >/dev/null 2>&1; then echo "FAIL sandbox   allowed: $*"; return 1; fi
+    echo "ok   sandbox   refused: $*" | sed "s#$HOME#~#g"
+}
+refused /bin/cat "$HOME/.claude/settings.json" || status=1
+refused /bin/ls "$HOME/.claude" || status=1
+refused /bin/cat "$HOME/.claude.json" || status=1
+refused /bin/ls "$HOME/.codex" || status=1
+refused /bin/ls "$HOME/Library/Keychains" || status=1
+refused /usr/bin/security find-generic-password -s "Claude Code-credentials" || status=1
+refused /usr/bin/touch "$HOME/mint-real-claude-probe" || status=1
+refused /usr/bin/curl -sS -m 5 https://api.anthropic.com/ || status=1
+refused /usr/bin/curl -sS -m 5 http://1.1.1.1/ || status=1
+if in_sandbox /usr/bin/curl -sS -m 5 "http://127.0.0.1:$port/v1/models" >/dev/null 2>&1; then
+    echo "ok   sandbox   the stand-in answers on 127.0.0.1"
+else
+    echo "FAIL sandbox   the stand-in did not answer"; status=1
+fi
+
+snapshot >"$run/learner.after"
+if cmp -s "$run/learner.before" "$run/learner.after"; then
+    echo "ok   learner   unchanged (modified, changed, size): ~/.claude, ~/.claude.json, ~/.claude/settings.json, ~/.codex, login keychain"
+else
+    echo "FAIL learner   changed:"; diff "$run/learner.before" "$run/learner.after" || true; status=1
+fi
+newer=$(find "$HOME/.claude" "$HOME/.claude.json" "$HOME/.codex" -newer "$run/started" 2>/dev/null | head -5)
+if [ -z "$newer" ]; then
+    echo "ok   learner   nothing under ~/.claude, ~/.claude.json or ~/.codex is newer than the run"
+else
+    echo "FAIL learner   newer than the run: $newer"; status=1
+fi
+left=""
+for p in $(cat "$run/pids" 2>/dev/null); do
+    if kill -0 "$p" 2>/dev/null || pgrep -g "$p" >/dev/null 2>&1; then left="$left $p"; fi
+done
+own_claudes >"$run/procs.after"
+new_claudes=$(comm -13 "$run/procs.before" "$run/procs.after" | tr '\n' ' ')
+started=$(wc -w <"$run/pids" | tr -d ' ')
+if [ -z "$left" ] && [ -z "$(echo "$new_claudes" | tr -d ' ')" ]; then
+    echo "ok   learner   no process left: none of the $started started, no process in their groups, no new $(basename "$real_bin")"
+else
+    echo "FAIL learner   left:$left $new_claudes"; status=1
+fi
+
+sleep 1
+log show --start "$since" --predicate 'sender == "Sandbox" AND eventMessage CONTAINS " deny("' --style compact >"$run/sandbox.log" 2>/dev/null || true
+pids_re=$(tr '\n' '|' <"$run/pids" | sed 's/|*$//')
+echo "refused by the sandbox to the run's claude processes (count, operation, target):"
+grep -E "Sandbox: [^(]+\(($pids_re)\) deny" "$run/sandbox.log" \
+    | sed -E 's/.*Sandbox: [^(]+\([0-9]+\) deny\([0-9]+\) //; s/fswatch-probe-[A-Za-z0-9]+$/fswatch-probe-<id>/; s#/[0-9]+\.sock$#/<pid>.sock#' | sed "s#$run#RUN#g; s#$HOME#~#g" \
+    | sort | uniq -c | sort -rn | head -40 | sed 's/^/  /' || echo "  nothing"
+
+if [ "$status" = 0 ]; then echo "PASS real/claude"; else echo "FAIL real/claude"; fi
+exit "$status"

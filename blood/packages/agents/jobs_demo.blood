@@ -1,0 +1,718 @@
+/// The Demo answer of every job (src/main/jobs/demo.ts): computed from the learner's real
+/// inputs so every screen behaves realistically offline, and scripted, never presented as a
+/// model's.
+namespace agents
+
+/// `/i don'?t know|no idea|not sure/i`.
+priv fn unsure(s: str) -> bool {
+    agents.contains_ci(s, "i dont know") || agents.contains_ci(s, "i don't know") || agents.contains_ci(s, "no idea") || agents.contains_ci(s, "not sure")
+}
+
+/// The topic a class is about.
+priv fn class_topic(ctx: agents.ClassContext) -> str { agents.or(ctx.meta.mission.topic, ctx.meta.title) }
+
+/// `s.split(/\s+/)`: like `words`, but white space at either end leaves an empty piece.
+pub fn split_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let piece: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if model.is_js_space(d.c) {
+            out.push(piece)
+            piece = ""
+            while i < s.len() && model.is_js_space(std.text.decode_char(s, i).c) { i += std.text.decode_char(s, i).len }
+            continue
+        }
+        piece.push(s[i..i + d.len])
+        i += d.len
+    }
+    out.push(piece)
+    out
+}
+
+/// The first `n` of `parts`, joined with a space.
+priv fn first_joined(parts: Vec<str>, n: u64) -> str { agents.join(parts.view_of()[0..std.num.min(n, parts.len())], " ") }
+
+/// Electron's `slugify` (src/main/store/fsutil.ts): lowercase, accents dropped, every run of
+/// anything else one dash, at most `max` characters, `item` when nothing is left.
+pub fn slugify(text: str, max: u64) -> str {
+    let raw: str = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if d.c < 0x80 {
+            let b = std.text.ascii_lower(text.byte(i))
+            if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { raw.push(std.text.ascii_lower_str(text[i..i + 1].clone())) } else { raw.push("-") }
+        } else {
+            raw.push(agents.slug_char(d.c))
+        }
+        i += d.len
+    }
+    let squashed: str = ""
+    for k in 0..raw.len() {
+        if raw.byte(k) == '-' && (squashed.is_empty() || squashed.ends_with("-")) { continue }
+        squashed.push(raw[k..k + 1])
+    }
+    while squashed.ends_with("-") { squashed = squashed[0..squashed.len() - 1].clone() }
+    let cut = squashed[0..std.num.min(max, squashed.len())].clone()
+    while cut.ends_with("-") { cut = cut[0..cut.len() - 1].clone() }
+    agents.or(cut, "item")
+}
+
+/// `/^(introduction|contents|references|bibliography)$/i`.
+priv fn housekeeping(label: str) -> bool {
+    let l = std.text.ascii_lower_str(label)
+    l == "introduction" || l == "contents" || l == "references" || l == "bibliography"
+}
+
+priv fn digits_from(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }
+    i - at
+}
+
+/// `/^(p\. ?\d+|\d{1,2}(:\d{2}){1,2})$/i`: page numbers and timestamps are locators, not names.
+priv fn generic_label(label: str) -> bool {
+    if label.len() >= 2 && (label.byte(0) == 'p' || label.byte(0) == 'P') && label.byte(1) == '.' {
+        let at: u64 = if label.len() > 2 && label.byte(2) == ' ' { 3 } else { 2 }
+        let n = digits_from(label, at)
+        return n > 0 && at + n == label.len()
+    }
+    let lead = digits_from(label, 0)
+    if lead < 1 || lead > 2 { return false }
+    let at = lead
+    let groups: u64 = 0
+    while at < label.len() && groups < 2 {
+        if label.byte(at) != ':' || digits_from(label, at + 1) < 2 { return false }
+        at += 3
+        groups += 1
+    }
+    groups >= 1 && at == label.len()
+}
+
+/// `/^p\. ?1$/i`.
+priv fn first_page(label: str) -> bool { label == "p.1" || label == "p. 1" || label == "P.1" || label == "P. 1" }
+
+pub fn demo_source_proposals(ctx: agents.ClassContext) -> agents.answer.SourceProposals {
+    let topic = class_topic(ctx)
+    let slug = agents.encode_uri_component(agents.join(agents.split_ws(model.js_trim(topic)).view_of(), "_"))
+    agents.answer.SourceProposals {
+        proposals: [
+            agents.answer.SourceProposal {
+                title: "$topic (Wikipedia)"
+                url: "https://en.wikipedia.org/wiki/$slug"
+                kind: .Web
+                why: "Community-reviewed encyclopedia article with references to primary sources."
+                covers: "Definitions, history and the core ideas at an introductory level."
+            },
+            agents.answer.SourceProposal {
+                title: "$topic (Britannica)"
+                url: "https://www.britannica.com/search?query=${agents.encode_uri_component(topic)}"
+                kind: .Web
+                why: "Edited reference work written by subject experts."
+                covers: "A second, independent overview to compare against."
+            },
+        ]
+    }
+}
+
+pub fn demo_diagnostic_questions(ctx: agents.ClassContext) -> agents.answer.DiagnosticQuestions {
+    let topic = class_topic(ctx)
+    let first_section: str = "the first chapter"
+    if ctx.sources.get_view(0) is .Some(s) {
+        for l in s.section_labels {
+            if !first_page(l) {
+                first_section = l.clone()
+                break
+            }
+        }
+    }
+    agents.answer.DiagnosticQuestions {
+        questions: [
+            "What have you already studied or built that involves $topic? How confident are you with it?",
+            "In a sentence or two, what do you think $topic is about?",
+            "Without looking anything up: what do you expect \"$first_section\" to explain?",
+        ]
+    }
+}
+
+pub fn demo_diagnostic_result(diag: model.Diagnostic) -> agents.answer.DiagnosticResult {
+    let answered: Vec<str> = []
+    for a in diag.answers { if agents.words(a).len() >= 6 && !unsure(a) { answered.push(a.clone()) } }
+    let records: Vec<agents.answer.Record> = []
+    for i in 0..std.num.min(2, answered.len()) {
+        records.push(agents.answer.Record {
+            title: "Prior knowledge noted (diagnostic ${i + 1})"
+            body: "The learner described this in their own words during intake, so early lessons can move faster here."
+            evidence: "\"${agents.head16(answered[i], 200)}\""
+            kind: .PriorKnowledge
+        })
+    }
+    agents.answer.DiagnosticResult {
+        summary: if answered.is_empty() { "You are new to this, so the plan starts from the foundations." } else { "You gave substantive answers to ${answered.len()} of ${diag.questions.len()} questions, so the plan can skip a little of the basics." }
+        starting_level: if answered.is_empty() { "new to the topic" } else { "some prior knowledge" }
+        records
+    }
+}
+
+/// The meaningful sections of a source, at most six, in reading order.
+priv fn picks_of(s: agents.SourceOutline) -> Vec<str> {
+    let labels: Vec<str> = []
+    for l in s.section_labels { if !l.is_empty() && !housekeeping(l) { labels.push(l.clone()) } }
+    let from = if labels.is_empty() { s.section_labels.clone() } else { labels }
+    from.view_of()[0..std.num.min(6, from.len())].to_vec()
+}
+
+pub fn demo_curriculum(ctx: agents.ClassContext) -> agents.answer.Curriculum {
+    let topic = class_topic(ctx)
+    let picks: Vec<(str, str)> = []
+    for s in ctx.sources {
+        let id = s.meta.id.text().to_owned()
+        for l in move picks_of(s) { picks.push((id.clone(), l)) }
+    }
+    if picks.is_empty() {
+        let first = ctx.sources.get_view(0)
+        let id = match first {
+            .Some(s) => s.meta.id.text().to_owned()
+            .None => "none"
+        }
+        let label = match first {
+            .Some(s) => s.section_labels.get_cloned(0) ?? ""
+            .None => ""
+        }
+        picks.push((id, label))
+    }
+    // A lesson the learner removed stays out of a revised plan.
+    let removed: Vec<str> = []
+    if ctx.curriculum is .Some(c) && c.removed is .Some(r) { for t in r { removed.push(agents.js_lower(t)) } }
+    let chosen: Vec<(str, str)> = []
+    for i in 0..std.num.min(6, picks.len()) {
+        let label = picks[i].1
+        let title = if generic_label(label) { "$topic: part ${i + 1}" } else { label.clone() }
+        if !removed.contains(agents.js_lower(title)) { chosen.push(picks[i].clone()) }
+    }
+    let milestones: Vec<agents.answer.Milestone> = []
+    let i: u64 = 0
+    while i < chosen.len() {
+        let topics: Vec<agents.answer.Topic> = []
+        for j in 0..std.num.min(3, chosen.len() - i) {
+            let (source_id, label) = chosen[i + j].clone()
+            let title = if generic_label(label) { "$topic: part ${i + j + 1}" } else { label.clone() }
+            let prerequisites: Vec<str> = []
+            if i + j > 0 {
+                let prev = chosen[i + j - 1].1
+                prerequisites.push(agents.slugify(if generic_label(prev) { "$topic: part ${i + j}" } else { prev.clone() }, 40))
+            }
+            topics.push(agents.answer.Topic {
+                id: agents.slugify(title, 40)
+                title
+                objective: "Understand and use the ideas in \"$label\"."
+                prerequisites
+                sources: [agents.answer.Reading { source_id, section: label.clone(), note: "Read the whole section once, then skim it again for the key claims." }]
+                practice: "Explain it aloud in two minutes, then solve one small example."
+                gate: "Explain it, apply it to a new case, and say how it differs from a nearby idea."
+            })
+        }
+        milestones.push(agents.answer.Milestone {
+            title: if i == 0 { "Foundations of $topic" } else { "Going further with $topic" }
+            deliverable: if i == 0 { "Explain the core ideas in your own words to a friend." } else { "Apply the ideas to a small problem of your own." }
+            topics
+        })
+        i += 3
+    }
+    let intake = ctx.meta.intake
+    agents.answer.Curriculum {
+        summary: "A ${milestones.len()}-milestone path through $topic, built from your materials in reading order."
+        project: .Some(agents.answer.Project { title: "Teach $topic back", deliverable: "A one-page explainer in your own words with one worked example." })
+        assumptions: ["Sections of your materials are in a sensible teaching order.", "About ${agents.or(intake.session_length, "30 minutes")} per session."]
+        cadence: if intake.time_per_week.is_empty() { "Two or three short sessions per week." } else { "Sessions spread across ${intake.time_per_week}." }
+        milestones
+    }
+}
+
+pub fn demo_contents(ctx: agents.ClassContext) -> agents.answer.Contents {
+    let items: Vec<agents.answer.ContentsItem> = []
+    for s in ctx.sources {
+        let picked = picks_of(s)
+        for i in 0..picked.len() {
+            let label = picked[i]
+            items.push(agents.answer.ContentsItem {
+                title: if generic_label(label) { "${s.meta.title}: part ${i + 1}" } else { label.clone() }
+                summary: "What \"$label\" says in ${s.meta.title}, and what the rest builds on it."
+                sources: [agents.answer.Place { source_id: s.meta.id.text().to_owned(), section: label.clone() }]
+            })
+        }
+    }
+    let first = match ctx.sources.get_view(0) {
+        .Some(s) => s.meta.title.clone()
+        .None => ctx.meta.title.clone()
+    }
+    let n = ctx.sources.len()
+    let lead = if n > 1 { "$n sources, starting with" } else { "This is" }
+    agents.answer.Contents { summary: "$lead \"$first\". The list follows the reading order.", items: items.view_of()[0..std.num.min(12, items.len())].to_vec() }
+}
+
+/// `^(please\s+)?(i want to |i'd like to |teach me |help me |explain |write me )?(a (short |quick )?course (on|about) |learn |understand |study |about |how )?`,
+/// ignoring case: how far the words around a request's subject reach.
+priv fn request_lead(r: str) -> u64 {
+    let at: u64 = 0
+    if agents.has_at(r, 0, "please") {
+        let past = skip_js_space(r, 6)
+        if past > 6 { at = past }
+    }
+    for w in ["i want to ", "i'd like to ", "teach me ", "help me ", "explain ", "write me "] {
+        if agents.has_at(r, at, w) {
+            at += w.len()
+            break
+        }
+    }
+    if agents.has_at(r, at, "a ") {
+        let c = at + 2
+        if agents.has_at(r, c, "short ") || agents.has_at(r, c, "quick ") { c += 6 }
+        if agents.has_at(r, c, "course ") {
+            c += 7
+            for w in ["on ", "about "] {
+                if agents.has_at(r, c, w) { return c + w.len() }
+            }
+        }
+    }
+    for w in ["learn ", "understand ", "study ", "about ", "how "] { if agents.has_at(r, at, w) { return at + w.len() } }
+    at
+}
+
+priv fn skip_js_space(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && model.is_js_space(std.text.decode_char(s, i).c) { i += std.text.decode_char(s, i).len }
+    i
+}
+
+/// `s.split(/[...]/)[0]`: the text before the first of `stops`.
+priv fn before_any(s: str, stops: str) -> str {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        for k in 0..stops.len() { if c == stops.byte(k) { return s[0..i].clone() } }
+    }
+    s.clone()
+}
+
+/// The subject of a request: its first few words, without the "teach me" around them.
+priv fn quick_subject(r: str) -> str {
+    let rest = r[request_lead(r)..].clone()
+    let subject = first_joined(agents.split_ws(model.js_trim(before_any(rest, ".?!\n"))), 6)
+    agents.or(subject, "your topic")
+}
+
+pub fn demo_quick_plan(learner_request: str, minutes: Option<f64>) -> agents.answer.QuickPlan {
+    let subject = quick_subject(learner_request)
+    let total = minutes ?? 12.0
+    let titles: Vec<str> = if total <= 6.0 { ["What $subject is for"] } else { ["The problem behind $subject", "How $subject works", "Putting $subject to use"] }
+    let sections: Vec<agents.answer.QuickPart> = []
+    for i in 0..titles.len() {
+        sections.push(agents.answer.QuickPart {
+            title: titles[i].clone()
+            covers: if i == 0 { "The question $subject answers, shown on one small example." } else if i == 1 { "The idea itself, built step by step, with the exact statement last." } else { "One worked case, the usual mistake, and what to try next." }
+            minutes: total / titles.len().to_f64()
+        })
+    }
+    agents.answer.QuickPlan {
+        title: agents.js_upper_first(subject)
+        summary: "A short read that takes you from why $subject matters to using it once yourself."
+        minutes: total
+        sections
+    }
+}
+
+pub fn demo_quick_section(course: model.QuickCourse, index: u64) -> str {
+    let section = course.sections[index]
+    let subject = agents.js_lower(course.title)
+    let last = index == course.sections.len() - 1
+    let parts: Vec<str> = [
+        "Start with a small case. Suppose you meet $subject for the first time and nobody has told you its name. What would you need it for? That question is what **${agents.js_lower(section.title)}** is about.",
+        "Here is the idea in one line. If doing something once costs $$c$$, doing it $$n$$ times costs about $$n \\cdot c$$, and most of $subject is a way to pay less than that.",
+        "```python\ndef total_cost(n, c):\n    # The plain way: pay the full price every time.\n    return n * c\n```",
+        "The plain way works, and it is where everybody starts. It breaks when $$n$$ gets large, and seeing why it breaks is what makes the better way feel obvious instead of clever.",
+        if last { "That is the whole of it. You can now say what $subject is for and use it on a small case. Next, try it on a problem of your own." } else { "So far so good. What is still missing is the reason this holds in general." },
+    ]
+    agents.join(parts.view_of(), "\n\n")
+}
+
+/// `s.replace(/[.!?]+$/, '')`.
+priv fn without_end_marks(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '.' || s.byte(end - 1) == '!' || s.byte(end - 1) == '?') { end -= 1 }
+    s[0..end].clone()
+}
+
+pub fn demo_brief(ctx: agents.ClassContext, topic: model.Topic) -> agents.answer.Brief {
+    let readings: Vec<agents.answer.Reading> = []
+    if topic.sources.get_view(0) is .Some(r) { readings.push(agents.answer.Reading { source_id: r.source_id.text().to_owned(), section: r.section.clone(), note: "Read for the main claim and the reason behind it." }) }
+    agents.answer.Brief {
+        win: "You can explain \"${topic.title}\" in your own words and use it once."
+        why_it_matters: "It moves you toward your mission: ${without_end_marks(agents.or(ctx.meta.mission.why, ctx.meta.title))}."
+        readings
+        questions: [
+            "What is the main idea of \"${topic.title}\"?",
+            "What reason or evidence does the text give for it?",
+            r"Where does a statement like $A\mathbf{x} = \lambda \mathbf{x}$ appear, and what does each symbol stand for?",
+        ]
+    }
+}
+
+/// Whether `word` (ignoring case) starts at `at` with a word boundary before it.
+priv fn word_starts(s: str, at: u64, word: str) -> bool { agents.has_at(s, at, word) && (at == 0 || !agents.is_word_byte(s.byte(at - 1))) }
+
+priv fn word_ends(s: str, at: u64) -> bool { at >= s.len() || !agents.is_word_byte(s.byte(at)) }
+
+/// A topic done in code: its application check asks for code, in the language it names
+/// (Python otherwise). `.None` for any other topic.
+priv fn code_language(topic: model.Topic) -> Option<str> {
+    let about = "${topic.title} ${topic.objective} ${topic.practice}"
+    let coded = false
+    for i in 0..about.len() {
+        for w in ["code", "coding", "function", "algorithm", "python", "javascript", "typescript", "rust", "zig"] {
+            if word_starts(about, i, w) && word_ends(about, i + w.len()) { coded = true }
+        }
+        if word_starts(about, i, "program") { coded = true }
+    }
+    if !coded { return .None }
+    for i in 0..about.len() {
+        for w in ["javascript", "typescript", "rust", "zig"] {
+            if word_starts(about, i, w) && word_ends(about, i + w.len()) { return .Some(w.clone()) }
+        }
+    }
+    .Some("python")
+}
+
+pub fn demo_check_prompt(topic: model.Topic, kind: model.CheckKind) -> agents.answer.CheckPrompt {
+    match kind {
+        .Explain => agents.answer.CheckPrompt { prompt: "Explain \"${topic.title}\" in your own words, as if to a friend who has not read it.", answer: .Text, language: "" }
+        .Apply => match code_language(topic) {
+            .Some(language) => agents.answer.CheckPrompt { prompt: "Write a small function that puts \"${topic.title}\" to work on one concrete input, and say in a comment what it returns.", answer: .Code, language }
+            .None => agents.answer.CheckPrompt { prompt: "Here is a new situation: think of a concrete example from your own life or work where \"${topic.title}\" applies. Walk through how it applies, step by step.", answer: .Text, language: "" }
+        }
+        .Distinguish => agents.answer.CheckPrompt { prompt: "\"${topic.title}\" is easy to confuse with nearby ideas. Name one, and explain how they differ and when each applies.", answer: .Text, language: "" }
+    }
+}
+
+/// Scripted judging. A retry counts what the earlier tries already said, as the real judge does.
+pub fn demo_verdict(answer: str, kind: model.CheckKind, earlier: Vec<model.CheckAttempt>) -> agents.answer.Verdict {
+    let doubt = unsure(answer)
+    let n = agents.words(answer).len()
+    if !doubt { for a in earlier { n += agents.words(a.answer).len() } }
+    let retry = if earlier.is_empty() { "" } else { "Building on your earlier try: " }
+    if doubt || n < 8 {
+        return agents.answer.Verdict { result: .Fail, feedback: "${retry}That is not enough to judge yet, which is useful to know. Re-read the planned section and try again in your own words.", misconceptions: [] }
+    }
+    if n < 25 {
+        return agents.answer.Verdict { result: .Partial, feedback: "${retry}Good start for the ${agents.word_of(kind)} check. Add the reason behind it, and one concrete detail from the reading.", misconceptions: [] }
+    }
+    agents.answer.Verdict { result: .Pass, feedback: "${retry}Clear and in your own words. You covered the core idea with a reason. Nice work.", misconceptions: [] }
+}
+
+/// `s.split(/(?<=[.!?])\s/)[0]`: up to the first white space that follows `.`, `!` or `?`.
+priv fn first_sentence(s: str) -> str {
+    let i: u64 = 0
+    let after_mark = false
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if model.is_js_space(d.c) && after_mark { return s[0..i].clone() }
+        after_mark = d.c == '.' || d.c == '!' || d.c == '?'
+        i += d.len
+    }
+    s.clone()
+}
+
+pub fn demo_wrap(topic: model.Topic, session: model.Session) -> agents.answer.Wrap {
+    let passed: Vec<model.CheckAttempt> = []
+    for a in session.attempts { if a.verdict is .Some(v) && v.result == model.VerdictResult.Pass { passed.push(a.clone()) } }
+    if passed.is_empty() {
+        return agents.answer.Wrap { summary: "You worked on \"${topic.title}\". Nothing passed yet, so the next session revisits it.", records: [], terms: [] }
+    }
+    let kinds: Vec<str> = []
+    for p in passed { kinds.push(agents.word_of(p.kind)) }
+    agents.answer.Wrap {
+        summary: "You passed ${passed.len()} of ${session.attempts.len()} checks on \"${topic.title}\". Your explanations were in your own words."
+        records: [
+            agents.answer.Record {
+                title: "Can explain ${topic.title}"
+                body: "Demonstrated understanding of ${topic.title} by passing the ${agents.join(kinds.view_of(), " and ")} check${if passed.len() > 1 { "s" } else { "" }}."
+                evidence: "\"${agents.head16(passed[0].answer, 160)}\""
+                kind: .Understanding
+            },
+        ]
+        terms: [agents.answer.Term { term: topic.title.clone(), definition: agents.head16(first_sentence(passed[0].answer), 220), avoid: [], evidence: "Used correctly in a passed check." }]
+    }
+}
+
+pub fn demo_tutor_reply(t: agents.ThreadContext) -> str { "${study_box_note(t)}${ladder_reply(t)}" }
+
+/// Shows that the tutor sees the open lesson's study box (the step, and an unsent answer).
+priv fn study_box_note(t: agents.ThreadContext) -> str {
+    let .Some(s) = t.session else { return "" }
+    if s.ended_at.is_some() { return "" }
+    let step = match s.phase {
+        .Brief => "Brief"
+        .Read => "Read"
+        .Explain => "Explain"
+        .Apply => "Apply"
+        .Distinguish => "Distinguish"
+        .Wrap => "Wrap up"
+    }
+    let draft = match t.study_draft {
+        .Some(d) => model.js_trim(d.text)
+        .None => ""
+    }
+    let so_far = if draft.is_empty() { "" } else { " Your answer so far starts \"${first_joined(agents.split_ws(draft), 8)}\"; keep going and tie it back to the reading." }
+    "In your study box you are on the **$step** step.$so_far\n\n"
+}
+
+priv fn ladder_reply(t: agents.ThreadContext) -> str {
+    let anchor = t.thread.anchor
+    let cite = match anchor {
+        .Source { source_id, section_label, quote, .. } => "[[cite:${source_id.text()}|$section_label|${first_joined(agents.split_ws(quote), 6)}]]"
+        _ => ""
+    }
+    let last: str = ""
+    let k = t.thread.messages.len()
+    while k > 0 {
+        k -= 1
+        if t.thread.messages[k].role == model.Role.User {
+            last = t.thread.messages[k].text.clone()
+            break
+        }
+    }
+    if anchor is .Diagram { element_id, label, .. } && t.explorable is .Some(e) {
+        let set = match e.spec.params.get_view(0) {
+            .Some(p) => "[[set:${p.id}=${agents.js_number(p.max)}]]"
+            .None => ""
+        }
+        return "This part is $label. [[highlight:$element_id]] Watch it as the value changes. $set What do you notice about how it responds? Try predicting before you move the slider yourself."
+    }
+    match t.rung {
+        .Pointer => "The answer is in the passage you highlighted $cite. Re-read the sentence right after it and look for the reason it gives."
+        .Question => "Look again at $cite. What does the author say happens, and what causes it? Try answering that in one sentence."
+        .Hint => "Hint: focus on the cause-and-effect in $cite. The key is the relationship between the first idea and the second. Can you finish the thought?"
+        .Explanation => {
+            let passage = match anchor {
+                .Source { quote, .. } => "The passage $cite says: \"${agents.head16(quote, 140)}\"."
+                _ => ""
+            }
+            "Here is the full explanation. $passage In plain terms, it is describing a relationship, and the example in the text shows it at work.\n\nYou asked: \"${agents.head16(last, 120)}\". The short answer is that the text builds the idea step by step, so re-read it slowly with that in mind.\n\n**Check:** can you restate it in one sentence of your own?"
+        }
+    }
+}
+
+pub fn demo_glossary_check(term: str, definition: str) -> agents.answer.GlossaryCheck {
+    let ok = agents.words(definition).len() >= 6
+    agents.answer.GlossaryCheck {
+        accepted: ok
+        feedback: if ok { "That matches your materials. Added in your words." } else { "Try a fuller definition of \"$term\": say what it is, not just an example." }
+        definition: model.js_trim(definition)
+        avoid: []
+    }
+}
+
+/// A diagram's title from its request: the quoted part if any, letters, numbers, spaces and
+/// dashes only, at most six words.
+priv fn demo_title(r: str) -> str {
+    let quoted = r.clone()
+    for open in 0..r.len() {
+        if r.byte(open) != '"' { continue }
+        let close = r.find_from("\"", open + 1) ?? r.len()
+        if close == r.len() { break }
+        if close > open + 1 {
+            quoted = r[open + 1..close].clone()
+            break
+        }
+    }
+    let kept: str = ""
+    let i: u64 = 0
+    while i < quoted.len() {
+        let d = std.text.decode_char(quoted, i)
+        if agents.is_letter_or_number(d.c) || model.is_js_space(d.c) || d.c == '-' { kept.push(quoted[i..i + d.len]) }
+        i += d.len
+    }
+    let w = first_joined(agents.words(kept), 6)
+    if w.is_empty() { "Explorable" } else { agents.js_upper_first(w) }
+}
+
+pub fn demo_diagram(r: str) -> agents.answer.Diagram {
+    agents.answer.Diagram {
+        engine: .P5
+        title: demo_title(r)
+        caption: "Drag the slider and click any labeled part to ask about it."
+        params: [agents.answer.DiagramParam { id: "angle", label: "Angle (degrees)", min: 0.0, max: 180.0, step: 1.0, value: 40.0 }]
+        elements: [
+            agents.answer.DiagramElement { id: "vector", label: "Vector", description: "An arrow from the origin whose direction follows the angle." },
+            agents.answer.DiagramElement { id: "projection", label: "Projection", description: "The vector's shadow on the horizontal axis." },
+            agents.answer.DiagramElement { id: "origin", label: "Origin", description: "Where every arrow starts." },
+        ]
+        code: DEMO_DIAGRAM_CODE.clone()
+    }
+}
+
+priv const DEMO_DIAGRAM_CODE: str = r"function setup() {
+  createCanvas(mint.width, mint.height);
+}
+function draw() {
+  background(250);
+  const cx = width / 2, cy = height * 0.7, r = Math.min(width, height) * 0.35;
+  const a = radians(mint.param('angle'));
+  const x = cx + r * cos(a), y = cy - r * sin(a);
+  stroke(200); line(20, cy, width - 20, cy);
+  stroke(58, 95, 205); strokeWeight(4); line(cx, cy, x, y);
+  stroke(124, 135, 152); strokeWeight(3); line(cx, cy, x, cy);
+  noStroke(); fill(30); circle(cx, cy, 10);
+  fill(60); textSize(13); text('vector', x + 6, y - 6); text('projection', (cx + x) / 2 - 24, cy + 18);
+  mint.region('vector', { segment: [cx, cy, x, y], width: 8 });
+  mint.region('projection', { segment: [cx, cy, x, cy], width: 8 });
+  mint.region('origin', { circle: [cx, cy, 10] });
+}"
+
+pub fn demo_reference(ctx: agents.ClassContext, topic: Option<model.Topic>) -> agents.answer.ReferenceDraft {
+    let terms: Vec<str> = []
+    for g in ctx.glossary { terms.push("- **${g.term}**: ${g.definition}") }
+    let title = match topic {
+        .Some(t) => "${t.title}: reference"
+        .None => "${ctx.meta.title}: reference"
+    }
+    let idea = match topic {
+        .Some(t) => t.objective.clone()
+        .None => "The core ideas of this class."
+    }
+    agents.answer.ReferenceDraft {
+        title
+        body: "## Key ideas\n- $idea\n\n## Terms\n${agents.or(agents.join(terms.view_of(), "\n"), "- (add terms as you master them)")}\n\n## Pitfalls\n- Confusing the idea with a nearby one: say how they differ.\n\n_Draft by the tutor. Rewrite it in your own words._"
+    }
+}
+
+pub fn demo_note_review(note: model.NoteDoc) -> str {
+    if agents.words(note.body).len() < 20 { "This is a good start, but it is short. Add the reason behind the main idea and one example, in your own words." } else { "This reads accurately and is in your own words. One thing worth adding: a short example that shows the idea at work, and where in your materials it comes from." }
+}
+
+/// `^(i want to |teach me |help me )?(learn|understand|study)?\s*`, ignoring case.
+priv fn intake_lead(m: str) -> u64 {
+    let at: u64 = 0
+    for w in ["i want to ", "teach me ", "help me "] {
+        if agents.has_at(m, at, w) {
+            at += w.len()
+            break
+        }
+    }
+    for w in ["learn", "understand", "study"] {
+        if agents.has_at(m, at, w) {
+            at += w.len()
+            break
+        }
+    }
+    skip_js_space(m, at)
+}
+
+priv fn option(label: str, description: str) -> agents.answer.IntakeOption { agents.answer.IntakeOption { label: label.clone(), description: description.clone() } }
+
+pub fn demo_intake_questions(ctx: agents.ClassContext, first_message: str) -> agents.answer.IntakeQuestions {
+    let subject = match ctx.sources.get_view(0) {
+        .Some(s) => s.meta.title.clone()
+        .None => agents.or(model.js_trim(before_any(first_message[intake_lead(first_message)..].clone(), ".?!")), "your topic")
+    }
+    let derived = first_joined(agents.split_ws(subject), 5)
+    let title = if ctx.meta.title != model.UNNAMED_CLASS { ctx.meta.title.clone() } else { agents.js_upper_first(derived) }
+    let n = ctx.sources.len()
+    let seen = match ctx.sources.get_view(0) {
+        .Some(s) => "I can see $n source${if n > 1 { "s" } else { "" }} in this class, starting with \"${s.meta.title}\"."
+        .None => "You have not added materials yet, so I will find trusted ones."
+    }
+    agents.answer.IntakeQuestions {
+        title
+        intro: "Got it. $seen A few quick questions so the plan fits you:"
+        questions: [
+            agents.answer.IntakeQuestion {
+                header: "Goal"
+                question: "What do you want to be able to do when you are done?"
+                multi_select: false
+                options: [
+                    option("Understand it deeply", "Explain the ideas and why they are true."),
+                    option("Use it in a project", "Apply it to real work, with practice."),
+                    option("Pass an exam", "Cover the syllabus and drill problems."),
+                    option("Get the big picture", "A quick, solid overview."),
+                ]
+            },
+            agents.answer.IntakeQuestion {
+                header: "Background"
+                question: "How much do you already know about this?"
+                multi_select: false
+                options: [option("New to it", "Start from the foundations."), option("Some basics", "I have seen the core ideas before."), option("Comfortable", "Skip the basics, go deeper.")]
+            },
+            agents.answer.IntakeQuestion {
+                header: "Style"
+                question: "How do you like to practice?"
+                multi_select: true
+                options: [
+                    option("Diagrams", "Visual intuition first."),
+                    option("Quizzes", "Quick retrieval practice."),
+                    option("Code exercises", "Small programs that use the idea."),
+                    option("Worked examples", "Step-by-step solutions."),
+                ]
+            },
+        ]
+    }
+}
+
+pub fn demo_quiz(ctx: agents.ClassContext, focus: str) -> agents.answer.Quiz {
+    let cite = match ctx.sources.get_view(0) {
+        .Some(s) => " [[cite:${s.meta.id.text()}|${s.section_labels.get_cloned(0) ?? ""}|]]"
+        .None => ""
+    }
+    agents.answer.Quiz {
+        title: "Quick check: ${agents.head16(focus, 60)}"
+        questions: [
+            agents.answer.QuizQuestion {
+                prompt: "What happens to an eigenvector when the matrix multiplies it?"
+                options: ["It rotates by 90 degrees", "It stays on its line and is only scaled", "It becomes the zero vector", "It always doubles in length"]
+                answer: 1
+                explanation: "By definition $$A x = \\lambda x$$: the direction is kept and only the length changes.$cite"
+            },
+            agents.answer.QuizQuestion {
+                prompt: "An eigenvalue of $$-1$$ means the eigenvector…"
+                options: ["vanishes", "is unchanged", "flips to point the other way", "rotates slightly"]
+                answer: 2
+                explanation: "A negative eigenvalue reverses the direction along the same line.$cite"
+            },
+            agents.answer.QuizQuestion {
+                prompt: "Which equation finds the eigenvalues?"
+                options: [r"$\det(A - \lambda I) = 0$", r"$A + \lambda I = 0$", "$$A x = 0$$", r"$\lambda = \det A$"]
+                answer: 0
+                explanation: "The characteristic equation: $$A - \\lambda I$$ must squash some direction to zero.$cite"
+            },
+        ]
+    }
+}
+
+pub fn demo_exercise(focus: str, language: Option<model.CodeLanguage>) -> agents.answer.Exercise {
+    if language == .Some(model.CodeLanguage.Python) {
+        return agents.answer.Exercise {
+            title: "Scale a vector"
+            prompt: "Write `scale(v, k)` that returns a new list with every entry of `v` multiplied by `k` (this is what a matrix does to an eigenvector). Focus: $focus.\n\nExample: `scale([1, 2], 3)` returns `[3, 6]`."
+            language: .Python
+            starter: "def scale(v, k):\n    # return a new list\n    pass\n"
+            tests: "def test_basic():\n    assert scale([1, 2], 3) == [3, 6], \"scale([1, 2], 3) should be [3, 6]\"\n\ndef test_negative():\n    assert scale([1, -2], -1) == [-1, 2], \"a negative k flips the vector\"\n\ndef test_new_list():\n    v = [1, 2]\n    scale(v, 2)\n    assert v == [1, 2], \"do not modify the input\"\n"
+            hint: "Build a new list with one multiplication per entry."
+        }
+    }
+    agents.answer.Exercise {
+        title: "Scale a vector"
+        prompt: "Write `scale(v, k)` that returns a new array with every entry of `v` multiplied by `k` (this is what a matrix does to an eigenvector). Focus: $focus.\n\nExample: `scale([1, 2], 3)` returns `[3, 6]`."
+        language: .Javascript
+        starter: "function scale(v, k) {\n  // return a new array\n  return null\n}\n"
+        tests: "test('scales every entry', () => assertEqual(scale([1, 2], 3), [3, 6]))\ntest('negative k flips the vector', () => assertEqual(scale([1, -2], -1), [-1, 2]))\ntest('does not modify the input', () => { const v = [1, 2]; scale(v, 2); assertEqual(v, [1, 2]) })\n"
+        hint: "Use map to build a new array."
+    }
+}
+
+pub fn demo_code_review(passed: u64, total: u64) -> str {
+    if passed == total && total > 0 {
+        return "All $total tests pass. Your function keeps the input untouched and scales each entry, which is exactly what $$A x = \\lambda x$$ does along an eigenvector. **Next:** what should `scale(v, 0)` return, and what does that mean geometrically?"
+    }
+    "$passed of $total tests pass. Look at the first failing test: what does it expect, and what does your function return for that input? Re-read the definition of scaling and try again."
+}

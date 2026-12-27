@@ -1,0 +1,225 @@
+/// What the writer of a quick course's next part sees of the parts before it, as Electron's
+/// `earlierPartsContext` cuts it (src/main/learning/quick.ts).
+namespace agents
+
+/// How many characters of earlier parts go with the next part.
+priv const MAX_PRIOR_CONTEXT: u64 = 24_000
+
+/// Whether `text` holds raw tool-call markup outside code: what a model writes as text when it
+/// tries to call a tool on a turn with none, such as `<invoke name="Read"><parameter ...>`.
+pub fn has_tool_call_markup(text: str) -> bool {
+    if !text.contains("<") { return false }
+    let prose = strip_code(text)
+    for i in 0..prose.len() {
+        if prose.byte(i) == '<' && markup_at(prose, i) { return true }
+    }
+    false
+}
+
+priv fn word_end(s: str, at: u64) -> bool { at >= s.len() || !agents.is_word_byte(s.byte(at)) }
+
+/// After `<`, the optional `antml:` prefix.
+priv fn after_prefix(s: str, at: u64) -> u64 { if agents.has_at(s, at, "antml:") { at + 6 } else { at } }
+
+priv fn markup_at(s: str, lt: u64) -> bool {
+    let at = after_prefix(s, lt + 1)
+    for tag in ["function_calls", "tool_call"] {
+        if agents.has_at(s, at, tag) && word_end(s, at + tag.len()) { return (try { s.find_from(">", at)? }).is_ok() }
+    }
+    if !(agents.has_at(s, at, "invoke") && word_end(s, at + 6)) { return false }
+    let tag_end = s.find_from(">", at + 6) ?? s.len()
+    for p in at + 6..tag_end {
+        if !(agents.has_at(s, p, "name") && !agents.is_word_byte(s.byte(p - 1))) { continue }
+        let q = skip_space(s, p + 4)
+        if q >= s.len() || s.byte(q) != '=' { continue }
+        let v = skip_space(s, q + 1)
+        if v + 1 >= s.len() || !is_quote(s.byte(v)) || is_quote(s.byte(v + 1)) { continue }
+        let close = v + 1
+        while close < s.len() && !is_quote(s.byte(close)) { close += 1 }
+        if close >= s.len() { continue }
+        let .Ok(gt) = try { s.find_from(">", close + 1)? } else { continue }
+        for i in gt + 1..s.len() {
+            if s.byte(i) != '<' { continue }
+            let inner = after_prefix(s, i + 1)
+            if agents.has_at(s, inner, "parameter") && word_end(s, inner + 9) { return true }
+            if s.byte(i + 1) == '/' && i + 2 < s.len() {
+                let closing = after_prefix(s, i + 2)
+                if agents.has_at(s, closing, "invoke>") { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_quote(c: u8) -> bool { c == '"' || c == '\'' }
+
+priv fn skip_space(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if !model.is_js_space(d.c) { break }
+        i += d.len
+    }
+    i
+}
+
+/// `markdown` without fenced code blocks and inline code spans, so checks read only prose.
+priv fn strip_code(markdown: str) -> str {
+    let out: Vec<str> = []
+    let fence_char: u8 = 0
+    let fence_len: u64 = 0
+    for line in markdown.split("\n") {
+        let trimmed = trim_start_js(line)
+        if fence_len == 0 {
+            let run = run_of(trimmed, '`')
+            if run >= 3 && !trimmed[run..].contains("`") {
+                fence_char = '`'
+                fence_len = run
+                continue
+            }
+            let tildes = run_of(trimmed, '~')
+            if tildes >= 3 {
+                fence_char = '~'
+                fence_len = tildes
+                continue
+            }
+            out.push(without_code_spans(line))
+        } else {
+            let run = run_of(trimmed, fence_char)
+            if run >= fence_len && model.js_trim(trimmed[run..].clone()).is_empty() { fence_len = 0 }
+        }
+    }
+    agents.join(out.view_of(), "\n")
+}
+
+priv fn run_of(s: str, c: u8) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == c { n += 1 }
+    n
+}
+
+priv fn trim_start_js(s: str) -> str {
+    let i = skip_space(s, 0)
+    s[i..].clone()
+}
+
+/// `line.replace(/(`+)[^\n]*?\1/g, '')`, with the regex's backtracking.
+priv fn without_code_spans(line: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    let kept: u64 = 0
+    while i < line.len() {
+        if line.byte(i) != '`' {
+            i += 1
+            continue
+        }
+        let run = run_of(line[i..].clone(), '`')
+        let found: u64 = 0
+        let n = run
+        while n > 0 && found == 0 {
+            let e = i + n
+            while e + n <= line.len() {
+                if run_of(line[e..].clone(), '`') >= n {
+                    found = e + n
+                    break
+                }
+                e += 1
+            }
+            if found == 0 { n -= 1 }
+        }
+        if found == 0 {
+            i += 1
+            continue
+        }
+        out.push(line[kept..i])
+        kept = found
+        i = found
+    }
+    out.push(line[kept..])
+    out
+}
+
+/// The opening and ending of a long part within `limit` characters.
+priv fn clip_ends(text: str, limit: u64, head_ratio: f64) -> str {
+    let len = model.utf16_len(text)
+    if len <= limit { return text.clone() }
+    let marker = "\n\n[…]\n\n"
+    if limit <= 7 + 40 { return if limit == 0 { text.clone() } else { agents.tail16(text, limit) } }
+    let avail = limit - 7
+    let head_len = (avail.to_f64() * head_ratio).floor().to_u64()
+    let tail_len = avail - head_len
+    let raw_head = if head_len > 0 { agents.head16(text, head_len) } else { "" }
+    let head = if raw_head.is_empty() { "" } else { agents.or(without_last_word(raw_head), raw_head) }
+    let raw_tail = agents.tail16(text, tail_len)
+    let tail = agents.or(without_first_word(raw_tail), raw_tail)
+    if head.is_empty() { "…$tail" } else { "$head$marker$tail" }
+}
+
+/// `s.replace(/\s+\S*$/, '')`: the last run of white space and the word after it removed.
+priv fn without_last_word(s: str) -> str {
+    let last_run: Option<u64> = .None
+    let in_space = false
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let space = model.is_js_space(d.c)
+        if space && !in_space { last_run = .Some(i) }
+        in_space = space
+        i += d.len
+    }
+    match last_run {
+        .Some(at) => s[0..at].clone()
+        .None => s.clone()
+    }
+}
+
+/// `s.replace(/^\S+\s+/, '')`: the first word and the white space after it removed.
+priv fn without_first_word(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() && !model.is_js_space(std.text.decode_char(s, i).c) { i += std.text.decode_char(s, i).len }
+    if i == 0 || i >= s.len() { return s.clone() }
+    let e = skip_space(s, i)
+    s[e..].clone()
+}
+
+priv fn part_text(num: u64, title: str, body: str) -> str { "### Part $num: $title\n\n$body" }
+
+/// The parts written before `index`, cut to fit `MAX_PRIOR_CONTEXT`, keeping as much as it can
+/// of the part just before, so the next one picks up where it stopped.
+pub fn earlier_parts_context(sections: [model.QuickSection], index: u64) -> str {
+    let written: Vec<(u64, str, str)> = []
+    for i in 0..std.num.min(index, sections.len()) {
+        let body = match sections[i].body {
+            .Some(b) => model.js_trim(b)
+            .None => ""
+        }
+        if body.is_empty() || agents.has_tool_call_markup(body) { continue }
+        written.push((i + 1, sections[i].title.clone(), body))
+    }
+    if written.is_empty() { return "" }
+    let full: Vec<str> = []
+    for (n, t, b) in written { full.push(part_text(n, t, b)) }
+    let whole = agents.join(full.view_of(), "\n\n")
+    if model.utf16_len(whole) <= MAX_PRIOR_CONTEXT { return whole }
+    let last = written.len() - 1
+    let overhead: u64 = (last) * 2
+    for (n, t, _b) in written { overhead += model.utf16_len(part_text(n, t, "")) }
+    if overhead >= MAX_PRIOR_CONTEXT { return "" }
+    let body_budget = MAX_PRIOR_CONTEXT - overhead
+    let (pn, pt, pb) = written[last].clone()
+    if last == 0 { return part_text(pn, pt, clip_ends(pb, body_budget, 0.25)) }
+    let older_raw: u64 = 0
+    for k in 0..last { older_raw += model.utf16_len(written[k].2) }
+    let floor45 = (body_budget.to_f64() * 0.45).floor().to_u64()
+    let rest = if body_budget > older_raw { body_budget - older_raw } else { 0 }
+    let prev_budget = std.num.min(model.utf16_len(pb), std.num.max(floor45, rest))
+    let older_budget = body_budget - prev_budget
+    let per_older = older_budget / last
+    let parts: Vec<str> = []
+    for k in 0..last {
+        let (n, t, b) = written[k].clone()
+        parts.push(part_text(n, t, if model.utf16_len(b) <= per_older { b } else { clip_ends(b, per_older, 0.6) }))
+    }
+    parts.push(part_text(pn, pt, if model.utf16_len(pb) <= prev_budget { pb } else { clip_ends(pb, prev_budget, 0.2) }))
+    agents.join(parts.view_of(), "\n\n")
+}

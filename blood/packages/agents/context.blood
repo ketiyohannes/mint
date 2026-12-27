@@ -1,0 +1,208 @@
+/// What a job knows about a class, and how it describes the class to the tutor.
+namespace agents
+
+/// A source as a job sees it: its entry in the list and the labels of its sections.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct SourceOutline {
+    pub meta: model.SourceMeta
+    pub section_labels: Vec<str>
+}
+
+/// Everything a job may need to know about a class, gathered by the caller from the class's
+/// records. `dir` is the class folder, absolute: the tutor works in it and reads only inside it.
+@derive(Eq, Show, std.Json)
+@std.Json(rename_all: "camelCase")
+pub struct ClassContext {
+    pub dir: str
+    pub meta: model.ClassMeta
+    pub sources: Vec<agents.SourceOutline>
+    pub curriculum: Option<model.Curriculum>
+    /// Simple mode: the list of what the materials contain.
+    pub contents: Option<model.Contents>
+    /// Quick mode: the course mint wrote.
+    pub quick_course: Option<model.QuickCourse>
+    pub progress: model.IdMap<model.id.Topic, model.TopicProgress>
+    pub records: Vec<model.LearningRecord>
+    pub glossary: Vec<model.GlossaryTerm>
+    pub independence: model.IndependenceState
+}
+
+/// The file the tutor reads the quick course from.
+pub const QUICK_COURSE_FILE: str = "COURSE.md"
+
+/// What `describe_class` leaves in or out.
+@derive(Copy, Eq, Show)
+pub struct Describe {
+    pub curriculum: bool = false
+    pub records: bool = true
+    /// On-disk paths (sources and the course file) and the instruction to read the course.
+    /// Off for turns with no file tools: pointing a tool-less model at a path makes it write raw
+    /// tool-call markup as text.
+    pub files: bool = true
+    /// The written course's outline; course-writing jobs pass the full outline themselves.
+    pub course: bool = true
+}
+
+/// `text`, or `fallback` when it is empty, as JavaScript's `||` reads a string.
+pub fn or(text: str, fallback: str) -> str { if text.is_empty() { fallback.clone() } else { text.clone() } }
+
+/// Joins `parts`, as JavaScript's `join`.
+pub fn join(parts: [str], sep: str) -> str {
+    let out: str = ""
+    for i in 0..parts.len() {
+        if i > 0 { out.push(sep) }
+        out.push(parts[i])
+    }
+    out
+}
+
+/// What a job must know about a class that is not a course. It goes into the class
+/// description, so every job reads it.
+priv fn mode_note(ctx: agents.ClassContext, files: bool, course: bool) -> str {
+    match ctx.meta.mode_or_course() {
+        .Simple => "Mode: Simple. The learner opened this material to learn from it quickly. This class has no plan, no lessons and no checks: never mention them or suggest one. Explain what they ask about, from the material."
+        .Quick => {
+            let no_sources = if ctx.sources.is_empty() {
+                " This class has no source materials: teach from your own knowledge, never remark that materials are missing or that something is \"outside your materials\", and never write a [[cite:...]] directive."
+            } else { "" }
+            if !course { return "Mode: Quick course. This class has no plan, no lessons and no checks: never mention them or suggest one.$no_sources" }
+            let read_course = if files && ctx.quick_course.is_some() { " Before answering about the course, read its file, and keep to its terms and examples." } else { "" }
+            "Mode: Quick course. The learner described what they want to learn and mint wrote them a short course to read (under \"The written course\"). This class has no plan, no lessons and no checks: never mention them or suggest one.$no_sources$read_course"
+        }
+        .Course => ""
+    }
+}
+
+priv fn summarize_labels(labels: Vec<str>) -> str {
+    if labels.len() <= 14 { return agents.join(labels.view_of(), " | ") }
+    "${agents.join(labels.view_of()[0..6], " | ")} | … | ${agents.join(labels.view_of()[labels.len() - 4..], " | ")} (${labels.len()} sections)"
+}
+
+/// A word Electron writes the way JSON does (`in-progress`, `pdf`).
+pub fn word_of<T: std.Json>(x: T) -> str {
+    let s = std.json.encode(x)
+    if s.starts_with("\"") && s.len() >= 2 { s[1..s.len() - 1].clone() } else { s }
+}
+
+/// Node's `path.join`: the parts joined with `/` and the result normalized.
+pub fn path_join(parts: [str]) -> str {
+    let joined: str = ""
+    for p in parts {
+        if p.is_empty() { continue }
+        if !joined.is_empty() { joined.push("/") }
+        joined.push(p)
+    }
+    if joined.is_empty() { return "." }
+    std.path.normalize(joined)
+}
+
+/// The class as a job describes it to the tutor.
+pub fn describe_class(ctx: agents.ClassContext, opts: agents.Describe) -> str {
+    let m = ctx.meta.mission
+    let intake = ctx.meta.intake
+    let lines: Vec<str> = [
+        "# Class: ${ctx.meta.title}",
+        mode_note(ctx, opts.files, opts.course),
+        "Mission: ${agents.or(m.why, "(not stated)")}",
+        if m.success_looks_like.is_empty() { "" } else { "Success looks like: ${agents.join(m.success_looks_like.view_of(), "; ")}" },
+        if m.constraints.is_empty() { "" } else { "Constraints: ${agents.join(m.constraints.view_of(), "; ")}" },
+        if m.out_of_scope.is_empty() { "" } else { "Out of scope: ${agents.join(m.out_of_scope.view_of(), "; ")}" },
+        "Time available: ${agents.or(intake.time_per_week, "unspecified")}; sessions: ${agents.or(intake.session_length, "unspecified")}; timeline: ${agents.or(intake.timeline, "unspecified")}",
+        if intake.prior_experience.is_empty() { "" } else { "Prior experience (self-reported): ${intake.prior_experience}" },
+        if intake.preferences.is_empty() { "" } else { "Preferences: ${intake.preferences}" },
+        "",
+        "## Sources",
+        if ctx.sources.is_empty() { "(none)" } else { "" },
+    ]
+    for s in ctx.sources {
+        let origin = if s.meta.origin == model.SourceOrigin.User { "learner's own" } else { "trusted public source" }
+        let parts: Vec<str> = ["- ${s.meta.id.text()}: \"${s.meta.title}\" (${agents.word_of(s.meta.kind)}, $origin)"]
+        if opts.files { parts.push("  file: ${agents.path_join([ctx.dir.clone(), "sources", s.meta.id.text().to_owned(), "content.md"])}") }
+        parts.push("  sections: ${summarize_labels(s.section_labels)}")
+        lines.push(agents.join(parts.view_of(), "\n"))
+    }
+    lines.push("")
+    if opts.curriculum && ctx.curriculum is .Some(cur) {
+        lines.push("## Curriculum")
+        for ms in cur.milestones {
+            lines.push("- Milestone: ${ms.title}")
+            for t in ms.topics {
+                let status = match ctx.progress.get_view(t.id) {
+                    .Some(p) => agents.word_of(p.status)
+                    .None => "locked"
+                }
+                lines.push("  - [$status] ${t.id.text()}: ${t.title}")
+            }
+        }
+        lines.push("")
+    }
+    if ctx.meta.mode_or_course() == model.ClassMode.Simple && ctx.contents is .Some(c) && !c.items.is_empty() {
+        lines.push("## Contents (what mint listed in the materials; the learner picks an item to have it explained)")
+        for item in c.items { lines.push("- ${item.title}: ${item.summary}") }
+        lines.push("")
+    }
+    if opts.course && ctx.quick_course is .Some(course) {
+        lines.push("## The written course: \"${course.title}\" (${model.reading_time(course.minutes)} to read)")
+        if opts.files { lines.push("file: ${agents.path_join([ctx.dir.clone(), agents.QUICK_COURSE_FILE.clone()])}") }
+        lines.push("The learner asked for: ${course.request}")
+        for i in 0..course.sections.len() {
+            let s = course.sections[i]
+            lines.push("${i + 1}. ${s.title}${if s.body.is_none() { " (not written yet)" } else { "" }}")
+        }
+        lines.push("")
+    }
+    if opts.records && !ctx.records.is_empty() {
+        lines.push("## Learning records (evidence of what the learner knows; newest last)")
+        let current: Vec<model.LearningRecord> = []
+        for r in ctx.records { if r.superseded_by.is_none() { current.push(r.clone()) } }
+        let from = if current.len() > 15 { current.len() - 15 } else { 0 }
+        for r in current.view_of()[from..] { lines.push("- (${agents.word_of(r.kind)}) ${r.title}: ${r.body}") }
+        lines.push("")
+    }
+    if !ctx.glossary.is_empty() {
+        let terms: Vec<str> = []
+        for g in ctx.glossary { terms.push(g.term.clone()) }
+        lines.push("## Learner's glossary (use these terms): ${agents.join(terms.view_of(), ", ")}")
+        lines.push("")
+    }
+    lines.push("Independence level: ${ctx.independence.level.number()} of 3 (higher = needs less help).")
+    // Never two blank lines in a row.
+    let kept: Vec<str> = []
+    for i in 0..lines.len() {
+        if lines[i].is_empty() && i > 0 && lines[i - 1].is_empty() { continue }
+        kept.push(lines[i].clone())
+    }
+    agents.join(kept.view_of(), "\n")
+}
+
+/// The lesson as a job describes it to the tutor.
+pub fn describe_topic(ctx: agents.ClassContext, topic: model.Topic) -> str {
+    let lines: Vec<str> = ["Topic: ${topic.title} (id ${topic.id.text()})", "Objective: ${topic.objective}"]
+    if !topic.prerequisites.is_empty() {
+        let all = model.all_topics(ctx.curriculum)
+        let names: Vec<str> = []
+        for p in topic.prerequisites {
+            let found = all.find_index({ t => t.id == p })
+            names.push(match found {
+                .Some(i) => all[i].title.clone()
+                .None => p.text().to_owned()
+            })
+        }
+        lines.push("Builds on: ${agents.join(names.view_of(), ", ")}")
+    }
+    if !topic.sources.is_empty() {
+        let readings: Vec<str> = []
+        for s in topic.sources { readings.push("${agents.source_title(ctx, s.source_id.text().to_owned())} [${s.section}] (sourceId ${s.source_id.text()})") }
+        lines.push("Planned readings: ${agents.join(readings.view_of(), "; ")}")
+    }
+    if !topic.practice.is_empty() { lines.push("Practice idea: ${topic.practice}") }
+    if !topic.gate.is_empty() { lines.push("Mastery gate: ${topic.gate}") }
+    agents.join(lines.view_of(), "\n")
+}
+
+/// The title of the class's source `id`, or `id` when the class has no such source.
+pub fn source_title(ctx: agents.ClassContext, id: str) -> str {
+    for s in ctx.sources { if s.meta.id.text() == id { return s.meta.title.clone() } }
+    id.clone()
+}

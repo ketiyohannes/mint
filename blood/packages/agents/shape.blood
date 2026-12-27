@@ -1,0 +1,285 @@
+/// The shape of a structured answer: one value per job schema from which both the JSON schema a
+/// harness gets and the checks an answer must pass are made, so the two cannot disagree.
+///
+/// The checks are zod's, as mint's schemas use it: every key required (`nullable` where a value
+/// may be empty), unknown keys dropped, and an answer refused with the same issues, in the same
+/// order and words, because those words go back to the model when it is asked again. An answer
+/// is read as Electron reads it: bad UTF-8 as U+FFFD, a leading byte order mark dropped, and a
+/// duplicate key keeping its last value.
+namespace agents
+
+/// What a value must be.
+@derive(Eq, Show)
+pub enum Shape {
+    Str
+    /// Any finite number.
+    Number
+    /// A whole number in JavaScript's safe range.
+    Int
+    Bool
+    /// One of these words.
+    Words(Vec<str>)
+    List(agents.Shape)
+    /// Every field required, in this order.
+    Object(Vec<agents.Field>)
+    /// The value, or null.
+    Nullable(agents.Shape)
+}
+
+@derive(Eq, Show)
+pub struct Field {
+    pub name: str
+    pub shape: agents.Shape
+}
+
+pub fn field(name: str, move shape: agents.Shape) -> agents.Field { agents.Field { name: name.clone(), shape } }
+
+/// One place in an answer: a key, or an index into a list.
+@derive(Eq, Show)
+pub enum PathPart {
+    Key(str)
+    Index(u64)
+}
+
+/// Why an answer was refused, as zod says it.
+@derive(Eq, Show)
+pub struct Issue {
+    pub path: Vec<agents.PathPart>
+    /// `invalid_type`, `invalid_value`, `too_big` or `too_small`.
+    pub code: str
+    pub message: str
+}
+
+/// `questions.0.answer: Invalid input: ...`, or `(root): ...` for the whole answer.
+pub fn Issue.text(i: agents.Issue) -> str {
+    let at: str = ""
+    for k in 0..i.path.len() {
+        if k > 0 { at.push(".") }
+        match i.path[k] {
+            .Key(name) => at.push(name)
+            .Index(n) => at.push_u64(n)
+        }
+    }
+    "${if at.is_empty() { "(root)" } else { at }}: ${i.message}"
+}
+
+/// JavaScript's `Number.MAX_SAFE_INTEGER`.
+priv const MAX_SAFE: f64 = 9007199254740991.0
+
+/// The JSON schema a harness gets for this shape, as Electron's `toStrictJsonSchema` writes it:
+/// every object closed and every key required, `nullable` as `anyOf` with null.
+pub fn Shape.schema(s: agents.Shape) -> str {
+    let out: str = ""
+    put_schema(s, mut out)
+    out
+}
+
+priv fn put_schema(s: agents.Shape, mut out: str) {
+    match s {
+        .Str => out.push("{\"type\":\"string\"}")
+        .Number => out.push("{\"type\":\"number\"}")
+        .Int => out.push("{\"type\":\"integer\",\"minimum\":-9007199254740991,\"maximum\":9007199254740991}")
+        .Bool => out.push("{\"type\":\"boolean\"}")
+        .Words(words) => {
+            out.push("{\"type\":\"string\",\"enum\":[")
+            for i in 0..words.len() {
+                if i > 0 { out.push(",") }
+                out.push(agents.json_str(words[i]))
+            }
+            out.push("]}")
+        }
+        .List(item) => {
+            out.push("{\"type\":\"array\",\"items\":")
+            put_schema(item, mut out)
+            out.push("}")
+        }
+        .Object(fields) => {
+            out.push("{\"type\":\"object\",\"properties\":{")
+            for i in 0..fields.len() {
+                if i > 0 { out.push(",") }
+                out.push(agents.json_str(fields[i].name))
+                out.push(":")
+                put_schema(fields[i].shape, mut out)
+            }
+            out.push("},\"required\":[")
+            for i in 0..fields.len() {
+                if i > 0 { out.push(",") }
+                out.push(agents.json_str(fields[i].name))
+            }
+            out.push("],\"additionalProperties\":false}")
+        }
+        .Nullable(inner) => {
+            out.push("{\"anyOf\":[")
+            put_schema(inner, mut out)
+            out.push(",{\"type\":\"null\"}]}")
+        }
+    }
+}
+
+/// Reads an answer's JSON text as Electron does: invalid UTF-8 as U+FFFD and a leading byte
+/// order mark dropped (Node's `TextDecoder`), then `JSON.parse`. `.None` is text JSON.parse
+/// refuses. Blood also refuses nesting deeper than `std.json.MAX_DEPTH` (128), which JSON.parse
+/// reads: following it further would risk the stack, and no job's answer nests past six.
+pub fn read_json(bytes: [u8]) -> Option<std.json.Value> {
+    let text = std.text.from_utf8_lossy(bytes)
+    let body: view str = if text.starts_with("\u{FEFF}") { text[3..] } else { text[0..] }
+    let parsed = try { std.json.Value.parse(body)? }
+    match move parsed {
+        .Ok(v) => .Some(v)
+        .Err(_) => .None
+    }
+}
+
+/// Checks `v` (`.None`: the value is missing) as zod does. Gives the value zod gives back:
+/// fields in the shape's order, unknown keys dropped, numbers written as JavaScript writes them;
+/// or every issue, in zod's order.
+pub fn Shape.check(s: agents.Shape, v: Option<std.json.Value>) -> Result<std.json.Value, Vec<agents.Issue>> {
+    let issues: Vec<agents.Issue> = []
+    let path: Vec<agents.PathPart> = []
+    let out = check_at(s, v, mut path, mut issues)
+    if issues.is_empty() { .Ok(out) } else { .Err(issues) }
+}
+
+priv fn received(v: Option<std.json.Value>) -> str {
+    match v {
+        .None => "undefined"
+        .Some(x) => match x {
+            .Null => "null"
+            .Bool { .. } => "boolean"
+            .Str { .. } => "string"
+            .List { .. } => "array"
+            .Object { .. } => "object"
+            .Number { value } => {
+                let n = agents.number_of(value.text)
+                if n.is_nan() { "NaN" } else if n == std.f64.INFINITY { "Infinity" } else if n == 0.0 - std.f64.INFINITY { "-Infinity" } else { "number" }
+            }
+        }
+    }
+}
+
+priv fn refuse(mut issues: Vec<agents.Issue>, path: Vec<agents.PathPart>, code: str, message: str) -> std.json.Value {
+    issues.push(agents.Issue { path: path.clone(), code: code.clone(), message: message.clone() })
+    .Null
+}
+
+priv fn wrong_type(mut issues: Vec<agents.Issue>, path: Vec<agents.PathPart>, expected: str, v: Option<std.json.Value>) -> std.json.Value {
+    refuse(mut issues, path, "invalid_type", "Invalid input: expected $expected, received ${received(v)}")
+}
+
+priv fn check_at(s: agents.Shape, v: Option<std.json.Value>, mut path: Vec<agents.PathPart>, mut issues: Vec<agents.Issue>) -> std.json.Value {
+    match s {
+        .Str => if v is .Some(.Str { value }) { .Str { value: value.clone() } } else { wrong_type(mut issues, path, "string", v) }
+        .Bool => if v is .Some(.Bool { value }) { .Bool { value } } else { wrong_type(mut issues, path, "boolean", v) }
+        .Number => {
+            let .Some(.Number { value }) = v else { return wrong_type(mut issues, path, "number", v) }
+            let n = agents.number_of(value.text)
+            if !model.is_finite(n) { return wrong_type(mut issues, path, "number", v) }
+            .Number { value: std.json.Number { text: agents.js_number(n) } }
+        }
+        .Int => {
+            let .Some(.Number { value }) = v else { return wrong_type(mut issues, path, "number", v) }
+            let n = agents.number_of(value.text)
+            if !model.is_finite(n) { return wrong_type(mut issues, path, "number", v) }
+            if n.floor() != n { return wrong_type(mut issues, path, "int", v) }
+            if n > MAX_SAFE { return refuse(mut issues, path, "too_big", "Too big: expected int to be <=9007199254740991") }
+            if n < 0.0 - MAX_SAFE { return refuse(mut issues, path, "too_small", "Too small: expected int to be >=-9007199254740991") }
+            .Number { value: std.json.Number { text: agents.js_number(n) } }
+        }
+        .Words(words) => {
+            if v is .Some(.Str { value }) && words.contains(value) { return .Str { value: value.clone() } }
+            let listed: str = ""
+            for i in 0..words.len() {
+                if i > 0 { listed.push("|") }
+                listed.push(agents.json_str(words[i]))
+            }
+            refuse(mut issues, path, "invalid_value", "Invalid option: expected one of $listed")
+        }
+        .Nullable(inner) => if v is .Some(.Null) { .Null } else { check_at(inner, v, mut path, mut issues) }
+        .List(item) => {
+            let .Some(.List { items }) = v else { return wrong_type(mut issues, path, "array", v) }
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() {
+                path.push(.Index(i))
+                out.push(check_at(item, .Some(items[i].clone()), mut path, mut issues))
+                path.truncate(path.len() - 1)
+            }
+            .List { items: out }
+        }
+        .Object(fields) => {
+            let .Some(o) = v else { return wrong_type(mut issues, path, "object", v) }
+            if !o.is_object() { return wrong_type(mut issues, path, "object", v) }
+            let keys: Vec<str> = []
+            let values: Vec<std.json.Value> = []
+            for f in fields {
+                // The last of two equal keys counts, as in JSON.parse.
+                let given: Option<std.json.Value> = match o.get_view(f.name) {
+                    .Some(x) => .Some(x.to_owned())
+                    .None => .None
+                }
+                path.push(.Key(f.name.clone()))
+                values.push(check_at(f.shape, given, mut path, mut issues))
+                path.truncate(path.len() - 1)
+                keys.push(f.name.clone())
+            }
+            model.object_of(move keys, move values)
+        }
+    }
+}
+
+/// The number JSON text stands for, as JSON.parse reads it: past the largest double it is an
+/// infinity.
+pub fn number_of(text: str) -> f64 { std.num.parse_f64(text) ?? std.f64.NAN }
+
+/// `String(x)` for a finite number: the shortest digits that read back as `x`, laid out the way
+/// JavaScript lays them out (`1`, `0.5`, `1e+21`, `1e-7`).
+pub fn js_number(x: f64) -> str {
+    if x == 0.0 { return "0" }
+    let shortest: str = ""
+    shortest.push_f64_shortest(if x < 0.0 { 0.0 - x } else { x })
+    // The digits without a point, and where the point goes: x = 0.d1d2... times ten to `point`.
+    let cut = shortest.find("e") ?? shortest.len()
+    let exp: i64 = if cut < shortest.len() { std.num.parse_i64(shortest[cut + 1..].clone()) ?? 0 } else { 0 }
+    let mantissa: view str = shortest[0..cut]
+    let digits: str = ""
+    let point: i64 = 0
+    let seen_point = false
+    for i in 0..mantissa.len() {
+        let c = mantissa.byte(i)
+        if c == '.' {
+            seen_point = true
+            continue
+        }
+        if digits.is_empty() && c == '0' {
+            if seen_point { point -= 1 }
+            continue
+        }
+        digits.push(mantissa[i..i + 1])
+        if !seen_point { point += 1 }
+    }
+    while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+    point += exp
+    let k = digits.len().to_i64()
+    let out: str = if x < 0.0 { "-" } else { "" }
+    if k <= point && point <= 21 {
+        out.push(digits)
+        for _ in 0..(point - k).to_u64() { out.push("0") }
+    } else if 0 < point && point <= 21 {
+        out.push(digits[0..point.to_u64()])
+        out.push(".")
+        out.push(digits[point.to_u64()..])
+    } else if -6 < point && point <= 0 {
+        out.push("0.")
+        for _ in 0..(0 - point).to_u64() { out.push("0") }
+        out.push(digits)
+    } else {
+        let e = point - 1
+        out.push(digits[0..1])
+        if k > 1 {
+            out.push(".")
+            out.push(digits[1..])
+        }
+        out.push(if e > 0 { "e+" } else { "e-" })
+        out.push_u64(if e < 0 { (0 - e).to_u64() } else { e.to_u64() })
+    }
+    out
+}

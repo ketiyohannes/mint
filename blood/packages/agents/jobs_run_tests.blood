@@ -1,0 +1,134 @@
+/// `Job.run` and `TextJob.run` against src/main/jobs/run.ts: one retry with zod's words for what
+/// was wrong, the same final errors, and Stop during either try.
+namespace agents.jobs_run_tests
+
+/// What a canned agent answers, in order, and the requests it was given.
+@derive(Eq, Show)
+priv struct Canned {
+    answers: Vec<Result<str, agents.AgentError>> = []
+    asked: Vec<agents.Request> = []
+}
+
+/// An agent that gives canned answers, saying one piece to the learner for each.
+priv layer agents.Agent.Canned(move into: std.sync.Shared<std.sync.Mutex<agents.jobs_run_tests.Canned>>): agents.Agent needs { agents.Turn } {
+    fn run(req: agents.Request) -> agents.Answer fails { agents.AgentError } {
+        let next = std.sync.Shared.with_mutex(into) { mut c =>
+            c.asked.push(req.clone())
+            if c.answers.is_empty() { Result.Err(agents.AgentError.Failed { message: "no answer left" }) } else { c.answers.remove(0) ?? Result.Err(agents.AgentError.Failed { message: "no answer left" }) }
+        }
+        agents.Turn.say("piece")
+        match move next {
+            .Ok(text) => agents.Answer { text }
+            .Err(e) => fail e
+        }
+    }
+    fn check() -> agents.Check { agents.Check { ok: true, message: "" } }
+    fn models() -> Vec<model.ModelOption> fails { agents.AgentError } { [] }
+}
+
+priv const CTX: str = r#"{"dir":"/tmp/mint/classes/class_000000000001","meta":{"id":"class_000000000001","title":"Eigen","createdAt":"2026-01-05T09:00:00.000Z","updatedAt":"2026-01-05T09:00:00.000Z","stage":"active","mode":"course","mission":{"topic":"Eigen","why":"","successLooksLike":[],"constraints":[],"outOfScope":[]},"intake":{"timeline":"","timePerWeek":"","sessionLength":"","priorExperience":"","preferences":"","materialsMode":"own"},"trustedDomains":[],"hue":0},"sources":[],"curriculum":null,"contents":null,"quickCourse":null,"progress":{},"records":[],"glossary":[],"independence":{"level":0,"score":0,"defaultRung":3,"reason":"","history":[],"asks":0}}"#
+
+/// Runs `job` against `answers`, stopping the turn once `stop_after` answers were given.
+priv fn structured<A: agents.Structured + std.Json>(job: agents.Job<A>, answers: Vec<Result<str, agents.AgentError>>, stop_after: u64) -> (Result<A, agents.AgentError>, Vec<agents.Request>) {
+    let canned = std.sync.Shared.new_mutex(agents.jobs_run_tests.Canned { answers: answers.clone() })
+    let heard = std.sync.Shared.new_mutex(agents.Transcript {})
+    let r = provide { agents.Turn.Script(heard.share(), stop_after), agents.Agent.Canned(canned.share()) } { try { job.run()? } }
+    let asked = std.sync.Shared.with_mutex(canned) { mut c => c.asked.clone() }
+    std.sync.Shared.release_mutex(move canned)
+    std.sync.Shared.release_mutex(move heard)
+    (r, asked)
+}
+
+priv fn prose(job: agents.TextJob, answers: Vec<Result<str, agents.AgentError>>) -> Result<str, agents.AgentError> {
+    let canned = std.sync.Shared.new_mutex(agents.jobs_run_tests.Canned { answers: answers.clone() })
+    let heard = std.sync.Shared.new_mutex(agents.Transcript {})
+    let r = provide { agents.Turn.Script(heard.share(), std.u64.MAX), agents.Agent.Canned(canned.share()) } { try { job.run()? } }
+    std.sync.Shared.release_mutex(move canned)
+    std.sync.Shared.release_mutex(move heard)
+    r
+}
+
+priv const NOTE_HEAD: str = "\n\nYour previous answer did not match the required JSON schema ("
+priv const NOTE_TAIL: str = "). Return only valid JSON that matches the schema exactly."
+
+test "a structured answer that fits is returned at once, with no second request" {
+    let ctx = std.json.decode<agents.ClassContext>(CTX)?
+    let (r, asked) = structured(agents.diagnostic_questions(ctx), [.Ok("{\"questions\":[\"What is λ? 😀\"]}")], std.u64.MAX)
+    assert r == .Ok(agents.answer.DiagnosticQuestions { questions: ["What is λ? 😀"] })
+    assert asked.len() == 1 && asked[0] == agents.diagnostic_questions(ctx).request
+}
+
+test "an answer that does not fit is asked for once more, with zod's words for what was wrong" {
+    let ctx = std.json.decode<agents.ClassContext>(CTX)?
+    let job = agents.diagnostic_questions(ctx)
+    // Each note is the one run.ts writes from zod's issues for that answer (golden schemas.json).
+    let cases: Vec<(str, str)> = [
+        ("{}", "questions: Invalid input: expected array, received undefined"),
+        ("{\"questions\":\"x\"}", "questions: Invalid input: expected array, received string"),
+        ("null", "(root): Invalid input: expected object, received null"),
+        ("[]", "(root): Invalid input: expected object, received array"),
+        ("Sorry, here is prose.", "(root): Invalid input: expected object, received undefined"),
+    ]
+    for (bad, words) in cases {
+        let (r, asked) = structured(job, [.Ok(bad.clone()), .Ok("{\"questions\":[\"Q\"]}")], std.u64.MAX)
+        assert r == .Ok(agents.answer.DiagnosticQuestions { questions: ["Q"] })
+        assert asked.len() == 2
+        let want = job.request.clone()
+        want.prompt = "${job.request.prompt}$NOTE_HEAD$words$NOTE_TAIL"
+        assert asked[1] == want
+    }
+}
+
+test "the note names at most six of what was wrong, in zod's order" {
+    let ctx = std.json.decode<agents.ClassContext>(CTX)?
+    let job = agents.make_quiz(ctx, "eigen")
+    let bad = "{\"title\":1,\"questions\":[{\"prompt\":1,\"options\":1,\"answer\":\"x\",\"explanation\":1},{\"prompt\":2}]}"
+    let issues = match agents.Structured.shape<agents.answer.Quiz>().check(agents.read_json(std.bytes.of_str(bad).view_of())) {
+        .Ok(_) => []
+        .Err(i) => i
+    }
+    assert issues.len() > 6
+    let words: Vec<str> = []
+    for i in 0..6 { words.push(issues[i].text()) }
+    let (r, asked) = structured(job, [.Ok(bad.clone()), .Ok(bad.clone())], std.u64.MAX)
+    assert r == .Err(agents.AgentError.InvalidOutput { message: "The tutor returned an answer mint could not use. Please try again." })
+    assert asked.len() == 2 && asked[1].prompt == "${job.request.prompt}$NOTE_HEAD${agents.join(words.view_of(), "; ")}$NOTE_TAIL"
+    assert !asked[1].prompt.contains(issues[6].text())
+}
+
+test "a second answer that does not fit fails with run.ts's words, and the retry repeats the job's own prompt" {
+    let ctx = std.json.decode<agents.ClassContext>(CTX)?
+    let job = agents.diagnostic_questions(ctx)
+    let (r, asked) = structured(job, [.Ok("{}"), .Ok("{\"questions\":\"x\"}"), .Ok("{\"questions\":[\"never asked\"]}")], std.u64.MAX)
+    assert r == .Err(agents.AgentError.InvalidOutput { message: "The tutor returned an answer mint could not use. Please try again." })
+    assert agents.UNUSABLE == "The tutor returned an answer mint could not use. Please try again."
+    assert asked.len() == 2 && asked[1].prompt.starts_with("${job.request.prompt}$NOTE_HEAD") && !asked[1].prompt.contains("${NOTE_TAIL}$NOTE_HEAD")
+}
+
+test "Stop during either try ends the job as stopped" {
+    let ctx = std.json.decode<agents.ClassContext>(CTX)?
+    let job = agents.diagnostic_questions(ctx)
+    // Stopped while the first answer, which does not fit, came in: no second request.
+    let (first, asked) = structured(job, [.Ok("{}"), .Ok("{\"questions\":[\"Q\"]}")], 1)
+    assert first == .Err(agents.AgentError.Stopped) && asked.len() == 1
+    // The harness reports the stop on the first try.
+    let (harness, once) = structured(job, [.Err(agents.AgentError.Stopped), .Ok("{\"questions\":[\"Q\"]}")], std.u64.MAX)
+    assert harness == .Err(agents.AgentError.Stopped) && once.len() == 1
+    // Stopped during the second try.
+    let (second, twice) = structured(job, [.Ok("{}"), .Err(agents.AgentError.Stopped)], std.u64.MAX)
+    assert second == .Err(agents.AgentError.Stopped) && twice.len() == 2
+    // An answer that fits is kept even when Stop came as it arrived, as run.ts returns it.
+    let (kept, _) = structured(job, [.Ok("{\"questions\":[\"Q\"]}")], 1)
+    assert kept == .Ok(agents.answer.DiagnosticQuestions { questions: ["Q"] })
+}
+
+test "a prose answer is trimmed, an empty one fails with run.ts's words, and other failures pass through" {
+    let ctx = std.json.decode<agents.ClassContext>(CTX)?
+    let note = std.json.decode<model.NoteDoc>("{\"id\":\"note_000000000011\",\"classId\":\"class_000000000001\",\"kind\":\"note\",\"title\":\"Mine\",\"body\":\"Short.\",\"authoredBy\":\"learner\",\"createdAt\":\"2026-01-05T09:00:00.000Z\",\"updatedAt\":\"2026-01-05T09:00:00.000Z\"}")?
+    let job = agents.review_note(ctx, note)
+    assert prose(job, [.Ok(" \n\u{a0}Good note. 😀\u{3000}\n")]) == .Ok("Good note. 😀")
+    assert prose(job, [.Ok(" \n\t\u{feff}")]) == .Err(agents.AgentError.InvalidOutput { message: "The tutor returned an empty answer. Please try again." })
+    assert agents.EMPTY == "The tutor returned an empty answer. Please try again."
+    assert prose(job, [.Err(agents.AgentError.Auth { message: "Log in." })]) == .Err(agents.AgentError.Auth { message: "Log in." })
+    assert prose(job, [.Err(agents.AgentError.Stopped)]) == .Err(agents.AgentError.Stopped)
+}

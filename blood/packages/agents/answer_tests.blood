@@ -1,0 +1,132 @@
+/// Every job schema against what Electron's zod schema answers (blood/golden/answers, from
+/// JSON.parse and zod through `XSchema.safeParse` and `XSchema.fromText`).
+namespace agents.answer_tests
+
+priv const SCHEMAS: str = "src/main/jobs/schemas.ts"
+
+priv fn path_value(path: Vec<agents.PathPart>) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for p in path {
+        match p {
+            .Key(k) => out.push(std.json.Value.Str { value: k.clone() })
+            .Index(i) => out.push(std.json.Value.from_u64(i))
+        }
+    }
+    std.json.Value.List { items: out }
+}
+
+/// The answer as the recorder writes it: `{"accepts": value}` or `{"refuses": [issues]}`.
+priv fn recorded(r: Result<std.json.Value, Vec<agents.Issue>>) -> std.json.Value {
+    let o = std.json.object()
+    match r {
+        .Ok(v) => o.push("accepts", v)
+        .Err(issues) => {
+            let list = std.buf.new<std.json.Value>()
+            for i in issues {
+                let x = std.json.object()
+                x.push("path", path_value(i.path))
+                x.push("code", std.json.Value.Str { value: i.code.clone() })
+                x.push("message", std.json.Value.Str { value: i.message.clone() })
+                list.push(x.finish())
+            }
+            o.push("refuses", std.json.Value.List { items: list })
+        }
+    }
+    o.finish()
+}
+
+priv fn base64(v: std.json.Value) -> Vec<u8> {
+    let text = if v.get_view("v") is .Some(t) { t.as_str() ?? "" } else { "" }
+    std.enc.base64_decode_vec(std.bytes.of_str(text).view_of(), .Standard) ?? []
+}
+
+/// How deep the text's arrays and objects nest.
+priv fn nesting(bytes: [u8]) -> u64 {
+    let depth: u64 = 0
+    let most: u64 = 0
+    let in_str = false
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if in_str {
+            if c == '\\' { i += 1 } else if c == '"' { in_str = false }
+        } else if c == '"' {
+            in_str = true
+        } else if c == '[' || c == '{' {
+            depth += 1
+            most = std.num.max(most, depth)
+        } else if (c == ']' || c == '}') && depth > 0 {
+            depth -= 1
+        }
+        i += 1
+    }
+    most
+}
+
+/// A value the shape accepts decodes to the strict type and encodes back to the same JSON, so
+/// the type and the shape name the same fields, words and kinds of value.
+priv fn check_type<A: agents.Structured + std.Json>(name: str, v: std.json.Value) needs { std.r#test.Asserts } {
+    let back = try {
+        let a = std.json.decode<A>(v.encode())?
+        let again = agents.Structured.shape<A>().check(.Some(std.json.Value.parse(std.json.encode(a))?))
+        match again {
+            .Ok(x) => x
+            .Err(_) => std.json.Value.Null
+        }
+    }
+    if back != .Ok(v.clone()) { std.r#test.fail_msg("$name: the type does not hold ${v.encode()}") }
+}
+
+/// Every recorded answer for one schema: its JSON schema text, each value, and each raw text.
+priv fn agree<A: agents.Structured + std.Json>(name: str, texts: bool) -> u64 needs { std.sys.Fs, std.r#test.Asserts } {
+    let shape = agents.Structured.shape<A>()
+    let want_schema = replay.constant(SCHEMAS, name)
+    let got_schema = std.json.Value.parse(shape.schema()) ?? std.json.Value.Null
+    if got_schema != want_schema { std.r#test.fail_msg("$name: schema ${shape.schema()}, Electron's ${want_schema.encode()}") }
+    let n: u64 = 0
+    for c in replay.cases(SCHEMAS, "$name.safeParse") {
+        let got = recorded(shape.check(.Some(c.args[0].clone())))
+        if c.returns != .Some(got.clone()) { std.r#test.fail_msg("$name.safeParse ${c.args[0].encode()}: mint ${got.encode()}, Electron ${(c.returns ?? .Null).encode()}") }
+        if got.get_view("accepts") is .Some(v) { check_type<A>(name, v.to_owned()) }
+        n += 1
+    }
+    if texts {
+        for c in replay.cases(SCHEMAS, "$name.fromText") {
+            let bytes = base64(c.args[0])
+            let read = agents.read_json(bytes.view_of())
+            match read {
+                // The one difference left: nesting past Blood's limit is refused, where JSON.parse reads it.
+                .None => if c.throws.is_none() && nesting(bytes.view_of()) <= std.json.MAX_DEPTH { std.r#test.fail_msg("$name.fromText ${std.text.from_utf8_lossy(bytes.view_of())}: mint cannot read it, Electron ${(c.returns ?? .Null).encode()}") }
+                .Some(v) => {
+                    let got = recorded(shape.check(.Some(v)))
+                    if c.returns != .Some(got.clone()) { std.r#test.fail_msg("$name.fromText ${std.text.from_utf8_lossy(bytes.view_of())}: mint ${got.encode()}, Electron ${(c.returns ?? c.throws ?? .Null).encode()}") }
+                }
+            }
+            n += 1
+        }
+    }
+    n
+}
+
+test "[F-031.1] Every job schema accepts and refuses what Electron's zod schema does, including the 14 known JSON differences" {
+    provide { std.sys.Host } {
+        let n: u64 = 0
+        n += agree<agents.answer.SourceProposals>("SourceProposalsSchema", false)
+        n += agree<agents.answer.DiagnosticQuestions>("DiagnosticQuestionsSchema", false)
+        n += agree<agents.answer.DiagnosticResult>("DiagnosticResultSchema", false)
+        n += agree<agents.answer.Curriculum>("CurriculumSchema", true)
+        n += agree<agents.answer.Brief>("BriefSchema", false)
+        n += agree<agents.answer.CheckPrompt>("CheckPromptSchema", false)
+        n += agree<agents.answer.Verdict>("VerdictSchema", false)
+        n += agree<agents.answer.Wrap>("WrapSchema", false)
+        n += agree<agents.answer.GlossaryCheck>("GlossaryCheckSchema", false)
+        n += agree<agents.answer.Diagram>("DiagramSchema", true)
+        n += agree<agents.answer.ReferenceDraft>("ReferenceDraftSchema", true)
+        n += agree<agents.answer.IntakeQuestions>("IntakeQuestionsSchema", false)
+        n += agree<agents.answer.Quiz>("QuizSchema", true)
+        n += agree<agents.answer.Exercise>("ExerciseSchema", false)
+        n += agree<agents.answer.Contents>("ContentsSchema", false)
+        n += agree<agents.answer.QuickPlan>("QuickPlanSchema", false)
+        assert n == 593
+    }
+}
