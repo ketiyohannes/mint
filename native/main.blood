@@ -36,7 +36,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             // `Keychain.Live` keeps the Keychain it was provided with; everything inside sees the
             // in-memory copy.
             provide { Keychain.Live } {
-                provide { ui.desktop.CredentialHost.Memory, mint.sources.PdfKitSys, mint.sources.PdfReader.Native, mint.platform.NativeHost } { run_window() }
+                provide { ui.desktop.CredentialHost.Memory, mint.sources.PdfKitSys, mint.sources.PdfReader.Native, mint.platform.NativeHost, mint.ui.TextHost } { run_window() }
             }
         }
     }
@@ -204,13 +204,15 @@ priv struct Hosted { main: u64, lesson: u64, panel: u64 }
 
 /// Moves the native views of every window to where its last frame drew their slots, and removes
 /// those of a window that closed.
-priv fn host_views(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut hosted: Hosted) needs { mint.platform.NativeHost } {
-    hosted.main = host_window(mut r, Win.Main, hosted.main)
-    hosted.lesson = host_window(mut r, Win.Lesson, hosted.lesson)
-    hosted.panel = host_window(mut r, Win.Panel, hosted.panel)
+priv fn host_views(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, mut hosted: Hosted) needs { mint.platform.NativeHost, mint.ui.TextHost, ui.WindowHost } {
+    hosted.main = host_window(mut r, mut s, Win.Main, hosted.main)
+    hosted.lesson = host_window(mut r, mut s, Win.Lesson, hosted.lesson)
+    hosted.panel = host_window(mut r, mut s, Win.Panel, hosted.panel)
 }
 
-priv fn host_window(mut r: ui.app.Runner<Win, mint.ui.Msg>, w: Win, was: u64) -> u64 needs { mint.platform.NativeHost } {
+/// Places a window's native views where its last frame drew their slots, then syncs the text views
+/// with the screen every turn: typing reaches the state, and box requests reach the views.
+priv fn host_window(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, w: Win, was: u64) -> u64 needs { mint.platform.NativeHost, mint.ui.TextHost, ui.WindowHost } {
     let handle = r.window_handle(w)
     if was != 0 && was != handle {
         let _ = mint.platform.drop_window(was)
@@ -218,20 +220,23 @@ priv fn host_window(mut r: ui.app.Runner<Win, mint.ui.Msg>, w: Win, was: u64) ->
     if handle == 0 {
         return 0
     }
-    let changed = was != handle
-    let placements: Vec<ui.engine.SurfacePlacement> = []
+    let texts: Vec<mint.ui.Msg> = []
     if r.find_slot(w) is .Some(ix) {
         let leased = r.take_slot(ix)
         if move leased is .Some(lw) {
-            changed = changed || lw.session.scene.surfaces_changed()
-            for at in lw.session.scene.surfaces() {
-                placements.push(at)
+            if was != handle || lw.session.scene.surfaces_changed() {
+                let placements: Vec<ui.engine.SurfacePlacement> = []
+                for at in lw.session.scene.surfaces() {
+                    placements.push(at)
+                }
+                let _ = mint.platform.place_surfaces(handle, placements.view_of())
             }
+            texts = mint.ui.text_turn(lw.session.scene, handle, mut s, { st, mut v => draw_window(w, st, mut v) })
             r.restore_slot(ix, move lw)
         }
     }
-    if changed {
-        let _ = mint.platform.place_surfaces(handle, placements.view_of())
+    for m in move texts {
+        let _ = r.send(mut s, w, move m, mint.ui.update)
     }
     handle
 }
@@ -259,7 +264,7 @@ priv fn keychain_refusal(key: str) -> Option<str> needs { Keychain, ui.desktop.C
     .None
 }
 
-priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, http.Client, Keychain, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.desktop.Host, ui.WindowHost, mint.platform.NativeHost } {
+priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, http.Client, Keychain, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.desktop.Host, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost } {
     let .Some(dir) = data_dir() else {
         return 1
     }
@@ -289,7 +294,7 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
         mint.app.with_workers(dir, p) {
             flush(mut s, p, mut io_pending)
             while turn(mut r, mut s, p, mut deltas, mut io_pending) {
-                host_views(mut r, mut hosted)
+                host_views(mut r, mut s, mut hosted)
                 if s.local.picking_folder {
                     let picked = pick_folder()
                     let _ = r.send(mut s, Win.Main, mint.ui.Msg.FolderPicked(picked), mint.ui.update)
