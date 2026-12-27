@@ -308,8 +308,19 @@ pub const TEXT_KEY_DELETE: u32 = 51
 pub const TEXT_KEY_ESCAPE: u32 = 53
 pub const TEXT_KEY_DOWN: u32 = 125
 pub const TEXT_KEY_UP: u32 = 126
+pub const TEXT_KEY_SPACE: u32 = 49
+pub const TEXT_KEY_LEFT_BRACKET: u32 = 33
+pub const TEXT_KEY_RIGHT_BRACKET: u32 = 30
+pub const TEXT_KEY_PAGE_DOWN: u32 = 121
+pub const TEXT_KEY_RIGHT: u32 = 124
 pub const TEXT_MOD_SHIFT: u32 = 1
 pub const TEXT_MOD_CMD: u32 = 2
+pub const TEXT_MOD_ALT: u32 = 4
+pub const TEXT_MOD_CTRL: u32 = 8
+
+/// What `TextHost.code_info` says about a language. Keep in step with `INFO_*` in `textview_darwin.m`.
+priv const INFO_GRAMMAR: u32 = 1
+priv const INFO_DOLLAR: u32 = 2
 
 priv const FLAG_CODE: u32 = 1
 priv const FLAG_SUBMIT_ON_ENTER: u32 = 2
@@ -326,6 +337,9 @@ pub const CODE_EDITOR_LINE: f32 = 19.4
 /// The narrowest a code editor's line-number gutter gets, as wide as it is while the code is under
 /// ten lines. Keep in step with `GUTTER_MIN` in `textview_darwin.m`.
 pub const CODE_GUTTER_MIN: f32 = 20.0
+/// The fold gutter after the line numbers, one marker wide. Keep in step with `FOLD_GUTTER` in
+/// `textview_darwin.m`.
+pub const CODE_FOLD_GUTTER: f32 = 10.0
 
 /// The AppKit text views of `platform/darwin/textview_darwin.m`. They live in the window's slots,
 /// so like `NativeHost` this is main-thread only. The last group drives a view as a learner
@@ -338,6 +352,7 @@ pub extern service TextHost {
     fn poll(handle: u64, slot: u32) -> u32 = "mint_text_poll"
     fn height(handle: u64, slot: u32) -> f32 = "mint_text_height"
     fn colour(handle: u64, slot: u32, runs: [u32]) -> i32 = "mint_text_colour"
+    fn code_info(handle: u64, slot: u32, flags: u32, folds: [u32], quiet: [u32], words: [u8], defs: [u8]) -> i32 = "mint_text_code_info"
     fn colour_at(handle: u64, slot: u32, at: u64) -> u32 = "mint_text_colour_at"
     fn focus(handle: u64, slot: u32) -> i32 = "mint_text_focus"
     fn use_pasteboard(name: [u8]) -> i32 = "mint_text_use_pasteboard"
@@ -349,10 +364,17 @@ pub extern service TextHost {
     fn key(handle: u64, slot: u32, key: u32, mods: u32) -> i32 = "mint_text_key"
     fn select(handle: u64, slot: u32, start: u64, len: u64) -> i32 = "mint_text_select"
     fn undo(handle: u64, slot: u32) -> i32 = "mint_text_undo"
+    fn check(handle: u64, slot: u32) -> i32 = "mint_text_check"
     fn selection(handle: u64, slot: u32, mut start: u64, mut len: u64) -> i32 = "mint_text_selection"
     fn brackets(handle: u64, slot: u32, mut out: [u64]) -> i32 = "mint_text_brackets"
     fn gutter(handle: u64, slot: u32, mut out: [u64]) -> i32 = "mint_text_gutter"
     fn find_shown(handle: u64, slot: u32) -> i32 = "mint_text_find_shown"
+    fn matches(handle: u64, slot: u32, mut out: [u64]) -> i32 = "mint_text_matches"
+    fn marker(handle: u64, slot: u32, line: u64) -> i32 = "mint_text_marker"
+    fn click_fold(handle: u64, slot: u32, line: u64) -> i32 = "mint_text_click_fold"
+    fn click_placeholder(handle: u64, slot: u32, at: u64) -> i32 = "mint_text_click_placeholder"
+    fn completions(handle: u64, slot: u32, mut out: [u8], mut len: u64, mut picked: u64) -> i32 = "mint_text_completions"
+    fn click_completion(handle: u64, slot: u32, index: u64) -> i32 = "mint_text_click_completion"
     fn font_family(handle: u64, slot: u32, mut out: [u8], mut len: u64) -> i32 = "mint_text_font_family"
     fn snapshot(handle: u64, slot: u32, path: [u8]) -> i32 = "mint_text_snapshot"
 }
@@ -386,8 +408,8 @@ pub fn text_box(mut v: ui.View<Msg>, t: TextLocal, f: Frame, spec: TextSpec, w: 
         if spec.placeholder.len() > 0 && box_value(t, spec).is_empty() {
             let (ix, iy) = insets(spec)
             // AppKit starts a line a few points in from the inset (the line fragment padding), and
-            // code after its gutter, which is at its narrowest while the editor is empty.
-            let gutter = if spec.code { CODE_GUTTER_MIN } else { 0.0 }
+            // code after its gutters, the numbers at their narrowest while the editor is empty.
+            let gutter = if spec.code { CODE_GUTTER_MIN + CODE_FOLD_GUTTER } else { 0.0 }
             let face = if spec.code { FACE_CODE } else { FACE_SANS }
             let _ = v.paint_text(spec.placeholder, ui.PaintText { at: ui.Rect.new(gutter + ix + line_padding(spec), iy, 4000.0, spec.font_size * 1.4), color: l.muted, font: ui.Font.sized(spec.font_size, face) })
         }
@@ -570,8 +592,10 @@ priv fn sync_box(handle: u64, mut s: Screen, spec: TextSpec, events: u32, colors
         recolour = true
     }
     if spec.code && recolour {
-        let runs = colour_runs(text_value(s.text, spec.key), spec.language, look)
+        let code = text_value(s.text, spec.key)
+        let runs = colour_runs(code, spec.language, look)
         let _ = TextHost.colour(handle, spec.slot, runs.view_of())
+        send_code_info(handle, spec.slot, code, spec.language)
     }
     let h = TextHost.height(handle, spec.slot)
     let had = s.text.heights.get_cloned(spec.key) ?? -1.0
@@ -603,6 +627,38 @@ priv fn sync_box(handle: u64, mut s: Screen, spec: TextSpec, events: u32, colors
     if (events & TEXT_EV_TAB) != 0 {
         for m in spec.on_tab { out.push(m.clone()) }
     }
+}
+
+/// Tells a code view where its folds are, what to complete and where to stay quiet, from its text.
+priv fn send_code_info(handle: u64, slot: u32, code: str, language: str) needs { TextHost } {
+    let folds: Vec<u32> = []
+    for (a, b) in code_folds(code, language) {
+        folds.push(a.to_u32())
+        folds.push(b.to_u32())
+    }
+    let quiet: Vec<u32> = []
+    for (a, b) in code_quiet(code, language) {
+        quiet.push(a.to_u32())
+        quiet.push(b.to_u32())
+    }
+    let words = std.bytes.Bytes.new()
+    let first = true
+    for c in code_completions(code, language) {
+        if !first {
+            words.push_byte(0x1e)
+        }
+        first = false
+        words.push_str(c.label)
+        words.push_byte(0x1f)
+        words.push_str(c.kind)
+        words.push_byte(0x1f)
+        words.push_str(c.detail)
+        words.push_byte(0x1f)
+        words.push_str(c.apply)
+    }
+    let grammar = if code_grammar_completes(language) { INFO_GRAMMAR } else { 0 }
+    let dollar = if language == "javascript" || language == "typescript" || language == "go" { INFO_DOLLAR } else { 0 }
+    let _ = TextHost.code_info(handle, slot, grammar | dollar, folds.view_of(), quiet.view_of(), words.view_of(), std.bytes.of_str(code_definition_words(language)).view_of())
 }
 
 /// The view's text, or `None` when there is no view.
@@ -639,11 +695,15 @@ priv fn system_turn(t: TextLocal, copied_ms: u64, mut out: Vec<Msg>) needs { Tex
 }
 
 /// A view's colours as sRGB floats, in the shim's `COLOR_*` order: text, caret, selection, then a
-/// code editor's gutter numbers, caret line and bracket match (fill and edge), as mint's
-/// CodeMirror theme has them.
+/// code editor's gutter numbers, caret line, bracket match (fill and edge), selection matches, fold
+/// placeholder (fill, text, edge), completion list (fill, edge, pick, pick text, shadow) and snippet
+/// fields, as mint's CodeMirror theme has them.
 priv fn view_colors(l: Look) -> Vec<f32> {
     let out: Vec<f32> = []
-    for c in [l.text, l.text, l.accent.with_alpha(0.25), l.muted, l.surface_3.with_alpha(l.surface_3.a * 0.6), l.accent.with_alpha(0.28), l.accent.with_alpha(0.55)] {
+    let shadow = ui.Color { r: 0.0, g: 0.0, b: 0.0, a: if l.dark { 0.45 } else { 0.07 } }
+    // `.cm-snippetField`: #00000022 on light palettes, #ffffff22 on dark ones.
+    let field = if l.dark { ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 0.133 } } else { ui.Color { r: 0.0, g: 0.0, b: 0.0, a: 0.133 } }
+    for c in [l.text, l.text, l.accent.with_alpha(0.25), l.muted, l.surface_3.with_alpha(l.surface_3.a * 0.6), l.accent.with_alpha(0.28), l.accent.with_alpha(0.55), l.accent.with_alpha(0.22), l.surface_3, l.fg_2, l.border_strong, l.surface, l.border_strong, l.primary, l.primary_fg, shadow, field] {
         out.push(ui.linear_to_srgb_u8(c.r).to_f32() / 255.0)
         out.push(ui.linear_to_srgb_u8(c.g).to_f32() / 255.0)
         out.push(ui.linear_to_srgb_u8(c.b).to_f32() / 255.0)
