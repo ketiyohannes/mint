@@ -1,8 +1,183 @@
 namespace mint.ui
 
-// The lesson in a window of its own. Owned by U12.
+// The lesson in a window of its own (`LessonWindow.tsx` in `Popout.tsx`): a head with what the
+// lesson is and where, and the button that puts it back; under it the lesson, or what the Study
+// tab shows without one. It draws the one `Screen` the main window draws, so a draft typed here is
+// the draft the dock shows once the lesson is back.
+// Also the windows' part of the window loop: declaring the detached windows, putting a reopened
+// window where it was, and noticing where the learner moved it.
+
+/// The head's left padding: room for the traffic lights (`.popout-view .pane-head`).
+pub const POPOUT_LIGHTS: f32 = 78.0
+/// How wide the lesson gets in a wide window (`.lesson-window-body > .panel-pad`).
+priv const LESSON_WINDOW_MAX: f32 = 780.0
+priv const LESSON_WINDOW_PAD: f32 = 14.0
 
 pub fn lesson_window(s: Screen, mut v: ui.View<Msg>) {
     let f = frame_of(s)
-    v.rect("lesson-window", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(f.look.bg) }) })
+    let l = f.look
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(l.bg), color: .Some(l.text) }) }) { mut v =>
+        v.col("lesson-window", ui.Box { h: .Fill }) { mut v =>
+            if s.app.open_class_index() is .Some(ci) {
+                let d = s.app.loaded[ci].clone()
+                let session = s.app.open_lesson()
+                lesson_window_head(s, f, d, session, mut v)
+                lesson_window_body(s, f, d, session, mut v)
+            } else {
+                // A window whose class went away is on its way out.
+                v.col("empty", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 40.0) }) { mut v =>
+                    if s.app.open_class_id.is_some() {
+                        spinner(mut v, "spinner", 14.0, l.muted)
+                    }
+                }
+            }
+        }
+        confirm_dialog(s, f, mut v)
+        toasts(s, f, mut v)
+    }
+}
+
+/// The head (`.pane-head`): the study icon, "Lesson" or "Review" and the topic (the class without
+/// a lesson), then where the lesson is and the button that puts it back.
+priv fn lesson_window_head(s: Screen, f: Frame, d: mint.app.ClassData, session: Option<mint.model.Session>, mut v: ui.View<Msg>) {
+    let l = f.look
+    let vp = v.vp()
+    let st = v.style(ui.Style { bg: .Some(l.bg) })
+    v.row("head", ui.Box { h: .Fixed(HEAD_HEIGHT), align: .Center, gap: 4.0, pad: ui.Insets { left: POPOUT_LIGHTS, right: 10.0 }, style: st }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 100000.0, 1.0), fill: l.border, pin_y: .End })
+        let where_text = if session is .Some(x) { mint.app.lesson_where(x, s.app.settings.study_depth) } else { "" }
+        let where_w = if where_text.is_empty() { 0.0 } else { v.measure_text(where_text, ui.Font.sized(11.5, FACE_SANS)) + 18.0 + 4.0 }
+        let room = std.num.max(40.0, vp.w - POPOUT_LIGHTS - 10.0 - 15.0 - 7.0 - 46.0 - where_w - 30.0 - 16.0)
+        v.row("crumbs", ui.Box { w: .Hug, align: .Center, gap: 7.0 }) { mut v =>
+            icon(mut v, "icon", .Study, 15.0, l.fg_2)
+            let review = session is .Some(x) && x.kind == .Review
+            v.text("kind", if review { "Review" } else { "Lesson" }, v.style(type_of(l.muted, 11.5, .Regular)))
+            if session is .Some(x) {
+                let topic = mint.learning.find_topic(d.state.curriculum, x.topic_id)
+                line_text(mut v, "title", if topic is .Some(t) { t.title.clone() } else { "Lesson" }, type_of(l.fg, 13.0, .Semibold), room)
+            } else {
+                line_text(mut v, "title", d.meta.title, type_of(l.fg_2, 12.5, .Regular), room)
+            }
+        }
+        v.space()
+        if !where_text.is_empty() {
+            let pill = v.style(ui.Style { bg: .Some(l.surface), border_w: 1.0, border: .Some(l.border), radius: 99.0, pad: ui.Insets.xy(8.0, 2.0) })
+            v.row("where", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
+                v.text("text", where_text, v.style(type_of(l.fg_2, 11.5, .Regular)))
+            }
+        }
+        icon_btn(mut v, "lesson-window-dock", .PopIn, 15.0, l, .Ready, Msg.App(.Windows(.Attach(.Lesson))))
+        v.describe(0, "Put the lesson back in the main window")
+    }
+}
+
+/// The lesson, as wide as the window up to `LESSON_WINDOW_MAX` and centred; without one, the
+/// Study tab's list of open lessons and the next one.
+priv fn lesson_window_body(s: Screen, f: Frame, d: mint.app.ClassData, session: Option<mint.model.Session>, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let width = std.num.max(200.0, std.num.min(LESSON_WINDOW_MAX, vp.w) - 2.0 * LESSON_WINDOW_PAD)
+    v.scroll("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("center", ui.Box { justify: .Center, pad: ui.Insets.all(LESSON_WINDOW_PAD) }) { mut v =>
+            if session is .Some(x) {
+                lesson_body(s, f, d, x, width, true, mut v)
+            } else {
+                study_idle(f, d, width, mut v)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The window loop's part
+// ---------------------------------------------------------------------------------------------
+
+/// Declares the window of each part that is in one: at its saved size, and at its saved place
+/// while it opens.
+pub fn popout_shell<W: std.Copy + std.Eq + std.Storable>(s: Screen, mut sh: ui.app.Shell<W, Msg>, lesson: W, panel: W) {
+    let look = look_for(s.app.settings.theme, s.system_dark)
+    let class_title: Option<str> = if s.app.open_class_index() is .Some(ci) { .Some(s.app.loaded[ci].meta.title.clone()) } else { .None }
+    let parts: [(mint.model.PopoutKind, W); 2] = [(.Lesson, lesson), (.Panel, panel)]
+    for part in parts {
+        let kind = part.0
+        if !s.app.windows.detached(kind) {
+            continue
+        }
+        let w = s.app.windows
+        let size = mint.app.popout_size(kind)
+        let (width, height) = w.open_size(kind)
+        let origin: Option<ui.app.Point> = w.place_for(kind).map({ move xy => ui.app.Point.new(xy.0.to_f32(), xy.1.to_f32()) })
+        sh.window_with(part.1, mint.app.popout_title(kind, class_title), ui.app.WindowSpec {
+            kind: .Standard {
+                initial_size: ui.app.Size.new(width.to_f32(), height.to_f32()),
+                initial_origin: origin,
+                min: .Some(ui.app.Size.new(size.min_width.to_f32(), size.min_height.to_f32())),
+            },
+            theme: look.kit(),
+            capacity: 8192,
+        })
+        // Closing the window puts the part back in the main window.
+        sh.on_close(Msg.App(.Windows(.Attach(kind))))
+    }
+}
+
+/// After each turn: quits once the main window is closed (the parts reopen at the next start), puts
+/// the parts back when their class goes, ends the placing of windows that have opened, and sends
+/// `Moved` for a window that kept still somewhere new.
+pub fn popout_turn<W: std.Copy + std.Eq + std.Storable>(mut r: ui.app.Runner<W, Msg>, main: W, lesson: W, panel: W, mut s: Screen) needs { ui.WindowHost, std.sys.Clock } {
+    let away = s.app.windows.lesson_detached || s.app.windows.panel_detached
+    if !away {
+        s.app.windows.class_shown = s.app.open_class_id.clone()
+        return
+    }
+    if !r.is_open(main) && !r.has_open_error(main) {
+        r.request_quit()
+        return
+    }
+    if s.app.windows.class_shown.is_some() && s.app.open_class_id.is_none() {
+        let _ = r.send(mut s, main, Msg.App(.Windows(.Attach(.Lesson))), update)
+        let _ = r.send(mut s, main, Msg.App(.Windows(.Attach(.Panel))), update)
+        s.app.windows.class_shown = .None
+        return
+    }
+    s.app.windows.class_shown = s.app.open_class_id.clone()
+    let now_ns = std.sys.Clock.wall().ns.to_u64()
+    let parts: [(mint.model.PopoutKind, W); 2] = [(.Lesson, lesson), (.Panel, panel)]
+    for part in parts {
+        let kind = part.0
+        let w = part.1
+        if !s.app.windows.detached(kind) || !r.is_open(w) {
+            continue
+        }
+        // The runner put the window at its place as it opened; the place stops being asked for so
+        // a later resize does not pull the window back there.
+        if s.app.windows.placing.contains(kind) {
+            let _ = r.send(mut s, main, Msg.App(.Windows(.Placed(kind))), update)
+            continue
+        }
+        let .Some(bounds) = popout_bounds(mut r, w) else {
+            continue
+        }
+        if s.app.windows.settled(kind, bounds, now_ns) {
+            let _ = r.send(mut s, main, Msg.App(.Windows(.Moved { kind, bounds })), update)
+        }
+    }
+}
+
+/// Where window `w` is and how big, when the platform tells.
+priv fn popout_bounds<W: std.Copy + std.Eq + std.Storable>(mut r: ui.app.Runner<W, Msg>, w: W) -> Option<mint.model.WindowBounds> needs { ui.WindowHost } {
+    let .Some(info) = r.window(w) else {
+        return .None
+    }
+    let origin: Option<(f32, f32)> = .None
+    if r.find_slot(w) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lw) {
+            origin = lw.sh.panel_origin()
+            r.restore_slot(ix, move lw)
+        }
+    }
+    let .Some(xy) = origin else {
+        return .None
+    }
+    .Some(mint.model.WindowBounds { x: xy.0.to_f64(), y: xy.1.to_f64(), width: info.w.to_f64(), height: info.h.to_f64() })
 }

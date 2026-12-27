@@ -1,13 +1,50 @@
 namespace mint.app
 
-// The lesson and the panel in windows of their own, and where those windows were. Owned by U12.
+// The lesson and the panel in windows of their own (`src/main/windows.ts`), and where those windows
+// were. Each part has at most one window; it shows the class the main window shows, as every window
+// draws the one `State`, and closing it puts the part back in the main window. Where each window
+// was, and which were open, is kept in `<data>/windows.json`, so they open again where they were at
+// the next start. Owned by U12.
 
-@derive(std.Eq, Copy)
+/// The size each part's window opens at the first time, and the smallest it gets.
+@derive(std.Eq, Copy, Show)
+pub struct PopoutSize {
+    pub width: f64,
+    pub height: f64,
+    pub min_width: f64,
+    pub min_height: f64,
+}
+
+pub fn popout_size(kind: mint.model.PopoutKind) -> PopoutSize {
+    match kind {
+        .Lesson => PopoutSize { width: 560.0, height: 760.0, min_width: 420.0, min_height: 360.0 },
+        .Panel => PopoutSize { width: 920.0, height: 820.0, min_width: 420.0, min_height: 400.0 },
+    }
+}
+
+/// A window's title: the class and the part (`Popout.tsx`).
+pub fn popout_title(kind: mint.model.PopoutKind, class_title: Option<str>) -> str {
+    let name = match kind {
+        .Lesson => "Lesson",
+        .Panel => "Sources and notes",
+    }
+    if class_title is .Some(t) && !t.is_empty() { "$t · $name" } else { name }
+}
+
+/// How long a window must keep still at a new place before that place is written: dragging a
+/// window moves it every frame.
+pub const WINDOWS_SETTLE_NS: u64 = 400_000_000
+
+pub const WINDOWS_NO_CLASS: str = "That class no longer exists."
+
+@derive(std.Eq, Copy, Show)
 pub enum WindowsMsg {
     Detach(mint.model.PopoutKind),
     Attach(mint.model.PopoutKind),
-    /// A detached window moved or changed size.
+    /// A detached window moved or changed size, and has kept still since.
     Moved { kind: mint.model.PopoutKind, bounds: mint.model.WindowBounds },
+    /// The window of `kind` was moved to its saved place (or the place was refused).
+    Placed(mint.model.PopoutKind),
 }
 
 @derive(std.Eq, Show)
@@ -15,27 +52,158 @@ pub struct WindowsState {
     pub lesson_detached: bool = false,
     pub panel_detached: bool = false,
     pub bounds: mint.model.WindowsFile = mint.model.WindowsFile {},
+    /// Parts whose window opened and must still be put at the place saved for it.
+    pub placing: Vec<mint.model.PopoutKind> = [],
+    /// The frame each open window had when last looked at, and since when, by kind; the window
+    /// loop's, to tell a window that settled from one being dragged.
+    pub seen: Vec<WindowsSeen> = [],
+    /// The class the detached windows showed last turn; the window loop's, to put the parts back
+    /// once it goes.
+    pub class_shown: Option<str> = .None,
+}
+
+/// A window's frame as last seen, and the wall clock time it was first seen there.
+@derive(std.Eq, Show, Copy)
+pub struct WindowsSeen {
+    pub kind: mint.model.PopoutKind,
+    pub bounds: mint.model.WindowBounds,
+    pub since_ns: u64,
+}
+
+/// Whether the part `kind` is in a window of its own.
+pub fn WindowsState.detached(w: WindowsState, kind: mint.model.PopoutKind) -> bool {
+    match kind {
+        .Lesson => w.lesson_detached,
+        .Panel => w.panel_detached,
+    }
+}
+
+/// Where the window of `kind` was last.
+pub fn WindowsState.saved(w: WindowsState, kind: mint.model.PopoutKind) -> Option<mint.model.WindowBounds> {
+    match kind {
+        .Lesson => w.bounds.lesson,
+        .Panel => w.bounds.panel,
+    }
+}
+
+/// The size a window of `kind` opens at: where it was last, within its minimum, else its first size.
+pub fn WindowsState.open_size(w: WindowsState, kind: mint.model.PopoutKind) -> (f64, f64) {
+    let size = popout_size(kind)
+    let .Some(b) = w.saved(kind) else {
+        return (size.width, size.height)
+    }
+    (std.num.max(size.min_width, b.width), std.num.max(size.min_height, b.height))
+}
+
+/// The place to move a newly opened window of `kind` to, once: where it was last. The window
+/// refuses a place off every screen, and then stays where it opened.
+pub fn WindowsState.place_for(w: WindowsState, kind: mint.model.PopoutKind) -> Option<(f64, f64)> {
+    if !w.placing.contains(kind) {
+        return .None
+    }
+    w.saved(kind).map({ move b => (b.x, b.y) })
+}
+
+/// The window loop saw the window of `kind` at `bounds` at wall time `now_ns`: `true` when it has
+/// kept still there for `WINDOWS_SETTLE_NS` and differs from the saved place, so it is worth a
+/// `Moved`.
+pub fn WindowsState.settled(mut w: WindowsState, kind: mint.model.PopoutKind, bounds: mint.model.WindowBounds, now_ns: u64) -> bool {
+    let at = w.seen.find_index({ x => x.kind == kind })
+    if at is .Some(i) && w.seen[i].bounds == bounds {
+        return now_ns >= w.seen[i].since_ns + WINDOWS_SETTLE_NS && w.saved(kind) != .Some(bounds)
+    }
+    let fresh = WindowsSeen { kind, bounds, since_ns: now_ns }
+    if at is .Some(i) {
+        w.seen[i] = fresh
+    } else {
+        w.seen.push(fresh)
+    }
+    false
 }
 
 priv fn update_windows(mut s: State, move m: WindowsMsg) {
     match move m {
-        .Detach(kind) => set_detached(mut s, kind, true),
-        .Attach(kind) => set_detached(mut s, kind, false),
+        .Detach(kind) => {
+            if s.open_class_id.is_none() {
+                error(mut s, WINDOWS_NO_CLASS)
+                return
+            }
+            if s.windows.detached(kind) {
+                return
+            }
+            windows_set(mut s, kind, true)
+            if !s.windows.placing.contains(kind) {
+                s.windows.placing.push(kind)
+            }
+            windows_save(mut s)
+        },
+        .Attach(kind) => {
+            if !s.windows.detached(kind) {
+                return
+            }
+            windows_set(mut s, kind, false)
+            s.windows.placing.retain { k => k != kind }
+            s.windows.seen.retain { x => x.kind != kind }
+            windows_save(mut s)
+        },
         .Moved { kind, bounds } => {
+            if !s.windows.detached(kind) {
+                return
+            }
             match kind {
                 .Lesson => s.windows.bounds.lesson = .Some(bounds),
                 .Panel => s.windows.bounds.panel = .Some(bounds),
             }
-            s.outbox.push(.Io(.Windows(.Save(s.windows.bounds.clone()))))
+            windows_save(mut s)
         },
+        .Placed(kind) => s.windows.placing.retain { k => k != kind },
     }
 }
 
-priv fn set_detached(mut s: State, kind: mint.model.PopoutKind, detached: bool) {
+/// Boot read `windows.json`: the parts that were in windows of their own open there again.
+pub fn windows_booted(mut s: State) {
+    s.windows.lesson_detached = s.windows.bounds.open.contains(mint.model.PopoutKind.Lesson)
+    s.windows.panel_detached = s.windows.bounds.open.contains(mint.model.PopoutKind.Panel)
+    s.windows.placing = s.windows.bounds.open.clone()
+}
+
+/// mint is quitting: a window moved since its place was last written, but not yet kept still for
+/// `WINDOWS_SETTLE_NS`, is written where it was last seen.
+pub fn windows_at_quit(mut s: State) {
+    let changed = false
+    for x in s.windows.seen.clone() {
+        if s.windows.detached(x.kind) && s.windows.saved(x.kind) != .Some(x.bounds) {
+            match x.kind {
+                .Lesson => s.windows.bounds.lesson = .Some(x.bounds),
+                .Panel => s.windows.bounds.panel = .Some(x.bounds),
+            }
+            changed = true
+        }
+    }
+    if changed {
+        windows_save(mut s)
+    }
+}
+
+priv fn windows_set(mut s: State, kind: mint.model.PopoutKind, detached: bool) {
     match kind {
         .Lesson => s.windows.lesson_detached = detached,
         .Panel => s.windows.panel_detached = detached,
     }
+}
+
+/// Writes the places and the open windows, in the order the IO worker gets them, so two windows
+/// changing together never lose each other's place.
+priv fn windows_save(mut s: State) {
+    let open: Vec<mint.model.PopoutKind> = []
+    if s.windows.lesson_detached {
+        open.push(.Lesson)
+    }
+    if s.windows.panel_detached {
+        open.push(.Panel)
+    }
+    s.windows.bounds.open = open
+    s.outbox.push(.Io(.Windows(.Save(s.windows.bounds.clone()))))
 }
 
 /// Window work for the IO worker.
