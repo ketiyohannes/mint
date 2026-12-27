@@ -8,6 +8,85 @@ pub const NO_LESSON_MESSAGE: str = "There is no open lesson."
 pub const TOPIC_GONE_MESSAGE: str = "That topic is not in the curriculum anymore."
 pub const SESSION_GONE_MESSAGE: str = "That session no longer exists."
 
+/// The lesson dock is never shorter than this, and never narrower than `DOCK_MIN_WIDTH`, where
+/// its bar's buttons still fit.
+pub const DOCK_MIN_HEIGHT: f64 = 140.0
+pub const DOCK_MIN_WIDTH: f64 = 400.0
+
+/// How the open lesson shows: the dock's fold, size and place, the Settings choice between the
+/// dock and the Study tab, and the language code in an answer starts in.
+@derive(std.Eq, Copy)
+pub enum LessonMsg {
+    /// Folds the dock to its bar, or unfolds it (the fold button, the shortcut, the grip).
+    Fold(bool),
+    ToggleFold,
+    /// The dock's height from its bottom grip.
+    SetHeight(f64),
+    /// The docked width from its sides; `None` puts the default back (a double-click).
+    SetDockedWidth(Option<f64>),
+    /// Where the dock floats over the chat, and its width there; `None` docks it at the top.
+    SetFloat { place: Option<mint.model.DockPlace>, width: f64 },
+    /// The Settings choice, from the dock or the Study tab; the lesson comes into view there.
+    ShowIn(mint.model.LessonView),
+    SetAnswerLanguage(mint.model.LanguageId),
+    /// Leaves a finished lesson for the Lessons tab.
+    BackToPlan,
+}
+
+pub fn update_lesson(mut s: State, move m: LessonMsg) {
+    let dock = s.prefs.lesson_dock.clone()
+    match move m {
+        .Fold(folded) => s.prefs.lesson_dock.folded = folded,
+        .ToggleFold => s.prefs.lesson_dock.folded = !dock.folded,
+        .SetHeight(h) => s.prefs.lesson_dock.height = .Some(std.num.max(DOCK_MIN_HEIGHT, h.round())),
+        .SetDockedWidth(w) => s.prefs.lesson_dock.docked_width = w.map({ move x => std.num.max(DOCK_MIN_WIDTH, x.round()) }),
+        .SetFloat { place, width } => {
+            s.prefs.lesson_dock.place = place.map({ move p => mint.model.DockPlace { x: p.x.round(), y: p.y.round() } })
+            if place.is_some() {
+                s.prefs.lesson_dock.width = .Some(std.num.max(DOCK_MIN_WIDTH, width.round()))
+            }
+        },
+        .ShowIn(view) => {
+            if s.settings.lesson_view != view {
+                s.settings.lesson_view = view
+                save_settings(mut s)
+            }
+            if view == .Dock {
+                // The Study tab goes away, wherever it was showing.
+                if s.prefs.panel.tab == .Study {
+                    s.prefs.panel.tab = .Lessons
+                }
+                if s.prefs.split is .Some(sp) && sp.tab == .Study {
+                    s.prefs.split = .None
+                }
+            }
+            reveal_lesson(mut s)
+        },
+        .SetAnswerLanguage(language) => s.prefs.answer_language = .Some(language),
+        .BackToPlan => {
+            close_lesson(mut s)
+            s.prefs.panel.open = true
+            s.prefs.panel.tab = .Lessons
+        },
+    }
+    s.prefs_changed()
+}
+
+/// Brings the open lesson into view where Settings shows lessons: the dock, unfolded, or the
+/// Study tab of an open panel.
+priv fn reveal_lesson(mut s: State) {
+    s.view.dock_open = true
+    if s.settings.lesson_view == .Tab {
+        s.prefs.panel.open = true
+        if mint.app.split_tab(s.prefs) != .Some(.Study) {
+            s.prefs.panel.tab = .Study
+        }
+    } else {
+        s.prefs.lesson_dock.folded = false
+    }
+    s.prefs_changed()
+}
+
 priv fn session_index(d: ClassData, id: str) -> Option<u64> {
     d.state.sessions.find_index { x => x.id == id }
 }
@@ -144,7 +223,14 @@ priv fn brief_answered(mut s: State, mut d: ClassData, thread_id: Option<str>, t
     // The first reading opens in the panel beside the lesson, if the learner is still there.
     if showing && brief.readings.get_cloned(0) is .Some(r) {
         s.view.source = .Some(SourceView { source_id: r.source_id.clone(), section: .Some(r.section.clone()) })
-        s.prefs.panel.tab = .Sources
+        if s.settings.lesson_view == .Tab {
+            // The Study tab keeps the lesson; the reading opens beside it.
+            let direction: mint.model.SplitDirection = if s.prefs.split is .Some(sp) { sp.direction } else { .Row }
+            s.prefs.split = .Some(mint.model.SplitPrefs { tab: .Sources, direction })
+        } else {
+            s.prefs.panel.tab = .Sources
+        }
+        s.prefs_changed()
     }
 }
 
@@ -171,7 +257,7 @@ priv fn announce_lesson(mut s: State, mut d: ClassData, thread_id: Option<str>, 
     }
     if showing {
         s.open_thread_id = .Some(chat)
-        s.view.dock_open = true
+        reveal_lesson(mut s)
     }
 }
 
@@ -183,7 +269,7 @@ priv fn resume_lesson(mut s: State, session_id: str) {
         error(mut s, SESSION_GONE_MESSAGE)
     } else {
         set_open_lesson(mut s, mut d, .Some(session_id.clone()))
-        s.view.dock_open = true
+        reveal_lesson(mut s)
     }
     put_class(mut s, move d)
 }
@@ -328,7 +414,14 @@ priv fn set_check_draft(mut s: State, kind: mint.model.CheckKind, text: str) {
         return
     }
     let session_id = s.loaded[ci].state.sessions[i].id.clone()
-    s.keep_check_draft(session_id, kind, text)
+    // An emptied box keeps nothing; the check it shows is the one the tutors read.
+    if text.trim().is_empty() {
+        s.drop_check_draft(session_id, kind)
+    } else {
+        s.keep_check_draft(session_id, kind, text)
+    }
+    s.prefs.check_drafts.showing.insert(session_id.clone(), check_kind_key(kind))
+    s.prefs_changed()
 }
 
 priv fn submit_check(mut s: State, kind: mint.model.CheckKind, answer: str) {
@@ -428,6 +521,8 @@ priv fn finish_session(mut s: State, mut d: ClassData, i: u64, records: Vec<u64>
     let finished = mint.learning.finish_session(move session, s.now)
     let _ = std.mem.replace(mut d.state.sessions[i], move finished)
     save_state(mut s, d, .Sessions)
+    // A lesson that has ended has no answers left to finish.
+    s.drop_check_drafts(d.state.sessions[i].id)
     if after is .Some(p) {
         set_progress(mut s, mut d, p.clone())
     }
@@ -445,6 +540,7 @@ priv fn end_lesson_early(mut s: State) {
     if open_session(d) is .Some(i) {
         let session = d.state.sessions[i].clone()
         if !session_busy(s, session.id) {
+            s.drop_check_drafts(session.id)
             match mint.learning.abandon_session(move session, s.now) {
                 .Some(kept) => {
                     let _ = std.mem.replace(mut d.state.sessions[i], kept.clone())

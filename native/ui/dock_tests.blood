@@ -1,0 +1,510 @@
+namespace mint.ui
+
+// The lesson as the original's end-to-end flow drives it (`tests/e2e/flow.spec.ts`, from "The
+// open lesson docks over whichever chat is showing" to the Study tab), drawn at the original's
+// window size, with the pointer and the keyboard where that test uses them.
+
+priv const LESSON_W: f32 = 1440.0
+priv const LESSON_H: f32 = 920.0
+
+/// Sets the rig's window to `w` × `h`.
+priv fn lesson_size(mut r: Rig, w: f32, h: f32) {
+    r.scene = ui.Scene.open<Msg>(16384, w, h)
+    redraw(mut r)
+}
+
+/// A Demo course with a plan and a chat, its first lesson open in the dock, in a window the
+/// original's size.
+priv fn lesson_rig() -> Rig needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } fails { std.sys.IoError } {
+    put_folder()?
+    let r = rig()
+    lesson_size(mut r, LESSON_W, LESSON_H)
+    app(mut r, .SetProvider(.Demo))
+    send(mut r, .FolderPicked(.Some(FOLDER)))
+    app(mut r, .Send("I want to understand eigenvectors."))
+    app(mut r, .AnswerWidget { thread_id: r.screen.app.open_thread_id.clone() ?? "", message_id: chat_messages(r)[chat_messages(r).len() - 1].id.clone(), answer: .SkipQuestions })
+    let topic = r.screen.app.loaded[0].next_topic_id.clone() ?? ""
+    app(mut r, .StartTopic(topic))
+    r
+}
+
+priv fn lesson_frame() -> Vec<str> {
+    ["root", "main", "workspace", "chat", "body", "dock", "at", "frame"]
+}
+
+priv fn lesson_in(more: [str]) -> Vec<str> {
+    at(lesson_frame(), more)
+}
+
+priv fn lesson_session(more: [str]) -> Vec<str> {
+    at(lesson_in(["content", "body-row", "body", "session"]), more)
+}
+
+priv fn lesson_bar(more: [str]) -> Vec<str> {
+    at(lesson_in(["content", "bar"]), more)
+}
+
+priv fn lesson_answer(more: [str]) -> Vec<str> {
+    at(lesson_session(["check", "answer"]), more)
+}
+
+priv fn lesson_code_window(more: [str]) -> Vec<str> {
+    at(["root", "answer-window", "frame", "panel"], more)
+}
+
+priv fn lesson_study(more: [str]) -> Vec<str> {
+    at(["root", "main", "workspace", "panel", "study"], more)
+}
+
+priv fn lesson_rect(r: Rig, path: [str]) -> ui.Rect {
+    let .Some(at) = r.scene.rect_of(id_of(path)) else {
+        assert false
+        return ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+    }
+    at
+}
+
+/// The dock's box in the window, as drawn.
+priv fn lesson_dock_rect(r: Rig) -> ui.Rect {
+    lesson_rect(r, lesson_frame())
+}
+
+priv fn lesson_vp() -> ui.Size {
+    ui.Size { w: LESSON_W, h: LESSON_H }
+}
+
+/// Presses at `(x, y)` in the window and moves the pointer to `(to_x, to_y)` in steps.
+priv fn lesson_hold_at(mut r: Rig, x: f32, y: f32, to_x: f32, to_y: f32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    r.scene.input_with(mut r.screen, .Move { x, y }, draw, on)
+    r.scene.input_with(mut r.screen, .Down { x, y }, draw, on)
+    for i in 1..=8 {
+        let k = i.to_f32() / 8.0
+        r.scene.input_with(mut r.screen, .Move { x: x + (to_x - x) * k, y: y + (to_y - y) * k }, draw, on)
+    }
+    drain(mut r)
+    redraw(mut r)
+}
+
+/// Presses at `(x, y)`, moves to `(to_x, to_y)` and releases there.
+priv fn lesson_drag_at(mut r: Rig, x: f32, y: f32, to_x: f32, to_y: f32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    lesson_hold_at(mut r, x, y, to_x, to_y)
+    r.scene.input_with(mut r.screen, .Up { x: to_x, y: to_y }, draw, on)
+    drain(mut r)
+    redraw(mut r)
+}
+
+/// Takes the bar 60 points from its left, as the original's test does, and drops it at `(x, y)`.
+priv fn lesson_drag_bar(mut r: Rig, x: f32, y: f32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let bar = lesson_rect(r, lesson_bar([]))
+    lesson_drag_at(mut r, bar.x + 60.0, bar.y + bar.h / 2.0, x, y)
+}
+
+/// Drags the middle of the handle at `path` by `dx`, `dy`.
+priv fn lesson_drag_by(mut r: Rig, path: [str], dx: f32, dy: f32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let at = lesson_rect(r, path)
+    let x = at.x + at.w / 2.0
+    let y = at.y + at.h / 2.0
+    lesson_drag_at(mut r, x, y, x + dx, y + dy)
+}
+
+/// Two quick presses at the middle of `path`.
+priv fn lesson_double(mut r: Rig, path: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let at = lesson_rect(r, path)
+    let x = at.x + at.w / 2.0
+    let y = at.y + at.h / 2.0
+    r.scene.input_with(mut r.screen, .Move { x, y }, draw, on)
+    for _ in 0..2 {
+        r.scene.input_with(mut r.screen, .Down { x, y }, draw, on)
+        r.scene.input_with(mut r.screen, .Up { x, y }, draw, on)
+    }
+    drain(mut r)
+    redraw(mut r)
+}
+
+/// The open lesson's id.
+priv fn lesson_id(r: Rig) -> str {
+    if r.screen.app.open_lesson() is .Some(s) { s.id.clone() } else { "" }
+}
+
+/// The open lesson's answer to `kind` as the editor holds it now.
+priv fn lesson_shape(r: Rig, kind: mint.model.CheckKind) -> AnswerShape {
+    let id = lesson_id(r)
+    current_shape(r.screen, AnswerAt { session_id: id.clone(), kind, question: "", start_code: start_code_of(r.screen, id, kind), placeholder: "", width: 0.0, busy: false })
+}
+
+/// The key of part `n` of the open lesson's answer to `kind`.
+priv fn lesson_part(r: Rig, kind: mint.model.CheckKind, n: u64) -> str {
+    lesson_shape(r, kind).parts[n].key.clone()
+}
+
+/// Types `text` into the answer part `key`: the hosted view's change, then its notice.
+priv fn lesson_type(mut r: Rig, kind: mint.model.CheckKind, key: str, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    set_text(mut r.screen.text, key, text)
+    send(mut r, Msg.Lesson(.Edited { session_id: lesson_id(r), kind }))
+}
+
+/// The language of each part of an answer, `""` for text.
+priv fn lesson_kinds(shape: AnswerShape) -> Vec<str> {
+    shape.parts.map({ p => if p.code is .Some(l) { l.id() } else { "" } })
+}
+
+/// The open lesson's attempts at `kind`, in order.
+priv fn lesson_attempts(r: Rig, kind: mint.model.CheckKind) -> Vec<mint.model.CheckAttempt> {
+    let .Some(s) = r.screen.app.open_lesson() else {
+        return []
+    }
+    s.attempts.filter({ a => a.kind == kind })
+}
+
+priv fn lesson_result(a: mint.model.CheckAttempt) -> Option<mint.model.VerdictResult> {
+    a.verdict.clone().map({ move v => v.result })
+}
+
+test "a floating lesson stays whole in the pane and below its head" {
+    let pane = Pane { w: 900.0, h: 800.0 }
+    assert fit_float(-50.0, 0.0, 480.0, pane, 380.0) == (DOCK_EDGE, HEAD_HEIGHT + DOCK_EDGE, 480.0)
+    assert fit_float(800.0, 700.0, 480.0, pane, 380.0) == (900.0 - 480.0 - DOCK_EDGE, 800.0 - 380.0 - DOCK_EDGE, 480.0)
+    // Wider than the pane, it takes the room there is; never narrower than its least width.
+    assert fit_float(0.0, 100.0, 2000.0, pane, 380.0).2 == 900.0 - 2.0 * DOCK_EDGE
+    assert fit_float(0.0, 100.0, 100.0, pane, 380.0).2 == 400.0
+}
+
+test "the docked lesson is centred at the top, never taller than leaves the chat room, and folds to its bar" {
+    let pane = Pane { w: 900.0, h: 800.0 }
+    let b = dock_box(mint.model.DockPrefs {}, pane)
+    assert b == DockBox { x: 76.0, y: DOCK_TOP, w: DOCK_WIDTH, h: DOCK_HEIGHT, floating: false, folded: false }
+    // D6: however tall it was made, the composer and a few lines above it stay in view.
+    let tall = dock_box(mint.model.DockPrefs { height: .Some(5000.0) }, pane)
+    assert tall.h == 800.0 - HEAD_HEIGHT - DOCK_EDGE - DOCK_ROOM_BELOW
+    assert tall.y + tall.h <= pane.h - DOCK_ROOM_BELOW
+    // Narrow panes keep a margin each side.
+    assert dock_box(mint.model.DockPrefs {}, Pane { w: 600.0, h: 800.0 }).w == 600.0 - 2.0 * DOCK_MARGIN
+    assert dock_box(mint.model.DockPrefs { folded: true }, pane).h < 50.0
+    let floating = dock_box(mint.model.DockPrefs { place: .Some(mint.model.DockPlace { x: 9000.0, y: 9000.0 }) }, pane)
+    assert floating.floating && floating.w == DOCK_FLOAT_WIDTH
+    assert floating.x + floating.w <= pane.w && floating.y + floating.h <= pane.h
+}
+
+test "the open lesson docks over the chat's top, and the chat keeps room for it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = lesson_rig()?
+        // It starts in the chat that was showing; the first reading opens in the panel.
+        assert r.screen.app.prefs.panel.tab == .Sources
+        assert !panel_tabs(r.screen).contains(.Study)
+        assert where_now(r) == "Brief · 1 of 6"
+        expect_shown(r, lesson_session(["brief", "win"]))
+        let pane = chat_pane(r.screen, lesson_vp())
+        let b = dock_box(r.screen.app.prefs.lesson_dock, pane)
+        let drawn = lesson_dock_rect(r)
+        // Its top is the original's 60 from the pane's top, which assumes a 52-point pane head.
+        let body = lesson_rect(r, ["root", "main", "workspace", "chat", "body"])
+        assert drawn.y == body.y + DOCK_TOP - HEAD_HEIGHT && drawn.h == b.h && drawn.w == b.w
+        assert drawn.x == workspace_left(r.screen) + b.x
+        // D6: the composer stays clear of it.
+        let composer = lesson_rect(r, ["root", "main", "workspace", "chat", "composer"])
+        assert drawn.y + drawn.h < composer.y
+        // The chat scrolls behind it: its top room clears the dock's height.
+        assert dock_clearance(r.screen, lesson_vp()) > drawn.h
+        assert lesson_rect(r, at(messages_path(), ["#0"])).y >= drawn.y + drawn.h
+        // Study depth changes the open lesson's steps at once.
+        app(mut r, .SetStudyDepth(.Quick))
+        assert where_now(r) == "Brief · 1 of 4"
+        expect_shown(r, lesson_session(["steps", "explain"]))
+        assert !shows(r, lesson_session(["steps", "apply"]))
+        app(mut r, .SetStudyDepth(.Thorough))
+        assert where_now(r) == "Brief · 1 of 6"
+        expect_shown(r, lesson_session(["steps", "distinguish"]))
+    }
+}
+
+test "the lesson folds to its bar by the button, the shortcut and the grip, and keeps the answer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = lesson_rig()?
+        app(mut r, .LessonStep(.Explain))
+        let first = lesson_part(r, .Explain, 0)
+        lesson_type(mut r, .Explain, first, "A direction the matrix only stretches")
+        click(mut r, lesson_bar(["fold"]))
+        assert r.screen.app.prefs.lesson_dock.folded
+        assert !shows(r, lesson_in(["content", "body-row"]))
+        expect_shown(r, lesson_bar(["draft"]))
+        assert where_now(r) == "Explain · 3 of 6"
+        assert lesson_dock_rect(r).h < 50.0
+        // Folded, the chat keeps room for the bar only.
+        assert dock_clearance(r.screen, lesson_vp()) < 100.0
+        chord(mut r, .Char { ch: 'l' }, ui.Mods { cmd: true })
+        assert !r.screen.app.prefs.lesson_dock.folded
+        assert text_value(r.screen.text, first) == "A direction the matrix only stretches"
+        lesson_double(mut r, lesson_in(["content", "grip"]))
+        assert r.screen.app.prefs.lesson_dock.folded
+        // A click on the folded bar unfolds it.
+        click(mut r, lesson_bar(["where"]))
+        assert !r.screen.app.prefs.lesson_dock.folded
+        expect_shown(r, lesson_in(["content", "body-row"]))
+    }
+}
+
+test "the grip sets the height between its least and the room below, and pulled far up it folds" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = lesson_rig()?
+        let grip: Vec<str> = lesson_in(["content", "grip"])
+        // The bottom edge follows the pointer, which holds the grip at its middle.
+        let held = DOCK_GRIP / 2.0
+        lesson_drag_by(mut r, grip, 0.0, 100.0)
+        assert lesson_dock_rect(r).h == DOCK_HEIGHT + 100.0 - held
+        lesson_drag_by(mut r, grip, 0.0, 2000.0)
+        let most = LESSON_H - DOCK_TOP - DOCK_ROOM_BELOW
+        assert lesson_dock_rect(r).h == most
+        lesson_drag_by(mut r, grip, 0.0, 150.0 - most + held)
+        assert lesson_dock_rect(r).h == 150.0
+        // Short of the least height by less than the pull, it stops there.
+        lesson_drag_by(mut r, grip, 0.0, -40.0)
+        assert lesson_dock_rect(r).h == mint.app.DOCK_MIN_HEIGHT.to_f32()
+        assert !r.screen.app.prefs.lesson_dock.folded
+        lesson_drag_by(mut r, grip, 0.0, -100.0)
+        assert r.screen.app.prefs.lesson_dock.folded
+        // Unfolded, it has the height it had before the pull.
+        app(mut r, .Lesson(.Fold(false)))
+        assert lesson_dock_rect(r).h == mint.app.DOCK_MIN_HEIGHT.to_f32()
+    }
+}
+
+test "dragging the bar floats the lesson in the pane, a side sets its width, and the top or the pin docks it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = lesson_rig()?
+        let left = workspace_left(r.screen)
+        let pane = chat_pane(r.screen, lesson_vp())
+        lesson_drag_bar(mut r, left + pane.w - 220.0, pane.h / 2.0)
+        assert r.screen.app.prefs.lesson_dock.place.is_some()
+        assert r.screen.lesson.drag.is_none()
+        // A drag is not a click: the lesson stays unfolded.
+        expect_shown(r, lesson_in(["content", "body-row"]))
+        let floated = lesson_dock_rect(r)
+        assert floated.w <= DOCK_FLOAT_WIDTH
+        assert floated.y > HEAD_HEIGHT
+        assert floated.x + floated.w <= left + pane.w
+        assert floated.y + floated.h <= pane.h
+        // Floating, the chat keeps no room for it.
+        assert dock_clearance(r.screen, lesson_vp()) == 0.0
+        expect_shown(r, lesson_bar(["pin"]))
+        lesson_drag_by(mut r, lesson_in(["sides", "side"]), -80.0, 0.0)
+        assert lesson_dock_rect(r).w < floated.w - 60.0
+        // Held over the top, the slot it docks into shows; dropped there, it docks.
+        let bar = lesson_rect(r, lesson_bar([]))
+        lesson_hold_at(mut r, bar.x + 60.0, bar.y + bar.h / 2.0, left + pane.w / 2.0, 70.0)
+        expect_shown(r, ["root", "main", "workspace", "chat", "body", "dock", "slot-at", "slot"])
+        r.scene.input_with(mut r.screen, .Up { x: left + pane.w / 2.0, y: 70.0 }, draw, on)
+        drain(mut r)
+        redraw(mut r)
+        assert r.screen.app.prefs.lesson_dock.place.is_none()
+        assert !shows(r, lesson_bar(["pin"]))
+        assert dock_clearance(r.screen, lesson_vp()) > lesson_dock_rect(r).h
+        // Floated again, the pin docks it.
+        lesson_drag_bar(mut r, left + pane.w / 2.0, pane.h / 2.0)
+        assert r.screen.app.prefs.lesson_dock.place.is_some()
+        click(mut r, lesson_bar(["pin"]))
+        assert r.screen.app.prefs.lesson_dock.place.is_none()
+    }
+}
+
+test "the docked lesson's sides set its width around its middle, and a double-click puts the width back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = lesson_rig()?
+        let before = lesson_dock_rect(r)
+        lesson_drag_by(mut r, lesson_in(["sides", "side"]), -60.0, 0.0)
+        let after = lesson_dock_rect(r)
+        assert after.w < before.w - 100.0
+        // Centred: it changed the same on both sides.
+        assert std.f32.abs((after.x + after.w / 2.0) - (before.x + before.w / 2.0)) <= 1.0
+        // The edge that drags is clear of the scrolling body.
+        let side = lesson_rect(r, lesson_in(["sides", "side"]))
+        let body = lesson_rect(r, lesson_in(["content", "body-row", "body"]))
+        assert side.x >= body.x + body.w
+        lesson_double(mut r, lesson_in(["sides", "left"]))
+        assert r.screen.app.prefs.lesson_dock.docked_width.is_none()
+        assert lesson_dock_rect(r).w == before.w
+    }
+}
+
+test "the dock's place and an unsent answer come back after a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = lesson_rig()?
+        app(mut r, .LessonStep(.Explain))
+        let pane = chat_pane(r.screen, lesson_vp())
+        lesson_drag_bar(mut r, workspace_left(r.screen) + pane.w - 220.0, pane.h / 2.0)
+        lesson_type(mut r, .Explain, lesson_part(r, .Explain, 0), "A direction the matrix only stretches")
+        app(mut r, .FlushPrefs)
+        let kept = r.screen.app.prefs.lesson_dock.clone()
+        assert kept.place.is_some()
+        // A new window state reads what the old one wrote.
+        let again = rig()
+        assert again.screen.app.prefs.lesson_dock == kept
+        assert again.screen.app.check_draft_of(lesson_id(r), .Explain) == .Some("A direction the matrix only stretches")
+    }
+}
+
+test "a retry keeps the answer in the box to revise, and checking again builds on it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = lesson_rig()?
+        // Input reaches only what is on screen: a tall window and dock show the whole lesson.
+        lesson_size(mut r, LESSON_W, 4000.0)
+        app(mut r, .Lesson(.SetHeight(3600.0)))
+        press(mut r, lesson_session(["foot", "next"]))
+        press(mut r, lesson_session(["foot", "next"]))
+        assert where_now(r) == "Explain · 3 of 6"
+        let first_try = "An eigenvector is a direction the matrix only stretches, never turns."
+        let key = lesson_part(r, .Explain, 0)
+        lesson_type(mut r, .Explain, key, first_try)
+        press(mut r, lesson_answer(["actions", "check"]))
+        let tries = lesson_attempts(r, .Explain)
+        assert tries.len() == 1
+        assert lesson_result(tries[0]) == .Some(.Partial)
+        expect_shown(r, lesson_session(["check", "#0", "verdict"]))
+        // The answer stays, in the box and in the kept draft.
+        assert text_value(r.screen.text, key) == first_try
+        assert r.screen.app.check_draft_of(lesson_id(r), .Explain) == .Some(first_try)
+        // After a first try the readings are one click away.
+        expect_shown(r, lesson_session(["check", "card", "readings", "r0"]))
+        lesson_type(mut r, .Explain, key, "Adding the reason: how much it stretches is the eigenvalue, so A x equals lambda x.")
+        send(mut r, Msg.Lesson(.Submit { session_id: lesson_id(r), kind: .Explain }))
+        let again = lesson_attempts(r, .Explain)
+        assert again.len() == 2
+        assert lesson_result(again[1]) == .Some(.Pass)
+        assert (again[1].verdict.clone().map({ move v => v.feedback }) ?? "").starts_with("Building on your earlier try")
+        assert !shows(r, lesson_answer([]))
+        assert r.screen.app.check_draft_of(lesson_id(r), .Explain).is_none()
+        press(mut r, lesson_session(["foot", "next"]))
+        assert where_now(r) == "Apply · 4 of 6"
+    }
+}
+
+test "code in an answer: blocks added, a fence split off, one removed, and the whole answer kept and sent" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = lesson_rig()?
+        lesson_size(mut r, LESSON_W, 4000.0)
+        app(mut r, .Lesson(.SetHeight(3600.0)))
+        app(mut r, .LessonStep(.Apply))
+        let id = lesson_id(r)
+        let long = "An eigenvector of a matrix is a nonzero vector whose direction the matrix keeps, so the matrix only stretches or shrinks it by a factor, and that factor is called the eigenvalue."
+        let text0 = lesson_part(r, .Apply, 0)
+        lesson_type(mut r, .Apply, text0, long)
+        // "Code" adds a block under the text, which takes the caret.
+        press(mut r, lesson_answer(["actions", "add-code"]))
+        assert lesson_shape(r, .Apply).parts.len() == 2
+        let code0 = lesson_part(r, .Apply, 1)
+        assert r.screen.text.focus_want == code0
+        assert text_value(r.screen.text, text0) == long
+        // Any language, picked from the block's list and remembered for the next block.
+        press(mut r, lesson_answer(["#1", "code", "head", "lang"]))
+        expect_shown(r, lesson_answer(["#1", "code", "languages", "#0"]))
+        send(mut r, Msg.Lesson(.SetLanguage { session_id: id.clone(), kind: .Apply, key: code0.clone(), language: .Zig }))
+        assert lesson_kinds(lesson_shape(r, .Apply)) == ["", "zig"]
+        assert r.screen.app.prefs.answer_language == .Some(.Zig)
+        assert r.screen.lesson.picking.is_none()
+        lesson_type(mut r, .Apply, code0, "const std = @import(\"std\");")
+        // The block opens into the larger editor, with the question above it; Done puts it back.
+        press(mut r, lesson_answer(["#1", "code", "head", "expand"]))
+        expect_shown(r, lesson_code_window(["question"]))
+        assert !shows(r, lesson_code_window(["head", "remove"]))
+        expect_shown(r, lesson_answer(["#1", "code", "away"]))
+        press(mut r, lesson_code_window(["foot", "done"]))
+        assert !shows(r, ["root", "answer-window"])
+        assert r.screen.text.focus_want == code0
+        // More text goes below it; a fence on a line of its own starts a block in that language.
+        press(mut r, lesson_answer(["actions", "add-text"]))
+        let text1 = lesson_part(r, .Apply, 2)
+        assert r.screen.text.focus_want == text1
+        lesson_type(mut r, .Apply, text1, "And in Rust:\n```rust\n")
+        assert lesson_kinds(lesson_shape(r, .Apply)) == ["", "zig", "", "rust"]
+        assert text_value(r.screen.text, text1) == "And in Rust:"
+        lesson_type(mut r, .Apply, lesson_part(r, .Apply, 3), "fn main() {}")
+        // A block can be taken out; the next one starts in the language picked last.
+        press(mut r, lesson_answer(["actions", "add-code"]))
+        assert lesson_kinds(lesson_shape(r, .Apply)) == ["", "zig", "", "rust", "zig"]
+        press(mut r, lesson_answer(["#4", "code", "head", "remove"]))
+        assert lesson_kinds(lesson_shape(r, .Apply)) == ["", "zig", "", "rust"]
+        // The buttons that add text and code share the line of the button that checks.
+        let check = lesson_rect(r, lesson_answer(["actions", "check"]))
+        for k in ["add-text", "add-code"] {
+            let add = lesson_rect(r, lesson_answer(["actions", k.clone()]))
+            assert std.f32.abs(add.y + add.h / 2.0 - (check.y + check.h / 2.0)) < 4.0
+        }
+        let draft = r.screen.app.check_draft_of(id, .Apply) ?? ""
+        assert draft == "$long\n\n```zig\nconst std = @import(\"std\");\n```\n\nAnd in Rust:\n\n```rust\nfn main() {}\n```"
+        // Kept while the lesson is off screen, and rebuilt from the draft alone.
+        app(mut r, .CloseLesson)
+        r.screen.lesson.answers = Map.new()
+        app(mut r, .ResumeLesson(id.clone()))
+        let back = lesson_shape(r, .Apply)
+        assert lesson_kinds(back) == ["", "zig", "", "rust"]
+        assert shape_answer(r.screen.text, back) == draft
+        // Checked, the answer shows as it was written.
+        send(mut r, Msg.Lesson(.Submit { session_id: id.clone(), kind: .Apply }))
+        let tries = lesson_attempts(r, .Apply)
+        assert tries.len() == 1
+        assert lesson_result(tries[0]) == .Some(.Pass)
+        assert tries[0].answer == draft
+        expect_shown(r, lesson_session(["check", "#0", "answer"]))
+    }
+}
+
+test "Settings can put the open lesson in a Study tab, and each can send it to the other" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = lesson_rig()?
+        click(mut r, lesson_bar(["to-tab"]))
+        assert r.screen.app.settings.lesson_view == .Tab
+        assert r.screen.app.prefs.panel.tab == .Study
+        assert !shows(r, lesson_frame())
+        assert dock_clearance(r.screen, lesson_vp()) == 0.0
+        expect_shown(r, lesson_study(["open", "session", "brief", "win"]))
+        click(mut r, lesson_study(["open", "head", "to-dock"]))
+        assert r.screen.app.settings.lesson_view == .Dock
+        assert r.screen.app.prefs.panel.tab == .Lessons
+        assert !panel_tabs(r.screen).contains(.Study)
+        expect_shown(r, lesson_session(["brief", "win"]))
+        // A lesson resumed while lessons show in the tab opens there.
+        app(mut r, .Lesson(.ShowIn(.Tab)))
+        let id = lesson_id(r)
+        app(mut r, .CloseLesson)
+        app(mut r, .SetPanelTab(.Lessons))
+        app(mut r, .ResumeLesson(id))
+        assert r.screen.app.prefs.panel.tab == .Study
+        expect_shown(r, lesson_study(["open", "session"]))
+        // With no lesson open, the tab offers the lessons there are.
+        app(mut r, .CloseLesson)
+        expect_shown(r, lesson_study(["empty", "about"]))
+    }
+}
+
+test "the lesson draws docked, floating, folded, in the Study tab and with code in an answer" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        let shots: Vec<Shot> = []
+        let r = lesson_rig()?
+        take(mut r.screen, "lesson-docked", mut shots)
+        app(mut r, .LessonStep(.Explain))
+        lesson_type(mut r, .Explain, lesson_part(r, .Explain, 0), "A direction the matrix only stretches")
+        app(mut r, .Lesson(.Fold(true)))
+        take(mut r.screen, "lesson-folded", mut shots)
+        app(mut r, .Lesson(.Fold(false)))
+        let pane = chat_pane(r.screen, lesson_vp())
+        lesson_drag_bar(mut r, workspace_left(r.screen) + pane.w - 220.0, pane.h / 2.0)
+        take(mut r.screen, "lesson-floating", mut shots)
+        app(mut r, .Lesson(.SetFloat { place: .None, width: 480.0 }))
+        app(mut r, .LessonStep(.Apply))
+        lesson_type(mut r, .Apply, lesson_part(r, .Apply, 0), "The matrix keeps the direction, so in code:")
+        send(mut r, Msg.Lesson(.AddCode { session_id: lesson_id(r), kind: .Apply }))
+        let code0 = lesson_part(r, .Apply, 1)
+        lesson_type(mut r, .Apply, code0, "def is_eigen(a, v):\n    w = a @ v\n    return abs(w[0] * v[1] - w[1] * v[0]) < 1e-9")
+        app(mut r, .Lesson(.SetHeight(620.0)))
+        take(mut r.screen, "answer-code", mut shots)
+        send(mut r, Msg.Lesson(.Expand { session_id: lesson_id(r), kind: .Apply, key: code0 }))
+        take(mut r.screen, "answer-code-window", mut shots)
+        send(mut r, Msg.Lesson(.Collapse))
+        app(mut r, .Lesson(.ShowIn(.Tab)))
+        take(mut r.screen, "study-tab", mut shots)
+        for shot in shots {
+            let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read(shot.path)? }
+            assert kit_red_pixels(bytes.view_of(), shot.regions) == 0
+        }
+    }
+}

@@ -1,3 +1,379 @@
 namespace mint.ui
 
-// The lesson text of the dock and the Study tab. Owned by U3.
+// The lesson loop (`SessionPanel.tsx`), drawn the same in the dock, the Study tab and the
+// lesson's own window: the steps at the study depth in Settings, then the brief and the reading,
+// each check with its tries and verdicts and the answer being written, or the wrap-up. Keyed
+// `session`.
+
+/// The one-line help under a check's name.
+pub fn check_help(kind: mint.model.CheckKind) -> str {
+    match kind {
+        .Explain => "From memory, in your own words. No peeking.",
+        .Apply => "Use the idea on a new case.",
+        .Distinguish => "How it differs from nearby ideas.",
+    }
+}
+
+/// A verdict as the lesson names it.
+pub fn verdict_label(result: mint.model.VerdictResult) -> str {
+    match result {
+        .Pass => "Pass",
+        .Partial => "Almost",
+        .Fail => "Not yet",
+    }
+}
+
+/// The step after `session`'s current one at `depth`.
+pub fn next_phase(session: mint.model.Session, depth: mint.model.StudyDepth) -> Option<mint.model.Phase> {
+    let phases = mint.learning.session_phases(session, depth)
+    let at = phases.find_index({ p => p == session.phase }) ?? 0
+    phases.get_cloned(at + 1)
+}
+
+/// The label of the button that moves to `next`.
+pub fn next_label(current: mint.model.Phase, next: mint.model.Phase) -> str {
+    if current == .Brief {
+        return "Start reading"
+    }
+    if current == .Read {
+        return "I'm ready to explain"
+    }
+    if next == .Wrap {
+        return "Wrap up"
+    }
+    "Next: ${mint.learning.phase_label(next)}"
+}
+
+/// A phase's key, as the steps row keys its buttons.
+pub fn phase_word(p: mint.model.Phase) -> str {
+    match p {
+        .Brief => "brief",
+        .Read => "read",
+        .Explain => "explain",
+        .Apply => "apply",
+        .Distinguish => "distinguish",
+        .Wrap => "wrap",
+    }
+}
+
+priv const READ_HINT: str = "Stuck? Select any passage and press Side chat. You can always ask for more help, one step at a time."
+priv const RECORDS_HINT: str = "Decision-grade evidence of what you now know. Keep the ones that are true."
+priv const ANSWER_PLACEHOLDER: str = "Your answer…"
+priv const RETRY_PLACEHOLDER: str = "Try again, after re-reading the passage it pointed you to. Your earlier tries count…"
+
+/// A card (`.card`): `surface`, a border, radius 10, padding 18 20; `soft` on `surface_2`.
+priv fn card_style(l: Look, soft: bool) -> ui.Style {
+    ui.Style { bg: .Some(if soft { l.surface_2 } else { l.surface }), border_w: 1.0, border: .Some(l.border), radius: 10.0, pad: ui.Insets.xy(20.0, 18.0) }
+}
+
+/// A badge (`.badge`): 22 high, 11.5 points semibold; green when `ok`.
+priv fn badge(mut v: ui.View<Msg>, key: str, text: str, l: Look, ok: bool) {
+    let st = v.style(ui.Style { bg: .Some(if ok { l.ok_soft } else { l.surface_3 }), radius: 99.0, pad: ui.Insets.xy(8.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: st }) { mut v =>
+        v.text("text", text, v.style(type_of(if ok { l.ok } else { l.fg_2 }, 11.5, .Semibold)))
+    }
+}
+
+/// The lesson's loop, `width` wide. `bare` leaves out the title, when the box around it shows it.
+pub fn lesson_body(s: Screen, f: Frame, d: mint.app.ClassData, session: mint.model.Session, width: f32, bare: bool, mut v: ui.View<Msg>) {
+    let l = f.look
+    let depth = s.app.settings.study_depth
+    let ended = session.ended_at is .Some(at) && !at.is_empty()
+    let busy = s.app.lesson_loading(session.id).is_some() || s.app.brief_loading()
+    v.col("session", ui.Box { w: .Fixed(width), gap: 12.0 }) { mut v =>
+        if !bare {
+            v.col("title", ui.Box { gap: 2.0 }) { mut v =>
+                v.text("kind", if session.kind == .Review { "Review session" } else { "Study session" }, v.style(type_of(l.muted, 12.5, .Regular)))
+                let topic = mint.learning.find_topic(d.state.curriculum, session.topic_id)
+                rich_line(mut v, "topic", if topic is .Some(t) { t.title.clone() } else { "Topic" }, f, width, 15.0, l.fg)
+            }
+        }
+        steps(s, f, session, busy || ended, mut v)
+        if ended {
+            lesson_complete(f, session, width, mut v)
+        } else if session.phase == .Brief || session.phase == .Read {
+            brief(s, f, session, width, mut v)
+        } else if session.phase == .Wrap {
+            wrap(s, f, session, width, mut v)
+        } else if mint.learning.phase_check(session.phase) is .Some(kind) {
+            check(s, f, session, kind, width, mut v)
+        }
+        if !ended && session.phase != .Wrap {
+            if next_phase(session, depth) is .Some(next) {
+                let blocked = next == .Wrap && session.attempts.is_empty()
+                v.row("foot", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                    let st = v.style(btn_style(l, .Primary, .Md, !(busy || blocked)))
+                    let label = next_label(session.phase, next)
+                    v.row("next", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, gap: 6.0, style: st }) { mut v =>
+                        if !(busy || blocked) {
+                            v.on_click(Msg.App(.LessonNext))
+                        }
+                        v.text("label", label, v.style(type_of(l.primary_fg, 13.0, .Medium)))
+                        icon(mut v, "arrow", .Arrow, 14.0, l.primary_fg)
+                    }
+                    v.space()
+                    btn(mut v, "end-early", "End session", l, .Ghost, .Sm, true, Msg.Ask(Confirm {
+                        text: END_EARLY_QUESTION,
+                        yes: "End session",
+                        action: .EndLessonEarly,
+                    }))
+                }
+            }
+        }
+    }
+}
+
+/// The steps at the study depth: finished ones ticked, the current one outlined; each jumps there
+/// (the wrap-up once something was answered).
+priv fn steps(s: Screen, f: Frame, session: mint.model.Session, locked: bool, mut v: ui.View<Msg>) {
+    let l = f.look
+    let phases = mint.learning.session_phases(session, s.app.settings.study_depth)
+    let at = phases.find_index({ p => p == session.phase }) ?? 0
+    v.row("steps", ui.Box { w: .Hug, gap: 4.0 }) { mut v =>
+        for i in 0..phases.len() {
+            let p = phases[i]
+            let current = p == session.phase
+            let done = i < at
+            let enabled = !locked && !current && !(p == .Wrap && session.attempts.is_empty())
+            let st = v.style(ui.Style {
+                bg: .Some(if current { l.surface } else { ui.Color.clear() }),
+                hover_bg: .Some(if enabled { l.surface_3 } else if current { l.surface } else { ui.Color.clear() }),
+                border_w: 1.0,
+                border: .Some(if current { l.fg } else { l.border }),
+                radius: 99.0,
+                pad: ui.Insets.xy(9.0, 3.0),
+                opacity: if locked && !current { 0.6 } else { 1.0 },
+            })
+            let label = "${if done { "✓ " } else { "" }}${mint.learning.phase_label(p)}"
+            v.row(phase_word(p), ui.Box { w: .Hug, align: .Center, style: st }) { mut v =>
+                if enabled {
+                    v.on_click(Msg.App(.LessonStep(p)))
+                }
+                let ink_color = if current { l.fg } else if done { l.fg_2 } else { l.muted }
+                v.text("label", label, v.style(type_of(ink_color, 11.5, if current { .Semibold } else { .Regular })))
+            }
+        }
+    }
+}
+
+priv fn lesson_complete(f: Frame, session: mint.model.Session, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    v.col("complete", ui.Box { w: .Fixed(width), gap: 10.0, style: v.style(card_style(l, true)) }) { mut v =>
+        v.row("title", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            icon(mut v, "icon", .Check, 15.0, l.fg)
+            v.text("text", "Session complete", v.style(type_of(l.fg, 13.5, .Semibold)))
+        }
+        if session.wrap is .Some(w) && !w.summary.trim().is_empty() {
+            let _ = rich_text_in(mut v, "summary", w.summary, f, RichOpts { width: width - 40.0, size: 12.5 })
+        }
+        btn(mut v, "close-finished", "Back to the plan", l, .Default, .Md, true, Msg.App(.Lesson(.BackToPlan)))
+    }
+}
+
+/// The source title and section of a reading.
+priv fn reading_label(f: Frame, r: mint.model.SourceRef) -> str {
+    let title = f.titles.get_cloned(r.source_id) ?? "Source"
+    if r.section.is_empty() { title } else { "$title · ${r.section}" }
+}
+
+priv fn open_reading(r: mint.model.SourceRef) -> Msg {
+    let section: Option<str> = if r.section.is_empty() { .None } else { .Some(r.section.clone()) }
+    Msg.App(.OpenSource { source_id: r.source_id.clone(), section })
+}
+
+priv fn brief(s: Screen, f: Frame, session: mint.model.Session, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let .Some(b) = session.brief.clone() else {
+        v.text("loading", "Preparing your brief…", v.style(type_of(l.muted, 12.5, .Regular)))
+        return
+    }
+    let inner = width - 40.0
+    v.col("brief", ui.Box { w: .Fixed(width), gap: 6.0, style: v.style(card_style(l, false)) }) { mut v =>
+        v.text("win-label", "Today's win", v.style(type_of(l.muted, 12.5, .Regular)))
+        let win = if b.win.contains("**") { b.win.clone() } else { "**${b.win}**" }
+        let _ = rich_text_in(mut v, "win", win, f, RichOpts { width: inner, size: 13.0 })
+        let _ = rich_text_in(mut v, "why", b.why_it_matters, f, RichOpts { width: inner, size: 12.5 })
+        v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
+        v.text("readings-label", "Read", v.style(type_of(l.fg, 13.0, .Semibold)))
+        v.col("readings", ui.Box { w: .Fixed(inner), gap: 6.0 }) { mut v =>
+            for i in 0..b.readings.len() {
+                let r = b.readings[i].clone()
+                let st = v.style(ui.Style { bg: .Some(l.surface), hover_border: .Some(l.border_strong), border_w: 1.0, border: .Some(l.border), radius: 10.0, pad: ui.Insets.xy(12.0, 10.0) })
+                v.row("r$i", ui.Box { w: .Fixed(inner), gap: 10.0, style: st }) { mut v =>
+                    v.on_click(open_reading(r))
+                    icon(mut v, "icon", .Book, 15.0, l.fg_2)
+                    v.col("text", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        line_text(mut v, "title", reading_label(f, r), type_of(l.fg, 13.0, .Semibold), inner - 24.0 - 60.0)
+                        if r.note is .Some(note) && !note.trim().is_empty() {
+                            let _ = rich_text_in(mut v, "note", note, f, RichOpts { width: inner - 24.0 - 60.0, size: 12.5, color: .Some(l.muted) })
+                        }
+                    }
+                    icon(mut v, "arrow", .Arrow, 14.0, l.muted)
+                }
+            }
+        }
+        v.spacer("gap2", .Fixed(1.0), .Fixed(6.0))
+        v.text("questions-label", "Read with these questions in mind", v.style(type_of(l.fg, 13.0, .Semibold)))
+        let list: Vec<str> = []
+        for i in 0..b.questions.len() {
+            list.push("${i + 1}. ${b.questions[i].replace("\n", " ")}")
+        }
+        let _ = rich_text_in(mut v, "questions", std.text.join(list, "\n"), f, RichOpts { width: inner, size: 13.0 })
+        if session.phase == .Read {
+            let _ = rich_text_in(mut v, "hint", READ_HINT, f, RichOpts { width: inner, size: 12.5, color: .Some(l.muted) })
+        }
+    }
+}
+
+priv fn check(s: Screen, f: Frame, session: mint.model.Session, kind: mint.model.CheckKind, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let loading = s.app.lesson_loading(session.id)
+    let .Some(prompt) = mint.learning.check_prompt(session.prompts, kind) else {
+        v.text("loading", loading ?? "Preparing the check…", v.style(type_of(l.muted, 12.5, .Regular)))
+        return
+    }
+    let attempts = session.attempts.filter({ a => a.kind == kind })
+    let passed = attempts.any({ a => a.verdict.clone().map({ move x => x.result }) == .Some(.Pass) })
+    let inner = width - 40.0
+    v.col("check", ui.Box { w: .Fixed(width), gap: 12.0 }) { mut v =>
+        v.col("card", ui.Box { w: .Fixed(width), gap: 4.0, style: v.style(card_style(l, false)) }) { mut v =>
+            v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                badge(mut v, "kind", check_word(kind), l, false)
+                v.text("help", check_help(kind), v.style(type_of(l.muted, 12.5, .Regular)))
+                if passed {
+                    badge(mut v, "passed", "passed", l, true)
+                }
+            }
+            let _ = rich_text_in(mut v, "prompt", prompt, f, RichOpts { width: inner, size: 13.0 })
+            // Explaining is from memory: its readings show once a first try sends you back to them.
+            let readings = if kind != .Explain || !attempts.is_empty() { session.brief.clone().map({ move b => b.readings }) ?? [] } else { [] }
+            if !readings.is_empty() {
+                v.row("readings", ui.Box { align: .Center, gap: 6.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+                    v.text("label", "Re-read:", v.style(type_of(l.muted, 12.5, .Regular)))
+                    for i in 0..readings.len() {
+                        let r = readings[i].clone()
+                        let label = if r.section.is_empty() { f.titles.get_cloned(r.source_id) ?? "source" } else { r.section.clone() }
+                        let st = v.style(ui.Style {
+                            bg: .Some(l.surface_2),
+                            hover_bg: .Some(l.surface_3),
+                            border_w: 1.0,
+                            border: .Some(l.border_strong),
+                            radius: 99.0,
+                            pad: ui.Insets.xy(7.0, 0.0),
+                            color: .Some(l.fg_2),
+                            hover_color: .Some(l.fg),
+                            font: ui.Font.sized(11.5, FACE_SANS_MEDIUM),
+                        })
+                        v.button_box("r$i", "↗ $label", .Hug, .Fixed(20.0), st, open_reading(r))
+                    }
+                }
+            }
+        }
+        for i in 0..attempts.len() {
+            let a = attempts[i].clone()
+            v.col_ix(i, ui.Box { w: .Fixed(width), gap: 6.0 }) { mut v =>
+                answer_shown(mut v, "answer", a.answer, width, f)
+                if a.verdict is .Some(verdict) {
+                    let (soft, tone) = match verdict.result {
+                        .Pass => (l.ok_soft, l.ok),
+                        .Partial => (l.warn_soft, l.warn),
+                        .Fail => (l.danger_soft, l.danger),
+                    }
+                    let st = v.style(ui.Style { bg: .Some(soft), border_w: 1.0, border: .Some(tone.with_alpha(0.3)), radius: 10.0, pad: ui.Insets.xy(12.0, 10.0) })
+                    v.col("verdict", ui.Box { w: .Fixed(width), gap: 4.0, style: st }) { mut v =>
+                        v.text("result", verdict_label(verdict.result), v.style(type_of(l.fg, 13.0, .Semibold)))
+                        let _ = rich_text_in(mut v, "feedback", verdict.feedback, f, RichOpts { width: width - 24.0, size: 13.0 })
+                        if !verdict.misconceptions.is_empty() {
+                            let _ = rich_text_in(mut v, "watch", "Watch out: ${std.text.join(verdict.misconceptions, "; ")}", f, RichOpts { width: width - 24.0, size: 12.5 })
+                        }
+                    }
+                }
+            }
+        }
+        let last_passed = if attempts.len() > 0 { attempts[attempts.len() - 1].verdict.clone().map({ move x => x.result }) == .Some(.Pass) } else { false }
+        if !last_passed {
+            answer_editor(s, f, AnswerAt {
+                session_id: session.id.clone(),
+                kind,
+                question: prompt.clone(),
+                start_code: start_code_of(s, session.id, kind),
+                placeholder: if attempts.is_empty() { ANSWER_PLACEHOLDER } else { RETRY_PLACEHOLDER },
+                width,
+                busy: loading.is_some(),
+            }, mut v)
+        }
+    }
+}
+
+/// A box to tick (`input[type=checkbox]`) before `body`; the whole row toggles `key`.
+@inline
+priv fn tick_row(mut v: ui.View<Msg>, key: str, on: bool, l: Look, width: f32, move toggle: Msg, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { w: .Fixed(width), gap: 8.0 }) { mut v =>
+        v.on_click(toggle)
+        v.col("box-at", ui.Box { w: .Hug, pad: ui.Insets { top: 3.0 } }) { mut v =>
+            let st = v.style(ui.Style { bg: .Some(if on { l.primary } else { l.surface }), border_w: 1.0, border: .Some(if on { l.primary } else { l.border_strong }), radius: 4.0 })
+            v.row("box", ui.Box { w: .Fixed(15.0), h: .Fixed(15.0), align: .Center, justify: .Center, style: st }) { mut v =>
+                if on {
+                    icon(mut v, "tick", .Check, 11.0, l.primary_fg)
+                }
+            }
+        }
+        body(mut v)
+    }
+}
+
+priv fn wrap(s: Screen, f: Frame, session: mint.model.Session, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let .Some(w) = session.wrap.clone() else {
+        v.text("loading", s.app.lesson_loading(session.id) ?? "Wrapping up…", v.style(type_of(l.muted, 12.5, .Regular)))
+        return
+    }
+    let inner = width - 40.0
+    let checks = mint.learning.session_checks(session, s.app.settings.study_depth)
+    v.col("wrap", ui.Box { w: .Fixed(width), gap: 12.0 }) { mut v =>
+        v.col("summary-card", ui.Box { w: .Fixed(width), gap: 8.0, style: v.style(card_style(l, false)) }) { mut v =>
+            let _ = rich_text_in(mut v, "summary", w.summary, f, RichOpts { width: inner, size: 13.0 })
+            v.row("checks", ui.Box { gap: 6.0 }) { mut v =>
+                for k in checks {
+                    let ok = session.attempts.any({ a => a.kind == k && a.verdict.clone().map({ move x => x.result }) == .Some(.Pass) })
+                    let st = v.style(ui.Style { bg: .Some(if ok { l.ok_soft } else { l.surface_3 }), radius: 99.0, pad: ui.Insets.xy(6.0, 1.0) })
+                    v.row(check_word(k), ui.Box { w: .Hug, style: st }) { mut v =>
+                        v.text("text", check_word(k), v.style(type_of(if ok { l.ok } else { l.muted }, 10.5, .Regular)))
+                    }
+                }
+            }
+        }
+        if !w.records.is_empty() {
+            v.col("records", ui.Box { w: .Fixed(width), gap: 8.0, style: v.style(card_style(l, false)) }) { mut v =>
+                v.text("title", "Learning records", v.style(type_of(l.fg, 13.5, .Semibold)))
+                v.text("hint", RECORDS_HINT, v.style(type_of(l.muted, 12.5, .Regular)))
+                for i in 0..w.records.len() {
+                    let r = w.records[i].clone()
+                    let key = wrap_key(session.id, "r", i)
+                    tick_row(mut v, "r$i", !s.local.wrap_skip.contains(key), l, inner, Msg.ToggleWrap(key)) { mut v =>
+                        v.col("text", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                            rich_line(mut v, "title", r.title, f, inner - 24.0, 13.0, l.fg)
+                            let _ = rich_text_in(mut v, "body", r.body, f, RichOpts { width: inner - 24.0, size: 12.5 })
+                        }
+                    }
+                }
+            }
+        }
+        if !w.terms.is_empty() {
+            v.col("terms", ui.Box { w: .Fixed(width), gap: 8.0, style: v.style(card_style(l, false)) }) { mut v =>
+                v.text("title", "Earned glossary terms", v.style(type_of(l.fg, 13.5, .Semibold)))
+                for i in 0..w.terms.len() {
+                    let t = w.terms[i].clone()
+                    let key = wrap_key(session.id, "t", i)
+                    tick_row(mut v, "t$i", !s.local.wrap_skip.contains(key), l, inner, Msg.ToggleWrap(key)) { mut v =>
+                        let _ = rich_text_in(mut v, "text", "**${t.term}**: ${t.definition}", f, RichOpts { width: inner - 24.0, size: 12.5 })
+                    }
+                }
+            }
+        }
+        let records = wrap_kept(s.local, session.id, "r", w.records.len())
+        let terms = wrap_kept(s.local, session.id, "t", w.terms.len())
+        let busy = s.app.lesson_loading(session.id).is_some()
+        btn_icon(mut v, "finish", .Check, "Finish session", l, .Primary, .Md, !busy, Msg.App(.FinishLesson { records, terms }))
+    }
+}
