@@ -1,7 +1,7 @@
 // macOS itself, for Settings and the focus timer: whether the system draws dark (followed live, for
 // the System theme), whether mint is the active app (a block end notifies only when it is not), the
-// focus chime, and opening the data folder in Finder. Called from the window loop on the main
-// thread (`mint.ui.SystemSys`).
+// focus chime, and opening the data folder in Finder. Also the alert a failed start shows. Called
+// from the window loop on the main thread (`mint.ui.SystemSys`).
 #import "host_darwin.h"
 #include <stdatomic.h>
 
@@ -101,5 +101,27 @@ int32_t mint_system_open_folder(const uint8_t *path, size_t n) {
         BOOL dir = NO;
         if (p.length == 0 || ![[NSFileManager defaultManager] fileExistsAtPath:p isDirectory:&dir] || !dir) return 0;
         return [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:p isDirectory:YES]] ? 1 : 0;
+    }
+}
+
+// Shows a modal alert and waits for OK: the start failed before any window opened, and a binary
+// launched from Finder has no other way to say why (`dialog.showErrorBox` in the Electron app).
+int32_t mint_system_alert(const uint8_t *title, size_t title_n, const uint8_t *body, size_t body_n) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        // A binary started outside its bundle has no Dock icon, and its alert would open behind.
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        if (@available(macOS 14.0, *)) {
+            [NSApp activate];
+        } else {
+            [NSApp activateIgnoringOtherApps:YES];
+        }
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.alertStyle = NSAlertStyleCritical;
+        alert.messageText = string_of(title, title_n);
+        alert.informativeText = string_of(body, body_n);
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return 1;
     }
 }

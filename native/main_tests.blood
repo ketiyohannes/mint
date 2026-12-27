@@ -148,3 +148,62 @@ test "picked folders are marked, so the class is named as the original names it"
         assert marked == ["/m/Linear_Algebra.v2/", "/m/eigen-vectors_notes.pdf", "/m/gone.md"]
     }
 }
+
+/// A start alert that keeps each title and body it is shown.
+priv layer StartAlert.Recorded(seen: std.sync.Channel<(str, str)>): StartAlert {
+    fn alert(title: str, body: str) {
+        if seen.send((title.clone(), body.clone())) is .Err(_) {}
+    }
+}
+
+/// The alerts `seen` got, oldest first.
+priv fn start_alerts(seen: std.sync.Channel<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    while seen.try_recv() is .Ok(a) {
+        out.push(a)
+    }
+    out
+}
+
+test "a data folder the desktop app wrote stops the start with the alert the original shows" {
+    let seen: std.sync.Channel<(str, str)> = std.sync.Channel.new(8)
+    defer std.sync.Channel.release(move seen)
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Random.Fixed, std.sys.Stdio.Capture, StartAlert.Recorded(seen) } {
+        std.sys.Env.Test.set(mint.store.DATA_DIR_ENV, "/desktop")
+        std.sys.Fs.make_dir_all("/desktop")?
+        std.sys.write_text("/desktop/secrets.json", "{}")?
+        assert data_dir().is_none()
+        assert start_alerts(seen) == [("mint could not start", mint.store.FOREIGN_PROFILE_MESSAGE)]
+        // The terminal still gets the reason, for a binary started from one.
+        assert std.sys.Stdio.Capture.stderr_text()? == "mint: ${mint.store.FOREIGN_PROFILE_MESSAGE}\n"
+        // With no folder to fall back on, the alert says that too.
+        std.sys.Env.Test.set(mint.store.DATA_DIR_ENV, "")
+        assert data_dir().is_none()
+        assert start_alerts(seen) == [("mint could not start", "There is no data folder: set HOME or ${mint.store.DATA_DIR_ENV}.")]
+        // A folder of its own starts without a word.
+        std.sys.Env.Test.set(mint.store.DATA_DIR_ENV, "/native")
+        assert data_dir().is_some()
+        assert start_alerts(seen).is_empty()
+    }
+}
+
+test "a second copy on the same data folder stops with an alert instead of only a line on stderr" {
+    let seen: std.sync.Channel<(str, str)> = std.sync.Channel.new(8)
+    defer std.sync.Channel.release(move seen)
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture, StartAlert.Recorded(seen) } {
+        let dir = mint.store.DataDir.open("/native")?
+        let .Some(first) = claim_data_dir(dir) else {
+            assert false
+            return
+        }
+        assert start_alerts(seen).is_empty()
+        let again = claim_data_dir(dir)
+        let refused = again.is_none()
+        if move again is .Some(fd) {
+            std.sys.Fs.close_quiet(move fd)
+        }
+        std.sys.Fs.close_quiet(move first)
+        assert refused
+        assert start_alerts(seen) == [("mint could not start", mint.store.ALREADY_RUNNING_MESSAGE)]
+    }
+}
