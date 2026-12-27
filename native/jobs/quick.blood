@@ -1,3 +1,230 @@
 namespace mint.jobs
 
-// The quick course jobs. Owned by U5.
+// The quick course jobs (`planQuickCourse`, `writeQuickSection`): the model plans a short written
+// course from the learner's description, then writes it one part per job. Code checks the plan
+// (`mint.learning.validate_quick_plan`) and each part (`clean_section_body`, tool-call markup).
+
+/// How a quick course reads: one piece of writing, not a set of lessons.
+priv const QUICK_VOICE: str = "It reads like a good long blog post by someone who knows the subject and likes explaining it: one continuous piece of writing, read start to finish. It is NOT a set of lessons: no learning objectives, no \"in this part you will\", no recap lists, no quiz after each part."
+
+/// Reading speed the lengths are planned at.
+pub const WORDS_PER_MINUTE: f64 = 200.0
+
+/// What the writer of a part is told after it wrote tool calls instead of prose.
+pub const QUICK_RETRY_NOTE: str = "Your previous attempt tried to call tools instead of writing prose. Do not call tools or write <invoke> tags; everything you need is in this prompt. Write the part now as plain markdown."
+
+@derive(std.Json)
+priv struct QuickSectionOut {
+    title: str,
+    covers: str,
+    minutes: f64,
+}
+
+@derive(std.Json)
+priv struct QuickPlanOut {
+    title: str,
+    summary: str,
+    minutes: f64,
+    sections: Vec<QuickSectionOut>,
+}
+
+priv fn number_type() -> str {
+    r#"{"type":"number"}"#
+}
+
+priv fn quick_plan_schema() -> str {
+    let section = object_of([("title", string_type()), ("covers", string_type()), ("minutes", number_type())])
+    object_of([("title", string_type()), ("summary", string_type()), ("minutes", number_type()), ("sections", array_of(section))])
+}
+
+/// The context a quick-course job gets: the class without its written course, since these jobs
+/// give the outline themselves.
+priv fn quick_context(ctx: ClassContext) -> ClassContext {
+    ClassContext { include_course: false, ..ctx.clone() }
+}
+
+/// The plan job. `minutes` is the reading time the learner picked; `None` lets the model take it
+/// from what they wrote.
+pub fn build_quick_plan(ctx: ClassContext, request: str, minutes: Option<u32>) -> mint.agent.JobRequest {
+    let c = quick_context(ctx)
+    let access = read_sources(c, [])
+    let length = if minutes is .Some(m) {
+        "The learner asked for about ${mint.model.reading_time(m.to_f64())}."
+    } else {
+        "Take it from what they asked: a length they named wins. Otherwise one idea is 5 to 10 minutes, a topic is 15 to 40, and working knowledge of a subject is 60 to 180."
+    }
+    let instructions = """
+        ${tutor([.Help])}
+
+        Your job now: plan a short written course for the learner, from their description of what they want to learn. ${QUICK_VOICE}
+        - "minutes": the reading time of the whole course. ${length}
+        - "title": 2 to 7 plain words naming the subject.
+        - "summary": one or two sentences on what the reader will understand or be able to do at the end.
+        - "sections": the parts, in reading order. One part per 5 to 20 minutes of reading, so a 5-minute course is one part and a 3-hour course is about twelve; never more than 14. For each:
+          - "title": plain and specific, the way a blog would head it ("Why a hash table is fast"), never "Introduction" or "Part 2".
+          - "covers": 2 or 3 sentences for the writer: the question this part answers, the ideas and the one example it uses, and where it stops.
+          - "minutes": its reading time. The parts add up to the whole.
+        - Order it as one story (the method under "How to explain an idea"): start from the problem that makes the subject worth learning, and let each part need only what came before it. Pitch it to what the learner said about themselves.
+        """
+    let prompt = "${describe_class(c, false, false)}\n\nWhat the learner wants to learn, in their words:\n${request}\n\nPlan the course now."
+    mint.agent.JobRequest {
+        purpose: "quick-plan",
+        system: system_blocks(instructions.trim_end(), access, prompt),
+        prompt: prompt.clone(),
+        schema: .Some(quick_plan_schema()),
+        effort: .Medium,
+        tools: access.tools.clone(),
+        demo: demo_quick_plan(request, minutes),
+    }
+}
+
+/// The plan as the model wrote it; `mint.learning.validate_quick_plan` checks it after.
+pub fn decode_quick_plan(text: str) -> mint.learning.RawQuickPlan fails { JobError } {
+    let out = parse<QuickPlanOut>(text)?
+    let sections: Vec<mint.learning.RawQuickSection> = []
+    for s in out.sections {
+        sections.push(mint.learning.RawQuickSection { title: s.title.clone(), covers: s.covers.clone(), minutes: s.minutes })
+    }
+    mint.learning.RawQuickPlan { title: out.title.clone(), summary: out.summary.clone(), minutes: out.minutes, sections }
+}
+
+/// The job that writes part `index` of `course`, streamed. `retry` is set for the second attempt
+/// after the first wrote tool-call markup instead of prose.
+pub fn build_quick_section(ctx: ClassContext, course: mint.model.QuickCourse, index: u64, retry: bool) -> mint.agent.JobRequest {
+    let c = quick_context(ctx)
+    let section = course.sections[index].clone()
+    let count = course.sections.len()
+    let last = index + 1 == count
+    let has_sources = !c.materials.is_empty()
+    let access = read_sources(c, [])
+    let words = (section.minutes * WORDS_PER_MINUTE).to_u64()
+    let opening = if index == 0 { "This is the first part: open with the problem or question that makes the subject worth the reader's time, not with a definition." } else { "Pick up from where the part before stopped, without announcing it." }
+    let ending = if last { "This is the last part: end with a short closing paragraph on what the reader can now do, and one or two concrete things to try or read next." } else { "End where the next part can pick up. No summary, no preview of what comes next." }
+    let no_tools = if has_sources { "" } else { "\n- Everything you need is in this prompt: do not try to read files, run commands, or call tools." }
+    let instructions = """
+        ${tutor([.Help])}
+
+        Your job now: write one part of a short written course. ${QUICK_VOICE}
+        - Write this part only, as markdown, starting straight with the prose. mint shows the part's title itself: do not write it, and do not open with a heading.
+        - About $words words (${mint.model.reading_time(section.minutes)} of reading). Reach that with substance (the reasoning, a worked example, what goes wrong and why), never with padding.
+        - Teach from the problem (the method under "How to explain an idea"): what was needed, the natural first try and where it breaks, the idea as the fix, the exact statement last.
+        - Work through at least one small, concrete example in full. For a subject done in code, show real code in fenced blocks with the language, and say what each piece does. For a quantitative subject, use real numbers.
+        - Use "###" subheadings only where a long part changes subject. Bold a term where it is first named. No bullet lists where sentences read better.
+        - Do not repeat what earlier parts explained; build on it. $opening
+        - $ending
+        - No [[cite:...]] directives unless the class lists source materials.$no_tools
+        """
+    let outline: Vec<str> = []
+    for i in 0..count {
+        let s = course.sections[i].clone()
+        let mark = if i == index { "  <- write this one" } else { "" }
+        outline.push("${i + 1}. ${s.title}$mark\n   ${s.covers}")
+    }
+    let prior = mint.learning.earlier_parts_context(course.sections, index, mint.learning.MAX_PRIOR_CONTEXT)
+    let prior_text = if prior.is_empty() { "" } else { "\nAlready written (keep to its terms, code and examples, and do not repeat it):\n\n$prior\n" }
+    let retry_text = if retry { "\n\n${QUICK_RETRY_NOTE}" } else { "" }
+    let prompt = "${describe_class(c, false, false)}\n\nThe course: \"${course.title}\". ${course.summary}\nThe learner asked for: ${course.request}\n\nAll parts, in order:\n${std.text.join(outline, "\n")}\n$prior_text\nWrite part ${index + 1} of $count now: \"${section.title}\".$retry_text"
+    mint.agent.JobRequest {
+        purpose: "quick-section",
+        system: system_blocks(instructions.trim_end(), access, prompt),
+        prompt: prompt.clone(),
+        effort: .Medium,
+        stream: true,
+        tools: access.tools.clone(),
+        max_tokens: STREAM_MAX_TOKENS,
+        demo: demo_quick_section(course, index),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Demo answers
+// ---------------------------------------------------------------------------------------------
+
+/// `text` without `prefix` at its start, in any ASCII case.
+priv fn strip_prefix_ci(text: str, prefix: str) -> Option<str> {
+    if std.text.ascii_lower_str(text).starts_with(prefix) { .Some(text[prefix.len()..text.len()].clone()) } else { .None }
+}
+
+/// `text` with the first of `prefixes` it starts with removed.
+priv fn strip_first(text: str, prefixes: Vec<str>) -> str {
+    for p in prefixes {
+        if strip_prefix_ci(text, p) is .Some(rest) {
+            return rest
+        }
+    }
+    text.clone()
+}
+
+/// The subject of a request: its first few words, without the "teach me" around them (the Demo
+/// runtime's `quickSubject`).
+priv fn quick_subject(request: str) -> str {
+    let rest = request.clone()
+    if strip_prefix_ci(rest, "please") is .Some(after) && after.len() > after.trim_start().len() {
+        rest = after.trim_start()
+    }
+    rest = strip_first(rest, ["i want to ", "i'd like to ", "teach me ", "help me ", "explain ", "write me "])
+    let course_lead = false
+    if strip_prefix_ci(rest, "a ") is .Some(after_a) {
+        let sized = strip_first(after_a, ["short ", "quick "])
+        if strip_prefix_ci(sized, "course ") is .Some(after_course) {
+            for word in ["on ", "about "] {
+                if !course_lead && strip_prefix_ci(after_course, word) is .Some(subject) {
+                    rest = subject
+                    course_lead = true
+                }
+            }
+        }
+    }
+    if !course_lead {
+        rest = strip_first(rest, ["learn ", "understand ", "study ", "about ", "how "])
+    }
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '.' || b == '?' || b == '!' || b == '\n' {
+            end = i
+            break
+        }
+    }
+    let words = std.text.split_whitespace(rest[0..end])
+    let subject = std.text.join(words.slice(0, std.num.min(words.len(), 6)), " ")
+    if subject.is_empty() { "your topic" } else { subject }
+}
+
+priv fn demo_quick_plan(request: str, minutes: Option<u32>) -> str {
+    let subject = quick_subject(request)
+    let total: f64 = if minutes is .Some(m) { m.to_f64() } else { 12.0 }
+    let titles: Vec<str> = if total <= 6.0 { ["What $subject is for"] } else { ["The problem behind $subject", "How $subject works", "Putting $subject to use"] }
+    let covers: Vec<str> = ["The question $subject answers, shown on one small example.", "The idea itself, built step by step, with the exact statement last.", "One worked case, the usual mistake, and what to try next."]
+    let sections: Vec<QuickSectionOut> = []
+    for i in 0..titles.len() {
+        sections.push(QuickSectionOut { title: titles[i].clone(), covers: covers[i].clone(), minutes: total / titles.len().to_f64() })
+    }
+    std.json.encode(QuickPlanOut {
+        title: capitalize(subject),
+        summary: "A short read that takes you from why $subject matters to using it once yourself.",
+        minutes: total,
+        sections,
+    })
+}
+
+priv fn demo_quick_section(course: mint.model.QuickCourse, index: u64) -> str {
+    let section = course.sections[index].clone()
+    let subject = std.text.lower(course.title)
+    let last = index + 1 == course.sections.len()
+    let ending = if last {
+        "That is the whole of it. You can now say what $subject is for and use it on a small case. Next, try it on a problem of your own."
+    } else {
+        "So far so good. What is still missing is the reason this holds in general."
+    }
+    std.text.join(
+        [
+            "Start with a small case. Suppose you meet $subject for the first time and nobody has told you its name. What would you need it for? That question is what **${std.text.lower(section.title)}** is about.",
+            "Here is the idea in one line. If doing something once costs $$c$$, doing it $$n$$ times costs about $$n \\cdot c$$, and most of $subject is a way to pay less than that.",
+            "```python\ndef total_cost(n, c):\n    # The plain way: pay the full price every time.\n    return n * c\n```",
+            "The plain way works, and it is where everybody starts. It breaks when $$n$$ gets large, and seeing why it breaks is what makes the better way feel obvious instead of clever.",
+            ending,
+        ],
+        "\n\n",
+    )
+}
