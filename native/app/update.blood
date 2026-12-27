@@ -209,13 +209,7 @@ priv fn handle(mut s: State, move msg: Msg) {
         .ClassCreated { class_id } => class_created(mut s, class_id),
         .CreateFailed { class_id, taken, message } => create_failed(mut s, class_id, taken, message),
         .ClassLoaded { class_id, meta, state, materials } => class_loaded(mut s, class_id, meta, state, materials),
-        .LoadFailed { class_id, message } => {
-            if holds(s.open_class_id, class_id) {
-                s.open_class_id = .None
-                s.open_thread_id = .None
-            }
-            error(mut s, message)
-        },
+        .LoadFailed { class_id, message } => load_failed(mut s, class_id, message),
         .FolderExpanded { class_id, files, truncated } => folder_expanded(mut s, class_id, files, truncated),
         .FileImported { class_id, material } => file_imported(mut s, class_id, material),
         .ImportFailed { class_id, file, message } => import_failed(mut s, class_id, file, message),
@@ -663,8 +657,14 @@ priv fn open_class(mut s: State, id: str) {
         return
     }
     if holds(s.open_class_id, id) {
+        // Retry, after the class failed to load: read it again.
+        if s.view.load_error is .Some(e) && e.class_id == id {
+            s.view.load_error = .None
+            s.outbox.push(.Io(.LoadClass(id.clone())))
+        }
         return
     }
+    s.view.load_error = .None
     s.open_class_id = .Some(id.clone())
     s.open_thread_id = .None
     s.view.source = .None
@@ -675,6 +675,29 @@ priv fn open_class(mut s: State, id: str) {
         return
     }
     s.outbox.push(.Io(.LoadClass(id.clone())))
+}
+
+/// Why the open class could not be read, shown in its place with Retry (`App.tsx`).
+@derive(std.Eq, Show)
+pub struct ClassLoadError {
+    pub class_id: str,
+    pub message: str,
+}
+
+/// The open class stays open and says why it could not be read, with Retry; a class gone from
+/// the list meanwhile has nothing to retry, so the window leaves it with a note.
+priv fn load_failed(mut s: State, class_id: str, message: str) {
+    if !holds(s.open_class_id, class_id) {
+        error(mut s, message)
+        return
+    }
+    if !has_summary(s, class_id) {
+        s.open_class_id = .None
+        s.open_thread_id = .None
+        error(mut s, message)
+        return
+    }
+    s.view.load_error = .Some(ClassLoadError { class_id: class_id.clone(), message: message.clone() })
 }
 
 /// The chat used last, which a class opens on.
@@ -704,6 +727,9 @@ priv fn class_loaded(mut s: State, class_id: str, move meta: Option<mint.model.C
         return
     }
     let d = new_class_data(move m, move state, move materials)
+    if s.view.load_error is .Some(e) && e.class_id == class_id {
+        s.view.load_error = .None
+    }
     if holds(s.open_class_id, class_id) {
         s.open_thread_id = latest_thread(d)
         s.view.dock_open = d.meta.open_lesson_id.is_some()
