@@ -51,6 +51,9 @@ pub struct ComposerLocal {
     pub follow_key: str = "",
     /// The room kept above the messages for a docked lesson at the last turn (`dock_clearance`).
     pub last_clear: f32 = 0.0,
+    /// Links in the box that were added as materials or turned down, by draft key: each chat
+    /// offers a link once.
+    pub settled: Map<str, Vec<str>> = Map.new(),
 }
 
 @derive(std.Eq)
@@ -95,6 +98,12 @@ pub enum ComposerMsg {
     Run(mint.app.Msg),
     /// "Switch harness in Settings…".
     ToSettings,
+    /// "Add materials…": closes the menu and asks the window loop for the file dialog.
+    AddMaterials,
+    /// "Add to materials" on the links found in the box: imports them into the open class.
+    AddLinks,
+    /// "Do not add": the links in the box are not offered again in this chat.
+    SkipLinks,
 }
 
 pub const ACTIONS_MENU: str = "actions"
@@ -220,7 +229,53 @@ priv fn update_composer(mut s: Screen, move m: ComposerMsg, mut cmds: ui.Cmds<Ms
             s.composer.menu = .None
             s.local.settings_open = true
         },
+        .AddMaterials => {
+            s.composer.menu = .None
+            s.reader.picking_files = true
+        },
+        .AddLinks => {
+            let offered = offered_links(s)
+            if !offered.is_empty() {
+                settle_links(mut s, offered)
+                app_update(mut s, .Imports(.AddLinks(offered.clone())), mut cmds)
+                // A box that held only the links is ready for the question about them.
+                let rest = s.app.draft()
+                for link in offered {
+                    rest = rest.replace(link, "")
+                }
+                if rest.trim().is_empty() {
+                    put_draft(mut s, "", mut cmds)
+                }
+                focus_box(mut s.text, COMPOSER_BOX)
+            }
+        },
+        .SkipLinks => settle_links(mut s, offered_links(s)),
     }
+}
+
+/// The web links in the open chat's draft to offer as materials (`linksIn`): none in a quick
+/// class, which has no materials, and none already added or turned down in this chat.
+pub fn offered_links(s: Screen) -> Vec<str> {
+    let .Some(ci) = s.app.open_class_index() else {
+        return []
+    }
+    if s.app.loaded[ci].meta.class_mode() == .Quick {
+        return []
+    }
+    let settled = s.composer.settled.get_cloned(composer_key(s)) ?? []
+    mint.sources.links_in(s.app.draft()).filter({ link => !settled.contains(link) })
+}
+
+/// Notes `links` as settled in the open chat, so they are not offered again.
+priv fn settle_links(mut s: Screen, links: Vec<str>) {
+    let key = composer_key(s)
+    let settled = s.composer.settled.get_cloned(key) ?? []
+    for link in links {
+        if !settled.contains(link) {
+            settled.push(link.clone())
+        }
+    }
+    s.composer.settled.insert(key, settled)
 }
 
 /// The draft key of the open chat, as the box tracks it.
@@ -420,6 +475,10 @@ pub fn composer(s: Screen, f: Frame, d: mint.app.ClassData, hero: bool, width: f
             if s.app.quote() is .Some(q) {
                 quote_chip(f, q.text, q.source, mut v)
             }
+            let offered = offered_links(s)
+            if !offered.is_empty() {
+                links_offer(f, offered, mut v)
+            }
             // While the slash list shows, Up, Down and Tab move through it (`Composer.tsx`).
             let list = !shown.is_empty()
             let _ = text_box(mut v, s.text, f, TextSpec {
@@ -511,6 +570,32 @@ priv fn quote_chip(f: Frame, text: str, source: str, mut v: ui.View<Msg>) {
     }
 }
 
+/// A link without its scheme and "www.", as the offer names it.
+pub fn offer_label(url: str) -> str {
+    let rest = if url.starts_with("https://") { url[8..url.len()].clone() } else if url.starts_with("http://") { url[7..url.len()].clone() } else { url.clone() }
+    if rest.starts_with("www.") { rest[4..rest.len()].clone() } else { rest }
+}
+
+/// The links found in the box, offered as materials (`.composer-links`): the first one named,
+/// with how many more, "Add to materials" and "Do not add".
+priv fn links_offer(f: Frame, offered: [str], mut v: ui.View<Msg>) {
+    let l = f.look
+    let st = v.style(ui.Style { bg: .Some(l.surface_2), border_w: 1.0, border: .Some(l.border), radius: RADIUS, pad: ui.Insets { left: 10.0, top: 7.0, right: 6.0, bottom: 7.0 } })
+    v.row("links", ui.Box { align: .Start, gap: 8.0, style: st }) { mut v =>
+        v.col("mark", ui.Box { w: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v =>
+            icon(mut v, "icon", .Link, 13.0, l.muted)
+        }
+        v.col("text", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+            line_text(mut v, "link", offer_label(offered[0]), type_of(l.fg, 12.5, .Regular), 600.0)
+            if offered.len() > 1 {
+                v.text("more", "and ${offered.len() - 1} more", v.style(type_of(l.muted, 11.5, .Regular)))
+            }
+        }
+        btn_icon(mut v, "add", .Plus, "Add to materials", l, .Default, .Sm, true, Msg.Composer(.AddLinks))
+        icon_btn_sized(mut v, "skip", .X, 12.0, 22.0, l, .Ready, Msg.Composer(.SkipLinks))
+    }
+}
+
 /// The slash list over the box (`.slash-menu`): a row per tool, the highlighted one filled.
 priv fn slash_list(s: Screen, f: Frame, shown: [Slash], width: f32, mut v: ui.View<Msg>) {
     let l = f.look
@@ -561,8 +646,7 @@ pub fn actions_menu(s: Screen, f: Frame, d: mint.app.ClassData, mut v: ui.View<M
     let mode = d.meta.class_mode()
     let at = menu_at(s, f, 12.0, 220.0, mut v)
     menu_layer(mut v, "actions-menu", at, l, Msg.Composer(.CloseMenu)) { mut v =>
-        // Files and links are added in the Sources tab, where the importers live.
-        menu_item(mut v, "add-materials", .Some(.Upload), "Add materials…", l, .Plain, true, Msg.Composer(.Run(.SetPanelTab(.Sources))))
+        menu_item(mut v, "add-materials", .Some(.Upload), "Add materials…", l, .Plain, true, Msg.Composer(.AddMaterials))
         if mode != .Quick {
             menu_item(mut v, "add-links", .Some(.Link), "Add links…", l, .Plain, true, Msg.Overlay(.OpenLinksDialog(false)))
         }
