@@ -128,6 +128,84 @@ test "typing reaches the box's value, Enter sends, Shift+Enter breaks the line, 
     }
 }
 
+/// A box whose owner shows a list while `model_draft` is set: Up, Down and Tab are the list's.
+priv fn draw_list_box(s: Screen, mut v: ui.View<Msg>) {
+    let f = frame_of(s)
+    let list = s.local.model_draft.is_some()
+    v.col("root", ui.Box { w: .Fixed(460.0), pad: ui.Insets.all(20.0) }) { mut v =>
+        let _ = text_box(mut v, s.text, f, TextSpec {
+            key: BOX_KEY,
+            slot: BOX_SLOT,
+            submit_on_enter: true,
+            on_up: [Msg.SetKeyDraft(if list { "previous" } else { "recall" })],
+            on_down: [Msg.SetKeyDraft("next")],
+            on_tab: [Msg.SetKeyDraft("pick")],
+            list_keys: list,
+        }, .Fill, BOX_MIN, BOX_MAX)
+    }
+}
+
+priv fn list_turn(mut s: Screen, handle: u64) -> Vec<str> needs { mint.platform.NativeHost, TextHost } {
+    let scene = ui.Scene.open<Msg>(4096, 900.0, 700.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_list_box)
+    let placements: Vec<ui.engine.SurfacePlacement> = []
+    for p in scene.surfaces() {
+        placements.push(p)
+    }
+    let _ = mint.platform.place_surfaces(handle, placements.view_of())
+    let others: Vec<Msg> = []
+    for m in move text_turn(scene, handle, mut s, draw_list_box) {
+        match move m {
+            .Text(t) => update_text(mut s, move t),
+            other => others.push(other),
+        }
+    }
+    drafts(others)
+}
+
+test "while its owner shows a list, Up, Down and Tab are the list's, once the owner asks for a new spec" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5208
+        assert mint.platform.NativeHost.offscreen(handle, 900.0, 700.0) == 1
+        let s = screen()
+        let _ = list_turn(mut s, handle)
+        assert TextHost.focus(handle, BOX_SLOT) == 1
+        typed(handle, BOX_SLOT, "/q")
+        let _ = list_turn(mut s, handle)
+        // No list: Down and Tab are the caret's and focus's, and Up away from the start is the caret's.
+        assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_DOWN, 0) == 1
+        assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_UP, 0) == 1
+        assert list_turn(mut s, handle).is_empty()
+        // The list opens without the box moving: the view keeps its old spec until `respec`.
+        s.local.model_draft = .Some("open")
+        assert list_turn(mut s, handle).is_empty()
+        respec(mut s.text)
+        let _ = list_turn(mut s, handle)
+        assert !s.text.respec
+        assert TextHost.select(handle, BOX_SLOT, 2, 0) == 1
+        assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_DOWN, 0) == 1
+        assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_UP, 0) == 1
+        assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_TAB, 0) == 1
+        // Keys are reported once a turn, in a fixed order.
+        assert list_turn(mut s, handle) == ["previous", "next", "pick"]
+        // The keys moved nothing in the text: no caret move, no tab typed.
+        assert read_view(handle, BOX_SLOT) == .Some("/q")
+        assert TextHost.type_text(handle, BOX_SLOT, std.bytes.of_str("u").view_of()) == 1
+        let _ = list_turn(mut s, handle)
+        assert read_view(handle, BOX_SLOT) == .Some("/qu")
+        // The list closes: Up at the start is the box's own again.
+        s.local.model_draft = .None
+        respec(mut s.text)
+        let _ = list_turn(mut s, handle)
+        assert TextHost.select(handle, BOX_SLOT, 0, 0) == 1
+        assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_UP, 0) == 1
+        assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_DOWN, 0) == 1
+        assert list_turn(mut s, handle) == ["recall"]
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
 test "undo takes typing back step by step, and an owner's reset is not undone" {
     provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
         let handle: u64 = 5203
@@ -275,6 +353,50 @@ test "copies go to the clipboard once each, and the Copied moment ends" {
         // Once the moment has passed, the button goes back to "Copy".
         system_turn(s.text, 0, mut out)
         assert out.len() == 1 && out[0] == Msg.Text(.CopiedDone)
+    }
+}
+
+/// A framed box at (20, 20) and a frameless one at (20, 100), each 300 by 40, on the window's page.
+priv fn draw_framing(s: Screen, mut v: ui.View<Msg>) {
+    let f = frame_of(s)
+    v.col("root", ui.Box { h: .Fill, gap: 40.0, pad: ui.Insets.all(20.0), style: v.style(ui.Style { bg: .Some(f.look.bg) }) }) { mut v =>
+        let _ = text_box(mut v, s.text, f, TextSpec { key: "framed", slot: BOX_SLOT }, .Fixed(300.0), 40.0, 40.0)
+        let _ = text_box(mut v, s.text, f, TextSpec { key: "bare", slot: BOX_SLOT + 1, frameless: true }, .Fixed(300.0), 40.0, 40.0)
+    }
+}
+
+priv fn pixel(img: image.Image, x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * img.w.to_u64() + x) * 4
+    (img.pixels[i], img.pixels[i + 1], img.pixels[i + 2])
+}
+
+test "a frameless box draws no frame and puts its text where a bare textarea would" {
+    let boxed = composer_spec()
+    let bare = TextSpec { frameless: true, ..composer_spec() }
+    assert insets(boxed) == (8.0, 9.0) && line_padding(boxed) == 5.0
+    assert insets(bare) == (0.0, 3.0) && line_padding(bare) == 2.0
+    assert (mount_flags(bare) & FLAG_FRAMELESS) != 0 && (mount_flags(boxed) & FLAG_FRAMELESS) == 0
+    assert (mount_flags(TextSpec { list_keys: true, ..composer_spec() }) & FLAG_LIST_KEYS) != 0
+    provide { ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("out/shots")? }
+        let s = screen()
+        let r = ui.app.Runner.open_headless<BoxWin, Msg>(.Scale1x)
+        r.set_idle_wait_ms(0)
+        for _ in 0..4 {
+            let _ = r.next(mut s, box_shell, { _w, st, mut v => draw_framing(st, mut v) }, box_update)
+        }
+        let path = "out/shots/text-box-framing.png"
+        let ok = false
+        let _ = r.with_window(BoxWin.Main, { mut sh => ok = sh.screenshot(path) })
+        r.close()
+        assert ok
+        let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read(path)? }
+        let .Ok(img) = try image.decode(bytes.view_of(), image.Caps.default()) else { assert false; return }
+        let page = pixel(img, 10, 10)
+        // The framed box's left edge and middle differ from the page (border and fill); the
+        // frameless box's are the page itself.
+        assert pixel(img, 20, 40) != page && pixel(img, 170, 40) != page
+        assert pixel(img, 20, 120) == page && pixel(img, 170, 120) == page
     }
 }
 

@@ -16,7 +16,9 @@ namespace mint.ui
 //               owners replace it with `set_text(mut s.text, key, text)` and put the caret in it
 //               with `focus_box(mut s.text, key)`. Enter (with `submit_on_enter`; Shift+Enter
 //               breaks the line), Cmd+Enter, Escape and Up at the start send the spec's `on_*`
-//               messages; `on_change` follows every edit.
+//               messages; `on_change` follows every edit. While `list_keys` is set (a list
+//               open under the box), Up, Down and Tab go to `on_up`, `on_down` and `on_tab`.
+//               An owner that changes a spec without moving its box calls `respec`.
 //   Code editor code_editor(mut v, s.text, f, CodeEditorSpec { .. }, w) in `code_editor.blood`.
 //   Window loop text_turn(scene, handle, mut s, draw) once a turn per window, after its surfaces
 //               are placed: it syncs the views and returns messages to send. It needs `TextHost`.
@@ -67,6 +69,8 @@ pub struct TextLocal {
     pub focus_want: str = "",
     pub focus_seq: u64 = 0,
     pub focus_done: u64 = 0,
+    /// An owner changed a spec without moving its box (`respec`): the next turn reads them again.
+    pub respec: bool = false,
 }
 
 /// Text an owner put in a box, and how many times one was put there.
@@ -239,16 +243,33 @@ pub struct TextSpec {
     /// Enter sends `on_submit`, Shift+Enter breaks the line; otherwise Enter breaks the line.
     pub submit_on_enter: bool = false,
     pub read_only: bool = false,
+    /// No frame of its own: the text sits straight in its owner's box (the composer's).
+    pub frameless: bool = false,
     pub on_submit: Vec<Msg> = [],
     /// Cmd+Enter: run the code, or send the answer it is part of.
     pub on_run: Vec<Msg> = [],
     pub on_escape: Vec<Msg> = [],
-    /// Up with the caret at the very start (the composer edits the last message).
+    /// Up with the caret at the very start (the composer edits the last message); any Up while
+    /// `list_keys` is set.
     pub on_up: Vec<Msg> = [],
+    /// Down while `list_keys` is set.
+    pub on_down: Vec<Msg> = [],
+    /// Tab or Shift+Tab while `list_keys` is set.
+    pub on_tab: Vec<Msg> = [],
+    /// The owner shows a list the keys move through (the composer's slash list): Up, Down and
+    /// Tab are the owner's instead of the caret's.
+    pub list_keys: bool = false,
     /// Sent after each change, once `text_value` has the new text.
     pub on_change: Vec<Msg> = [],
     /// What a new view starts with when the box holds nothing yet (a draft kept from before).
     pub initial: str = "",
+}
+
+/// Asks the next `text_turn` to read the boxes' specs again. A box's spec is read when its view
+/// reports a key or the box moves; an owner that changes a spec without either (the slash list
+/// opening above the composer) calls this so the view gets the new one.
+pub fn respec(mut t: TextLocal) {
+    t.respec = true
 }
 
 /// Asks for the caret in box `key` (a block the learner just added, or the composer after a send).
@@ -269,11 +290,14 @@ pub const TEXT_EV_ESCAPE: u32 = 8
 pub const TEXT_EV_UP: u32 = 16
 pub const TEXT_EV_FOCUS: u32 = 32
 pub const TEXT_EV_BLUR: u32 = 64
+pub const TEXT_EV_DOWN: u32 = 128
+pub const TEXT_EV_TAB: u32 = 256
 
 /// Key codes and modifiers `TextHost.key` presses, for the tests.
 pub const TEXT_KEY_RETURN: u32 = 36
 pub const TEXT_KEY_TAB: u32 = 48
 pub const TEXT_KEY_ESCAPE: u32 = 53
+pub const TEXT_KEY_DOWN: u32 = 125
 pub const TEXT_KEY_UP: u32 = 126
 pub const TEXT_MOD_SHIFT: u32 = 1
 pub const TEXT_MOD_CMD: u32 = 2
@@ -281,6 +305,8 @@ pub const TEXT_MOD_CMD: u32 = 2
 priv const FLAG_CODE: u32 = 1
 priv const FLAG_SUBMIT_ON_ENTER: u32 = 2
 priv const FLAG_READ_ONLY: u32 = 4
+priv const FLAG_LIST_KEYS: u32 = 8
+priv const FLAG_FRAMELESS: u32 = 16
 
 /// How long a code block's Copy button reads "Copied".
 priv const COPIED_MS: u64 = 1400
@@ -327,19 +353,23 @@ pub fn text_box(mut v: ui.View<Msg>, t: TextLocal, f: Frame, spec: TextSpec, w: 
     let l = f.look
     let h = box_height(t, spec.key, min_h, max_h)
     let focused = t.focused is .Some(k) && k == spec.key
-    let frame = ui.Style {
-        bg: .Some(if spec.code { l.code_bg } else { l.surface }),
-        border_w: 1.0,
-        border: .Some(if focused { l.accent } else { l.border }),
-        radius: 8.0,
-        clip_children: true,
+    let frame = if spec.frameless {
+        ui.Style { clip_children: true }
+    } else {
+        ui.Style {
+            bg: .Some(if spec.code { l.code_bg } else { l.surface }),
+            border_w: 1.0,
+            border: .Some(if focused { l.accent } else { l.border }),
+            radius: 8.0,
+            clip_children: true,
+        }
     }
     v.stack(spec.key, ui.Box { w, h: .Fixed(h), style: v.style(frame) }) { mut v =>
         if spec.placeholder.len() > 0 && box_value(t, spec).is_empty() {
-            let (ix, iy) = insets(spec.code)
-            // AppKit starts a line 5 points in from the inset (the line fragment padding).
+            let (ix, iy) = insets(spec)
+            // AppKit starts a line a few points in from the inset (the line fragment padding).
             let font = if spec.code { ui.FACE_MONO } else { ui.FACE_REGULAR }
-            let _ = v.paint_text(spec.placeholder, ui.PaintText { at: ui.Rect.new(ix + 5.0, iy, 4000.0, spec.font_size * 1.4), color: l.muted, font: ui.Font.sized(spec.font_size, font) })
+            let _ = v.paint_text(spec.placeholder, ui.PaintText { at: ui.Rect.new(ix + line_padding(spec), iy, 4000.0, spec.font_size * 1.4), color: l.muted, font: ui.Font.sized(spec.font_size, font) })
         }
         v.surface("view", spec.slot, .Fill, .Fill)
     }
@@ -349,9 +379,16 @@ pub fn text_box(mut v: ui.View<Msg>, t: TextLocal, f: Frame, spec: TextSpec, w: 
     h
 }
 
-/// Text inset inside the view, x then y.
-priv fn insets(code: bool) -> (f32, f32) {
-    if code { (8.0, 10.0) } else { (8.0, 9.0) }
+/// Text inset inside the view, x then y. A frameless box sits in its owner's padding, as a bare
+/// textarea does (`.composer-box textarea`).
+priv fn insets(spec: TextSpec) -> (f32, f32) {
+    if spec.frameless { (0.0, 3.0) } else if spec.code { (8.0, 10.0) } else { (8.0, 9.0) }
+}
+
+/// Where a line starts after the inset: AppKit's line fragment padding, which the shim makes a
+/// textarea's 2 points in a frameless box. Keep in step with `mint_text_mount`.
+priv fn line_padding(spec: TextSpec) -> f32 {
+    if spec.frameless { 2.0 } else { 5.0 }
 }
 
 /// Whether `slot` holds a text box or a code editor.
@@ -382,7 +419,8 @@ pub fn text_turn(scene: ui.Scene<Msg>, handle: u64, mut s: Screen, draw: |Screen
         any = any || e != 0
     }
     let same = shown.len() == s.text.specs.len() && all_known(shown.view_of(), s.text.specs)
-    if any || !same || scene.surfaces_changed() {
+    if any || !same || s.text.respec || scene.surfaces_changed() {
+        s.text.respec = false
         read_specs(scene.vp(), mut s, draw)
     }
     let look = look_for(s.app.settings.theme, s.system_dark)
@@ -446,11 +484,16 @@ priv fn read_specs(size: ui.Size, mut s: Screen, draw: |Screen, mut ui.View<Msg>
     }
 }
 
+/// The shim's mount flags for `spec`.
+priv fn mount_flags(spec: TextSpec) -> u32 {
+    (if spec.code { FLAG_CODE } else { 0 }) | (if spec.submit_on_enter { FLAG_SUBMIT_ON_ENTER } else { 0 }) | (if spec.read_only { FLAG_READ_ONLY } else { 0 }) | (if spec.list_keys { FLAG_LIST_KEYS } else { 0 }) | (if spec.frameless { FLAG_FRAMELESS } else { 0 })
+}
+
 /// One box: configure the view, put an owner's text in, then report what happened in it.
 priv fn sync_box(handle: u64, mut s: Screen, spec: TextSpec, events: u32, colors: [f32], look: Look, mut out: Vec<Msg>) needs { TextHost } {
-    let flags: u32 = (if spec.code { FLAG_CODE } else { 0 }) | (if spec.submit_on_enter { FLAG_SUBMIT_ON_ENTER } else { 0 }) | (if spec.read_only { FLAG_READ_ONLY } else { 0 })
+    let flags = mount_flags(spec)
     let indent = indent_size(spec.language).to_u32()
-    let (ix, iy) = insets(spec.code)
+    let (ix, iy) = insets(spec)
     let made = TextHost.mount(handle, spec.slot, flags, spec.font_size, indent, ix, iy, colors)
     if made < 0 {
         return
@@ -504,6 +547,12 @@ priv fn sync_box(handle: u64, mut s: Screen, spec: TextSpec, events: u32, colors
     }
     if (events & TEXT_EV_UP) != 0 {
         for m in spec.on_up { out.push(m.clone()) }
+    }
+    if (events & TEXT_EV_DOWN) != 0 {
+        for m in spec.on_down { out.push(m.clone()) }
+    }
+    if (events & TEXT_EV_TAB) != 0 {
+        for m in spec.on_tab { out.push(m.clone()) }
     }
 }
 
