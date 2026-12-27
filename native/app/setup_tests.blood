@@ -1,0 +1,667 @@
+namespace mint.app
+
+// Class setup, Simple classes and quick courses, through `Driver` on the Demo runtime, as
+// `tests/unit/modes.test.ts` and `tests/unit/setup.test.ts` drive the Electron services. Where the
+// frozen `class_created` does not call `setup_class_created` yet, `setup_created` calls it the way
+// it will; once it does, that call finds nothing left to do.
+
+const SETUP_WIKIPEDIA_PAGE: str = "https://en.wikipedia.org/wiki/Linear_algebra"
+
+priv fn setup_article() -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("sources/testdata/article.html") ?? ""
+}
+
+/// Runs what follows the creation of the classes setup asked for, then the steps it queued.
+priv fn setup_created(mut d: Driver) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let ids: Vec<str> = []
+    for p in d.state.setup.pending {
+        if d.state.loaded.any({ c => c.meta.id == p.class_id }) {
+            ids.push(p.class_id.clone())
+        }
+    }
+    for id in ids {
+        setup_class_created(mut d.state, id)
+    }
+    // An update runs the steps the hook queued for itself.
+    d.send(.FlushPrefs)
+}
+
+/// Runs the model work held back once, without running the work it leads to.
+priv fn setup_step(mut d: Driver) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let held = std.mem.replace(mut d.held, [])
+    for request in move held {
+        let results: Vec<Msg> = []
+        let cancel = std.tasks.CancelSource.new()
+        if d.cancelled.contains(request_key(request)) {
+            cancel.cancel()
+        }
+        run_model(request, cancel) { move m => results.push(m) }
+        std.tasks.CancelSource.close(move cancel)
+        for m in move results {
+            d.send(move m)
+        }
+    }
+}
+
+/// The class's plan, or an empty one.
+priv fn setup_plan(d: Driver) -> mint.model.Curriculum {
+    class_of(d).state.curriculum ?? mint.model.Curriculum { version: 0, updated_at: "", summary: "", project: .None, assumptions: [], cadence: "", milestones: [], removed: [] }
+}
+
+/// The held model jobs with their Demo answer replaced by `text`.
+priv fn setup_answer_held_with(mut d: Driver, text: str) {
+    let held = std.mem.replace(mut d.held, [])
+    for request in move held {
+        match move request {
+            .Job(j) => {
+                let changed = mint.agent.JobRequest { demo: text.clone(), ..j.request.clone() }
+                d.held.push(.Job(ModelJob { request: changed, ..j }))
+            },
+            other => d.held.push(other),
+        }
+    }
+}
+
+priv fn setup_held_prompt(d: Driver) -> str {
+    for r in d.held {
+        if r is .Job(j) {
+            return j.request.prompt.clone()
+        }
+    }
+    ""
+}
+
+priv fn setup_course(d: Driver) -> mint.model.QuickCourse {
+    class_of(d).state.quick_course ?? mint.model.QuickCourse { title: "", summary: "", request: "", minutes: 0.0, sections: [], status: .Failed, created_at: "", updated_at: "" }
+}
+
+priv fn setup_toasts(d: Driver) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in d.state.toasts {
+        out.push(t.text.clone())
+    }
+    out
+}
+
+/// A quick class, open and set up, on the Demo provider.
+priv fn setup_quick_driver() -> Driver needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let d = Driver.open(data(), at(NOW))
+    d.send(.SetProvider(.Demo))
+    d.send(.Setup(.StartEmpty(.Quick)))
+    setup_created(mut d)
+    d.state.toasts = []
+    d
+}
+
+/// A Simple class from the fixture folder, open, set up and listed.
+priv fn setup_simple_driver() -> Driver needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let d = Driver.open(data(), at(NOW))
+    d.send(.SetProvider(.Demo))
+    d.send(.Setup(.ChooseFolder(.Simple)))
+    d.send(.Setup(.FolderPicked(FOLDER)))
+    setup_created(mut d)
+    d.state.toasts = []
+    d
+}
+
+// ---------------------------------------------------------------------------------------------
+// Quick courses
+// ---------------------------------------------------------------------------------------------
+
+test "a quick class starts empty and writes a course of the length asked for from the first message" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = setup_quick_driver()
+        let c = class_of(d)
+        assert c.meta.class_mode() == .Quick
+        assert c.meta.title == mint.model.UNNAMED_CLASS
+        assert c.meta.intake.materials_mode == .Trusted
+        assert c.state.quick_course.is_none()
+        assert c.state.sources.is_empty()
+        assert c.import.is_none()
+
+        d.send(.Quick(.Start { request: "Teach me binary search", minutes: .Some(20) }))
+        let thread = d.state.open_thread()
+        let .Some(t) = thread else {
+            assert false
+            return
+        }
+        assert t.messages.len() == 2
+        assert t.messages[0].role == .User && t.messages[0].text == "Teach me binary search"
+        assert t.messages[1].role == .Tutor
+        assert t.messages[1].widget == .Some(mint.model.Widget.Course)
+        assert t.messages[1].text.contains("about 20 min to read, in 3 parts")
+        let course = setup_course(d)
+        assert course.request == "Teach me binary search"
+        assert course.minutes == 20.0
+        assert course.sections.len() == 3
+        // The class takes the course's name, and no trusted sources are looked for.
+        let c = class_of(d)
+        assert c.meta.title == course.title
+        assert c.meta.title == "Binary search"
+        assert c.meta.stage == .Active
+        assert c.state.proposals.is_empty()
+        assert course.status == .Ready
+        assert course.sections.all { s => s.body is .Some(b) && b.len() > 40 }
+        assert d.state.quick_status(c) == .Some(.Ready)
+        assert d.state.classes[0].title == "Binary search"
+    }
+}
+
+test "each part is written in turn on a stream of its own" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = setup_quick_driver()
+        let class_id = class_of(d).meta.id.clone()
+        d.hold_model = true
+        d.send(.Quick(.Start { request: "Teach me binary search", minutes: .Some(20) }))
+        assert d.state.chat_job_label(d.state.open_thread_id.clone() ?? "") == .Some("Planning your course")
+        // A second request while it is planned is refused.
+        d.send(.Quick(.Start { request: "Something else", minutes: .None }))
+        assert setup_toasts(d) == [QUICK_BUSY_MESSAGE]
+        setup_step(mut d)
+        let c = class_of(d)
+        assert d.state.quick_status(c) == .Some(.Writing)
+        assert d.state.quick_writing(c) == .Some((0, ""))
+        assert d.state.streams.any { st => st.thread_id == mint.model.quick_stream_id(class_id, "p1") }
+        // The chat is free for questions while the parts are written.
+        assert !thread_busy(d.state, d.state.open_thread_id.clone() ?? "")
+        setup_step(mut d)
+        let c = class_of(d)
+        assert quick_written(c.state.quick_course ?? setup_course(d)) == 1
+        assert d.state.quick_writing(c) == .Some((1, ""))
+        assert d.state.streams.any { st => st.thread_id == mint.model.quick_stream_id(class_id, "p2") }
+        // The second part was told what the first one said.
+        assert setup_held_prompt(d).contains("Already written")
+        setup_step(mut d)
+        setup_step(mut d)
+        assert setup_course(d).status == .Ready
+        assert d.state.streams.is_empty()
+    }
+}
+
+test "stop keeps the parts written, and resume writes the rest" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = setup_quick_driver()
+        d.hold_model = true
+        d.send(.Quick(.Start { request: "Teach me binary search", minutes: .Some(20) }))
+        setup_step(mut d)
+        setup_step(mut d)
+        d.send(.Quick(.Stop))
+        let course = setup_course(d)
+        assert course.status == .Stopped
+        assert course.sections[0].body.is_some()
+        assert course.sections[1].body.is_none()
+        assert d.state.quick_writing(class_of(d)).is_none()
+        assert d.state.streams.is_empty()
+        // The stopped job's answer, should it still come, changes nothing.
+        setup_step(mut d)
+        assert setup_course(d).sections[1].body.is_none()
+
+        d.send(.Quick(.Resume))
+        assert setup_course(d).status == .Writing
+        assert d.state.quick_writing(class_of(d)) == .Some((1, ""))
+        setup_step(mut d)
+        setup_step(mut d)
+        let done = setup_course(d)
+        assert done.status == .Ready
+        assert done.sections.all { s => s.body.is_some() }
+        // Stopping when nothing is being written changes nothing.
+        d.send(.Quick(.Stop))
+        assert setup_course(d).status == .Ready
+        d.send(.Quick(.Resume))
+        assert setup_course(d).status == .Ready
+        assert d.held.is_empty()
+    }
+}
+
+test "a course cut off by a quit loads as stopped, and writes the rest on request" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = setup_quick_driver()
+        let class_id = class_of(d).meta.id.clone()
+        d.hold_model = true
+        d.send(.Quick(.Start { request: "Teach me binary search", minutes: .Some(20) }))
+        setup_step(mut d)
+        setup_step(mut d)
+        // mint quits while part 2 is being written.
+        let again = Driver.open(data(), at(NOW))
+        again.send(.OpenClass(class_id))
+        let c = class_of(again)
+        let stored = c.state.quick_course ?? setup_course(again)
+        assert stored.status == .Writing
+        assert quick_written(stored) == 1
+        assert again.state.quick_status(c) == .Some(.Stopped)
+        again.send(.Quick(.Resume))
+        let done = setup_course(again)
+        assert done.status == .Ready
+        assert done.sections.all { s => s.body.is_some() }
+    }
+}
+
+test "a part written as tool calls is retried once, then the writing fails without storing it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let lt = "<"
+        let markup = "${lt}invoke name=\"Read\">\n${lt}parameter name=\"file_path\">/tmp/COURSE.md${lt}/parameter>\n${lt}/invoke>"
+        let d = setup_quick_driver()
+        d.hold_model = true
+        d.send(.Quick(.Start { request: "Teach me binary search", minutes: .Some(20) }))
+        setup_step(mut d)
+        setup_step(mut d)
+        // Part 2's first attempt writes markup: it is tried again, told why.
+        setup_answer_held_with(mut d, markup)
+        setup_step(mut d)
+        assert setup_course(d).sections[1].body.is_none()
+        assert setup_held_prompt(d).contains(mint.jobs.QUICK_RETRY_NOTE)
+        setup_step(mut d)
+        assert setup_course(d).sections[1].body is .Some(b) && !b.contains("${lt}invoke")
+        // Both attempts of part 3 write markup: the writing fails cleanly.
+        setup_answer_held_with(mut d, markup)
+        setup_step(mut d)
+        setup_answer_held_with(mut d, markup)
+        setup_step(mut d)
+        let failed = setup_course(d)
+        assert failed.status == .Failed
+        assert failed.sections[2].body.is_none()
+        assert failed.error == .Some("Part 3 came back malformed. Try writing the rest again.")
+        assert d.state.quick_status(class_of(d)) == .Some(.Failed)
+        // Write the rest tries again.
+        d.send(.Quick(.Resume))
+        setup_step(mut d)
+        let done = setup_course(d)
+        assert done.status == .Ready && done.error.is_none()
+    }
+}
+
+test "a quick course picks a length itself, has no lessons, and stays a quick course" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = setup_quick_driver()
+        d.send(.Quick(.Start { request: "How DNS works", minutes: .None }))
+        let course = setup_course(d)
+        assert course.minutes == 12.0
+        assert course.title == "DNS works"
+        d.send(.RunCommand { command: .Lesson, arg: "" })
+        assert setup_toasts(d) == ["A quick course has no lessons: it is one piece to read."]
+        d.state.toasts = []
+        d.send(.Setup(.SetMode(.Simple)))
+        assert setup_toasts(d) == [MODE_CHANGE_MESSAGE]
+        assert class_of(d).meta.class_mode() == .Quick
+        d.state.toasts = []
+        d.send(.Quick(.Resume))
+        assert d.state.toasts.is_empty()
+        // A class without a course has nothing to continue.
+        d.send(.Setup(.StartEmpty(.Quick)))
+        setup_created(mut d)
+        d.state.toasts = []
+        d.send(.Quick(.Resume))
+        assert setup_toasts(d) == [NO_QUICK_COURSE_MESSAGE]
+    }
+}
+
+test "deleting a class while its course is written leaves nothing running" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = setup_quick_driver()
+        let class_id = class_of(d).meta.id.clone()
+        d.hold_model = true
+        d.send(.Quick(.Start { request: "Teach me binary search", minutes: .Some(20) }))
+        setup_step(mut d)
+        d.send(.DeleteClass(class_id.clone()))
+        assert d.state.jobs.is_empty()
+        assert d.state.streams.is_empty()
+        setup_step(mut d)
+        assert d.state.classes.is_empty()
+        assert !std.sys.Fs.exists(d.dir.class_path(class_id)?)?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Simple classes
+// ---------------------------------------------------------------------------------------------
+
+test "a Simple class lists what is in its material as soon as it is imported, with no plan" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = setup_simple_driver()
+        let c = class_of(d)
+        assert c.meta.class_mode() == .Simple
+        assert c.meta.title == "Linear Algebra"
+        assert c.meta.intake.materials_mode == .Own
+        assert c.state.sources.len() == 2
+        assert c.state.curriculum.is_none()
+        let .Some(contents) = c.state.contents.clone() else {
+            assert false
+            return
+        }
+        assert !contents.items.is_empty()
+        // Every item points at a section its source really has.
+        for item in contents.items {
+            for r in item.sources {
+                let .Some(m) = c.materials.find({ x => x.doc.meta.id == r.source_id }) else {
+                    assert false
+                    return
+                }
+                assert m.doc.sections.any { sec => sec.label == r.section }
+            }
+        }
+        assert d.state.classes[0].mode == .Simple
+        // The next folder starts a course again unless Simple is asked for.
+        assert d.state.setup.folder_mode == .Course
+        d.send(.Setup(.FolderPicked(FOLDER)))
+        assert d.state.classes.len() == 2
+        assert class_of(d).meta.class_mode() == .Course
+    }
+}
+
+test "a Simple class explains an item in a chat of its own, and keeps its chats when listed again" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = setup_simple_driver()
+        let before = class_of(d).state.contents ?? mint.model.Contents { updated_at: "", summary: "", items: [] }
+        let item = before.items[0].clone()
+        d.send(.RunCommand { command: .Explain, arg: item.id.clone() })
+        let .Some(t) = d.state.open_thread() else {
+            assert false
+            return
+        }
+        assert t.item_id == .Some(item.id.clone())
+        assert t.messages[0].text == "Explain: ${item.title}"
+        d.send(.Contents(.Refresh))
+        let after = class_of(d).state.contents ?? mint.model.Contents { updated_at: "", summary: "", items: [] }
+        assert after.items.len() == before.items.len()
+        for i in 0..after.items.len() {
+            assert after.items[i].id == before.items[i].id
+        }
+        assert after.updated_at >= before.updated_at
+        // Picking the item again opens its chat; nothing is explained twice.
+        d.send(.NewChat)
+        d.send(.RunCommand { command: .Explain, arg: item.id.clone() })
+        assert d.state.open_thread_id == .Some(t.id.clone())
+    }
+}
+
+test "a list asked for while one is written is written once more after it" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = setup_simple_driver()
+        let class_id = class_of(d).meta.id.clone()
+        d.hold_model = true
+        d.send(.Contents(.Refresh))
+        assert d.state.contents_listing(class_id)
+        d.send(.Contents(.Refresh))
+        assert d.state.contents.stale == [class_id.clone()]
+        assert d.held.len() == 1
+        setup_step(mut d)
+        assert d.state.contents.stale.is_empty()
+        assert d.state.contents_listing(class_id)
+        setup_step(mut d)
+        assert !d.state.contents_listing(class_id)
+        // An answer with nothing in it is refused, and the list stays.
+        d.send(.Contents(.Refresh))
+        setup_answer_held_with(mut d, "{\"summary\":\"\",\"items\":[]}")
+        setup_step(mut d)
+        assert setup_toasts(d) == ["Listing what is in your materials: $EMPTY_CONTENTS_MESSAGE"]
+        assert class_of(d).state.contents is .Some(c) && !c.items.is_empty()
+    }
+}
+
+test "a Simple class can become a course and go back, never a quick course" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = setup_simple_driver()
+        d.send(.Setup(.SetMode(.Course)))
+        assert class_of(d).meta.class_mode() == .Course
+        // A course has no plan before its intake, so none is asked for.
+        assert d.state.jobs.is_empty()
+        assert d.state.classes[0].mode == .Course
+        d.hold_model = true
+        d.send(.Setup(.SetMode(.Simple)))
+        assert class_of(d).meta.class_mode() == .Simple
+        // Back in Simple mode it is listed again.
+        assert d.state.contents_listing(class_of(d).meta.id)
+        d.release()
+        assert class_of(d).state.contents.is_some()
+        d.send(.Setup(.SetMode(.Quick)))
+        assert setup_toasts(d) == [MODE_CHANGE_MESSAGE]
+        assert class_of(d).meta.class_mode() == .Simple
+    }
+}
+
+test "a Simple class with no material has nothing to list" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = setup_simple_driver()
+        for m in class_of(d).state.sources {
+            d.send(.Imports(.RemoveSource(m.id.clone())))
+        }
+        d.state.toasts = []
+        d.send(.Contents(.Refresh))
+        assert setup_toasts(d) == [NO_MATERIAL_MESSAGE]
+        assert d.state.jobs.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Links
+// ---------------------------------------------------------------------------------------------
+
+test "a class from links is named after its first source, imports the links and lists them" {
+    let article = provide { std.sys.SystemFs } { setup_article() }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        imports_unknown_is_404()
+        imports_answer_text(IMPORTS_ARTICLE, "text/html; charset=utf-8", article)
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.Setup(.OpenLinks))
+        assert d.state.setup.links_open && d.state.setup.links_new
+        d.send(.Setup(.SetLinksMode(.Quick)))
+        assert d.state.setup.links_mode == .Course
+        d.send(.Setup(.SetLinksMode(.Simple)))
+        // Nothing to add keeps the dialog open.
+        d.send(.Setup(.SubmitLinks))
+        assert d.state.setup.links_open
+        d.send(.Setup(.SetLinksDraft("Read $IMPORTS_ARTICLE first")))
+        assert links_in_draft(d.state) == [IMPORTS_ARTICLE]
+        d.send(.Setup(.SubmitLinks))
+        assert !d.state.setup.links_open
+        assert d.state.setup.links_draft.is_empty()
+        let c = class_of(d)
+        assert c.meta.class_mode() == .Simple
+        setup_created(mut d)
+        let c = class_of(d)
+        assert c.state.sources.len() == 1
+        assert c.state.sources[0].kind == .Web
+        assert c.meta.title != mint.model.UNNAMED_CLASS
+        assert c.meta.title == mint.learning.clip(c.state.sources[0].title, 80)
+        assert c.import.is_none()
+        assert c.state.contents is .Some(contents) && !contents.items.is_empty()
+    }
+}
+
+test "the links dialog adds links to the open class, and keeps text it cannot use" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    let article = provide { std.sys.SystemFs } { setup_article() }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        imports_unknown_is_404()
+        imports_answer_text(IMPORTS_ARTICLE, "text/html; charset=utf-8", article)
+        let d = imports_open_class_driver()
+        let before = class_of(d).state.sources.len()
+        d.send(.Setup(.OpenAddLinks))
+        assert d.state.setup.links_open && !d.state.setup.links_new
+        d.send(.Setup(.SetLinksDraft("no links here")))
+        d.send(.Setup(.SubmitLinks))
+        assert d.state.setup.links_open
+        assert d.state.setup.links_draft == "no links here"
+        d.send(.Setup(.SetLinksDraft(IMPORTS_ARTICLE)))
+        d.send(.Setup(.SubmitLinks))
+        assert !d.state.setup.links_open
+        assert class_of(d).state.sources.len() == before + 1
+        d.send(.Setup(.OpenLinks))
+        d.send(.Setup(.SetLinksDraft("x")))
+        d.send(.Setup(.CloseLinks))
+        assert !d.state.setup.links_open && d.state.setup.links_draft.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Courses
+// ---------------------------------------------------------------------------------------------
+
+test "a course without materials finds trusted sources after its intake, and plans once one is approved" {
+    let article = provide { std.sys.SystemFs } { setup_article() }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        imports_unknown_is_404()
+        // The class is named "Linear algebra" by the intake, and the Demo search links that page.
+        imports_answer_text(SETUP_WIKIPEDIA_PAGE, "text/html; charset=utf-8", article)
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.Setup(.StartEmpty(.Course)))
+        setup_created(mut d)
+        let c = class_of(d)
+        assert c.meta.title == mint.model.UNNAMED_CLASS
+        assert c.meta.intake.materials_mode == .Trusted
+        assert c.meta.class_mode() == .Course
+        d.send(.Send("I want to learn linear algebra"))
+        assert class_of(d).meta.title == "Linear algebra"
+        let card = last_message(d)
+        let thread_id = d.state.open_thread_id.clone() ?? ""
+        d.send(.AnswerWidget { thread_id: thread_id.clone(), message_id: card.id.clone(), answer: .SkipQuestions })
+        // Until `plan_after_intake` calls it, the search starts here.
+        if !d.state.jobs.any({ j => j.purpose is .Setup(.Trusted { .. }) }) && !class_of(d).state.proposals.any({ p => p.status == .Proposed }) {
+            let .Some(taken) = take_class(mut d.state, class_of(d).meta.id) else {
+                assert false
+                return
+            }
+            setup_find_sources(mut d.state, mut taken, thread_id)
+            put_class(mut d.state, move taken)
+            d.send(.FlushPrefs)
+        }
+        let .Some(t) = d.state.open_thread() else {
+            assert false
+            return
+        }
+        assert t.messages.any { m => m.text == TRUSTED_SEARCH_MESSAGE }
+        let found = last_message(d)
+        assert found.widget == .Some(mint.model.Widget.Sources)
+        assert found.text == SOURCES_FOUND_MESSAGE
+        let wiki = imports_proposal_titled(class_of(d), "(Wikipedia)")
+        assert wiki.url == SETUP_WIKIPEDIA_PAGE
+        d.send(.Imports(.ResolveProposals { approve: [wiki.id.clone()], reject: [] }))
+        let planned = class_of(d)
+        assert planned.state.sources.len() == 1
+        assert planned.state.sources[0].origin == .Trusted
+        assert planned.state.curriculum.is_some()
+        assert last_message(d).widget is .Some(mint.model.Widget.Plan { .. })
+    }
+}
+
+test "a trusted search that finds nothing says so in the chat" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.Setup(.StartEmpty(.Course)))
+        setup_created(mut d)
+        d.send(.Send("I want to learn linear algebra"))
+        let thread_id = d.state.open_thread_id.clone() ?? ""
+        d.hold_model = true
+        let .Some(taken) = take_class(mut d.state, class_of(d).meta.id) else {
+            assert false
+            return
+        }
+        setup_find_sources(mut d.state, mut taken, thread_id)
+        put_class(mut d.state, move taken)
+        d.send(.FlushPrefs)
+        setup_answer_held_with(mut d, "{\"proposals\":[]}")
+        setup_step(mut d)
+        assert last_message(d).text == NO_TRUSTED_SOURCES_MESSAGE
+    }
+}
+
+test "the Lessons tab changes the plan, and says when it is ready" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let version = setup_plan(d).version
+        d.state.toasts = []
+        d.send(.Setup(.SetPlanDraft("More practice on proofs")))
+        d.hold_model = true
+        d.send(.Setup(.RevisePlan))
+        assert d.state.setup.plan_draft.is_empty()
+        assert plan_running(d.state, class_of(d).meta.id)
+        d.send(.Setup(.RevisePlan))
+        assert setup_toasts(d) == [PLAN_BUSY_MESSAGE]
+        d.state.toasts = []
+        d.release()
+        let c = class_of(d)
+        assert setup_plan(d).version == version + 1
+        assert c.state.curriculum_proposals[c.state.curriculum_proposals.len() - 1].reason == "More practice on proofs"
+        assert setup_toasts(d) == [PLAN_UPDATED_MESSAGE]
+        // Blank revises from the evidence.
+        d.state.toasts = []
+        d.send(.Setup(.RevisePlan))
+        let c = class_of(d)
+        assert c.state.curriculum_proposals[c.state.curriculum_proposals.len() - 1].reason == mint.jobs.CHAT_PLAN_REASON
+        assert setup_toasts(d) == [PLAN_UPDATED_MESSAGE]
+    }
+}
+
+test "a plan an older version left waiting can be used or discarded" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let waiting = setup_plan(d)
+        let .Some(taken) = take_class(mut d.state, class_of(d).meta.id) else {
+            assert false
+            return
+        }
+        waiting.summary = "The waiting plan."
+        taken.state.curriculum_proposals.push(mint.model.CurriculumProposal { id: "plan_old", created_at: NOW, reason: "old", curriculum: waiting.clone(), status: .Pending, repairs: [] })
+        taken.state.curriculum_proposals.push(mint.model.CurriculumProposal { id: "plan_older", created_at: NOW, reason: "older", curriculum: waiting, status: .Pending, repairs: [] })
+        put_class(mut d.state, move taken)
+        assert pending_plan_proposal(class_of(d)) is .Some(p) && p.id == "plan_old"
+        d.send(.Setup(.ResolvePlanProposal { id: "plan_old", accept: true }))
+        let c = class_of(d)
+        assert setup_plan(d).summary == "The waiting plan."
+        assert pending_plan_proposal(c) is .Some(p) && p.id == "plan_older"
+        d.send(.Setup(.ResolvePlanProposal { id: "plan_older", accept: false }))
+        assert pending_plan_proposal(class_of(d)).is_none()
+        assert setup_plan(d).summary == "The waiting plan."
+    }
+}
+
+test "a topic without a source gets trusted suggestions for it" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let topic = mint.learning.all_topics(class_of(d).state.curriculum)[0].clone()
+        d.state.toasts = []
+        d.hold_model = true
+        d.send(.Setup(.SuggestSources(topic.id.clone())))
+        assert d.state.finding_sources(class_of(d).meta.id)
+        assert setup_held_prompt(d).contains("Focus for this search: ${topic.title}: ${topic.objective}")
+        d.release()
+        assert class_of(d).state.proposals.any { p => p.status == .Proposed }
+        assert setup_toasts(d) == [SUGGESTIONS_MESSAGE]
+        d.state.toasts = []
+        d.send(.Setup(.SuggestSources("gone")))
+        assert setup_toasts(d) == ["That lesson is no longer in the plan."]
+    }
+}
+
+test "a class asked for before boot waits for the ids boot seeds" {
+    let s = State.new(at(NOW))
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, .Setup(.StartEmpty(.Quick)), mut cmds)
+    assert s.setup.pending.is_empty()
+    assert s.before_boot.len() == 1
+    update(mut s, .Setup(.OpenLinks), mut cmds)
+    assert s.setup.links_open
+}

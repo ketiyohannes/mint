@@ -1,0 +1,354 @@
+namespace mint.ui
+
+// Class setup, the links dialog and the guide tabs driven through their controls with the
+// journey's rig (`view_tests.blood`), and drawn headless into `out/shots` under the Electron
+// app's names (`new-class-menu`, `links-dialog`, `simple-contents`, `simple-explained`,
+// `quick-course`, `lessons`) to set beside its `.shots`.
+
+priv const SETUP_VIEW_ARTICLE: str = "https://example.org/article"
+
+priv fn setup_view_menu_path(key: str) -> Vec<str> {
+    ["root", NEW_CLASS_MENU, "frame", "panel", key.clone()]
+}
+
+priv fn setup_view_panel(more: [str]) -> Vec<str> {
+    at(["root", "main", "workspace", "panel"], more)
+}
+
+priv fn setup_view_open_menu(mut r: Rig) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    send(mut r, Msg.Overlay(.OpenMenu(NEW_CLASS_MENU)))
+}
+
+/// Runs the first model request held back, and what it leads to, leaving the rest held.
+priv fn setup_view_step(mut r: Rig) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let held = std.mem.replace(mut r.held, [])
+    let first = true
+    for x in move held {
+        if first {
+            first = false
+            model(mut r.screen, move x)
+        } else {
+            r.held.push(x)
+        }
+    }
+    drain(mut r)
+    redraw(mut r)
+}
+
+/// A folder's Simple class is listed once its files are in, when `class_created` hands the class
+/// to setup; until it does, the tab's own button asks for the first list.
+priv fn setup_view_first_list(mut r: Rig) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    if setup_view_class(r).state.contents.is_none() {
+        app(mut r, .Contents(.Refresh))
+    }
+}
+
+priv fn setup_view_class(r: Rig) -> mint.app.ClassData {
+    let .Some(ci) = r.screen.app.open_class_index() else {
+        return r.screen.app.loaded[0].clone()
+    }
+    r.screen.app.loaded[ci].clone()
+}
+
+test "each entry of the new-class menu starts its own kind of class" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder()?
+        let r = rig()
+        app(mut r, .SetProvider(.Demo))
+        setup_view_open_menu(mut r)
+        for k in class_kinds() {
+            expect_shown(r, setup_view_menu_path(k.key))
+        }
+        // A course from a folder: the folder dialog, for a course.
+        press(mut r, setup_view_menu_path("course"))
+        assert r.screen.local.picking_folder
+        assert r.screen.overlay.menu.is_none()
+        assert r.screen.app.setup.folder_mode == .Course
+        send(mut r, .FolderPicked(.None))
+        // A Simple class: the folder dialog, for a Simple class; the folder picked makes one.
+        setup_view_open_menu(mut r)
+        press(mut r, setup_view_menu_path("simple"))
+        assert r.screen.local.picking_folder
+        assert r.screen.app.setup.folder_mode == .Simple
+        // While the dialog is open, the menu offers no second one.
+        setup_view_open_menu(mut r)
+        assert class_kind_msg(r.screen, "course").is_none()
+        assert class_kind_msg(r.screen, "simple").is_none()
+        send(mut r, Msg.Overlay(.CloseMenu))
+        r.screen.local.picking_folder = false
+        app(mut r, .Setup(.FolderPicked(FOLDER)))
+        assert setup_view_class(r).meta.class_mode() == .Simple
+        setup_view_first_list(mut r)
+        assert setup_view_class(r).state.contents.is_some()
+        // Class from links: the dialog, for a new class.
+        setup_view_open_menu(mut r)
+        press(mut r, setup_view_menu_path("links"))
+        assert r.screen.app.setup.links_open && r.screen.app.setup.links_new
+        expect_shown(r, ["root", "links-dialog", "center", "panel", "foot", "links-mode"])
+        send(mut r, Msg.App(.Setup(.CloseLinks)))
+        assert !shows(r, ["root", "links-dialog"])
+        // A course without materials, and a quick course: made at once, with no materials.
+        let before = r.screen.app.classes.len()
+        setup_view_open_menu(mut r)
+        press(mut r, setup_view_menu_path("topic"))
+        let topic = setup_view_class(r)
+        assert topic.meta.class_mode() == .Course
+        assert topic.meta.intake.materials_mode == .Trusted
+        assert topic.state.sources.is_empty()
+        setup_view_open_menu(mut r)
+        press(mut r, setup_view_menu_path("quick"))
+        assert setup_view_class(r).meta.class_mode() == .Quick
+        assert r.screen.app.classes.len() == before + 2
+    }
+}
+
+test "the links dialog names its button by the links in it and starts a Simple class from them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = rig()
+        app(mut r, .SetProvider(.Demo))
+        send(mut r, Msg.Overlay(.OpenLinksDialog(true)))
+        let foot = ["root", "links-dialog", "center", "panel", "foot"]
+        assert links_title(r.screen) == "New class from links"
+        assert links_action(true, 0) == "Start the class"
+        assert links_action(true, 3) == "Start with 3 links"
+        assert links_action(false, 1) == "Add link"
+        assert links_action(false, 2) == "Add 2 links"
+        // Text with no link in it changes nothing.
+        set_text(mut r.screen.text, LINKS_BOX, "no links here")
+        send(mut r, Msg.Overlay(.LinksEdited))
+        assert r.screen.app.setup.links_draft == "no links here"
+        assert mint.app.links_in_draft(r.screen.app).is_empty()
+        set_text(mut r.screen.text, LINKS_BOX, "$SETUP_VIEW_ARTICLE\nhttps://example.org/two")
+        send(mut r, Msg.Overlay(.LinksEdited))
+        assert mint.app.links_in_draft(r.screen.app).len() == 2
+        press(mut r, at(foot, ["links-mode", "s1"]))
+        assert r.screen.app.setup.links_mode == .Simple
+        press(mut r, at(foot, ["links-add"]))
+        assert !r.screen.app.setup.links_open
+        let c = setup_view_class(r)
+        assert c.meta.class_mode() == .Simple
+        // Opened again, the dialog is empty.
+        send(mut r, Msg.Overlay(.OpenLinksDialog(false)))
+        assert text_value(r.screen.text, LINKS_BOX).is_empty()
+        assert links_title(r.screen) == "Add links to ${c.meta.title}"
+        assert !shows(r, at(foot, ["links-mode"]))
+    }
+}
+
+test "the Contents tab lists a Simple class, explains an item, and marks it explained" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder()?
+        let r = rig()
+        app(mut r, .SetProvider(.Demo))
+        app(mut r, .Setup(.ChooseFolder(.Simple)))
+        app(mut r, .Setup(.FolderPicked(FOLDER)))
+        setup_view_first_list(mut r)
+        app(mut r, .SetPanelTab(.Lessons))
+        let c = setup_view_class(r)
+        let .Some(contents) = c.state.contents.clone() else {
+            assert false
+            return
+        }
+        expect_shown(r, setup_view_panel(["contents", "stats-wrap", "stats", "contents-refresh"]))
+        assert !shows(r, setup_view_panel(["contents", "stats-wrap", "stats", "contents-explained"]))
+        expect_shown(r, setup_view_panel(["contents", "items", "#0", "body", "meta", "contents-source0"]))
+        press(mut r, setup_view_panel(["contents", "items", "#0", "contents-explain"]))
+        let .Some(t) = r.screen.app.open_thread() else {
+            assert false
+            return
+        }
+        assert t.item_id == .Some(contents.items[0].id.clone())
+        assert explained_items(setup_view_class(r)).contains(contents.items[0].id)
+        expect_shown(r, setup_view_panel(["contents", "stats-wrap", "stats", "contents-explained"]))
+        // A chip opens the passage.
+        press(mut r, setup_view_panel(["contents", "items", "#0", "body", "meta", "contents-source0"]))
+        assert r.screen.app.view.source is .Some(open) && open.source_id == contents.items[0].sources[0].source_id
+        // Refresh lists it again.
+        app(mut r, .SetPanelTab(.Lessons))
+        r.hold = true
+        press(mut r, setup_view_panel(["contents", "stats-wrap", "stats", "contents-refresh"]))
+        assert r.screen.app.contents_listing(c.meta.id)
+        release(mut r)
+        assert !r.screen.app.contents_listing(c.meta.id)
+    }
+}
+
+test "the Course tab shows the course as it is written, stops and writes the rest" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = rig()
+        app(mut r, .SetProvider(.Demo))
+        app(mut r, .Setup(.StartEmpty(.Quick)))
+        app(mut r, .SetPanelTab(.Lessons))
+        expect_shown(r, setup_view_panel(["course-empty"]))
+        r.hold = true
+        app(mut r, .Quick(.Start { request: "Teach me binary search", minutes: .Some(20) }))
+        setup_view_step(mut r)
+        let head = setup_view_panel(["course", "article", "head", "meta", "course-status"])
+        expect_shown(r, at(head, ["course-stop"]))
+        let first_id = (setup_view_class(r).state.quick_course ?? mint.model.QuickCourse { title: "", summary: "", request: "", minutes: 0.0, sections: [], status: .Failed, created_at: "", updated_at: "" }).sections[0].id.clone()
+        expect_shown(r, setup_view_panel(["course", "article", first_id.clone(), "course-pending"]))
+        press(mut r, at(head, ["course-stop"]))
+        expect_shown(r, at(head, ["course-resume"]))
+        press(mut r, at(head, ["course-resume"]))
+        expect_shown(r, at(head, ["course-stop"]))
+        release(mut r)
+        assert !shows(r, head)
+        expect_shown(r, setup_view_panel(["course", "article", "course-toc", "#1"]))
+        expect_shown(r, setup_view_panel(["course", "article", first_id.clone(), "body"]))
+        press(mut r, setup_view_panel(["course", "article", "course-toc", "#1"]))
+        assert !r.screen.app.quick.jump.is_empty()
+    }
+}
+
+test "the course page reopens where the learner left it and remembers where they scroll" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = rig()
+        r.scene = ui.Scene.open<Msg>(16384, 1280.0, 700.0)
+        app(mut r, .SetProvider(.Demo))
+        app(mut r, .Setup(.StartEmpty(.Quick)))
+        app(mut r, .SetPanelTab(.Lessons))
+        app(mut r, .Quick(.Start { request: "Teach me binary search", minutes: .Some(20) }))
+        let class_id = setup_view_class(r).meta.id.clone()
+        r.screen.app.prefs.quick_positions.insert(class_id.clone(), 120.0)
+        redraw(mut r)
+        assert course_scroll_turn(mut r.scene, mut r.screen).moved
+        assert r.screen.app.quick.shown == class_id
+        redraw(mut r)
+        assert std.f32.abs(r.scene.scroll_of(course_scroll_id()) - 120.0) < 1.0
+        let _ = r.scene.eph.scroll_by(course_scroll_id(), 40.0, 100000.0, r.scene.now_ns)
+        redraw(mut r)
+        let turn = course_scroll_turn(mut r.scene, mut r.screen)
+        assert !turn.moved
+        assert turn.remember == .Some(Msg.App(.Quick(.SetPosition { class_id, offset: 160.0 })))
+        // A part picked in the list is scrolled to.
+        app(mut r, .Quick(.JumpTo(setup_view_class(r).state.quick_course.clone().map({ move c => c.sections[2].id.clone() }) ?? "")))
+        redraw(mut r)
+        assert course_scroll_turn(mut r.scene, mut r.screen).moved
+        assert r.screen.app.quick.jump.is_empty()
+    }
+}
+
+test "the Lessons tab of a class without materials finds trusted sources and imports the ticked one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = rig()
+        app(mut r, .SetProvider(.Demo))
+        app(mut r, .Setup(.StartEmpty(.Course)))
+        app(mut r, .SetPanelTab(.Lessons))
+        let form = setup_view_panel(["lessons", "proposals", "form"])
+        expect_shown(r, at(form, ["find-trusted"]))
+        press(mut r, at(form, ["find-trusted"]))
+        let c = setup_view_class(r)
+        let open = c.state.proposals.filter({ p => p.status == .Proposed })
+        assert !open.is_empty()
+        let actions = setup_view_panel(["lessons", "proposals", "actions"])
+        expect_shown(r, at(actions, ["approve-proposals"]))
+        press(mut r, setup_view_panel(["lessons", "proposals", "#0"]))
+        assert r.screen.app.setup.picked == [open[0].id.clone()]
+        press(mut r, setup_view_panel(["lessons", "proposals", "#0"]))
+        assert r.screen.app.setup.picked.is_empty()
+        press(mut r, setup_view_panel(["lessons", "proposals", "#0"]))
+        press(mut r, at(actions, ["dismiss-rest"]))
+        let after = setup_view_class(r)
+        assert after.state.proposals.filter({ p => p.status == .Rejected }).len() == open.len() - 1
+        assert after.state.proposals.any({ p => p.id == open[0].id && p.status == .Proposed })
+    }
+}
+
+test "the Lessons tab starts the next lesson, asks before removing one, and changes the plan" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder()?
+        let r = rig()
+        let _ = planned_course(mut r)
+        app(mut r, .SetPanelTab(.Lessons))
+        let c = setup_view_class(r)
+        let plan = c.state.curriculum.clone() ?? mint.model.Curriculum { version: 0, updated_at: "", summary: "", project: .None, assumptions: [], cadence: "", milestones: [], removed: [] }
+        let first = plan.milestones[0].topics[0].clone()
+        expect_shown(r, setup_view_panel(["lessons", "stats", "independence"]))
+        expect_shown(r, setup_view_panel(["lessons", "#0", "head", "progress"]))
+        // Remove asks first, saying what goes.
+        press(mut r, setup_view_panel(["lessons", "#0", "#0", "remove"]))
+        let .Some(ask) = r.screen.local.confirm.clone() else {
+            assert false
+            return
+        }
+        assert ask.text == "Remove the lesson \"${first.title}\" from the plan?"
+        send(mut r, Msg.CancelAsk)
+        // The plan changes from the field: Apply with a reason.
+        app(mut r, .Setup(.SetPlanDraft("More practice on proofs")))
+        r.hold = true
+        press(mut r, setup_view_panel(["lessons", "plan-adjust", "revise-plan"]))
+        assert mint.app.plan_running(r.screen.app, c.meta.id)
+        release(mut r)
+        assert (setup_view_class(r).state.curriculum ?? plan).version == plan.version + 1
+        assert r.screen.app.toasts.any({ t => t.text == "Plan updated." })
+        // The next lesson starts from its row.
+        let next = setup_view_class(r).next_topic_id.clone() ?? ""
+        let fresh = setup_view_class(r).state.curriculum ?? plan
+        let mi = fresh.milestones.find_index({ m => m.topics.any({ t => t.id == next }) }) ?? 0
+        let ti = fresh.milestones[mi].topics.find_index({ t => t.id == next }) ?? 0
+        press(mut r, setup_view_panel(["lessons", "#$mi", "#$ti", "action"]))
+        assert r.screen.app.open_lesson() is .Some(session) && session.topic_id == next
+    }
+}
+
+test "the glossary lists terms A to Z" {
+    let terms = [
+        mint.model.GlossaryTerm { id: "t1", term: "eigenvalue", definition: "How much it stretches.", avoid: [], source_ref: .None, added_at: "", updated_at: "" },
+        mint.model.GlossaryTerm { id: "t2", term: "Basis", definition: "A set that spans.", avoid: [], source_ref: .None, added_at: "", updated_at: "" },
+        mint.model.GlossaryTerm { id: "t3", term: "determinant", definition: "A volume factor.", avoid: [], source_ref: .None, added_at: "", updated_at: "" },
+    ]
+    let sorted = glossary_terms(terms)
+    assert sorted[0].term == "Basis"
+    assert sorted[1].term == "determinant"
+    assert sorted[2].term == "eigenvalue"
+}
+
+test "the setup screens draw beside the Electron shots" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        put_folder()?
+        let r = rig()
+        app(mut r, .SetProvider(.Demo))
+        setup_view_open_menu(mut r)
+        let _ = shoot(mut r.screen, "new-class-menu")
+        send(mut r, Msg.Overlay(.CloseMenu))
+        send(mut r, Msg.Overlay(.OpenLinksDialog(true)))
+        let _ = shoot(mut r.screen, "links-dialog")
+        send(mut r, Msg.App(.Setup(.CloseLinks)))
+        // A Simple class, listed, then with an item explained.
+        app(mut r, .Setup(.ChooseFolder(.Simple)))
+        app(mut r, .Setup(.FolderPicked(FOLDER)))
+        setup_view_first_list(mut r)
+        app(mut r, .SetPanelTab(.Lessons))
+        r.screen.app.toasts = []
+        let _ = shoot(mut r.screen, "simple-contents")
+        press(mut r, setup_view_panel(["contents", "items", "#0", "contents-explain"]))
+        r.screen.app.toasts = []
+        let _ = shoot(mut r.screen, "simple-explained")
+        // A course without materials: the trusted sources found from the Lessons tab.
+        app(mut r, .Setup(.StartEmpty(.Course)))
+        app(mut r, .SetPanelTab(.Lessons))
+        app(mut r, .Setup(.FindSources))
+        r.screen.app.toasts = []
+        let _ = shoot(mut r.screen, "trusted-proposals")
+        // A quick course while it is written, then written.
+        app(mut r, .Setup(.StartEmpty(.Quick)))
+        app(mut r, .SetPanelTab(.Lessons))
+        r.screen.app.toasts = []
+        let _ = shoot(mut r.screen, "quick-course-new")
+        r.hold = true
+        app(mut r, .Quick(.Start { request: "Teach me binary search", minutes: .Some(20) }))
+        setup_view_step(mut r)
+        setup_view_step(mut r)
+        r.screen.app.toasts = []
+        let _ = shoot(mut r.screen, "quick-course-writing")
+        release(mut r)
+        let _ = shoot(mut r.screen, "quick-course")
+        // A planned course's Lessons tab, in an app of its own.
+        let lessons = rig()
+        let _ = planned_course(mut lessons)
+        app(mut lessons, .SetPanelTab(.Lessons))
+        lessons.screen.app.toasts = []
+        let _ = shoot(mut lessons.screen, "lessons")
+    }
+}

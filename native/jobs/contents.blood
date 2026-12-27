@@ -1,3 +1,110 @@
 namespace mint.jobs
 
-// The contents job of Simple classes. Owned by U5.
+// The contents job of Simple classes (`listContents`): the model reads the materials and lists the
+// things worth understanding in them. `mint.learning.validate_contents` checks the list before it
+// becomes the class's contents.
+
+@derive(std.Json)
+@std.Json(rename_all: "camelCase")
+priv struct ContentsRefOut {
+    source_id: str,
+    section: str,
+}
+
+@derive(std.Json)
+priv struct ContentsItemOut {
+    title: str,
+    summary: str,
+    sources: Vec<ContentsRefOut>,
+}
+
+@derive(std.Json)
+priv struct ContentsOut {
+    summary: str,
+    items: Vec<ContentsItemOut>,
+}
+
+priv fn contents_schema() -> str {
+    let reference = object_of([("sourceId", string_type()), ("section", string_type())])
+    let item = object_of([("title", string_type()), ("summary", string_type()), ("sources", array_of(reference))])
+    object_of([("summary", string_type()), ("items", array_of(item))])
+}
+
+/// The list job. The model reads the whole material; the list it wrote before, if any, is given so
+/// that items which still apply keep their titles, and with them their chats.
+pub fn build_list_contents(ctx: ClassContext) -> mint.agent.JobRequest {
+    let access = read_sources(ctx, [])
+    let instructions = """
+        ${tutor([.Sources])}
+
+        Your job now: the learner opened this material to learn from it quickly, without a course. List what is in it: the things worth understanding, so they can pick any one and have it explained.
+        - One item per idea, method, result, definition, argument, experiment or technique the material actually develops. Name it the way the material does. Never a chapter title for its own sake, never "Introduction" or "Conclusion", never housekeeping (references, acknowledgements, an author list).
+        - Follow the order of the material. One paper or article gives 6 to 20 items; a book or several sources give up to 40, favoring the ideas the rest depends on.
+        - "title": a short plain-text name, 2 to 7 words.
+        - "summary" of an item: one or two plain sentences on what it is and what it is for in this material. No citations here.
+        - "sources": where it is developed. sourceId is a real source id, and section is a section label exactly as written in the "## [label]" headings of that source. One place is usual; at most three.
+        - "summary" at the top: one or two sentences on what the material as a whole is about and what it sets out to do.
+        """
+    let step = by_access(access, "Read the source text before you list; never list from the titles alone.", "Read the materials with your tools before you list; never list from the titles alone.")
+    let previous = ""
+    if ctx.contents is .Some(c) && !c.items.is_empty() {
+        let lines: Vec<str> = []
+        for item in c.items {
+            lines.push("- ${item.title}")
+        }
+        previous = "\nThe list so far (keep the title of every item that still applies, so the learner's chats stay with it):\n${std.text.join(lines, "\n")}\n"
+    }
+    let prompt = "${describe_class(ctx, false, false)}\n${previous}\n${step} Write the list now."
+    mint.agent.JobRequest {
+        purpose: "list-contents",
+        system: system_blocks(instructions.trim_end(), access, prompt),
+        prompt: prompt.clone(),
+        schema: .Some(contents_schema()),
+        effort: .Medium,
+        tools: access.tools.clone(),
+        max_turns: .Some(30),
+        demo: demo_contents(ctx),
+    }
+}
+
+/// The list as the model wrote it. Code checks it after (`mint.learning.validate_contents`); an
+/// empty list fails `Unusable`.
+pub fn decode_list_contents(text: str) -> mint.learning.RawContents fails { JobError } {
+    let out = parse<ContentsOut>(text)?
+    let items: Vec<mint.learning.RawContentsItem> = []
+    for item in out.items {
+        let refs: Vec<mint.model.SourceRef> = []
+        for r in item.sources {
+            refs.push(mint.model.SourceRef { source_id: r.source_id.clone(), section: r.section.clone(), note: .None })
+        }
+        items.push(mint.learning.RawContentsItem { title: item.title.clone(), summary: item.summary.clone(), sources: refs })
+    }
+    mint.learning.RawContents { summary: out.summary.clone(), items }
+}
+
+/// One item per meaningful section, in reading order (the Demo runtime's `contents`).
+priv fn demo_contents(ctx: ClassContext) -> str {
+    let items: Vec<ContentsItemOut> = []
+    for m in ctx.materials {
+        let all = labels_of(m.doc)
+        let kept: Vec<str> = []
+        for label in all {
+            if !label.is_empty() && !is_front_matter(label) {
+                kept.push(label.clone())
+            }
+        }
+        let labels = if kept.is_empty() { all } else { kept }
+        let title_of_source = m.doc.meta.title.clone()
+        for i in 0..std.num.min(labels.len(), 6) {
+            let label = labels[i].clone()
+            items.push(ContentsItemOut {
+                title: if is_locator(label) { "$title_of_source: part ${i + 1}" } else { label.clone() },
+                summary: "What \"$label\" says in $title_of_source, and what the rest builds on it.",
+                sources: [ContentsRefOut { source_id: m.doc.meta.id.clone(), section: label.clone() }],
+            })
+        }
+    }
+    let first = if ctx.materials.get_view(0) is .Some(m) { m.doc.meta.title.clone() } else { ctx.meta.title.clone() }
+    let lead = if ctx.materials.len() > 1 { "${ctx.materials.len()} sources, starting with" } else { "This is" }
+    std.json.encode(ContentsOut { summary: "$lead \"$first\". The list follows the reading order.", items: items.slice(0, std.num.min(items.len(), 12)) })
+}

@@ -1,3 +1,477 @@
 namespace mint.learning
 
-// Rules for quick courses. Owned by U5.
+// Rules for quick courses (`src/main/learning/quick.ts`): code checks the plan the model wrote,
+// bounds what one part may be, and keeps tool-call markup a model wrote as prose out of the course.
+
+/// A course has at most this many parts.
+pub const MAX_QUICK_SECTIONS: u64 = 14
+/// One part is one model turn: longer than this and the turn gets unreliable.
+pub const MAX_SECTION_MINUTES: f64 = 25.0
+/// A part's text, at most (far beyond what its reading time needs).
+pub const MAX_SECTION_BODY: u64 = 80_000
+/// Characters of already-written parts given to the writer of the next part.
+pub const MAX_PRIOR_CONTEXT: u64 = 24_000
+
+/// One part as the model planned it (already decoded).
+@derive(std.Eq, Show)
+pub struct RawQuickSection {
+    pub title: str,
+    pub covers: str,
+    pub minutes: f64,
+}
+
+/// The plan as the model wrote it.
+@derive(std.Eq, Show)
+pub struct RawQuickPlan {
+    pub title: str,
+    pub summary: str,
+    pub minutes: f64,
+    pub sections: Vec<RawQuickSection>,
+}
+
+priv fn clamp_f64(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// The reading time a learner asked for, as whole minutes in range; `None` when they left it open.
+pub fn clean_minutes(minutes: f64) -> Option<u32> {
+    if !minutes.is_finite() || minutes <= 0.0 {
+        return .None
+    }
+    let lo = mint.model.QUICK_MIN_MINUTES.to_f64()
+    let hi = mint.model.QUICK_MAX_MINUTES.to_f64()
+    .Some(round_half_up(clamp_f64(minutes, lo, hi)).to_u32())
+}
+
+/// A model-written plan as a course to write, or `None` when it has no part to write. Code
+/// guarantees a title and at least one titled part; a bounded number of parts, each short enough
+/// to write in one turn; and a reading time that is the sum of the parts and close to what the
+/// learner asked for when they named a length.
+pub fn validate_quick_plan(raw: RawQuickPlan, request: str, asked: Option<u32>, now: std.time.Timestamp) -> Option<mint.model.QuickCourse> {
+    let parts: Vec<RawQuickSection> = []
+    for s in raw.sections {
+        let title = one_line(s.title, 120)
+        if title.is_empty() {
+            continue
+        }
+        if parts.len() == MAX_QUICK_SECTIONS {
+            break
+        }
+        let minutes = if s.minutes.is_finite() && s.minutes > 0.0 { s.minutes } else { 5.0 }
+        parts.push(RawQuickSection { title, covers: one_line(s.covers, 800), minutes })
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    // The whole is what was asked for, else what the model chose, else what its parts add up to.
+    let planned: f64 = 0.0
+    for p in parts {
+        planned += p.minutes
+    }
+    let chosen = if asked is .Some(m) { m.to_f64() } else if raw.minutes.is_finite() && raw.minutes > 0.0 { raw.minutes } else { planned }
+    let cap = std.num.min(mint.model.QUICK_MAX_MINUTES.to_f64(), parts.len().to_f64() * MAX_SECTION_MINUTES)
+    let total = clamp_f64(chosen, mint.model.QUICK_MIN_MINUTES.to_f64(), cap)
+    let scale = total / planned
+    let sections: Vec<mint.model.QuickSection> = []
+    for i in 0..parts.len() {
+        let p = parts[i].clone()
+        sections.push(mint.model.QuickSection { id: "p${i + 1}", title: p.title, covers: p.covers, minutes: round_half_up(clamp_f64(p.minutes * scale, 1.0, MAX_SECTION_MINUTES)) })
+    }
+    // Rounding each part can leave the whole a minute or two off: the longest part takes the
+    // difference.
+    let longest: u64 = 0
+    let sum: f64 = 0.0
+    for i in 0..sections.len() {
+        sum += sections[i].minutes
+        if sections[i].minutes > sections[longest].minutes {
+            longest = i
+        }
+    }
+    sections[longest].minutes = clamp_f64(sections[longest].minutes + round_half_up(total) - sum, 1.0, MAX_SECTION_MINUTES)
+    let minutes: f64 = 0.0
+    for s in sections {
+        minutes += s.minutes
+    }
+    let title = one_line(raw.title, 100)
+    if title.is_empty() {
+        title = one_line(request, 60)
+    }
+    if title.is_empty() {
+        title = "Quick course"
+    }
+    let at = mint.model.iso(now)
+    .Some(mint.model.QuickCourse {
+        title,
+        summary: one_line(raw.summary, 500),
+        request: clip(request.trim(), 4000),
+        minutes,
+        sections,
+        status: .Writing,
+        error: .None,
+        created_at: at.clone(),
+        updated_at: at,
+    })
+}
+
+/// A written part as it is stored: mint shows the part's title itself, so a heading the model
+/// opened with is dropped, and the text is bounded.
+pub fn clean_section_body(text: str) -> str {
+    let t = text.trim()
+    if heading_length(t) is .Some(n) {
+        t = t[n..t.len()].clone()
+    }
+    clip(t, MAX_SECTION_BODY).trim()
+}
+
+/// The length of an opening `#{1,6} <text>` line and the newlines after it, if `t` opens with one.
+priv fn heading_length(t: str) -> Option<u64> {
+    let hashes: u64 = 0
+    while hashes < t.len() && t.byte(hashes) == '#' {
+        hashes += 1
+    }
+    if hashes == 0 || hashes > 6 || hashes >= t.len() || t.byte(hashes) != ' ' {
+        return .None
+    }
+    let at = hashes
+    while at < t.len() && t.byte(at) != '\n' {
+        at += 1
+    }
+    if at == t.len() {
+        return .None
+    }
+    while at < t.len() && t.byte(at) == '\n' {
+        at += 1
+    }
+    .Some(at)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tool-call markup written as prose
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == ' ' || b == '\n' || b == '\t' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+priv fn is_regex_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// The length of the run of `b` at `at`.
+priv fn run_of(s: str, at: u64, b: u8) -> u64 {
+    let n: u64 = 0
+    while at + n < s.len() && s.byte(at + n) == b {
+        n += 1
+    }
+    n
+}
+
+/// Whether `s` from `at` on is only spaces and tabs.
+priv fn blank_from(s: str, at: u64) -> bool {
+    for i in at..s.len() {
+        if !is_space_byte(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// A line with its inline code spans removed (the TS `/(`+)[^\n]*?\1/g`).
+priv fn without_code_spans(line: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let copied: u64 = 0
+    while at < line.len() {
+        if line.byte(at) != '`' {
+            at += 1
+            continue
+        }
+        let run = run_of(line, at, '`')
+        let closed: Option<u64> = .None
+        // The longest opening run that closes wins; a shorter one is what backtracking tries next.
+        let k = run
+        while k > 0 && closed.is_none() {
+            let close = std.text.repeat("`", k)
+            if (try line.find_from(close, at + k)).ok() is .Some(j) {
+                closed = .Some(j + k)
+            }
+            k -= 1
+        }
+        if closed is .Some(end) {
+            out.push(line[copied..at])
+            copied = end
+            at = end
+        } else {
+            at += 1
+        }
+    }
+    out.push(line[copied..line.len()])
+    out
+}
+
+/// The prose of `markdown`: fenced blocks and inline code spans removed, so checks inspect only
+/// what the model wrote as text.
+priv fn strip_code(markdown: str) -> str {
+    let out: Vec<str> = []
+    let fence: Option<(u8, u64)> = .None
+    for line in markdown.split("\n") {
+        let trimmed = line.trim_start()
+        if fence is .Some((ch, len)) {
+            let n = run_of(trimmed, 0, ch)
+            if n >= len && blank_from(trimmed, n) {
+                fence = .None
+            }
+            continue
+        }
+        let ticks = run_of(trimmed, 0, '`')
+        if ticks >= 3 && !trimmed[ticks..trimmed.len()].contains("`") {
+            fence = .Some(('`', ticks))
+            continue
+        }
+        let tildes = run_of(trimmed, 0, '~')
+        if tildes >= 3 {
+            fence = .Some(('~', tildes))
+            continue
+        }
+        out.push(without_code_spans(line))
+    }
+    std.text.join(out, "\n")
+}
+
+/// `s` from `at` with an optional `antml:` prefix skipped.
+priv fn skip_namespace(s: str, at: u64) -> u64 {
+    if s[at..s.len()].starts_with("antml:") { at + 6 } else { at }
+}
+
+/// Whether `s` has `word` at `at`, not followed by another word character.
+priv fn word_at(s: str, at: u64, word: str) -> bool {
+    s[at..s.len()].starts_with(word) && (at + word.len() >= s.len() || !is_regex_word(s.byte(at + word.len())))
+}
+
+/// Whether the attributes of a tag (the text between its name and its `>`) hold a quoted `name`.
+priv fn has_name_attribute(attrs: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let .Ok(i) = try attrs.find_from("name", from) else {
+            return false
+        }
+        from = i + 1
+        if i == 0 || is_regex_word(attrs.byte(i - 1)) {
+            continue
+        }
+        let at = i + 4
+        while at < attrs.len() && is_space_byte(attrs.byte(at)) {
+            at += 1
+        }
+        if at >= attrs.len() || attrs.byte(at) != '=' {
+            continue
+        }
+        at += 1
+        while at < attrs.len() && is_space_byte(attrs.byte(at)) {
+            at += 1
+        }
+        if at >= attrs.len() || (attrs.byte(at) != '"' && attrs.byte(at) != '\'') {
+            continue
+        }
+        let start = at + 1
+        let end = start
+        while end < attrs.len() && attrs.byte(end) != '"' && attrs.byte(end) != '\'' {
+            end += 1
+        }
+        if end > start && end < attrs.len() {
+            return true
+        }
+    }
+}
+
+/// Whether text holds raw XML tool-call markup outside code: what a model writes when it tries to
+/// call a tool on a turn with no tools (`<invoke name="Read"><parameter …>`).
+pub fn has_tool_call_markup(text: str) -> bool {
+    if !text.contains("<") {
+        return false
+    }
+    let prose = std.text.ascii_lower_str(strip_code(text))
+    let from: u64 = 0
+    loop {
+        let .Ok(lt) = try prose.find_from("<", from) else {
+            return false
+        }
+        from = lt + 1
+        let at = skip_namespace(prose, lt + 1)
+        if word_at(prose, at, "function_calls") || word_at(prose, at, "tool_call") {
+            if prose[at..prose.len()].contains(">") {
+                return true
+            }
+            continue
+        }
+        if !word_at(prose, at, "invoke") {
+            continue
+        }
+        let .Ok(gt) = try prose.find_from(">", at) else {
+            continue
+        }
+        if !has_name_attribute(prose[at + 6..gt]) {
+            continue
+        }
+        let rest = prose[gt + 1..prose.len()].clone()
+        if opens_parameter(rest) || rest.contains("</invoke>") || rest.contains("</antml:invoke>") {
+            return true
+        }
+    }
+}
+
+/// Whether `s` holds a `<parameter` tag, with or without the namespace.
+priv fn opens_parameter(s: str) -> bool {
+    let from: u64 = 0
+    loop {
+        let .Ok(lt) = try s.find_from("<", from) else {
+            return false
+        }
+        from = lt + 1
+        if word_at(s, skip_namespace(s, lt + 1), "parameter") {
+            return true
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the writer of a part sees of the parts before it
+// ---------------------------------------------------------------------------------------------
+
+priv const CLIP_MARKER: str = "\n\n[…]\n\n"
+
+priv fn part_text(num: u64, title: str, body: str) -> str {
+    "### Part $num: $title\n\n$body"
+}
+
+/// The first `n` bytes of `s`, cut back to a character boundary.
+priv fn head_bytes(s: str, n: u64) -> str {
+    s[0..s.floor_char_boundary(std.num.min(n, s.len()))].clone()
+}
+
+/// The last `n` bytes of `s`, cut forward to a character boundary.
+priv fn tail_bytes(s: str, n: u64) -> str {
+    let start = if n >= s.len() { 0 } else { s.len() - n }
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1
+    }
+    s[start..s.len()].clone()
+}
+
+/// `s` without its last word when that word was cut (`/\s+\S*$/`).
+priv fn drop_cut_word_end(s: str) -> str {
+    let end = s.len()
+    while end > 0 && !is_space_byte(s.byte(end - 1)) {
+        end -= 1
+    }
+    if end == 0 {
+        return s.clone()
+    }
+    while end > 0 && is_space_byte(s.byte(end - 1)) {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+/// `s` without its first word when that word was cut (`/^\S+\s+/`).
+priv fn drop_cut_word_start(s: str) -> str {
+    let at: u64 = 0
+    while at < s.len() && !is_space_byte(s.byte(at)) {
+        at += 1
+    }
+    if at == 0 || at == s.len() {
+        return s.clone()
+    }
+    while at < s.len() && is_space_byte(s.byte(at)) {
+        at += 1
+    }
+    s[at..s.len()].clone()
+}
+
+/// The opening and ending of a long part within `limit` bytes, `head_ratio` of it for the opening.
+priv fn clip_ends(text: str, limit: u64, head_ratio: f64) -> str {
+    if text.len() <= limit {
+        return text.clone()
+    }
+    if limit <= CLIP_MARKER.len() + 40 {
+        return tail_bytes(text, limit)
+    }
+    let avail = limit - CLIP_MARKER.len()
+    let head_len = (avail.to_f64() * head_ratio).floor().to_u64()
+    let tail_len = avail - head_len
+    let raw_head = if head_len > 0 { head_bytes(text, head_len) } else { "" }
+    let head = if raw_head.is_empty() { "" } else { drop_cut_word_end(raw_head) }
+    if head.is_empty() {
+        head = raw_head.clone()
+    }
+    let raw_tail = tail_bytes(text, tail_len)
+    let tail = drop_cut_word_start(raw_tail)
+    if tail.is_empty() {
+        tail = raw_tail.clone()
+    }
+    if head.is_empty() { "…$tail" } else { "$head${CLIP_MARKER}$tail" }
+}
+
+/// A bounded excerpt of the parts written before `index`, so the writer keeps the same terms, code
+/// and examples. Parts that hold tool-call markup are left out; past `max_chars`, the part just
+/// before keeps the most room so the transition reads on.
+pub fn earlier_parts_context(sections: [mint.model.QuickSection], index: u64, max_chars: u64) -> str {
+    let nums: Vec<u64> = []
+    let titles: Vec<str> = []
+    let bodies: Vec<str> = []
+    for i in 0..std.num.min(index, sections.len()) {
+        let body = (sections[i].body.clone() ?? "").trim()
+        if body.is_empty() || has_tool_call_markup(body) {
+            continue
+        }
+        nums.push(i + 1)
+        titles.push(sections[i].title.clone())
+        bodies.push(body)
+    }
+    if bodies.is_empty() {
+        return ""
+    }
+    let all: Vec<str> = []
+    for i in 0..bodies.len() {
+        all.push(part_text(nums[i], titles[i], bodies[i]))
+    }
+    let full = std.text.join(all, "\n\n")
+    if full.len() <= max_chars {
+        return full
+    }
+    let last = bodies.len() - 1
+    let overhead: u64 = (bodies.len() - 1) * 2
+    for i in 0..bodies.len() {
+        overhead += part_text(nums[i], titles[i], "").len()
+    }
+    if overhead >= max_chars {
+        return ""
+    }
+    let budget = max_chars - overhead
+    if last == 0 {
+        return part_text(nums[0], titles[0], clip_ends(bodies[0], budget, 0.25))
+    }
+    let older_raw: u64 = 0
+    for i in 0..last {
+        older_raw += bodies[i].len()
+    }
+    let share = (budget.to_f64() * 0.45).floor().to_u64()
+    let rest = if budget > older_raw { budget - older_raw } else { 0 }
+    let prev_budget = std.num.min(bodies[last].len(), std.num.max(share, rest))
+    let older_budget = if budget > prev_budget { budget - prev_budget } else { 0 }
+    let per_older = older_budget / last
+    let parts: Vec<str> = []
+    for i in 0..last {
+        let body = if bodies[i].len() <= per_older { bodies[i].clone() } else { clip_ends(bodies[i], per_older, 0.6) }
+        parts.push(part_text(nums[i], titles[i], body))
+    }
+    let prev = if bodies[last].len() <= prev_budget { bodies[last].clone() } else { clip_ends(bodies[last], prev_budget, 0.2) }
+    parts.push(part_text(nums[last], titles[last], prev))
+    std.text.join(parts, "\n\n")
+}
+
+/// The part a quick-course stream belongs to, or `None` for any other stream (`quickStreamSection`).
+pub fn quick_stream_section(class_id: str, stream_id: str) -> Option<str> {
+    let prefix = "quick:$class_id:"
+    if stream_id.starts_with(prefix) { .Some(stream_id[prefix.len()..stream_id.len()].clone()) } else { .None }
+}

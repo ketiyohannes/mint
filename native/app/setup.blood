@@ -1,54 +1,574 @@
 namespace mint.app
 
-// Starting a class: the links dialog, goals and modes, and the setup jobs. Owned by U5.
+// Starting a class in every form (`SetupService`, `useNewClass`): a course or a Simple class from a
+// folder or from links, a course without materials, a quick course. The class opens at once and its
+// materials import behind it; what follows depends on its mode. Also the links dialog, the mode
+// switch, the Lessons tab's plan changes, and trusted search for a course that has no materials.
+// Owned by U5.
+
+pub const MODE_CHANGE_MESSAGE: str = "A class can change between Course and Simple only."
+pub const TRUSTED_SEARCH_MESSAGE: str = "Thanks. You have not added materials, so I am searching trusted sites for good ones. You approve every source before I teach from it."
+pub const SOURCES_FOUND_MESSAGE: str = "Here is what I found on trusted sites. Pick the ones you want to study from:"
+pub const NO_TRUSTED_SOURCES_MESSAGE: str = "I could not find good trusted sources for this. Add your own materials from the Sources tab and I will plan from them."
+pub const SUGGESTIONS_MESSAGE: str = "Suggestions are at the bottom of the Lessons tab."
+pub const PLAN_READY_MESSAGE: str = "Plan ready."
+pub const PLAN_UPDATED_MESSAGE: str = "Plan updated."
+pub const PLAN_BUSY_MESSAGE: str = "The plan is already being written."
+pub const PLAN_NEEDS_SOURCES_MESSAGE: str = "Add materials (or approve suggested sources) before planning."
+priv const TRUSTED_LABEL: str = "Finding trusted sources"
 
 @derive(std.Eq)
 pub enum SetupMsg {
+    /// Opens the links dialog for a new class.
     OpenLinks,
+    /// Opens the links dialog to add links to the open class.
+    OpenAddLinks,
     CloseLinks,
     /// The unsent text of the links dialog.
     SetLinksDraft(str),
+    /// How a class made from links teaches: Course or Simple.
+    SetLinksMode(mint.model.ClassMode),
+    /// The links dialog's button, or Enter in it.
+    SubmitLinks,
+    /// What the next folder picked starts: a course or a Simple class.
+    ChooseFolder(mint.model.ClassMode),
+    /// The folder dialog's answer, for the kind chosen with `ChooseFolder`.
+    FolderPicked(str),
+    /// A class without materials: a course that finds trusted sources, or a quick course.
+    StartEmpty(mint.model.ClassMode),
+    /// Changes the open class between Course and Simple.
+    SetMode(mint.model.ClassMode),
+    /// The unsent text of the Lessons tab's "Change the plan" field.
+    SetPlanDraft(str),
+    /// Plans the open course again from the Lessons tab: the draft is the reason, blank revises
+    /// from the evidence.
+    RevisePlan,
+    /// Uses or discards a plan proposal an older version left waiting.
+    ResolvePlanProposal { id: str, accept: bool },
+    /// The gap badge of a topic no source covers: trusted sources for it.
+    SuggestSources(str),
+    /// A class's materials changed: a Simple class is listed again, and a course waiting for its
+    /// first sources gets its plan. Waits for the class's imports to finish.
+    SourcesChanged { class_id: str },
+    /// Ticks or unticks a suggested source in the proposals list.
+    PickProposal(str),
+    /// The unsent focus of a trusted search.
+    SetFocusDraft(str),
+    /// Searches the trusted sites for the open class, with the focus if one was typed.
+    FindSources,
+    /// Imports the ticked suggestions.
+    ImportPicked,
+    /// Rejects every suggestion not ticked.
+    DismissRest,
+    /// Folds or unfolds the Lessons tab's glossary.
+    ToggleGlossary,
+}
+
+/// A class `setup` asked for, with what follows once it is on disk.
+@derive(std.Eq, Show)
+pub struct PendingSetup {
+    pub class_id: str,
+    pub folder: str,
+    pub links: Vec<str>,
 }
 
 @derive(std.Eq, Show)
 pub struct SetupState {
     pub links_open: bool = false,
     pub links_draft: str = "",
+    /// The links dialog starts a new class; otherwise it adds to the open class.
+    pub links_new: bool = true,
+    pub links_mode: mint.model.ClassMode = .Course,
+    /// What the next picked folder starts.
+    pub folder_mode: mint.model.ClassMode = .Course,
+    pub plan_draft: str = "",
+    pub pending: Vec<PendingSetup> = [],
+    /// Suggested sources ticked for import, by proposal id.
+    pub picked: Vec<str> = [],
+    pub focus_draft: str = "",
+    pub glossary_open: bool = false,
 }
 
-priv fn update_setup(mut s: State, move m: SetupMsg) {
+pub fn update_setup(mut s: State, move m: SetupMsg) {
+    // A class made before boot would take unseeded ids: it waits, as `update` holds other actions.
+    if !s.booted && makes_class(m) {
+        s.before_boot.push(.Setup(m))
+        return
+    }
     match move m {
-        .OpenLinks => s.setup.links_open = true,
+        .OpenLinks => open_links(mut s, true),
+        .OpenAddLinks => {
+            if s.open_class_id.is_none() {
+                error(mut s, NO_CLASS_MESSAGE)
+                return
+            }
+            open_links(mut s, false)
+        },
         .CloseLinks => {
             s.setup.links_open = false
             s.setup.links_draft = ""
         },
         .SetLinksDraft(text) => s.setup.links_draft = text,
+        .SetLinksMode(mode) => {
+            if mode != .Quick {
+                s.setup.links_mode = mode
+            }
+        },
+        .SubmitLinks => submit_links(mut s),
+        .ChooseFolder(mode) => s.setup.folder_mode = if mode == .Simple { .Simple } else { .Course },
+        .FolderPicked(path) => {
+            let mode = std.mem.replace(mut s.setup.folder_mode, .Course)
+            let folder = path.trim()
+            if folder.is_empty() {
+                error(mut s, "Pick a folder first.")
+                return
+            }
+            if mode == .Simple {
+                start_class(mut s, mode, folder, [])
+            } else {
+                s.inbox.push(.NewCourseFromFolder(folder))
+            }
+        },
+        .StartEmpty(mode) => start_class(mut s, if mode == .Quick { .Quick } else { .Course }, "", []),
+        .SetMode(mode) => set_mode(mut s, mode),
+        .SetPlanDraft(text) => s.setup.plan_draft = text,
+        .RevisePlan => revise_plan(mut s),
+        .ResolvePlanProposal { id, accept } => resolve_plan_proposal(mut s, id, accept),
+        .SuggestSources(topic_id) => suggest_sources(mut s, topic_id),
+        .SourcesChanged { class_id } => {
+            let .Some(d) = take_class(mut s, class_id) else {
+                return
+            }
+            sources_changed(mut s, mut d)
+            put_class(mut s, move d)
+        },
+        .PickProposal(id) => {
+            if s.setup.picked.contains(id) {
+                s.setup.picked = s.setup.picked.filter({ x => x != id })
+            } else {
+                s.setup.picked.push(id)
+            }
+        },
+        .SetFocusDraft(text) => s.setup.focus_draft = text,
+        .FindSources => {
+            let focus = s.setup.focus_draft.trim()
+            update_imports(mut s, .ProposeTrusted { focus, thread_id: .None })
+        },
+        .ImportPicked => {
+            let approve = waiting_picks(s)
+            s.setup.picked = []
+            if !approve.is_empty() {
+                update_imports(mut s, .ResolveProposals { approve, reject: [] })
+            }
+        },
+        .DismissRest => {
+            let picked = std.mem.replace(mut s.setup.picked, [])
+            let reject: Vec<str> = []
+            for p in open_proposals(s) {
+                if p.status != .Approved && !picked.contains(p.id) {
+                    reject.push(p.id.clone())
+                }
+            }
+            if !reject.is_empty() {
+                update_imports(mut s, .ResolveProposals { approve: [], reject })
+            }
+        },
+        .ToggleGlossary => s.setup.glossary_open = !s.setup.glossary_open,
     }
 }
+
+/// The open class's suggestions still on the list: waiting, being imported, or failed.
+pub fn open_proposals(s: State) -> Vec<mint.model.SourceProposal> {
+    let .Some(ci) = s.open_class_index() else {
+        return []
+    }
+    s.loaded[ci].state.proposals.filter({ p => p.status == .Proposed || p.status == .Failed || p.status == .Approved })
+}
+
+/// The ticked suggestions that can still be imported.
+pub fn waiting_picks(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in open_proposals(s) {
+        if p.status != .Approved && s.setup.picked.contains(p.id) {
+            out.push(p.id.clone())
+        }
+    }
+    out
+}
+
+/// Whether `m` makes a class, which needs the ids boot seeds.
+priv fn makes_class(m: SetupMsg) -> bool {
+    m is .SubmitLinks || m is .FolderPicked(_) || m is .StartEmpty(_)
+}
+
+/// Sets what the next picked folder starts; the window opens the folder dialog itself.
+pub fn State.choose_folder(mut s: State, mode: mint.model.ClassMode) {
+    update_setup(mut s, .ChooseFolder(mode))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Making a class
+// ---------------------------------------------------------------------------------------------
+
+/// Asks for a new class. A folder names it; one from links or without materials stays unnamed
+/// until its first source, its intake or its course names it.
+priv fn start_class(mut s: State, mode: mint.model.ClassMode, folder: str, links: Vec<str>) {
+    let named = if folder.is_empty() { "" } else { folder_title(folder) }
+    let title = if named.is_empty() { mint.model.UNNAMED_CLASS } else { named }
+    let has_materials = !folder.is_empty() || !links.is_empty()
+    let now = mint.model.iso(s.now)
+    let id = s.ids.next_id("class")
+    let meta = mint.model.ClassMeta {
+        id: id.clone(),
+        title: title.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+        stage: .Intake,
+        mode: .Some(mode),
+        mission: mint.model.Mission { topic: title, why: "", success_looks_like: [], constraints: [], out_of_scope: [] },
+        intake: mint.model.Intake {
+            timeline: "",
+            time_per_week: "",
+            session_length: "30 minutes",
+            prior_experience: "",
+            preferences: "",
+            materials_mode: if has_materials { .Own } else { .Trusted },
+        },
+        hue: (s.ids.next_u64() % 360).to_u32(),
+        open_lesson_id: .None,
+        trusted_domains: s.settings.trusted_domains.clone(),
+        schema_version: mint.model.SCHEMA_VERSION,
+    }
+    s.outbox.push(.Io(.CreateClass(meta.clone())))
+    s.creating.push(Creation { meta, folder: folder.clone(), tries: 1, opened_from: s.open_class_id.clone() })
+    s.setup.pending.push(PendingSetup { class_id: id, folder: folder.clone(), links: links.clone() })
+}
+
+/// A class `setup` asked for is on disk and loaded: its links queue, and a Simple class is listed
+/// once its materials are in. Called by `class_created`.
+priv fn setup_class_created(mut s: State, class_id: str) {
+    let .Some(i) = s.setup.pending.find_index({ p => p.class_id == class_id }) else {
+        return
+    }
+    let .Ok(p) = try s.setup.pending.remove(i) else {
+        return
+    }
+    let .Some(d) = take_class(mut s, class_id) else {
+        return
+    }
+    // A class without a folder has nothing to expand.
+    if p.folder.is_empty() {
+        d.import = .None
+    }
+    if !p.links.is_empty() {
+        queue_links(mut s, mut d, p.links)
+    }
+    if d.meta.class_mode() == .Simple {
+        notice_sources_changed(mut s, mut d)
+    }
+    put_class(mut s, move d)
+    next_import(mut s)
+}
+
+/// A new class's id was taken and it is tried under `to`: what follows its creation goes along.
+priv fn setup_id_changed(mut s: State, from: str, to: str) {
+    for p in mut s.setup.pending {
+        if p.class_id == from {
+            p.class_id = to.clone()
+        }
+    }
+}
+
+/// Queues `SourcesChanged` for class `d` once, after its imports if any are running.
+priv fn notice_sources_changed(mut s: State, mut d: ClassData) {
+    let m = Msg.Setup(.SourcesChanged { class_id: d.meta.id.clone() })
+    if d.import.is_some() {
+        if !d.waiting.contains(m) {
+            d.waiting.push(m)
+        }
+    } else if !s.inbox.contains(m) {
+        s.inbox.push(m)
+    }
+}
+
+/// The class's materials changed (or its mode did).
+priv fn sources_changed(mut s: State, mut d: ClassData) {
+    if d.import.is_some() {
+        notice_sources_changed(mut s, mut d)
+        return
+    }
+    // A class started from links has no name until its first source.
+    if d.meta.title == mint.model.UNNAMED_CLASS && d.state.sources.get_view(0) is .Some(first) {
+        let title = mint.learning.clip(first.title.trim(), 80)
+        if !title.is_empty() {
+            d.meta.title = title.clone()
+            d.meta.mission.topic = title
+            touch(mut d, s.now)
+            save_meta(mut s, d)
+        }
+    }
+    match d.meta.class_mode() {
+        .Simple => refresh_contents(mut s, mut d),
+        .Course => plan_if_unplanned(mut s, mut d),
+        .Quick => {},
+    }
+}
+
+/// Plans a course that has its intake and its first sources but no plan yet.
+priv fn plan_if_unplanned(mut s: State, mut d: ClassData) {
+    if d.state.curriculum.is_some() || d.materials.is_empty() || d.state.diagnostic.is_none() || plan_running(s, d.meta.id) {
+        return
+    }
+    start_plan(mut s, mut d, .None, mint.jobs.FIRST_PLAN_REASON)
+}
+
+/// Whether a plan is being written for class `class_id`, from the chat or from the Lessons tab.
+pub fn plan_running(s: State, class_id: str) -> bool {
+    s.jobs.any { j => j.class_id == class_id && (j.purpose is .Plan { .. } || j.purpose is .Setup(.Revise { .. })) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The links dialog
+// ---------------------------------------------------------------------------------------------
+
+priv fn open_links(mut s: State, new_class: bool) {
+    s.setup.links_open = true
+    s.setup.links_new = new_class
+    s.setup.links_draft = ""
+    s.setup.links_mode = .Course
+}
+
+/// The links the dialog would add: what the learner pasted, at most `MAX_LINKS`.
+pub fn links_in_draft(s: State) -> Vec<str> {
+    mint.sources.links_from_input(s.setup.links_draft)
+}
+
+/// Starts the class from the links, or adds them to the open class. Not done keeps the dialog open
+/// with its text, to fix it.
+priv fn submit_links(mut s: State) {
+    let links = links_in_draft(s)
+    if links.is_empty() {
+        return
+    }
+    if s.setup.links_new {
+        let taken = links.slice(0, std.num.min(links.len(), mint.sources.MAX_LINKS))
+        if taken.find({ u => !is_web_address(u) }) is .Some(bad) {
+            error(mut s, "Links must start with http:// or https:// (\"${mint.learning.clip(bad, 80)}\").")
+            return
+        }
+        let mode = s.setup.links_mode
+        start_class(mut s, mode, "", taken)
+    } else {
+        if s.open_class_id.is_none() {
+            error(mut s, NO_CLASS_MESSAGE)
+            return
+        }
+        let text = s.setup.links_draft.clone()
+        update_imports(mut s, .AddLinks([text]))
+    }
+    s.setup.links_open = false
+    s.setup.links_draft = ""
+}
+
+// ---------------------------------------------------------------------------------------------
+// Modes
+// ---------------------------------------------------------------------------------------------
+
+/// A course and a Simple class can change into each other. A quick course has no materials to plan
+/// lessons from or to list, and the others have no course to read.
+priv fn set_mode(mut s: State, mode: mint.model.ClassMode) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    let current = d.meta.class_mode()
+    if mode != current {
+        if current == .Quick || mode == .Quick {
+            error(mut s, MODE_CHANGE_MESSAGE)
+        } else {
+            d.meta.mode = .Some(mode)
+            touch(mut d, s.now)
+            save_meta(mut s, d)
+            notice_sources_changed(mut s, mut d)
+        }
+    }
+    put_class(mut s, move d)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Lessons tab
+// ---------------------------------------------------------------------------------------------
+
+/// Plans the open course again, or for the first time, from the Lessons tab.
+priv fn revise_plan(mut s: State) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    let mode = d.meta.class_mode()
+    if mode != .Course {
+        error(mut s, course_only_message(mode))
+    } else if d.materials.is_empty() {
+        error(mut s, PLAN_NEEDS_SOURCES_MESSAGE)
+    } else if plan_running(s, d.meta.id) {
+        error(mut s, PLAN_BUSY_MESSAGE)
+    } else {
+        let typed = mint.learning.clip(s.setup.plan_draft.trim(), MAX_ARG)
+        let reason = if typed.is_empty() { mint.jobs.CHAT_PLAN_REASON } else { typed }
+        let first = d.state.curriculum.is_none()
+        // A plan is drafted from the intake; without one it starts from the foundations.
+        if d.state.diagnostic.is_none() {
+            d.state.diagnostic = .Some(mint.model.Diagnostic {
+                questions: [],
+                answers: [],
+                result: .Some(mint.model.DiagnosticResult { summary: "Diagnostic skipped. The plan starts from the foundations and adapts as you go.", starting_level: "unknown", records: [] }),
+            })
+            save_state(mut s, d, .Diagnostic)
+        }
+        let request = mint.jobs.build_plan_curriculum(context(d), d.state.diagnostic, reason)
+        let label = if first { "Planning your curriculum" } else { "Revising your curriculum" }
+        start_job(mut s, d, label, .Setup(.Revise { first, reason: reason.clone() }), move request)
+        s.setup.plan_draft = ""
+    }
+    put_class(mut s, move d)
+}
+
+/// The plan proposal an older version left pending, if any.
+pub fn pending_plan_proposal(d: ClassData) -> Option<mint.model.CurriculumProposal> {
+    d.state.curriculum_proposals.find { p => p.status == .Pending }
+}
+
+priv fn resolve_plan_proposal(mut s: State, id: str, accept: bool) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    let .Some(i) = d.state.curriculum_proposals.find_index({ p => p.id == id && p.status == .Pending }) else {
+        error(mut s, "That plan is no longer waiting.")
+        put_class(mut s, move d)
+        return
+    }
+    if accept {
+        let curriculum = d.state.curriculum_proposals[i].curriculum.clone()
+        d.state.curriculum_proposals[i].status = .Accepted
+        d.state.curriculum = .Some(curriculum)
+        d.state.progress = mint.learning.refresh_progress(d.state.curriculum, std.mem.replace(mut d.state.progress, Map.new()))
+        d.meta.stage = .Active
+        touch(mut d, s.now)
+        save_state(mut s, d, .Curriculum)
+        save_state(mut s, d, .Progress)
+        save_meta(mut s, d)
+    } else {
+        d.state.curriculum_proposals[i].status = .Rejected
+    }
+    save_state(mut s, d, .CurriculumProposals)
+    put_class(mut s, move d)
+}
+
+/// Trusted sources for a topic no source covers. The learner approves each before it is imported.
+priv fn suggest_sources(mut s: State, topic_id: str) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    if mint.learning.find_topic(d.state.curriculum, topic_id) is .Some(topic) {
+        let request = mint.jobs.build_propose_sources(context(d), "${topic.title}: ${topic.objective}", known_urls(d))
+        start_job(mut s, d, TRUSTED_LABEL, .Setup(.Suggest), request)
+    } else {
+        error(mut s, "That lesson is no longer in the plan.")
+    }
+    put_class(mut s, move d)
+}
+
+/// Whether trusted sources are being looked for in class `class_id`.
+pub fn State.finding_sources(s: State, class_id: str) -> bool {
+    s.jobs.any { j => j.class_id == class_id && (j.purpose is .Imports(.ProposeTrusted { .. }) || j.purpose is .Setup(.Trusted { .. }) || j.purpose is .Setup(.Suggest)) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// A course without materials
+// ---------------------------------------------------------------------------------------------
+
+/// After the intake of a course with no materials: trusted sites are searched, and what is found
+/// is posted as a card in `thread_id`. Called by `plan_after_intake`.
+priv fn setup_find_sources(mut s: State, mut d: ClassData, thread_id: str) {
+    tutor_note(mut s, mut d, thread_id, TRUSTED_SEARCH_MESSAGE, false)
+    let request = mint.jobs.build_propose_sources(context(d), "", known_urls(d))
+    start_job(mut s, d, TRUSTED_LABEL, .Setup(.Trusted { thread_id: thread_id.clone() }), request)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Jobs
+// ---------------------------------------------------------------------------------------------
 
 /// Setup jobs, nested in `JobPurpose.Setup`.
 @derive(std.Eq, Show)
 pub enum SetupJob {
-    /// Asks the goal questions in `thread_id` for a class started from a goal.
-    Goal { thread_id: str },
+    /// Trusted search for a course started without materials; its card goes in `thread_id`.
+    Trusted { thread_id: str },
+    /// Trusted search for a topic, from its gap badge.
+    Suggest,
+    /// A plan asked for from the Lessons tab.
+    Revise { first: bool, reason: str },
 }
 
-/// The chat whose stop button stops the job, if any.
+/// The chat whose stop button stops the job, if any. These run in the background, as the Electron
+/// app runs them outside any chat turn.
 priv fn setup_job_thread(purpose: SetupJob) -> Option<str> {
     match purpose {
-        .Goal { thread_id } => .Some(thread_id.clone()),
+        .Trusted { .. } => .None,
+        .Suggest => .None,
+        .Revise { .. } => .None,
     }
 }
 
-/// Uses a decoded, checked answer. Nothing starts these jobs yet, so an answer is refused.
+/// The proposals of a trusted search, listed by the imports code. `Unusable` (nothing found) is
+/// answered `false`; a schema problem fails so the job is retried.
+priv fn take_proposals(mut s: State, mut d: ClassData, job: PendingJob, text: str) -> bool fails { mint.jobs.JobError } {
+    let outcome = try imports_job_answered(mut s, mut d, job, .ProposeTrusted { thread_id: .None }, text)
+    if outcome is .Err(e) {
+        if e.kind == .Schema {
+            fail e
+        }
+        return false
+    }
+    true
+}
+
+/// Uses a decoded, checked answer.
 priv fn setup_job_answered(mut s: State, mut d: ClassData, job: PendingJob, purpose: SetupJob, text: str) fails { mint.jobs.JobError } {
-    fail unusable(UNUSED_ANSWER_MESSAGE)
+    match purpose {
+        .Trusted { thread_id } => {
+            let _ = take_proposals(mut s, mut d, job, text)?
+            if d.state.proposals.any({ p => p.status == .Proposed }) {
+                append_messages(mut s, mut d, thread_id, [tutor_message(mut s, SOURCES_FOUND_MESSAGE, .Some(mint.model.Widget.Sources))])
+            } else {
+                tutor_note(mut s, mut d, thread_id, NO_TRUSTED_SOURCES_MESSAGE, false)
+            }
+        },
+        .Suggest => {
+            if take_proposals(mut s, mut d, job, text)? {
+                info(mut s, SUGGESTIONS_MESSAGE)
+            } else {
+                error(mut s, mint.jobs.NO_PROPOSALS_MESSAGE)
+            }
+        },
+        .Revise { first, reason } => {
+            let draft = mint.jobs.decode_plan_curriculum(text)?
+            plan_answered(mut s, mut d, .None, first, reason, move draft)?
+            info(mut s, if first { PLAN_READY_MESSAGE } else { PLAN_UPDATED_MESSAGE })
+        },
+    }
 }
 
 /// Reports a job that failed or was stopped.
 priv fn setup_job_failed(mut s: State, mut d: ClassData, job: PendingJob, purpose: SetupJob, streamed: str, message: str, stopped: bool) {
-    if !stopped {
-        error(mut s, message)
+    match purpose {
+        .Trusted { thread_id } => {
+            if !stopped {
+                tutor_note(mut s, mut d, thread_id, "Sorry, planning failed: $message\n\nOpen the Lessons tab to try again.", true)
+            }
+        },
+        _ => {
+            if !stopped {
+                error(mut s, message)
+            }
+        },
     }
 }

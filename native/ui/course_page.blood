@@ -1,7 +1,198 @@
 namespace mint.ui
 
-// The Course tab of a Quick class. Owned by U5.
+// The Course tab of a Quick class (`QuickCoursePanel.tsx`): the course mint wrote, read top to
+// bottom like an article. Parts appear as they are written, the one being written as it streams.
+// Its text is selectable, for the selection bar to quote in the chat. The page reopens where the
+// learner left it, and the list of parts scrolls to the one picked (`course_scroll_turn`). Owned
+// by U5.
+
+/// The empty page's text.
+pub const COURSE_EMPTY_TEXT: str = "Say in the chat what you want to learn. mint writes a short course on it, and you read it here."
+
+/// The article's side margin (`.course`).
+priv const COURSE_SIDE: f32 = 40.0
+
+/// The id of the course's scroll, in the panel's page.
+pub fn course_scroll_id() -> ui.Id {
+    ui.key("root").child("main").child("workspace").child("panel").child("course")
+}
+
+/// The selection block of part `section_id`.
+pub fn course_block_id(section_id: str) -> str {
+    "course/$section_id"
+}
 
 pub fn course_page(s: Screen, f: Frame, mut v: ui.View<Msg>) {
-    v.rect("course-page", ui.Box { w: .Fill, h: .Fill })
+    let .Some(ci) = s.app.open_class_index() else {
+        return
+    }
+    let l = f.look
+    let d = s.app.loaded[ci].clone()
+    let .Some(course) = d.state.quick_course.clone() else {
+        v.col("course-empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets.all(32.0) }) { mut v =>
+            icon(mut v, "icon", .Bolt, 22.0, l.muted)
+            v.text("text", COURSE_EMPTY_TEXT, v.style(type_of(l.muted, 13.0, .Regular)))
+        }
+        return
+    }
+    let width = std.num.min(guide_width(s, mut v) - 2.0 * (COURSE_SIDE - GUIDE_PAD), 680.0)
+    let status = s.app.quick_status(d) ?? course.status
+    let written = mint.app.quick_written(course)
+    v.scroll("course", ui.Box { h: .Fill, align: .Center, pad: ui.Insets { left: COURSE_SIDE, right: COURSE_SIDE, top: 28.0, bottom: 48.0 } }) { mut v =>
+        v.col("article", ui.Box { w: .Fixed(width), gap: 18.0 }) { mut v =>
+            v.col("head", ui.Box { gap: 8.0 }) { mut v =>
+                let _ = rich_text_in(mut v, "course-title", "**${course.title}**", f, RichOpts { width, size: 26.0, color: .Some(l.fg) })
+                if !course.summary.is_empty() {
+                    let _ = rich_text_in(mut v, "summary", course.summary, f, RichOpts { width, size: 14.5, color: .Some(l.fg_2) })
+                }
+                v.row("meta", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+                    v.row("time", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+                        icon(mut v, "icon", .Timer, 13.0, l.muted)
+                        v.text("label", "${mint.model.reading_time(course.minutes)} to read", v.style(type_of(l.muted, 12.5, .Regular)))
+                    }
+                    let n = course.sections.len()
+                    v.text("parts", "$n part${if n == 1 { "" } else { "s" }}", v.style(type_of(l.muted, 12.5, .Regular)))
+                    course_status_line(course, status, written, l, mut v)
+                }
+            }
+            if course.sections.len() > 1 {
+                toc(course, l, width, mut v)
+            }
+            for i in 0..course.sections.len() {
+                part(s, f, d, course, status, i, width, mut v)
+            }
+        }
+    }
+}
+
+/// Where the writing stands, with the way to stop it or go on; nothing once it is all written.
+priv fn course_status_line(course: mint.model.QuickCourse, status: mint.model.QuickStatus, written: u64, l: Look, mut v: ui.View<Msg>) {
+    let total = course.sections.len()
+    if status == .Ready {
+        return
+    }
+    let link = v.style(ui.Style { hover_bg: .Some(l.surface_3), radius: RADIUS_SM, pad: ui.Insets.xy(5.0, 1.0) })
+    if status == .Writing {
+        v.row("course-status", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            spinner(mut v, "spinner", 11.0, l.muted)
+            v.text("label", "Writing part ${std.num.min(written + 1, total)} of $total", v.style(type_of(l.muted, 12.5, .Regular)))
+            v.row("course-stop", ui.Box { w: .Hug, align: .Center, style: link }) { mut v =>
+                v.on_click(Msg.App(.Quick(.Stop)))
+                v.text("label", "Stop", v.style(type_of(l.fg, 12.5, .Medium)))
+            }
+        }
+        return
+    }
+    let failed = status == .Failed
+    let lead = if failed {
+        if course.error is .Some(e) && !e.is_empty() { "The writing stopped: $e" } else { "The writing stopped on an error" }
+    } else {
+        "Stopped"
+    }
+    v.row("course-status", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        v.text("label", "$lead: $written of $total parts written", v.style(type_of(if failed { l.warn } else { l.muted }, 12.5, .Regular)))
+        v.row("course-resume", ui.Box { w: .Hug, align: .Center, gap: 4.0, style: link }) { mut v =>
+            v.on_click(Msg.App(.Quick(.Resume)))
+            icon(mut v, "icon", .Play, 11.0, l.fg)
+            v.text("label", "Write the rest", v.style(type_of(l.fg, 12.5, .Medium)))
+        }
+    }
+}
+
+/// The list of parts: number, title and reading time; a part not written yet is faded.
+priv fn toc(course: mint.model.QuickCourse, l: Look, width: f32, mut v: ui.View<Msg>) {
+    let frame = v.style(ui.Style { border_w: 1.0, border: .Some(l.border), radius: RADIUS, pad: ui.Insets.all(6.0) })
+    v.col("course-toc", ui.Box { gap: 1.0, style: frame }) { mut v =>
+        for i in 0..course.sections.len() {
+            let sec = course.sections[i].clone()
+            let st = v.style(ui.Style { hover_bg: .Some(l.surface_2), radius: RADIUS_SM, pad: ui.Insets.xy(8.0, 0.0), opacity: if sec.body.is_none() { 0.55 } else { 1.0 } })
+            v.row_ix(i, ui.Box { h: .Fixed(28.0), align: .Center, gap: 10.0, style: st }) { mut v =>
+                v.on_click(Msg.App(.Quick(.JumpTo(sec.id.clone()))))
+                v.text("number", "${if i + 1 < 10 { "0" } else { "" }}${i + 1}", v.style(type_of(l.muted, 12.5, .Regular)))
+                line_text(mut v, "title", sec.title, type_of(l.fg, 13.0, .Regular), width - 130.0)
+                v.space()
+                v.text("time", mint.model.reading_time(sec.minutes), v.style(type_of(l.muted, 12.0, .Regular)))
+            }
+        }
+    }
+}
+
+priv fn part(s: Screen, f: Frame, d: mint.app.ClassData, course: mint.model.QuickCourse, status: mint.model.QuickStatus, i: u64, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let sec = course.sections[i].clone()
+    v.col(sec.id, ui.Box { gap: 10.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("number", "${if i + 1 < 10 { "0" } else { "" }}${i + 1}", v.style(type_of(l.muted, 13.0, .Regular)))
+            let _ = rich_text_in(mut v, "title", "**${sec.title}**", f, RichOpts { width: width - 30.0, size: 19.0, color: .Some(l.fg) })
+        }
+        if sec.body is .Some(body) {
+            let _ = rich_text_in(mut v, "body", body, f, RichOpts { size: 15.0, ..RichOpts.selectable(width, course_block_id(sec.id), s.text) })
+            return
+        }
+        let class_id = d.meta.id.clone()
+        let live: Option<u64> = if status == .Writing { s.app.streams.find_index({ x => mint.learning.quick_stream_section(class_id, x.thread_id) == .Some(sec.id.clone()) }) } else { .None }
+        if live is .Some(k) && !s.app.streams[k].text.is_empty() {
+            let _ = rich_text_in(mut v, "body", s.app.streams[k].text, f, RichOpts { width, size: 15.0, streaming: true })
+            return
+        }
+        v.row("course-pending", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            if s.app.quick_writing(d) is .Some((index, _)) && index == i {
+                spinner(mut v, "spinner", 11.0, l.muted)
+                v.text("label", "Writing this part…", v.style(type_of(l.muted, 12.5, .Regular)))
+            } else {
+                v.text("label", "Not written yet.", v.style(type_of(l.muted, 12.5, .Regular)))
+            }
+        }
+    }
+}
+
+/// What a turn of the course page did: whether it moved the page (the window draws again), and
+/// the place to remember once the learner has scrolled.
+@derive(std.Eq)
+pub struct CourseTurn {
+    pub moved: bool = false,
+    pub remember: Option<Msg> = .None,
+}
+
+/// Once a turn, for the main window's loop: opens a course where the learner left it, scrolls to a
+/// part picked in its list, and says where to remember when the learner has scrolled.
+pub fn course_scroll_turn(mut scene: ui.Scene<Msg>, mut s: Screen) -> CourseTurn {
+    let .Some(ci) = s.app.open_class_index() else {
+        return CourseTurn {}
+    }
+    let d = s.app.loaded[ci].clone()
+    if d.meta.class_mode() != .Quick || d.state.quick_course.is_none() {
+        return CourseTurn {}
+    }
+    let id = course_scroll_id()
+    let .Some(r) = scene.rect_of(id) else {
+        return CourseTurn {}
+    }
+    let .Some(range) = scene.scroll_range(r.x + r.w / 2.0, r.y + r.h / 2.0) else {
+        return CourseTurn {}
+    }
+    let at = scene.scroll_of(id)
+    let class_id = d.meta.id.clone()
+    if s.app.quick.shown != class_id {
+        s.app.quick.shown = class_id.clone()
+        let saved = (s.app.prefs.quick_positions.get_cloned(class_id) ?? 0.0).to_f32()
+        let target = std.num.min(std.num.max(saved, 0.0), range.most)
+        let moved = std.f32.abs(target - at) > 0.5 && scene.eph.scroll_by(id, target - at, range.most, scene.now_ns)
+        return CourseTurn { moved }
+    }
+    let jump = std.mem.replace(mut s.app.quick.jump, "")
+    if !jump.is_empty() {
+        let moved = if scene.rect_of(id.child("article").child(jump)) is .Some(p) {
+            let target = std.num.min(std.num.max(at + p.y - r.y - 12.0, 0.0), range.most)
+            scene.eph.scroll_by(id, target - at, range.most, scene.now_ns)
+        } else {
+            false
+        }
+        return CourseTurn { moved }
+    }
+    let saved = (s.app.prefs.quick_positions.get_cloned(class_id) ?? 0.0).to_f32()
+    if std.f32.abs(at - saved) >= 1.0 {
+        return CourseTurn { remember: .Some(Msg.App(.Quick(.SetPosition { class_id, offset: at.round().to_f64() }))) }
+    }
+    CourseTurn {}
 }

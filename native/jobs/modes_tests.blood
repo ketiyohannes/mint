@@ -1,0 +1,117 @@
+namespace mint.jobs
+
+// The contents and quick-course jobs: what their prompts promise the model, and Demo answers that
+// pass the code checks (`tests/unit/modes.test.ts`).
+
+priv fn modes_when() -> std.time.Timestamp {
+    std.time.parse_rfc3339("2026-12-26T09:00:00.000Z") ?? std.time.Timestamp { ns: 0 }
+}
+
+priv fn modes_class(mode: mint.model.ClassMode, with_materials: bool) -> ClassContext {
+    let c = if with_materials { vectors_class() } else { empty_class() }
+    c.meta.mode = .Some(mode)
+    c.curriculum = .None
+    c
+}
+
+priv fn modes_indexes(c: ClassContext) -> Vec<mint.learning.SourceIndex> {
+    let out: Vec<mint.learning.SourceIndex> = []
+    for m in c.materials {
+        out.push(mint.learning.SourceIndex { source_id: m.doc.meta.id.clone(), title: m.doc.meta.title.clone(), section_labels: labels_of(m.doc) })
+    }
+    out
+}
+
+priv fn modes_system(request: mint.agent.JobRequest) -> str {
+    let texts: Vec<str> = []
+    for b in request.system {
+        texts.push(b.text.clone())
+    }
+    std.text.join(texts, "\n")
+}
+
+priv fn modes_course() -> mint.model.QuickCourse {
+    let raw = decode_quick_plan(demo_quick_plan("Teach me binary search", .Some(20))) ?? mint.learning.RawQuickPlan { title: "", summary: "", minutes: 0.0, sections: [] }
+    let course = mint.learning.validate_quick_plan(raw, "Teach me binary search", .Some(20), modes_when())
+    course ?? mint.model.QuickCourse { title: "", summary: "", request: "", minutes: 0.0, sections: [], status: .Failed, created_at: "", updated_at: "" }
+}
+
+test "the contents job reads the material, keeps earlier titles, and its Demo list passes the check" {
+    let c = modes_class(.Simple, true)
+    let first = build_list_contents(c)
+    assert first.purpose == "list-contents"
+    assert first.schema.is_some()
+    assert first.max_turns == .Some(30)
+    assert modes_system(first).contains("<source_material>")
+    assert first.prompt.contains("Mode: Simple.")
+    assert !first.prompt.contains("The list so far")
+    let raw = decode_list_contents(first.demo)?
+    let contents = mint.learning.validate_contents(raw, modes_indexes(c), .None, modes_when())
+    // Front matter is skipped, and a page locator is named after its source.
+    assert contents.items.len() == 3
+    assert contents.items[0].title == "Vectors"
+    assert contents.items[2].title == "Vectors for graphics: part 3"
+    assert contents.items.all { i => i.sources.len() == 1 }
+    assert contents.summary == "This is \"Vectors for graphics\". The list follows the reading order."
+    c.contents = .Some(contents)
+    let again = build_list_contents(c)
+    assert again.prompt.contains("The list so far")
+    assert again.prompt.contains("- Dot product")
+}
+
+test "a malformed contents answer is a schema error, retried once" {
+    assert (try decode_list_contents("not json")) is .Err(e) && e.kind == .Schema
+}
+
+test "the quick plan job asks for the length picked, or lets the model choose" {
+    let c = modes_class(.Quick, false)
+    let picked = build_quick_plan(c, "Teach me CUDA kernels", .Some(60))
+    assert picked.purpose == "quick-plan"
+    assert modes_system(picked).contains("The learner asked for about 1 h.")
+    assert picked.prompt.contains("Teach me CUDA kernels")
+    assert picked.tools.is_empty()
+    assert !picked.prompt.contains("COURSE.md")
+    let open = build_quick_plan(c, "How DNS works", .None)
+    assert modes_system(open).contains("a length they named wins")
+    let raw = decode_quick_plan(open.demo)?
+    assert raw.minutes == 12.0
+    assert raw.sections.len() == 3
+    assert raw.title == "DNS works"
+    let short = decode_quick_plan(build_quick_plan(c, "Please explain a short course on hashing.", .Some(5)).demo)?
+    assert short.sections.len() == 1
+    assert short.sections[0].title == "What hashing is for"
+}
+
+test "the writer of a part gets the earlier parts in the prompt and no file to read" {
+    let c = modes_class(.Quick, false)
+    let course = modes_course()
+    assert course.sections.len() == 3
+    course.sections[0].body = .Some("Binary search halves the range at every step.")
+    c.quick_course = .Some(course.clone())
+    let job = build_quick_section(c, course, 1, false)
+    assert job.purpose == "quick-section"
+    assert job.stream
+    assert job.tools.is_empty()
+    assert job.prompt.contains("Binary search halves the range at every step.")
+    assert job.prompt.contains("2. How binary search works  <- write this one")
+    assert job.prompt.contains("Write part 2 of 3 now")
+    // The course outline comes from the job itself, not from the class description.
+    assert !job.prompt.contains("## The written course")
+    assert !job.prompt.contains("COURSE.md")
+    assert modes_system(job).contains("do not try to read files")
+    assert !job.prompt.contains(QUICK_RETRY_NOTE)
+    let again = build_quick_section(c, course, 1, true)
+    assert again.prompt.contains(QUICK_RETRY_NOTE)
+    // The Demo part is prose a part can be stored as.
+    let body = mint.learning.clean_section_body(job.demo)
+    assert body.len() > 40
+    assert !mint.learning.has_tool_call_markup(body)
+    assert body.contains("$$c$$")
+}
+
+test "every job of a quick class without materials is told not to cite" {
+    let c = modes_class(.Quick, false)
+    let text = describe_class(c, false, false)
+    assert text.contains("Mode: Quick course.")
+    assert text.contains("never write a [[cite:...]] directive")
+}

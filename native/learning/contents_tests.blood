@@ -1,0 +1,72 @@
+namespace mint.learning
+
+// Ported from "the list of contents, checked by code" in `tests/unit/modes.test.ts`.
+
+priv fn contents_when() -> std.time.Timestamp {
+    std.time.parse_rfc3339("2026-12-26T09:00:00.000Z") ?? std.time.Timestamp { ns: 0 }
+}
+
+priv fn contents_sources() -> Vec<SourceIndex> {
+    [SourceIndex { source_id: "src_a", title: "Source src_a", section_labels: ["Abstract", "p. 2", "Attention"] }]
+}
+
+priv fn contents_item(title: str, summary: str, refs: Vec<(str, str)>) -> RawContentsItem {
+    let sources: Vec<mint.model.SourceRef> = []
+    for (id, section) in refs {
+        sources.push(mint.model.SourceRef { source_id: id.clone(), section: section.clone(), note: .None })
+    }
+    RawContentsItem { title: title.clone(), summary: summary.clone(), sources }
+}
+
+test "the contents drop empty and repeated titles, and give every item its own id" {
+    let raw = RawContents {
+        summary: "  A paper   about attention. ",
+        items: [
+            contents_item("Self-attention", "How a token looks at the others.", []),
+            contents_item("  ", "no title", []),
+            contents_item("self-attention", "again", []),
+            contents_item("Self attention!", "same slug, another title", []),
+        ],
+    }
+    let out = validate_contents(raw, contents_sources(), .None, contents_when())
+    assert out.summary == "A paper about attention."
+    assert out.items.len() == 2
+    assert out.items[0].title == "Self-attention"
+    assert out.items[1].title == "Self attention!"
+    assert out.items[0].id == "self-attention"
+    assert out.items[1].id == "self-attention-2"
+    assert out.updated_at == "2026-12-26T09:00:00.000Z"
+}
+
+test "the contents point references at real sources and sections" {
+    let raw = RawContents {
+        summary: "",
+        items: [contents_item("Attention", "", [("src_a", "page 2"), ("src_missing", "Abstract"), ("src_a", "No such heading"), ("src_a", "p.2")])],
+    }
+    let out = validate_contents(raw, contents_sources(), .None, contents_when())
+    // A page written another way is that page; an unknown section is the start; a source that is
+    // gone is dropped.
+    let refs = out.items[0].sources.clone()
+    assert refs.len() == 2
+    assert refs[0].source_id == "src_a" && refs[0].section == "p. 2"
+    assert refs[1].source_id == "src_a" && refs[1].section == "Abstract"
+}
+
+test "the contents keep the id of an item whose title stays, so its chat stays with it" {
+    let first = validate_contents(RawContents { summary: "", items: [contents_item("Attention", "", [])] }, contents_sources(), .None, contents_when())
+    first.items[0].id = "kept-id"
+    let again = validate_contents(RawContents { summary: "", items: [contents_item("Positional encoding", "", []), contents_item("attention", "reworded", [])] }, contents_sources(), .Some(first), contents_when())
+    assert again.items[1].title == "attention"
+    assert again.items[1].id == "kept-id"
+    assert again.items[0].id == "positional-encoding"
+}
+
+test "the contents stop at sixty items and three references each" {
+    let items: Vec<RawContentsItem> = []
+    for i in 0..70 {
+        items.push(contents_item("Idea $i", "", [("src_a", "Abstract"), ("src_a", "p. 2"), ("src_a", "Attention"), ("src_a", "Abstract")]))
+    }
+    let out = validate_contents(RawContents { summary: "", items }, contents_sources(), .None, contents_when())
+    assert out.items.len() == MAX_CONTENTS_ITEMS
+    assert out.items.all { i => i.sources.len() == MAX_ITEM_REFS }
+}
