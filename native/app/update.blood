@@ -141,7 +141,7 @@ priv fn handle(mut s: State, move msg: Msg) {
             s.provider_check = .None
             s.outbox.push(.Model(.Check { provider: s.settings.provider, model: s.settings.model_for(s.settings.provider) }))
         },
-        .NewCourseFromFolder(path) => new_course(mut s, path),
+        .NewCourseFromFolder(paths) => new_course(mut s, paths),
         .OpenClass(id) => open_class(mut s, id),
         .CloseClass => {
             s.open_class_id = .None
@@ -539,24 +539,79 @@ priv fn electron_imported(mut s: State, move report: mint.store.ElectronImport, 
     info(mut s, "Imported $classes from mint.$skipped Type your API key again in Settings.")
 }
 
-/// The folder's own name, as the Electron app names a class after the folder it was made from.
-priv fn folder_title(path: str) -> str {
+/// A path the window's picker marks as a folder ends in "/": the stand-in for the Electron app's
+/// `stat`, which the pure update cannot make.
+pub const PICKED_FOLDER_MARK: str = "/"
+
+/// A friendly class name from the first picked path, as the Electron app's `titleFromPaths` gives
+/// it: a folder's own name, or a file's name without its extension and with each run of `_` and
+/// `-` read as a space.
+priv fn paths_title(paths: Vec<str>) -> str {
+    if paths.is_empty() {
+        return ""
+    }
+    let first = paths[0].clone()
+    let name = picked_base_name(first)
+    if first.ends_with(PICKED_FOLDER_MARK) {
+        return mint.learning.clip(name.trim(), 120)
+    }
+    // `/\.[^.]+$/`: the last dot and what follows it, when that is not empty.
+    let stem = name.clone()
+    if (try name.rfind(".")).ok() is .Some(dot) && dot + 1 < name.len() {
+        stem = name[0..dot].clone()
+    }
+    // `/[_-]+/g` to one space.
+    let spaced = ""
+    let in_run = false
+    for c in stem.chars() {
+        if c == '_' || c == '-' {
+            if !in_run {
+                spaced.push(" ")
+            }
+            in_run = true
+        } else {
+            std.text.push_char(mut spaced, c)
+            in_run = false
+        }
+    }
+    mint.learning.clip(spaced.trim(), 120)
+}
+
+/// The last part of `path`, trailing slashes ignored, as `basename` reads it.
+priv fn picked_base_name(path: str) -> str {
+    let p = picked_path(path)
+    let at = (try p.rfind("/")).ok()
+    if at is .Some(i) { p[i + 1..p.len()].clone() } else { p.clone() }
+}
+
+/// `path` without the picker's folder mark or other trailing slashes, as the importer reads it.
+priv fn picked_path(path: str) -> str {
     let p = path.trim()
     while p.len() > 1 && p.ends_with("/") {
         p = p[0..p.len() - 1].clone()
     }
-    let at = (try p.rfind("/")).ok()
-    let name = if at is .Some(i) { p[i + 1..p.len()].clone() } else { p.clone() }
-    mint.learning.clip(name.trim(), 120)
+    p
 }
 
-priv fn new_course(mut s: State, path: str) {
-    let folder = path.trim()
-    if folder.is_empty() {
+/// The picked paths as the importer takes them: trimmed, unmarked, blanks dropped.
+priv fn picked_paths(paths: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in paths {
+        let clean = picked_path(p)
+        if !clean.is_empty() {
+            out.push(clean)
+        }
+    }
+    out
+}
+
+priv fn new_course(mut s: State, picked: Vec<str>) {
+    let paths = picked_paths(picked)
+    if paths.is_empty() {
         error(mut s, "Pick a folder first.")
         return
     }
-    let named = folder_title(folder)
+    let named = paths_title(picked)
     let title = if named.is_empty() { mint.model.UNNAMED_CLASS } else { named }
     let now = mint.model.iso(s.now)
     let id = s.ids.next_id("class")
@@ -582,7 +637,7 @@ priv fn new_course(mut s: State, path: str) {
         schema_version: mint.model.SCHEMA_VERSION,
     }
     s.outbox.push(.Io(.CreateClass(meta.clone())))
-    s.creating.push(Creation { meta, folder: folder.clone(), tries: 1, opened_from: s.open_class_id.clone() })
+    s.creating.push(Creation { meta, paths, tries: 1, opened_from: s.open_class_id.clone() })
 }
 
 /// The new class is on disk: it joins the list, its folder imports, and it opens unless the
@@ -597,8 +652,8 @@ priv fn class_created(mut s: State, class_id: str) {
     let id = c.meta.id.clone()
     let d = new_class_data(c.meta.clone(), mint.store.ClassState.empty(), [])
     // A class started from links, or without materials, has no folder to expand.
-    if !c.folder.is_empty() {
-        s.outbox.push(.Io(.ExpandFolder { class_id: id.clone(), paths: [c.folder.clone()] }))
+    if !c.paths.is_empty() {
+        s.outbox.push(.Io(.ExpandFolder { class_id: id.clone(), paths: c.paths.clone() }))
         d.import = .Some(ImportProgress { done: 0, total: 0 })
     }
     put_class(mut s, move d)

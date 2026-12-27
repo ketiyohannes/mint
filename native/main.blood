@@ -134,20 +134,6 @@ priv fn materials_picker() -> ui.desktop.OpenFileOptions {
     }
 }
 
-/// The dialog for a new class's materials. It takes a file or a folder, as the Electron picker
-/// does, so a Simple class can be one paper. A new class is made from one path.
-priv fn class_picker(mode: mint.model.ClassMode) -> ui.desktop.OpenFileOptions {
-    ui.desktop.OpenFileOptions {
-        title: .Some(if mode == .Simple { "Simple class" } else { "Course from a folder" }),
-        prompt: .Some("Open"),
-        directory: .None,
-        can_choose_files: true,
-        can_choose_directories: true,
-        allows_multiple: false,
-        allowed_extensions: [],
-    }
-}
-
 /// What the learner picked in the dialog `opts` describes; empty when it was cancelled.
 priv fn open_picker(opts: ui.desktop.OpenFileOptions) -> Vec<str> needs { ui.desktop.Host, std.sys.Stdio } {
     let picked = try {
@@ -159,14 +145,24 @@ priv fn open_picker(opts: ui.desktop.OpenFileOptions) -> Vec<str> needs { ui.des
     picked ?? []
 }
 
-/// The file or folder the learner picks for a new class of `mode`; `None` when the dialog is
-/// cancelled.
-priv fn pick_class_materials(mode: mint.model.ClassMode) -> Option<str> needs { ui.desktop.Host, std.sys.Stdio } {
-    let picked = open_picker(class_picker(mode))
-    if picked.is_empty() {
-        return .None
+/// The files and folders the learner picks for a new class, in the same dialog as materials for
+/// the open class, as the Electron app has one dialog for both; empty when it was cancelled.
+/// Folders are marked as `mint.app.PICKED_FOLDER_MARK` says, so the class is named as the
+/// Electron app names it.
+priv fn pick_class_materials() -> Vec<str> needs { ui.desktop.Host, std.sys.Stdio, std.sys.Fs } {
+    mark_folders(open_picker(materials_picker()))
+}
+
+/// `paths` with each folder's path ending in `mint.app.PICKED_FOLDER_MARK`. A path that cannot be
+/// read is left as a file, as the Electron app falls through to the file name.
+priv fn mark_folders(paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in paths {
+        // `stat` follows a link, as Node's does.
+        let folder = if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(p))).ok() is .Some(info) { info.kind == std.sys.FileKind.Dir } else { false }
+        out.push(if folder && !p.ends_with(mint.app.PICKED_FOLDER_MARK) { "$p${mint.app.PICKED_FOLDER_MARK}" } else { p.clone() })
     }
-    .Some(picked[0].clone())
+    out
 }
 
 // The Keychain binding is not thread-safe, so the workers never reach it. They read and write an
@@ -234,6 +230,8 @@ priv fn host_window(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Scree
             let moved = w == Win.Main && mint.ui.chat_turn(mut lw.session.scene, mut s)
             // A quick course opens where the learner left it, and its list of parts scrolls to a part.
             let course = if w == Win.Main { mint.ui.course_scroll_turn(mut lw.session.scene, mut s) } else { mint.ui.CourseTurn {} }
+            // A verdict just in scrolls into view, in whichever window shows the lesson.
+            let verdict = mint.ui.verdict_scroll_turn(mut lw.session.scene, mut s)
             // Web views first: they give new code editors their first text before the views are made.
             texts = mint.ui.web_turn(lw.session.scene, handle, mut s)
             for m in move mint.ui.browser_turn(lw.session.scene, handle, mut s) {
@@ -266,7 +264,7 @@ priv fn host_window(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Scree
                 texts.push(move m)
             }
             r.restore_slot(ix, move lw)
-            if moved || course.moved || read.redraw || drew || mk.redraw {
+            if moved || course.moved || verdict || read.redraw || drew || mk.redraw {
                 r.invalidate(w)
             }
         }
@@ -356,7 +354,7 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
                     }
                 }
                 if s.local.picking_folder {
-                    let picked = pick_class_materials(s.app.setup.folder_mode)
+                    let picked = pick_class_materials()
                     let _ = r.send(mut s, Win.Main, mint.ui.Msg.FolderPicked(picked), mint.ui.update)
                 }
                 persist_keys(mut r, mut s)
@@ -578,7 +576,7 @@ priv fn journey(mut k: Smoke, p: mint.app.Pipes, folder: str) -> Option<str> nee
     }
     say("smoke: provider set to Demo")
 
-    act(mut k, .FolderPicked(.Some(folder.clone())), p)
+    act(mut k, .FolderPicked([folder.clone()]), p)
     if !wait(mut k, p, { s => s.app.open_class_index() is .Some(i) && s.app.loaded[i].import.is_none() && !s.app.loaded[i].materials.is_empty() }) || !no_errors(k.s) {
         return .Some("course from a folder: ${first_error(k.s)}")
     }

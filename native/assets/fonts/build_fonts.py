@@ -1,7 +1,8 @@
 """Writes the static TTF instances mint draws with, from the Electron app's @fontsource-variable packages.
 
 CoreText registers one face per file (`Runner.font`), so each weight the interface uses is its own
-instance of the variable font. Run from `native/`: python3 assets/fonts/build_fonts.py <node_modules>.
+instance of the variable font. Run from `native/`:
+python3 assets/fonts/build_fonts.py <node_modules> [family ...], all families when none is named.
 """
 import io
 import math
@@ -18,6 +19,13 @@ from fontTools.varLib import instancer
 # The Electron app loads no italic for its code fonts, so Chromium slants the upright face by this
 # share of the height (Skia's synthetic italic). Code comments are italic, so mint ships that slant.
 SLANT = 0.25
+
+# mint draws each face at its own line height (ascent + descent + line gap), where the Electron app
+# sets `line-height` in CSS. Newsreader's is 1.0 em, so two lines of it measure 2.0 sizes, under the
+# toolkit's 2.2 test for wrapped text (`RUN_WRAP_HEIGHT_RATIO`): they drew as one line cut with "…".
+# Its ascent and descent open evenly to the line height most of the other faces have, so its glyphs
+# keep their place in the middle of the line.
+LINE_HEIGHTS = {"newsreader": 1.3}
 
 FAMILIES = {
     # id: (package, file stem, axis, weights, italic weights, slanted weights)
@@ -43,6 +51,27 @@ def instance(src: Path, weight: int) -> TTFont:
         else:
             pins[tag] = axis.defaultValue
     return instancer.instantiateVariableFont(font, pins, updateFontNames=False) if pins else font
+
+
+def open_lines(font: TTFont, height: float) -> TTFont:
+    """`font` with its ascent and descent opened evenly to a line `height` em tall."""
+    upm = font["head"].unitsPerEm
+    hhea = font["hhea"]
+    extra = round(height * upm) - (hhea.ascent - hhea.descent + hhea.lineGap)
+    if extra <= 0:
+        return font
+    hhea.ascent += extra // 2
+    hhea.descent -= extra - extra // 2
+    os2 = font["OS/2"]
+    os2.sTypoAscender = hhea.ascent
+    os2.sTypoDescender = hhea.descent
+    os2.sTypoLineGap = hhea.lineGap
+    return font
+
+
+def built(fid: str, font: TTFont) -> TTFont:
+    """`font` as mint ships it for family `fid`."""
+    return open_lines(font, LINE_HEIGHTS[fid]) if fid in LINE_HEIGHTS else font
 
 
 def slanted(font: TTFont) -> TTFont:
@@ -86,18 +115,21 @@ def slanted(font: TTFont) -> TTFont:
 def main() -> None:
     modules = Path(sys.argv[1]) / "@fontsource-variable"
     out = Path(__file__).parent
+    only = set(sys.argv[2:])
     for fid, (pkg, stem, axis, weights, italics, slants) in FAMILIES.items():
+        if only and fid not in only:
+            continue
         files = modules / pkg / "files"
         for style, ws in (("normal", weights), ("italic", italics)):
             src = files / f"{stem}-latin-{axis}-{style}.woff2"
             for w in ws:
                 suffix = f"{w}" if style == "normal" else f"{w}-italic"
                 dst = out / f"{fid}-{suffix}.ttf"
-                instance(src, w).save(dst)
+                built(fid, instance(src, w)).save(dst)
                 print(dst.name, dst.stat().st_size)
         for w in slants:
             dst = out / f"{fid}-{w}-italic.ttf"
-            slanted(instance(files / f"{stem}-latin-{axis}-normal.woff2", w)).save(dst)
+            built(fid, slanted(instance(files / f"{stem}-latin-{axis}-normal.woff2", w))).save(dst)
             print(dst.name, dst.stat().st_size)
         lic = modules / pkg / "LICENSE"
         if lic.exists():

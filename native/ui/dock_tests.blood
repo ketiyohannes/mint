@@ -20,7 +20,7 @@ priv fn lesson_rig() -> Rig needs { std.sys.Fs, std.sys.Clock, std.sys.Random, u
     let r = rig()
     lesson_size(mut r, LESSON_W, LESSON_H)
     app(mut r, .SetProvider(.Demo))
-    send(mut r, .FolderPicked(.Some(FOLDER)))
+    send(mut r, .FolderPicked([FOLDER]))
     app(mut r, .Send("I want to understand eigenvectors."))
     app(mut r, .AnswerWidget { thread_id: r.screen.app.open_thread_id.clone() ?? "", message_id: chat_messages(r)[chat_messages(r).len() - 1].id.clone(), answer: .SkipQuestions })
     let topic = r.screen.app.loaded[0].next_topic_id.clone() ?? ""
@@ -209,11 +209,11 @@ test "the open lesson docks over the chat's top, and the chat keeps room for it"
         // Study depth changes the open lesson's steps at once.
         app(mut r, .SetStudyDepth(.Quick))
         assert where_now(r) == "Brief · 1 of 4"
-        expect_shown(r, lesson_session(["steps", "explain"]))
-        assert !shows(r, lesson_session(["steps", "apply"]))
+        expect_shown(r, lesson_session(["steps", "#0", "explain"]))
+        assert !shows(r, lesson_session(["steps", "#0", "apply"]))
         app(mut r, .SetStudyDepth(.Thorough))
         assert where_now(r) == "Brief · 1 of 6"
-        expect_shown(r, lesson_session(["steps", "distinguish"]))
+        expect_shown(r, lesson_session(["steps", "#0", "distinguish"]))
     }
 }
 
@@ -559,5 +559,84 @@ test "the lesson draws docked, floating, folded, in the Study tab and with code 
             let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read(shot.path)? }
             assert kit_red_pixels(bytes.view_of(), shot.regions) == 0
         }
+    }
+}
+
+/// Runs the lesson's verdict turn until the dock stops scrolling, drawing after each.
+priv fn lesson_verdict_turns(mut r: Rig) {
+    for _ in 0..8 {
+        let moved = verdict_scroll_turn(mut r.scene, mut r.screen)
+        redraw(mut r)
+        if !moved && r.screen.lesson.reveal.is_none() {
+            return
+        }
+    }
+}
+
+test "a checked answer's verdict scrolls into view in the docked lesson, and only once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = lesson_rig()?
+        app(mut r, .LessonStep(.Explain))
+        let key = lesson_part(r, .Explain, 0)
+        lesson_type(mut r, .Explain, key, "An eigenvector is a direction the matrix only stretches, never turns.")
+        send(mut r, Msg.Lesson(.Submit { session_id: lesson_id(r), kind: .Explain }))
+        assert lesson_attempts(r, .Explain).len() == 1
+        let body = id_of(lesson_in(["content", "body-row", "body"]))
+        let verdict = id_of(lesson_session(["check", "#0", "verdict"]))
+        let view = r.scene.rect_of(body) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        // Drawn below the dock's fold, at the top of the lesson.
+        let before = r.scene.rect_of(verdict) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert view.h > 0.0 && before.y + before.h > view.y + view.h
+        assert r.scene.scroll_of(body) == 0.0
+        lesson_verdict_turns(mut r)
+        let after = r.scene.rect_of(verdict) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert after.y >= view.y && after.y + after.h <= view.y + view.h
+        assert r.scene.scroll_of(body) > 0.0
+        assert r.screen.lesson.reveal.is_none()
+        // Scrolled back up by the learner, the lesson stays there.
+        let up = r.scene.scroll_of(body)
+        let _ = r.scene.eph.scroll_by(body, 0.0 - up, up, r.scene.now_ns)
+        redraw(mut r)
+        lesson_verdict_turns(mut r)
+        assert r.scene.scroll_of(body) == 0.0
+    }
+}
+
+test "step pills that do not fit go on to the next row whole" {
+    assert step_rows([50.0, 60.0, 70.0], 300.0) == [(0, 3)]
+    // 50 + 4 + 60 = 114 fits 120; the next does not.
+    assert step_rows([50.0, 60.0, 70.0], 120.0) == [(0, 2), (2, 3)]
+    assert step_rows([50.0, 60.0, 70.0], 110.0) == [(0, 1), (1, 2), (2, 3)]
+    // A pill wider than the row still has one of its own.
+    assert step_rows([200.0, 30.0], 100.0) == [(0, 1), (1, 2)]
+    assert step_rows([], 100.0).is_empty()
+}
+
+test "in a narrow window the lesson's steps and title each stay on one line" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = lesson_rig()?
+        app(mut r, .SetStudyDepth(.Thorough))
+        app(mut r, .LessonStep(.Explain))
+        // The original's short window (`tests/e2e/flow.spec.ts`).
+        lesson_size(mut r, 1040.0, 680.0)
+        let one_line = lesson_rect(r, lesson_bar(["where", "text"])).h
+        assert one_line > 0.0
+        let rows: Vec<f32> = []
+        for p in ["brief", "read", "explain", "apply", "distinguish", "wrap"] {
+            let at = lesson_session(["steps", "#0", p.clone()])
+            let row: u64 = if shows(r, at) { 0 } else { 1 }
+            let label = lesson_rect(r, lesson_session(["steps", "#$row", p.clone(), "label"]))
+            assert label.h > 0.0 && label.h < one_line * 1.5
+            rows.push(row.to_f32())
+        }
+        // The last step goes on to a second row: the dock is too narrow for all six.
+        assert rows[0] == 0.0 && rows[5] == 1.0
+        let title = lesson_rect(r, lesson_bar(["title-box", "title"]))
+        assert title.h > 0.0 && title.h < one_line * 2.0
+        // The title is cut to exactly the room its box has, so it never wraps.
+        let frame = lesson_dock_rect(r)
+        let b = DockBox { x: frame.x, y: frame.y, w: frame.w, h: frame.h, floating: false, folded: false }
+        let room = dock_title_room(b, lesson_rect(r, lesson_bar(["where"])).w, false)
+        assert std.f32.abs(room - lesson_rect(r, lesson_bar(["title-box"])).w) < 0.5
     }
 }
