@@ -1,0 +1,111 @@
+namespace mint.ui
+
+// Note bodies: the original's HTML in and out, the text view's paragraphs, plain text and
+// Markdown notes.
+
+priv fn note_html_run(text: str) -> NoteRun {
+    NoteRun { text: text.clone() }
+}
+
+test "every body the original's editor writes reads back and writes out byte for byte" {
+    for html in note_fixture_round_trip() {
+        assert note_html(parse_note_html(html)) == html
+    }
+}
+
+test "other HTML reads as the original's editor reads it" {
+    for (input, expected) in note_fixture_parsed() {
+        // The input rides along so a failure names it.
+        assert "$input -> ${note_html(parse_note_html(input))}" == "$input -> $expected"
+    }
+}
+
+test "Markdown notes open as the original's editor opens them" {
+    for (md, expected) in note_fixture_markdown() {
+        assert "$md -> ${note_html(markdown_note(md))}" == "$md -> $expected"
+    }
+}
+
+test "an Electron note reads into its blocks and marks" {
+    let body = parse_note_html("<h2>Eigen</h2><p>A <strong>b <em>c</em></strong> <span latex=\"x^2\" display=\"false\" data-math=\"\" data-latex=\"x^2\" data-display=\"false\">x^2</span></p><ul data-type=\"taskList\"><li data-checked=\"true\" data-type=\"taskItem\"><label><input type=\"checkbox\" checked=\"checked\"><span></span></label><div><p>done</p></div></li></ul>")
+    let heading: Vec<NoteRun> = [note_html_run("Eigen")]
+    let para: Vec<NoteRun> = [
+        note_html_run("A "),
+        NoteRun { text: "b ", marks: NOTE_MARK_BOLD },
+        NoteRun { text: "c", marks: NOTE_MARK_BOLD | NOTE_MARK_ITALIC },
+        note_html_run(" "),
+        NoteRun { text: "x^2", math: true },
+    ]
+    let done: Vec<NoteRun> = [note_html_run("done")]
+    let item_blocks: Vec<NoteNode> = [NoteNode.Para { align: "", runs: done }]
+    let items: Vec<NoteItem> = [NoteItem { checked: true, blocks: item_blocks }]
+    let expected: Vec<NoteNode> = [NoteNode.Heading { level: 2, align: "", runs: heading }, NoteNode.Para { align: "", runs: para }, NoteNode.Tasks(items)]
+    assert body == expected
+}
+
+test "paragraphs for the text view carry their quotes and list items, and come back whole" {
+    for html in note_fixture_round_trip() {
+        let lines = note_lines(parse_note_html(html))
+        let back = note_html(note_from_lines(lines))
+        if back != html {
+            assert back == html
+        }
+    }
+    let lines = note_lines(parse_note_html("<blockquote><p>q</p></blockquote><ol start=\"3\"><li><p>a</p><ul data-type=\"taskList\"><li data-checked=\"true\" data-type=\"taskItem\"><label><input type=\"checkbox\" checked=\"checked\"><span></span></label><div><p>t</p></div></li></ul></li><li><p>b</p></li></ol><pre><code class=\"language-py\">x\n\ny</code></pre>"))
+    assert lines.len() == 7
+    assert lines[0].levels.len() == 1 && lines[0].levels[0].kind == "quote"
+    assert lines[1].levels.len() == 1 && lines[1].levels[0].kind == "ordered" && lines[1].levels[0].start == 3
+    assert lines[2].levels.len() == 2 && lines[2].levels[1].kind == "task" && lines[2].levels[1].checked
+    assert lines[2].levels[0].item == lines[1].levels[0].item
+    assert lines[3].levels[0].group == lines[1].levels[0].group && lines[3].levels[0].item != lines[1].levels[0].item
+    assert lines[4].kind == "code" && lines[4].lang == "py" && lines[5].runs.is_empty() && lines[6].block == lines[4].block
+}
+
+test "paragraphs travel to the text view as JSON and back" {
+    let lines = note_lines(parse_note_html("<p style=\"text-align: center;\">a \"q\" <a target=\"_blank\" rel=\"noopener noreferrer nofollow\" href=\"https://x.y\">l</a><br><span latex=\"\\frac{1}{2}\" display=\"true\" data-math=\"\" data-latex=\"\\frac{1}{2}\" data-display=\"true\">\\frac{1}{2}</span></p>"))
+    let json = std.json.encode(lines)
+    let back = std.json.decode<Vec<NoteLine>>(json)?
+    assert back == lines
+    // The view leaves out what it does not set.
+    let sparse = std.json.decode<Vec<NoteLine>>("[{\"runs\":[{\"text\":\"hi\"}]},{\"kind\":\"h1\",\"levels\":[{\"kind\":\"bullet\",\"group\":4,\"item\":5}]}]")?
+    assert note_html(note_from_lines(sparse)) == "<p>hi</p><ul><li><p></p><h1></h1></li></ul>"
+}
+
+test "a line break, a formula and an empty body read as the original's text does" {
+    let body = parse_note_html("<p>  </p><h2>  <span latex=\"x\" display=\"false\" data-math=\"\" data-latex=\"x\" data-display=\"false\">x</span> squared<br>next</h2>")
+    assert note_first_line(body) == "$$x$$ squared"
+    assert note_first_line(parse_note_html("<p>A very long first line that runs on and on well past the eighty characters a title gets</p>")) == "A very long first line that runs on and on well past the eighty characters a tit"
+    assert note_first_line(parse_note_html("<hr><pre><code>\n  code here</code></pre>")) == "code here"
+    assert note_first_line(parse_note_html("<p></p>")) == ""
+    assert note_is_empty(parse_note_html("<p></p>")) && note_is_empty(parse_note_html(""))
+    assert !note_is_empty(parse_note_html("<p></p><p></p>")) && !note_is_empty(parse_note_html("<p>a</p>"))
+}
+
+priv fn note_html_doc(body: str, format: Option<mint.model.NoteFormat>) -> mint.model.NoteDoc {
+    mint.model.NoteDoc { id: "note_a", class_id: "c", kind: .Note, title: "T", body: body.clone(), format, authored_by: .Learner, created_at: "a", updated_at: "a" }
+}
+
+test "search and snippets read words and formula sources, block by block" {
+    let n = note_html_doc("<p>Eigenvectors <strong>only</strong> stretch.</p><ul data-type=\"taskList\"><li data-checked=\"false\" data-type=\"taskItem\"><label><input type=\"checkbox\"><span></span></label><div><p>Review on Friday</p></div></li></ul><p>In symbols: <span latex=\"Av = \\lambda v\" display=\"false\" data-math=\"\" data-latex=\"Av = \\lambda v\" data-display=\"false\">Av = \\lambda v</span> done.</p>", .Some(.Html))
+    assert note_search_text(n) == "Eigenvectors only stretch. Review on Friday In symbols: Av = \\lambda v done."
+    let snip = note_snippet(n)
+    assert snip.len() == 3
+    assert snip[0] == NotePlain { text: "Eigenvectors only stretch. Review on Friday In symbols: " }
+    assert snip[1] == NotePlain { text: "Av = \\lambda v", math: true }
+    assert snip[2] == NotePlain { text: " done." }
+    let md = note_html_doc("## Key\n- a *b* [c](d) $$x$$ | e-f", .None)
+    assert note_search_text(md) == "Key a b c d x e f"
+    assert note_snippet(note_html_doc("<p></p>", .Some(.Html))).is_empty()
+    let long = ""
+    for _ in 0..30 {
+        long.push("abcdefghij")
+    }
+    assert note_snippet(note_html_doc("<p>$long</p>", .Some(.Html)))[0].text.len() == 200
+}
+
+test "links keep safe addresses only, and code takes no other mark" {
+    assert note_html(parse_note_html("<p><a href=\"javascript:alert(1)\">x</a><a href=\"HTTPS://a.b\">y</a></p>")) == "<p>x<a target=\"_blank\" rel=\"noopener noreferrer nofollow\" href=\"HTTPS://a.b\">y</a></p>"
+    let runs: Vec<NoteRun> = [NoteRun { text: "a&b<\u{a0}", marks: NOTE_MARK_BOLD | NOTE_MARK_SUB | NOTE_MARK_SUP, href: "https://x.y/?a=\"1\"&b" }]
+    let nodes: Vec<NoteNode> = [NoteNode.Para { align: "right", runs }]
+    assert note_html(nodes) == "<p style=\"text-align: right;\"><a target=\"_blank\" rel=\"noopener noreferrer nofollow\" href=\"https://x.y/?a=&quot;1&quot;&amp;b\"><strong><sub><sup>a&amp;b&lt;&nbsp;</sup></sub></strong></a></p>"
+}

@@ -1,0 +1,92 @@
+namespace mint.store
+
+priv fn exports_text_of(set: ExportSet, path: str) -> Option<str> {
+    for f in set.files {
+        if f.path == path {
+            return .Some(f.text.clone())
+        }
+    }
+    .None
+}
+
+test "every export of the fixture class matches what the Electron app writes" {
+    let (meta, state) = exports_fixture()?
+    let set = class_exports(meta, state)
+    let expected = exports_expected()
+    assert set.files.len() == expected.len()
+    for e in expected {
+        let got = exports_text_of(set, e.path)
+        assert got == .Some(e.text.clone())
+    }
+}
+
+test "the quick course and contents files go when their state is gone; the plan file stays" {
+    let (meta, state) = exports_fixture()?
+    state.quick_course = .None
+    state.contents = .None
+    state.curriculum = .None
+    let set = class_exports(meta, state)
+    assert set.removed == ["COURSE.md", "CONTENTS.md"]
+    assert exports_text_of(set, "CURRICULUM.md").is_none()
+    assert exports_text_of(set, "COURSE.md").is_none()
+    assert set.rebuilt == ["learning-records", "notes", "reference"]
+}
+
+test "an empty class still writes its mission, resources and glossary" {
+    let (meta, _) = exports_fixture()?
+    let set = class_exports(meta, ClassState.empty())
+    assert set.files.len() == 3
+    assert exports_text_of(set, "GLOSSARY.md") == .Some("# Linear Algebra Glossary\n\nTerms you have shown you understand, in your own words.\n\n## Terms\n\n(none yet)\n")
+    assert exports_text_of(set, "RESOURCES.md") == .Some("# Linear Algebra Resources\n\n## Knowledge\n- (no sources yet)\n\n## Trusted domains\n- wikipedia.org\n- mit.edu\n")
+}
+
+test "slugs fold accents, join words with dashes and fall back to item" {
+    assert slugify("Eigen in my words — Ça va?", 48) == "eigen-in-my-words-ca-va"
+    assert slugify("!!!", 48) == "item"
+    assert slugify("Straße Æon ﬁne", 48) == "stra-e-on-fine"
+    assert slugify("A very long title that goes on and on beyond forty eight characters", 48) == "a-very-long-title-that-goes-on-and-on-beyond-for"
+    assert slugify("ab- cd", 3) == "ab"
+}
+
+test "glossary order follows the locale: punctuation, digits, then letters, case and accents last" {
+    assert locale_compare("basis", "Basis") == .Less
+    assert locale_compare("Éigen space", "eigen vector") == .Less
+    assert locale_compare("eigen vector", "eigen-vector") == .Less
+    assert locale_compare("eigen-vector", "eigenvalue") == .Less
+    assert locale_compare("(det)", "2x2") == .Less
+    assert locale_compare("2x2", "apple") == .Less
+    assert locale_compare("e", "é") == .Less
+    assert locale_compare("same", "same") == .Equal
+}
+
+test "JavaScript whitespace collapses to one space" {
+    assert collapse_js_space("a \n\t b\u{a0}c") == "a b c"
+}
+
+test "writing the exports rebuilds the item folders and removes stale files" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let dir = DataDir { root: "/data" }
+        let (meta, state) = exports_fixture()?
+        let folder = dir.class_path(meta.id)?
+        std.sys.Fs.make_dir_all(std.path.join(folder, "notes"))?
+        std.sys.write_text(std.path.join(folder, "notes/old-note-aaaaaa.md"), "gone")?
+        std.sys.write_text(std.path.join(folder, "CONTENTS.md"), "stale")?
+        state.contents = .None
+        dir.write_exports(meta.id, class_exports(meta, state))?
+        assert !std.sys.Fs.exists(std.path.join(folder, "notes/old-note-aaaaaa.md"))?
+        assert !std.sys.Fs.exists(std.path.join(folder, "CONTENTS.md"))?
+        assert std.sys.Fs.read_text(std.path.join(folder, "MISSION.md"))?.starts_with("# Mission: Linear Algebra\n")
+        assert std.sys.Fs.exists(std.path.join(folder, "notes/eigen-in-my-words-ca-va-123456.md"))?
+        assert std.sys.Fs.exists(std.path.join(folder, "learning-records/0002-eigen-better.md"))?
+    }
+}
+
+test "a class folder that is gone is not brought back" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let dir = DataDir { root: "/data" }
+        let (meta, state) = exports_fixture()?
+        let r: Option<()> = try dir.write_exports(meta.id, class_exports(meta, state))
+        assert r.is_none()
+        assert !std.sys.Fs.exists(dir.class_path(meta.id)?)?
+    }
+}

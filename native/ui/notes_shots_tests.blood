@@ -1,0 +1,117 @@
+namespace mint.ui
+
+// The Notes tab drawn headless at the original's window size into `out/shots`, beside the
+// Electron app's `.shots/notes.png` and `.shots/note-editor.png`. The note view is AppKit, so the
+// editor frame is Blood's drawing with the view's own snapshot laid into its slot.
+
+priv const NOTES_SHOT_NOW: str = "2026-12-26T09:00:00.000Z"
+
+/// The note in the original's screenshots.
+priv fn notes_shot_note(class_id: str) -> mint.model.NoteDoc {
+    let task = "<ul data-type=\"taskList\"><li data-checked=\"false\" data-type=\"taskItem\"><label><input type=\"checkbox\"><span></span></label><div><p>Review on Friday</p></div></li></ul>"
+    mint.model.NoteDoc {
+        id: "n-eigen",
+        class_id: class_id.clone(),
+        kind: .Note,
+        title: "Eigen in my words",
+        body: "<p>Eigenvectors are the directions a matrix <strong>only stretches</strong>. In symbols: ${notes_math_html("Av = \\lambda v")} and done.</p>$task",
+        format: .Some(.Html),
+        authored_by: .Learner,
+        created_at: NOTES_SHOT_NOW,
+        updated_at: NOTES_SHOT_NOW,
+    }
+}
+
+priv fn notes_view_path() -> Vec<str> {
+    ["root", "main", "workspace", "panel", "notes-page", "note-editor-pane", "note-scroll", "note-body", "note-view"]
+}
+
+/// Blends the PNG at `top` over the PNG at `base`, its top left corner at `at` (window points, 1x);
+/// a snapshot at twice the size is sampled down.
+priv fn notes_compose(base: [u8], top: [u8], at: ui.Rect) -> Vec<u8> fails { image.Error } {
+    let img = image.decode(base, image.Caps.default())?
+    let over = image.decode(top, image.Caps.default())?
+    let w = img.w.to_u64()
+    let step: u64 = if over.w.to_f32() >= at.w * 1.5 { 2 } else { 1 }
+    let ow = over.w.to_u64()
+    let x0 = at.x.round().to_u64()
+    let y0 = at.y.round().to_u64()
+    let cols = std.num.min(ow / step, w - std.num.min(w, x0))
+    let rows = std.num.min(over.h.to_u64() / step, img.h.to_u64() - std.num.min(img.h.to_u64(), y0))
+    for y in 0..rows {
+        for x in 0..cols {
+            let from = ((y * step) * ow + x * step) * 4
+            let to = ((y0 + y) * w + x0 + x) * 4
+            // The view draws no background of its own: blend by its alpha.
+            let a = over.pixels[from + 3].to_u64()
+            for k in 0..3 {
+                let mixed = (over.pixels[from + k].to_u64() * a + img.pixels[to + k].to_u64() * (255 - a)) / 255
+                img.pixels[to + k] = mixed.to_u8()
+            }
+        }
+    }
+    image.png_encode(img)?
+}
+
+test "the Notes list and the note editor draw as in the original" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost, mint.platform.NativeHost, NoteHost, std.mem.Arena } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        let r = chat_rig()?
+        r.screen.app.settings.theme = .Light
+        click(mut r, ["root", "main", "workspace", "panel", "head", "tabs", "notes"])
+        let .Some(ci) = r.screen.app.open_class_index() else {
+            assert false
+            return
+        }
+        let class_id = r.screen.app.loaded[ci].meta.id.clone()
+        r.screen.app.loaded[ci].state.notes.push(notes_shot_note(class_id))
+        r.screen.app.now = std.time.parse_rfc3339(NOTES_SHOT_NOW) ?? r.screen.app.now
+        redraw(mut r)
+        let list = shoot(mut r.screen, "notes")
+        assert list.ends_with("notes.png")
+        press(mut r, ["root", "main", "workspace", "panel", "notes-page", "notes", "notes-list", "note-row-0"])
+        assert r.screen.app.notes.editor is .Some(_)
+        // The view's place in the window, from a frame at the shot's size.
+        let scene = ui.Scene.open<Msg>(16384, 1440.0, 920.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(r.screen, mut sh, ui.OutlineText {}, draw)
+        let .Some(at) = scene.rect_of(id_of(notes_view_path())) else {
+            assert false
+            return
+        }
+        let handle: u64 = 5901
+        assert mint.platform.NativeHost.offscreen(handle, 1440.0, 920.0) == 1
+        let placements: Vec<ui.engine.SurfacePlacement> = []
+        for p in scene.surfaces() {
+            placements.push(p)
+        }
+        let _ = mint.platform.place_surfaces(handle, placements.view_of())
+        // Load, then the formulas it asks for, then the view settles.
+        for _ in 0..3 {
+            let ms = note_turn(scene, handle, r.screen, FONTS)
+            for m in move ms {
+                if m is .App(_) {
+                    send(mut r, m)
+                }
+            }
+            let _ = NoteHost.settle()
+        }
+        // Opening a note is not an edit.
+        let .Some(d) = r.screen.app.notes.editor else {
+            assert false
+            return
+        }
+        assert !d.dirty
+        let view_png = "$SHOTS/note-view.png"
+        assert NoteHost.snapshot(handle, mint.platform.SLOT_NOTE, std.bytes.of_str(view_png).view_of()) == 1
+        let editor = shoot(mut r.screen, "note-editor")
+        let shot = provide { std.sys.SystemFs } { std.sys.Fs.read(editor)? }
+        let view = provide { std.sys.SystemFs } { std.sys.Fs.read(view_png)? }
+        let out = notes_compose(shot.view_of(), view.view_of(), at)?
+        provide { std.sys.SystemFs } {
+            std.sys.Fs.write(editor, out)?
+            std.sys.Fs.remove(view_png)?
+        }
+        let _ = mint.platform.drop_window(handle)
+    }
+}

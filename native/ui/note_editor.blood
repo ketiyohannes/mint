@@ -1,3 +1,621 @@
 namespace mint.ui
 
-// The note editor. Owned by U8.
+// The note editor (`NoteEditor` in the original's `views/notes/NotesPanel.tsx`). Owned by U8.
+//
+// Blood draws the top row (back, status, delete), the formatting toolbar, the link field and the
+// title; the body is an AppKit text view (`platform/darwin/noteview_darwin.m`) in slot
+// `SLOT_NOTE`. The window loop calls `note_turn` once a turn per window, after its surfaces are
+// placed: it loads the open note into the view, hands it the toolbar's commands, lays out its
+// formulas, and returns what the learner did there as messages (`EditBody`, `ViewState`,
+// `MathSelected`, links to open).
+
+/// What `NoteHost.poll` reports, as bits. Keep in step with `EV_*` in `noteview_darwin.m`.
+pub const NOTE_EV_CHANGED: u32 = 1
+pub const NOTE_EV_STATE: u32 = 2
+pub const NOTE_EV_MATH: u32 = 4
+pub const NOTE_EV_WANT: u32 = 8
+pub const NOTE_EV_LINK: u32 = 16
+
+/// What `NoteHost.active` reports: the marks at the caret (`NOTE_MARK_*`) in the low byte, then
+/// these. Keep in step with `ACT_*` in `noteview_darwin.m`.
+pub const NOTE_ACTIVE_H1: u64 = 1 << 8
+pub const NOTE_ACTIVE_H2: u64 = 1 << 9
+pub const NOTE_ACTIVE_H3: u64 = 1 << 10
+pub const NOTE_ACTIVE_BULLET: u64 = 1 << 11
+pub const NOTE_ACTIVE_ORDERED: u64 = 1 << 12
+pub const NOTE_ACTIVE_TASK: u64 = 1 << 13
+pub const NOTE_ACTIVE_QUOTE: u64 = 1 << 14
+pub const NOTE_ACTIVE_CODE_BLOCK: u64 = 1 << 15
+/// `mint.app.NOTE_ACTIVE_LINK`.
+pub const NOTE_ACTIVE_LINK_BIT: u64 = 1 << 16
+pub const NOTE_ACTIVE_CENTER: u64 = 1 << 17
+pub const NOTE_ACTIVE_RIGHT: u64 = 1 << 18
+priv const NOTE_ACTIVE_UNDO: u64 = 1 << 19
+priv const NOTE_ACTIVE_REDO: u64 = 1 << 20
+
+/// Key codes and modifiers `NoteHost.key` presses, for the tests.
+pub const NOTE_KEY_RETURN: u32 = 36
+pub const NOTE_KEY_TAB: u32 = 48
+pub const NOTE_KEY_DELETE: u32 = 51
+pub const NOTE_MOD_SHIFT: u32 = 1
+
+/// The note's text size at the default text size: `.note-doc { font-size: 14px }`.
+priv const NOTE_TEXT: f32 = 14.0
+/// `.note-doc pre { font-size: 12.5px }`.
+priv const NOTE_CODE: f32 = 12.5
+/// The text inset of the view: the editor's 28-point side padding, less AppKit's 5-point line
+/// fragment padding.
+priv const NOTE_INSET_X: f32 = 23.0
+priv const NOTE_INSET_Y: f32 = 2.0
+
+/// The AppKit note view of `platform/darwin/noteview_darwin.m`. Main-thread only, like
+/// `NativeHost`. The last group drives the view as a learner would, for the tests.
+@target(os: "macos")
+pub extern service NoteHost {
+    fn mount(handle: u64, slot: u32, style: [f32], fonts: [u8]) -> i32 = "mint_note_mount"
+    fn load(handle: u64, slot: u32, seq: u64, json: [u8]) -> i32 = "mint_note_load"
+    fn loaded(handle: u64, slot: u32) -> u64 = "mint_note_loaded"
+    fn get(handle: u64, slot: u32, mut out: [u8], mut len: u64) -> i32 = "mint_note_get"
+    fn poll(handle: u64, slot: u32) -> u32 = "mint_note_poll"
+    fn active(handle: u64, slot: u32) -> u64 = "mint_note_active"
+    fn math(handle: u64, slot: u32, mut out: [u8], mut len: u64) -> i32 = "mint_note_math"
+    fn wanted(handle: u64, slot: u32, mut out: [u8], mut len: u64) -> i32 = "mint_note_wanted"
+    fn formula(handle: u64, slot: u32, display: u32, tex: [u8], metrics: [f32], items: [f32], bad: u32) -> i32 = "mint_note_formula"
+    fn link(handle: u64, slot: u32, mut out: [u8], mut len: u64) -> i32 = "mint_note_link"
+    fn command(handle: u64, slot: u32, code: u32, arg: [u8]) -> i32 = "mint_note_command"
+    fn type_text(handle: u64, slot: u32, text: [u8]) -> i32 = "mint_note_type"
+    fn key(handle: u64, slot: u32, key: u32, mods: u32) -> i32 = "mint_note_key"
+    fn select(handle: u64, slot: u32, start: u64, len: u64) -> i32 = "mint_note_select"
+    fn click_task(handle: u64, slot: u32, index: u64) -> i32 = "mint_note_click_task"
+    fn math_type(handle: u64, slot: u32, text: [u8]) -> i32 = "mint_note_math_type"
+    fn math_enter(handle: u64, slot: u32) -> i32 = "mint_note_math_enter"
+    fn focus(handle: u64, slot: u32) -> i32 = "mint_note_focus"
+    fn settle() -> i32 = "mint_note_settle"
+    fn text(handle: u64, slot: u32, mut out: [u8], mut len: u64) -> i32 = "mint_note_text"
+    fn snapshot(handle: u64, slot: u32, path: [u8]) -> i32 = "mint_note_snapshot"
+}
+
+// ---------------------------------------------------------------------------------------------
+// The window loop's turn
+// ---------------------------------------------------------------------------------------------
+
+/// The note view's part of one window turn: mounts the view when the editor is on screen, loads
+/// a note that just opened, applies the toolbar's commands, lays out new formulas, and returns
+/// what changed in the view as messages for the window loop to send. `fonts` is the folder of
+/// the bundled font files (`fonts_dir_for`).
+pub fn note_turn(scene: ui.Scene<Msg>, handle: u64, s: Screen, fonts: str) -> Vec<Msg> needs { NoteHost } {
+    let out: Vec<Msg> = []
+    let .Some(d) = s.app.notes.editor.clone() else {
+        return out
+    }
+    let shown = false
+    for p in scene.surfaces() {
+        if p.visible && p.slot_id == mint.platform.SLOT_NOTE {
+            shown = true
+        }
+    }
+    if !shown {
+        return out
+    }
+    let slot = mint.platform.SLOT_NOTE
+    let look = look_for(s.app.settings.theme, s.system_dark)
+    let scale = s.app.settings.font_size.scale()
+    let style = note_view_style(look, scale)
+    let font_list = note_font_files(fonts, s.app.settings.font, s.app.settings.mono_font)
+    if NoteHost.mount(handle, slot, style.view_of(), std.bytes.of_str(font_list).view_of()) < 0 {
+        return out
+    }
+    if NoteHost.loaded(handle, slot) < d.load_seq {
+        let json = std.json.encode(note_lines(draft_body(d)))
+        let _ = NoteHost.load(handle, slot, d.load_seq, std.bytes.of_str(json).view_of())
+    }
+    let (commands, sent) = mint.app.pending_commands(s.app.notes)
+    if !commands.is_empty() {
+        for c in commands {
+            let (code, arg) = note_command_code(c)
+            let _ = NoteHost.command(handle, slot, code, std.bytes.of_str(arg).view_of())
+        }
+        out.push(Msg.App(.Notes(.Applied(sent))))
+    }
+    let events = NoteHost.poll(handle, slot)
+    if (events & NOTE_EV_WANT) != 0 {
+        supply_formulas(handle, slot, NOTE_TEXT * scale)
+    }
+    if (events & NOTE_EV_CHANGED) != 0 {
+        if read_note(handle, slot) is .Some(lines) {
+            let nodes = note_from_lines(lines)
+            let html = note_html(nodes)
+            if html != d.body {
+                out.push(Msg.App(.Notes(.EditBody { html, first_line: note_first_line(nodes), empty: note_is_empty(nodes) })))
+            }
+        }
+    }
+    if (events & (NOTE_EV_STATE | NOTE_EV_CHANGED)) != 0 {
+        let a = NoteHost.active(handle, slot)
+        let active = a & ~(NOTE_ACTIVE_UNDO | NOTE_ACTIVE_REDO)
+        let can_undo = (a & NOTE_ACTIVE_UNDO) != 0
+        let can_redo = (a & NOTE_ACTIVE_REDO) != 0
+        let v = s.app.notes.view
+        if active != v.active || can_undo != v.can_undo || can_redo != v.can_redo {
+            out.push(Msg.App(.Notes(.ViewState { active, can_undo, can_redo })))
+        }
+    }
+    if (events & NOTE_EV_MATH) != 0 {
+        let latex = read_bytes({ mut buf, mut len => NoteHost.math(handle, slot, mut buf, mut len) })
+        if latex != s.app.notes.view.math {
+            out.push(Msg.App(.Notes(.MathSelected(latex))))
+        }
+    }
+    if (events & NOTE_EV_LINK) != 0 {
+        if read_bytes({ mut buf, mut len => NoteHost.link(handle, slot, mut buf, mut len) }) is .Some(url) {
+            out.push(Msg.Text(.OpenLink(url)))
+        }
+    }
+    out
+}
+
+/// The body the view opens for the note being edited: what was typed, else the stored note
+/// (a Markdown note converted), else an empty paragraph.
+priv fn draft_body(d: mint.app.NoteDraft) -> Vec<NoteNode> {
+    if !d.body.is_empty() {
+        return parse_note_html(d.body)
+    }
+    if d.saved is .Some(note) {
+        return note_body_of(note)
+    }
+    empty_note()
+}
+
+/// The view's paragraphs, or `None` when there is no view or its JSON does not read.
+priv fn read_note(handle: u64, slot: u32) -> Option<Vec<NoteLine>> needs { NoteHost } {
+    let .Some(json) = read_bytes({ mut buf, mut len => NoteHost.get(handle, slot, mut buf, mut len) }) else {
+        return .None
+    }
+    let decoded: Option<Vec<NoteLine>> = try std.json.decode<Vec<NoteLine>>(json)
+    decoded
+}
+
+/// Text the shim copies out through `fill(buf, len)`: 1 copied, 0 too small (`len` is the size
+/// needed), anything else none.
+priv fn read_bytes(fill: |mut [u8], mut u64| -> i32) -> Option<str> {
+    provide { std.mem.Arena } {
+        let cap: u64 = 4096
+        loop {
+            let buf: [u8] = std.slice.new<u8>(cap, 0u8)
+            let len: u64 = 0
+            let rc = fill(mut buf, mut len)
+            if rc == 1 {
+                return .Some(std.text.from_utf8_lossy(buf[0u64..len]))
+            }
+            if rc != 0 {
+                return .None
+            }
+            cap = len
+        }
+    }
+}
+
+/// Lays out the formulas the view is waiting for and hands each over: glyphs and rules, or a
+/// mark that the TeX does not parse.
+priv fn supply_formulas(handle: u64, slot: u32, size: f32) needs { NoteHost } {
+    let .Some(list) = read_bytes({ mut buf, mut len => NoteHost.wanted(handle, slot, mut buf, mut len) }) else {
+        return
+    }
+    for line in list.split("\n") {
+        if line.len() < 2 || !line.is_char_boundary(2) {
+            continue
+        }
+        let display = line.byte(0) == '1'
+        let tex = line[2..line.len()].clone()
+        let (metrics, items, bad) = formula_layout(tex, display, size)
+        let _ = NoteHost.formula(handle, slot, if display { 1 } else { 0 }, std.bytes.of_str(tex).view_of(), metrics.view_of(), items.view_of(), if bad { 1 } else { 0 })
+    }
+}
+
+/// A formula for the view, at the note's text size scaled as KaTeX scales it: width, ascent and
+/// descent; then items of five floats, baseline-relative with y up: (0, x, y, size, codepoint)
+/// a glyph, (1, x, y, width, height) a rule, (3, x, y, size, codepoint) the first character of
+/// a text run and (2, 0, 0, size, codepoint) each one after it, set after the one before.
+priv fn formula_layout(tex: str, display: bool, size: f32) -> (Vec<f32>, Vec<f32>, bool) {
+    let metrics: Vec<f32> = []
+    let items: Vec<f32> = []
+    let .Some(f) = typeset_math(tex, display, size * MATH_SCALE) else {
+        return (metrics, items, true)
+    }
+    metrics.push(f.width)
+    metrics.push(f.ascent)
+    metrics.push(f.descent)
+    for item in f.b.items {
+        match item {
+            .Glyph { x, y, size: gs, codepoint, .. } => {
+                for n in [0.0f32, x, y, gs, codepoint.to_f32()] {
+                    items.push(n)
+                }
+            },
+            .Rule { x, y, width, height } => {
+                for n in [1.0f32, x, y, width, height] {
+                    items.push(n)
+                }
+            },
+            .Text { x, y, size: ts, byte_off, byte_len } => {
+                let off = byte_off.to_u64()
+                let end = off + byte_len.to_u64()
+                if end > f.b.text.len() || !f.b.text.is_char_boundary(off) || !f.b.text.is_char_boundary(end) {
+                    continue
+                }
+                let first = true
+                for c in f.b.text[off..end].chars() {
+                    let cp: u32 = c
+                    if first {
+                        for n in [3.0f32, x, y, ts, cp.to_f32()] {
+                            items.push(n)
+                        }
+                    } else {
+                        for n in [2.0f32, 0.0, 0.0, ts, cp.to_f32()] {
+                            items.push(n)
+                        }
+                    }
+                    first = false
+                }
+            },
+        }
+    }
+    (metrics, items, false)
+}
+
+/// Sizes, insets and colours for `mint_note_mount`.
+priv fn note_view_style(l: Look, scale: f32) -> Vec<f32> {
+    let out: Vec<f32> = [NOTE_TEXT * scale, NOTE_CODE * scale, NOTE_INSET_X, NOTE_INSET_Y]
+    let colors = [l.fg, l.fg_2, l.muted, l.fg, l.selection, l.border, l.border_strong, l.surface_2, l.surface_3, l.highlight_strong, l.surface_3]
+    for c in colors {
+        out.push(ui.linear_to_srgb_u8(c.r).to_f32() / 255.0)
+        out.push(ui.linear_to_srgb_u8(c.g).to_f32() / 255.0)
+        out.push(ui.linear_to_srgb_u8(c.b).to_f32() / 255.0)
+        out.push(c.a)
+    }
+    out
+}
+
+/// The font files the view sets its text in, one per line: regular, semibold, italic and code;
+/// an empty line for a system font.
+priv fn note_font_files(dir: str, font: mint.model.FontId, mono: mint.model.MonoFontId) -> str {
+    let regular = ""
+    let semibold = ""
+    let italic = ""
+    let code = ""
+    for f in face_fills(dir, font, mono) {
+        // A system font is a family name, not a file; the view uses the system's own.
+        if !f.spec.ends_with(".ttf") {
+            continue
+        }
+        if f.face == FACE_SANS {
+            regular = f.spec.clone()
+        } else if f.face == FACE_SANS_SEMIBOLD {
+            semibold = f.spec.clone()
+        } else if f.face == FACE_SANS_ITALIC {
+            italic = f.spec.clone()
+        } else if f.face == FACE_CODE {
+            code = f.spec.clone()
+        }
+    }
+    "$regular\n$semibold\n$italic\n$code"
+}
+
+/// The shim's code and argument for a toolbar command.
+priv fn note_command_code(c: mint.app.NoteCommand) -> (u32, str) {
+    match c {
+        .Undo => (1, ""),
+        .Redo => (2, ""),
+        .Heading(level) => (3, "$level"),
+        .Mark(m) => (4, "${note_mark_bit(m)}"),
+        .BulletList => (5, ""),
+        .OrderedList => (6, ""),
+        .TaskList => (7, ""),
+        .Quote => (8, ""),
+        .CodeBlock => (9, ""),
+        .InsertMath => (10, ""),
+        .SetMath(latex) => (11, latex.clone()),
+        .LeaveMath => (12, ""),
+        .Rule => (13, ""),
+        .Link { href, text } => (14, "$href\n$text"),
+        .Unlink => (15, ""),
+        .Align(a) => (16, match a {
+            .Left => "left",
+            .Center => "center",
+            .Right => "right",
+        }),
+        .ClearFormatting => (17, ""),
+        .Focus { start } => (18, if start { "start" } else { "" }),
+    }
+}
+
+/// The `NOTE_MARK_*` bit of a toolbar mark.
+priv fn note_mark_bit(m: mint.app.NoteMark) -> u64 {
+    match m {
+        .Bold => NOTE_MARK_BOLD,
+        .Italic => NOTE_MARK_ITALIC,
+        .Underline => NOTE_MARK_UNDERLINE,
+        .Strike => NOTE_MARK_STRIKE,
+        .Highlight => NOTE_MARK_HIGHLIGHT,
+        .Code => NOTE_MARK_CODE,
+        .Sub => NOTE_MARK_SUB,
+        .Sup => NOTE_MARK_SUP,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------------------------
+
+/// The editor of note `d`, filling the Notes tab. `width` is the tab's width, for the toolbar's
+/// rows.
+pub fn note_editor(s: Screen, f: Frame, d: mint.app.NoteDraft, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let scale = s.app.settings.font_size.scale()
+    v.col("note-editor-pane", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        note_top(s, f, d, mut v)
+        note_toolbar(s, f, width, mut v)
+        v.col("note-scroll", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: 22.0, left: 0.0, right: 0.0 } }) { mut v =>
+            // The field insets its text 4 points; the title lines up with the body's 28.
+            v.row("title-row", ui.Box { w: .Fill, pad: ui.Insets { left: 24.0, right: 24.0, bottom: 12.0 } }) { mut v =>
+                let title_size = 22.0 * scale
+                let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), pad: ui.Insets.all(0.0), color: .Some(l.fg), caret_ink: .Some(l.fg), font: ui.Font.sized(title_size, FACE_SANS_SEMIBOLD) })
+                v.field("note-title", "Title", d.title, ui.FieldSpec { h: .Fixed(title_size * 1.4), style: st }) { move t => Msg.App(.Notes(.EditTitle(t))) }
+                // Enter or Down goes on into the body, at its start.
+                v.on_key(.Enter, ui.Mods {}, Msg.App(.Notes(.Format(.Focus { start: true }))))
+                v.on_key(.Down, ui.Mods {}, Msg.App(.Notes(.Format(.Focus { start: true }))))
+            }
+            v.stack("note-body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if d.empty && draft_blank(d) {
+                    let size = NOTE_TEXT * scale
+                    let line = (size * 1.7).round()
+                    let _ = v.paint_text("Start writing… (type $$x^2$$ for a formula)", ui.PaintText { at: ui.Rect.new(28.0, NOTE_INSET_Y + (line - size * 1.25) / 2.0, 4000.0, size * 1.4), color: l.muted, font: ui.Font.sized(size, FACE_SANS) })
+                }
+                v.surface("note-view", mint.platform.SLOT_NOTE, .Fill, .Fill)
+            }
+        }
+    }
+    if d.ask_leave {
+        dialog_layer(mut v, "note-leave", l, Msg.App(.Notes(.StayInNote))) { mut v =>
+            v.text("text", mint.app.LEAVE_UNSAVED_MESSAGE, v.style(type_of(l.fg, 13.0, .Regular)))
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { top: 4.0 } }) { mut v =>
+                btn(mut v, "cancel", "Cancel", l, .Default, .Sm, true, Msg.App(.Notes(.StayInNote)))
+                btn(mut v, "leave", "Leave", l, .Danger, .Sm, true, Msg.App(.Notes(.LeaveUnsaved)))
+            }
+        }
+    }
+}
+
+/// Whether a draft's body has nothing typed: no HTML yet, or a stored note with an empty body.
+pub fn draft_blank(d: mint.app.NoteDraft) -> bool {
+    if !d.body.is_empty() {
+        return note_is_empty(parse_note_html(d.body))
+    }
+    if d.saved is .Some(n) {
+        return n.body.trim().is_empty()
+    }
+    true
+}
+
+/// What the status line says: the save in progress or done, else when the note was last edited.
+pub fn note_status(d: mint.app.NoteDraft, now: std.time.Timestamp) -> str {
+    match d.status {
+        .Saving => "Saving…",
+        .Saved => "Saved",
+        .Error => "Not saved",
+        .Idle => if d.edited_at.is_empty() { "New note" } else { "Edited ${note_time_ago(d.edited_at, now)}" },
+    }
+}
+
+/// How long ago `iso` was, as the original's notes write it: "just now", "5 min ago", "2 h ago",
+/// "3 d ago", else the date.
+pub fn note_time_ago(iso: str, now: std.time.Timestamp) -> str {
+    let short = time_ago(iso, now)
+    if short == "just now" || short.contains("/") {
+        return short
+    }
+    "$short ago"
+}
+
+priv fn note_top(s: Screen, f: Frame, d: mint.app.NoteDraft, mut v: ui.View<Msg>) {
+    let l = f.look
+    v.row("note-top", ui.Box { w: .Fill, h: .Fixed(38.0), gap: 6.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+        icon_btn(mut v, "note-back", .Back, 15.0, l, .Ready, Msg.App(.Notes(.Back)))
+        v.text("note-status", note_status(d, s.app.now), v.style(type_of(l.muted, 11.5, .Regular)))
+        v.rect("spacer", ui.Box { w: .Fill, h: .Fixed(1.0) })
+        let remove: Msg = if d.id.is_some() {
+            Msg.Ask(Confirm { text: mint.app.DELETE_NOTE_MESSAGE, yes: "Delete", action: .Notes(.DeleteOpen) })
+        } else {
+            Msg.App(.Notes(.DeleteOpen))
+        }
+        icon_btn(mut v, "note-delete", .Trash, 14.0, l, .Ready, remove)
+    }
+    note_rule(mut v, "note-top-rule", l)
+}
+
+/// The line under the top row and the toolbar.
+priv fn note_rule(mut v: ui.View<Msg>, key: str, l: Look) {
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.border) }) })
+}
+
+/// One toolbar button: its key, icon, whether it is on, whether it can be pressed, and what it does.
+priv struct Tool {
+    key: str,
+    icon: NoteIcon,
+    on: bool,
+    enabled: bool,
+    msg: Msg,
+}
+
+priv fn tool(key: str, icon: NoteIcon, on: bool, move msg: Msg) -> Tool {
+    Tool { key: key.clone(), icon, on, enabled: true, msg }
+}
+
+priv fn fmt(move cmd: mint.app.NoteCommand) -> Msg {
+    Msg.App(.Notes(.Format(cmd)))
+}
+
+/// The toolbar's groups, in the original's order.
+priv fn tool_groups(n: mint.app.NotesState) -> Vec<Vec<Tool>> {
+    let a = n.view.active
+    let link_on = ((a & NOTE_ACTIVE_LINK_BIT) != 0) || n.view.linking.is_some()
+    let history: Vec<Tool> = [
+        Tool { key: "fmt-undo", icon: .Undo, on: false, enabled: n.view.can_undo, msg: fmt(.Undo) },
+        Tool { key: "fmt-redo", icon: .Redo, on: false, enabled: n.view.can_redo, msg: fmt(.Redo) },
+    ]
+    let headings: Vec<Tool> = [
+        tool("fmt-h1", .H1, ((a & NOTE_ACTIVE_H1) != 0), fmt(.Heading(1))),
+        tool("fmt-h2", .H2, ((a & NOTE_ACTIVE_H2) != 0), fmt(.Heading(2))),
+        tool("fmt-h3", .H3, ((a & NOTE_ACTIVE_H3) != 0), fmt(.Heading(3))),
+    ]
+    let marks: Vec<Tool> = [
+        tool("fmt-bold", .Bold, ((a & NOTE_MARK_BOLD) != 0), fmt(.Mark(.Bold))),
+        tool("fmt-italic", .Italic, ((a & NOTE_MARK_ITALIC) != 0), fmt(.Mark(.Italic))),
+        tool("fmt-underline", .Underline, ((a & NOTE_MARK_UNDERLINE) != 0), fmt(.Mark(.Underline))),
+        tool("fmt-strike", .Strike, ((a & NOTE_MARK_STRIKE) != 0), fmt(.Mark(.Strike))),
+        tool("fmt-highlight", .Highlight, ((a & NOTE_MARK_HIGHLIGHT) != 0), fmt(.Mark(.Highlight))),
+        tool("fmt-code", .Code, ((a & NOTE_MARK_CODE) != 0), fmt(.Mark(.Code))),
+        tool("fmt-sub", .Sub, ((a & NOTE_MARK_SUB) != 0), fmt(.Mark(.Sub))),
+        tool("fmt-sup", .Sup, ((a & NOTE_MARK_SUP) != 0), fmt(.Mark(.Sup))),
+    ]
+    let lists: Vec<Tool> = [
+        tool("fmt-bullets", .Bullets, ((a & NOTE_ACTIVE_BULLET) != 0), fmt(.BulletList)),
+        tool("fmt-numbers", .Numbers, ((a & NOTE_ACTIVE_ORDERED) != 0), fmt(.OrderedList)),
+        tool("fmt-checklist", .Checks, ((a & NOTE_ACTIVE_TASK) != 0), fmt(.TaskList)),
+    ]
+    let blocks: Vec<Tool> = [
+        tool("fmt-quote", .Quote, ((a & NOTE_ACTIVE_QUOTE) != 0), fmt(.Quote)),
+        tool("fmt-code-block", .CodeBlock, ((a & NOTE_ACTIVE_CODE_BLOCK) != 0), fmt(.CodeBlock)),
+        tool("fmt-math", .Math, false, fmt(.InsertMath)),
+        tool("fmt-rule", .Rule, false, fmt(.Rule)),
+        tool("fmt-link", .Link, link_on, Msg.App(.Notes(.ToggleLink))),
+    ]
+    let centered = ((a & NOTE_ACTIVE_CENTER) != 0)
+    let right = ((a & NOTE_ACTIVE_RIGHT) != 0)
+    let align: Vec<Tool> = [
+        tool("fmt-align-left", .AlignLeft, !centered && !right, fmt(.Align(.Left))),
+        tool("fmt-align-center", .AlignCenter, centered, fmt(.Align(.Center))),
+        tool("fmt-align-right", .AlignRight, right, fmt(.Align(.Right))),
+        tool("fmt-clear", .Eraser, false, fmt(.ClearFormatting)),
+    ]
+    [history, headings, marks, lists, blocks, align]
+}
+
+/// A tool is 26 points square with a point between tools; a group ends in 6 points and a rule.
+priv const TOOL: f32 = 26.0
+priv const GROUP_GAP: f32 = 6.0
+
+priv fn group_width(n: u64) -> f32 {
+    let k = n.to_f64().to_f32()
+    k * TOOL + (k - 1.0) + GROUP_GAP + 1.0
+}
+
+/// The groups on each toolbar row: as many as fit in `width`, as the original's wrapping row.
+pub fn toolbar_rows(sizes: [u64], width: f32) -> Vec<Vec<u64>> {
+    let rows: Vec<Vec<u64>> = []
+    let row: Vec<u64> = []
+    let used: f32 = 0.0
+    for i in 0..sizes.len() {
+        let w = group_width(sizes[i])
+        let need = if row.is_empty() { w } else { used + GROUP_GAP + w }
+        if !row.is_empty() && need > width {
+            rows.push(std.mem.replace(mut row, []))
+            used = w
+        } else {
+            used = need
+        }
+        row.push(i)
+    }
+    if !row.is_empty() {
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn note_toolbar(s: Screen, f: Frame, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let n = s.app.notes
+    let groups = tool_groups(n)
+    let sizes: Vec<u64> = []
+    for g in groups {
+        sizes.push(g.len())
+    }
+    let rows = toolbar_rows(sizes.view_of(), width - 16.0)
+    v.col("note-toolbar", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+        for r in 0..rows.len() {
+            v.row_ix(r, ui.Box { w: .Fill, gap: GROUP_GAP, align: .Center }) { mut v =>
+                for gi in rows[r] {
+                    let last = gi + 1 == groups.len()
+                    v.row_ix(gi, ui.Box { w: .Hug, gap: 1.0, align: .Center }) { mut v =>
+                        for t in groups[gi] {
+                            tool_btn(mut v, t, l)
+                        }
+                        // `.note-tool-group { padding-right: 6px; border-right: 1px }`, but the last.
+                        if !last {
+                            v.rect("gap", ui.Box { w: .Fixed(GROUP_GAP - 1.0), h: .Fixed(TOOL) })
+                            v.rect("rule", ui.Box { w: .Fixed(1.0), h: .Fixed(TOOL), style: v.style(ui.Style { bg: .Some(l.border) }) })
+                        }
+                    }
+                }
+            }
+        }
+        if n.view.linking is .Some(draft) {
+            v.row("note-link", ui.Box { w: .Fill }) { mut v =>
+                let ist = v.style(ui.Style { bg: .Some(l.surface), border_w: 1.0, border: .Some(l.border_strong), pressed_border: .Some(l.ring), radius: 7.0, pad: ui.Insets.xy(9.0, 0.0), color: .Some(l.fg), caret_ink: .Some(l.fg), font: ui.Font.sized(12.5, FACE_SANS) })
+                v.field("note-link-input", "Paste a link and press Enter", draft, ui.FieldSpec { h: .Fixed(28.0), style: ist }) { move t => Msg.App(.Notes(.SetLinkDraft(t))) }
+                v.on_key(.Enter, ui.Mods {}, Msg.App(.Notes(.ApplyLink)))
+                v.on_key(.Escape, ui.Mods {}, Msg.App(.Notes(.CancelLink)))
+            }
+        }
+    }
+    note_rule(mut v, "note-toolbar-rule", l)
+}
+
+/// A toolbar button (`.note-tool`): `fg_2`, `surface_3` under the pointer, raised on `surface`
+/// while on, faded while it cannot be pressed.
+priv fn tool_btn(mut v: ui.View<Msg>, t: Tool, l: Look) {
+    let hovered = t.enabled && v.hover_within(v.scope_id().child(t.key))
+    let base = ui.Style {
+        bg: .Some(if t.on { l.surface } else if hovered { l.surface_3 } else { ui.Color.clear() }),
+        hover_bg: .Some(if !t.enabled { ui.Color.clear() } else if t.on { l.surface } else { l.surface_3 }),
+        radius: 6.0,
+        opacity: if t.enabled { 1.0 } else { 0.35 },
+    }
+    let st = v.style(if t.on { l.key_shadow(base) } else { base })
+    v.row(t.key, ui.Box { w: .Fixed(TOOL), h: .Fixed(TOOL), align: .Center, justify: .Center, style: st }) { mut v =>
+        if t.enabled {
+            v.on_click(t.msg.clone())
+        }
+        note_icon(mut v, "icon", t.icon, 15.0, if t.on || hovered { l.fg } else { l.fg_2 })
+    }
+}
+
+/// Draws toolbar icon `name` as a `size`-point square in `color`, as `icon` draws mint's set.
+pub fn note_icon(mut v: ui.View<Msg>, key: str, name: NoteIcon, size: f32, color: ui.Color) {
+    let k = size / 256.0
+    let i = name.index()
+    let first = NOTE_ICON_START[i].to_u64()
+    let end = NOTE_ICON_START[i + 1].to_u64()
+    let tris: Vec<ui.engine.TriInst> = Vec.with_capacity(end - first)
+    for t in first..end {
+        let o = t * 7
+        let inside = NOTE_ICON_TRIS[o + 6]
+        let flags: u32 = (if (inside & 1) != 0 { ui.engine.TRI_SHARP_AB } else { 0 }) | (if (inside & 2) != 0 { ui.engine.TRI_SHARP_BC } else { 0 }) | (if (inside & 4) != 0 { ui.engine.TRI_SHARP_CA } else { 0 })
+        tris.push(ui.engine.tri_solid(
+            unit(NOTE_ICON_TRIS[o], k),
+            unit(NOTE_ICON_TRIS[o + 1], k),
+            unit(NOTE_ICON_TRIS[o + 2], k),
+            unit(NOTE_ICON_TRIS[o + 3], k),
+            unit(NOTE_ICON_TRIS[o + 4], k),
+            unit(NOTE_ICON_TRIS[o + 5], k),
+            color,
+            1.0,
+            ui.engine.NO_CLIP,
+            flags,
+        ))
+    }
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.tris(tris)
+    }
+    v.decorative()
+}

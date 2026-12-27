@@ -1,3 +1,514 @@
 namespace mint.store
 
-// The Markdown exports kept beside a class's data (`src/main/store/exports.ts`). Owned by U8.
+// The Markdown exports kept beside a class's data (`src/main/store/exports.ts`). They keep each
+// class folder a readable /teach-style workspace. State stays the source of truth: the files are
+// rebuilt from it, and their text matches the Electron app's byte for byte, so either app can
+// write a folder the other reads.
+
+/// One export, by its path relative to the class folder.
+@derive(std.Eq, Show)
+pub struct ExportFile {
+    pub path: str,
+    pub text: str,
+}
+
+/// Everything one export pass does to a class folder. `rebuilt` folders are removed first, so
+/// items deleted since the last pass go away; then `removed` paths go and `files` are written.
+@derive(std.Eq, Show)
+pub struct ExportSet {
+    pub files: Vec<ExportFile>,
+    pub removed: Vec<str>,
+    pub rebuilt: Vec<str>,
+}
+
+/// The tutor reads the written quick course from this file (`QUICK_COURSE_FILE`).
+pub const QUICK_COURSE_FILE: str = "COURSE.md"
+/// Folders made of one file per item, rebuilt by every pass.
+pub const EXPORT_FOLDERS: [str; 3] = ["learning-records", "notes", "reference"]
+
+/// The exports of a class as its state stands. `CURRICULUM.md` is written once a plan exists and
+/// never removed, as in the Electron app; `COURSE.md` and `CONTENTS.md` follow their state.
+pub fn class_exports(meta: mint.model.ClassMeta, state: ClassState) -> ExportSet {
+    let files: Vec<ExportFile> = [
+        ExportFile { path: "MISSION.md", text: mission_md(meta) },
+        ExportFile { path: "RESOURCES.md", text: resources_md(meta, state.sources, state.proposals) },
+        ExportFile { path: "GLOSSARY.md", text: glossary_md(meta, state.glossary) },
+    ]
+    let removed: Vec<str> = []
+    if state.curriculum is .Some(c) {
+        files.push(ExportFile { path: "CURRICULUM.md", text: curriculum_md(c, state.sources) })
+    }
+    if state.quick_course is .Some(q) {
+        files.push(ExportFile { path: QUICK_COURSE_FILE, text: quick_course_md(q) })
+    } else {
+        removed.push(QUICK_COURSE_FILE.clone())
+    }
+    if state.contents is .Some(c) {
+        files.push(ExportFile { path: "CONTENTS.md", text: contents_md(meta, c, state.sources) })
+    } else {
+        removed.push("CONTENTS.md")
+    }
+    for r in state.records {
+        files.push(ExportFile { path: record_file_name(r), text: record_md(r, state.records) })
+    }
+    for n in state.notes {
+        files.push(ExportFile { path: note_file_name(n), text: note_md(n) })
+    }
+    let rebuilt: Vec<str> = []
+    for d in EXPORT_FOLDERS {
+        rebuilt.push(d.clone())
+    }
+    ExportSet { files, removed, rebuilt }
+}
+
+/// Applies `set` to the folder of `class_id`. A class whose folder is gone (deleted meanwhile, or
+/// not made yet) is left alone: writing would bring it back.
+pub fn DataDir.write_exports(dir: DataDir, class_id: str, set: ExportSet) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Error } {
+    let folder = dir.class_path(class_id)?
+    if !std.sys.Fs.exists(folder)? {
+        fail Error.ClassGone { class_id: class_id.clone() }
+    }
+    for d in set.rebuilt {
+        remove_path(export_path(folder, d)?)?
+    }
+    for p in set.removed {
+        remove_path(export_path(folder, p)?)?
+    }
+    for f in set.files {
+        write_atomic(export_path(folder, f.path)?, std.bytes.of_str(f.text).view_of())?
+    }
+}
+
+/// `rel` under the class folder. A path that climbs out of it is refused, as `writeExport` does.
+priv fn export_path(folder: str, rel: str) -> str fails { Error } {
+    if rel.contains("..") || rel.starts_with("/") || rel.is_empty() {
+        fail Error.InvalidId { id: rel.clone() }
+    }
+    std.path.join(folder, rel)
+}
+
+/// Removes a file or a folder with everything in it; a path that is not there is fine.
+priv fn remove_path(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        std.sys.Fs.remove_tree(path)?
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The files
+// ---------------------------------------------------------------------------------------------
+
+/// `- a` lines, or `- (none yet)`.
+priv fn md_list(items: Vec<str>) -> str {
+    if items.is_empty() {
+        return "- (none yet)"
+    }
+    let lines: Vec<str> = []
+    for i in items {
+        lines.push("- $i")
+    }
+    std.text.join(lines, "\n")
+}
+
+/// `a` unless it is empty, as `a || b` reads in JavaScript.
+priv fn or_text(a: str, b: str) -> str {
+    if a.is_empty() { b.clone() } else { a.clone() }
+}
+
+pub fn mission_md(meta: mint.model.ClassMeta) -> str {
+    let m = meta.mission
+    // `filter(Boolean)` drops empty constraints along with the absent time lines.
+    let constraints: Vec<str> = []
+    for c in m.constraints {
+        if !c.is_empty() {
+            constraints.push(c.clone())
+        }
+    }
+    if !meta.intake.time_per_week.is_empty() {
+        constraints.push("Time: ${meta.intake.time_per_week}")
+    }
+    if !meta.intake.timeline.is_empty() {
+        constraints.push("Timeline: ${meta.intake.timeline}")
+    }
+    let out = "# Mission: ${or_text(m.topic, meta.title)}\n\n"
+    out.push("## Why\n${or_text(m.why, "(not stated yet)")}\n\n")
+    out.push("## Success looks like\n${md_list(m.success_looks_like)}\n\n")
+    out.push("## Constraints\n${md_list(constraints)}\n\n")
+    out.push("## Out of scope\n${md_list(m.out_of_scope)}\n")
+    out
+}
+
+/// The title of source `id`, or the id itself.
+priv fn source_title_of(sources: Vec<mint.model.SourceMeta>, id: str) -> str {
+    for s in sources {
+        if s.id == id {
+            return s.title.clone()
+        }
+    }
+    id.clone()
+}
+
+/// `Title (section); Title (section)`.
+priv fn readings_text(refs: Vec<mint.model.SourceRef>, sources: Vec<mint.model.SourceMeta>) -> str {
+    let parts: Vec<str> = []
+    for r in refs {
+        parts.push("${source_title_of(sources, r.source_id)} (${r.section})")
+    }
+    std.text.join(parts, "; ")
+}
+
+pub fn curriculum_md(c: mint.model.Curriculum, sources: Vec<mint.model.SourceMeta>) -> str {
+    let lines: Vec<str> = ["# Curriculum (v${c.version})", "", c.summary.clone(), ""]
+    if c.project is .Some(p) {
+        lines.push("**Project:** ${p.title}: ${p.deliverable}")
+        lines.push("")
+    }
+    if !c.cadence.is_empty() {
+        lines.push("**Cadence:** ${c.cadence}")
+        lines.push("")
+    }
+    if !c.assumptions.is_empty() {
+        lines.push("## Assumptions")
+        for a in c.assumptions {
+            lines.push("- $a")
+        }
+        lines.push("")
+    }
+    for i in 0..c.milestones.len() {
+        let m = c.milestones[i]
+        lines.push("## Milestone ${i + 1}: ${m.title}")
+        lines.push("Deliverable: ${m.deliverable}")
+        lines.push("")
+        for t in m.topics {
+            lines.push("### ${t.title}")
+            lines.push(t.objective.clone())
+            if !t.prerequisites.is_empty() {
+                lines.push("- Prerequisites: ${std.text.join(t.prerequisites, ", ")}")
+            }
+            if !t.sources.is_empty() {
+                lines.push("- Read: ${readings_text(t.sources, sources)}")
+            }
+            if !t.practice.is_empty() {
+                lines.push("- Practice: ${t.practice}")
+            }
+            if !t.gate.is_empty() {
+                lines.push("- Gate: ${t.gate}")
+            }
+            lines.push("")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Simple mode: the list of what the materials contain.
+pub fn contents_md(meta: mint.model.ClassMeta, c: mint.model.Contents, sources: Vec<mint.model.SourceMeta>) -> str {
+    let items: Vec<str> = []
+    for i in c.items {
+        let line = "- **${i.title}**: ${i.summary}"
+        if !i.sources.is_empty() {
+            line.push("\n  Read: ${readings_text(i.sources, sources)}")
+        }
+        items.push(line)
+    }
+    "# ${meta.title} Contents\n\n${c.summary}\n\n${or_text(std.text.join(items, "\n"), "(nothing listed yet)")}\n"
+}
+
+/// Quick mode: the written course, as one document. The tutor reads this file too.
+pub fn quick_course_md(c: mint.model.QuickCourse) -> str {
+    let parts: Vec<str> = []
+    for i in 0..c.sections.len() {
+        let s = c.sections[i]
+        let body = if s.body is .Some(b) { b.clone() } else { "(not written yet)" }
+        parts.push("## ${i + 1}. ${s.title}\n\n$body")
+    }
+    let request = collapse_js_space(c.request)
+    "# ${c.title}\n\n${c.summary}\n\n_${mint.model.reading_time(c.minutes)} to read. Written by mint from this request: ${request}_\n\n${std.text.join(parts, "\n\n")}\n"
+}
+
+priv fn source_kind_text(kind: mint.model.SourceKind) -> str {
+    match kind {
+        .Pdf => "pdf",
+        .Web => "web",
+        .Youtube => "youtube",
+        .Markdown => "markdown",
+        .Text => "text",
+        .Docx => "docx",
+        .Html => "html",
+    }
+}
+
+priv fn resource_entry(s: mint.model.SourceMeta) -> str {
+    let url = s.url ?? ""
+    let name = if url.is_empty() { s.title.clone() } else { "[${s.title}](${url})" }
+    let origin = if s.origin == .User { "yours" } else { "found by mint" }
+    let line = "- $name (${source_kind_text(s.kind)}, $origin)"
+    let why = s.why ?? ""
+    if !why.is_empty() {
+        line.push("\n  $why")
+    }
+    line
+}
+
+pub fn resources_md(meta: mint.model.ClassMeta, sources: Vec<mint.model.SourceMeta>, proposals: Vec<mint.model.SourceProposal>) -> str {
+    let entries: Vec<str> = []
+    for s in sources {
+        entries.push(resource_entry(s))
+    }
+    let knowledge = if entries.is_empty() { "- (no sources yet)" } else { std.text.join(entries, "\n") }
+    let domains: Vec<str> = []
+    for d in meta.trusted_domains {
+        domains.push("- $d")
+    }
+    let rejected: Vec<str> = []
+    for p in proposals {
+        if p.status == .Rejected {
+            rejected.push("- ${p.title} (${p.domain})")
+        }
+    }
+    let tail = if rejected.is_empty() { "" } else { "\n## Rejected suggestions\n${std.text.join(rejected, "\n")}\n" }
+    "# ${meta.title} Resources\n\n## Knowledge\n$knowledge\n\n## Trusted domains\n${std.text.join(domains, "\n")}\n$tail"
+}
+
+pub fn glossary_md(meta: mint.model.ClassMeta, terms: Vec<mint.model.GlossaryTerm>) -> str {
+    let sorted: Vec<mint.model.GlossaryTerm> = terms.clone()
+    sorted.sort_by { a, b => locale_compare(a.term, b.term) }
+    let entries: Vec<str> = []
+    for t in sorted {
+        let e = "**${t.term}**:\n${t.definition}"
+        if !t.avoid.is_empty() {
+            e.push("\n_Avoid_: ${std.text.join(t.avoid, ", ")}")
+        }
+        entries.push(e)
+    }
+    "# ${meta.title} Glossary\n\nTerms you have shown you understand, in your own words.\n\n## Terms\n\n${or_text(std.text.join(entries, "\n\n"), "(none yet)")}\n"
+}
+
+/// `0007`: four digits at least, as `String(n).padStart(4, '0')`.
+priv fn pad4(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for _ in digits.len()..4 {
+        out.push("0")
+    }
+    out.push(digits)
+    out
+}
+
+pub fn record_file_name(r: mint.model.LearningRecord) -> str {
+    "learning-records/${pad4(r.number)}-${r.slug}.md"
+}
+
+pub fn record_md(r: mint.model.LearningRecord, all: Vec<mint.model.LearningRecord>) -> str {
+    let status = ""
+    if r.superseded_by is .Some(id) {
+        for x in all {
+            if x.id == id {
+                status = "---\nstatus: superseded by LR-${pad4(x.number)}\n---\n\n"
+                break
+            }
+        }
+    }
+    let evidence = if r.evidence.is_empty() { "" } else { "\n## Evidence\n${r.evidence}\n" }
+    "$status# ${r.title}\n\n${r.body}\n$evidence"
+}
+
+pub fn note_file_name(n: mint.model.NoteDoc) -> str {
+    let folder = if n.kind == .Reference { "reference" } else { "notes" }
+    "$folder/${slugify(n.title, 48)}-${last_chars(n.id, 6)}.md"
+}
+
+pub fn note_md(n: mint.model.NoteDoc) -> str {
+    "# ${n.title}\n\n${n.body}\n"
+}
+
+/// The last `n` characters of `s` (`s.slice(-n)` on an ASCII id).
+priv fn last_chars(s: str, n: u64) -> str {
+    let count: u64 = 0
+    for _ in s.chars() {
+        count += 1
+    }
+    let skip = if count > n { count - n } else { 0 }
+    let out = ""
+    let i: u64 = 0
+    for c in s.chars() {
+        if i >= skip {
+            std.text.push_scalar(mut out, c)
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text rules the Electron app gets from JavaScript and ICU
+// ---------------------------------------------------------------------------------------------
+
+/// Whether `c` is whitespace to JavaScript's `\s`.
+pub fn is_js_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+/// `s.replace(/\s+/g, ' ')`.
+pub fn collapse_js_space(s: str) -> str {
+    let out = ""
+    let in_space = false
+    for c in s.chars() {
+        if is_js_space(c) {
+            if !in_space {
+                out.push(" ")
+            }
+            in_space = true
+        } else {
+            std.text.push_scalar(mut out, c)
+            in_space = false
+        }
+    }
+    out
+}
+
+/// What a character becomes after lowercasing, NFKD and dropping combining marks, when that holds
+/// an ASCII letter or digit; other characters become `-` in a slug anyway.
+priv fn fold_char(c: u32) -> Option<str> {
+    let lo: u64 = 0
+    let hi: u64 = FOLD_FROM.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let at = FOLD_FROM[mid]
+        if at == c {
+            return .Some(FOLD_TO[mid].clone())
+        }
+        if at < c { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// A file name from a title (`slugify` in `fsutil.ts`): lowercase, accents folded, runs of
+/// anything but ASCII letters and digits as one `-`, at most `max` characters, `item` when empty.
+pub fn slugify(text: str, max: u64) -> str {
+    let folded = ""
+    for c in text.chars() {
+        if c < 128 {
+            std.text.push_scalar(mut folded, std.text.ascii_lower(c.to_u8()).to_u32())
+        } else if fold_char(c) is .Some(f) {
+            folded.push(f)
+        } else {
+            folded.push(" ")
+        }
+    }
+    let slug = ""
+    let dash = false
+    for i in 0..folded.len() {
+        let b = folded.byte(i)
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') {
+            if dash && !slug.is_empty() {
+                slug.push("-")
+            }
+            dash = false
+            slug.push_byte(b)
+        } else {
+            dash = true
+        }
+    }
+    let end = std.num.min(slug.len(), max)
+    while end > 0 && slug.byte(end - 1) == '-' {
+        end -= 1
+    }
+    if end == 0 { "item" } else { slug[0..end].clone() }
+}
+
+/// Collation weights of one character: its primary class and value, then accent, then case.
+@derive(Copy)
+priv struct Weight {
+    primary: u64,
+    accent: u32,
+    upper: u32,
+}
+
+// ICU's root order puts whitespace, then punctuation, then symbols, then digits, then letters;
+// this is the ASCII part of that order.
+priv const PUNCT_ORDER: str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+
+/// The primary weights of `c` (letters folded to their base letter, `ß` as `ss`), its accent and
+/// its case, approximating `localeCompare` under ICU's root collation.
+priv fn weights(c: u32, mut out: Vec<Weight>) {
+    let lower = std.text.lower(std.text.from_scalar(c))
+    let upper: u32 = if lower != std.text.from_scalar(c) { 1 } else { 0 }
+    let base = ""
+    let accent: u32 = 0
+    if c < 128 {
+        base = lower.clone()
+    } else if fold_char(c) is .Some(f) {
+        base = f.trim()
+        accent = 1
+    } else {
+        base = match c {
+            0xDF => "ss",
+            0xE6 | 0xC6 => "ae",
+            0x153 | 0x152 => "oe",
+            0xF8 | 0xD8 => "o",
+            0x111 | 0x110 | 0xF0 | 0xD0 => "d",
+            0x142 | 0x141 => "l",
+            0xFE | 0xDE => "th",
+            _ => "",
+        }
+        accent = 1
+    }
+    if base.is_empty() {
+        // Outside the scripts above: after every Latin letter, by code point.
+        out.push(Weight { primary: 0x1000000 + c.to_u64(), accent: 0, upper })
+        return
+    }
+    for i in 0..base.len() {
+        let b = base.byte(i)
+        let primary: u64 = if b >= 'a' && b <= 'z' {
+            0x30000 + b.to_u64()
+        } else if b >= '0' && b <= '9' {
+            0x20000 + b.to_u64()
+        } else if is_js_space(b.to_u32()) {
+            0x100
+        } else if (try PUNCT_ORDER.find(std.text.from_scalar(b.to_u32()))) is .Ok(at) {
+            0x200 + at
+        } else {
+            0x1000 + b.to_u64()
+        }
+        out.push(Weight { primary, accent, upper })
+    }
+}
+
+/// `a.localeCompare(b)`: base letters first, then accents, then case (lowercase first).
+pub fn locale_compare(a: str, b: str) -> Ordering {
+    let wa: Vec<Weight> = []
+    let wb: Vec<Weight> = []
+    for c in a.chars() {
+        weights(c, mut wa)
+    }
+    for c in b.chars() {
+        weights(c, mut wb)
+    }
+    for level in 0u64..3 {
+        let n = std.num.min(wa.len(), wb.len())
+        for i in 0..n {
+            let (x, y) = match level {
+                0 => (wa[i].primary, wb[i].primary),
+                1 => (wa[i].accent.to_u64(), wb[i].accent.to_u64()),
+                _ => (wa[i].upper.to_u64(), wb[i].upper.to_u64()),
+            }
+            if x < y {
+                return .Less
+            }
+            if x > y {
+                return .Greater
+            }
+        }
+        if wa.len() != wb.len() {
+            return if wa.len() < wb.len() { .Less } else { .Greater }
+        }
+    }
+    .Equal
+}
+
+// NFKD folding of the Latin, letterlike and fullwidth characters that keep an ASCII letter or
+// digit, generated with Python's `unicodedata` (lowercase, NFKD, combining marks dropped, every
+// other character as a space).
+priv const FOLD_FROM: [u32; 671] = [170, 178, 179, 185, 186, 188, 189, 190, 192, 193, 194, 195, 196, 197, 199, 200, 201, 202, 203, 204, 205, 206, 207, 209, 210, 211, 212, 213, 214, 217, 218, 219, 220, 221, 224, 225, 226, 227, 228, 229, 231, 232, 233, 234, 235, 236, 237, 238, 239, 241, 242, 243, 244, 245, 246, 249, 250, 251, 252, 253, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286, 287, 288, 289, 290, 291, 292, 293, 296, 297, 298, 299, 300, 301, 302, 303, 304, 306, 307, 308, 309, 310, 311, 313, 314, 315, 316, 317, 318, 319, 320, 323, 324, 325, 326, 327, 328, 329, 332, 333, 334, 335, 336, 337, 340, 341, 342, 343, 344, 345, 346, 347, 348, 349, 350, 351, 352, 353, 354, 355, 356, 357, 360, 361, 362, 363, 364, 365, 366, 367, 368, 369, 370, 371, 372, 373, 374, 375, 376, 377, 378, 379, 380, 381, 382, 383, 416, 417, 431, 432, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 462, 463, 464, 465, 466, 467, 468, 469, 470, 471, 472, 473, 474, 475, 476, 478, 479, 480, 481, 486, 487, 488, 489, 490, 491, 492, 493, 496, 497, 498, 499, 500, 501, 504, 505, 506, 507, 512, 513, 514, 515, 516, 517, 518, 519, 520, 521, 522, 523, 524, 525, 526, 527, 528, 529, 530, 531, 532, 533, 534, 535, 536, 537, 538, 539, 542, 543, 550, 551, 552, 553, 554, 555, 556, 557, 558, 559, 560, 561, 562, 563, 7680, 7681, 7682, 7683, 7684, 7685, 7686, 7687, 7688, 7689, 7690, 7691, 7692, 7693, 7694, 7695, 7696, 7697, 7698, 7699, 7700, 7701, 7702, 7703, 7704, 7705, 7706, 7707, 7708, 7709, 7710, 7711, 7712, 7713, 7714, 7715, 7716, 7717, 7718, 7719, 7720, 7721, 7722, 7723, 7724, 7725, 7726, 7727, 7728, 7729, 7730, 7731, 7732, 7733, 7734, 7735, 7736, 7737, 7738, 7739, 7740, 7741, 7742, 7743, 7744, 7745, 7746, 7747, 7748, 7749, 7750, 7751, 7752, 7753, 7754, 7755, 7756, 7757, 7758, 7759, 7760, 7761, 7762, 7763, 7764, 7765, 7766, 7767, 7768, 7769, 7770, 7771, 7772, 7773, 7774, 7775, 7776, 7777, 7778, 7779, 7780, 7781, 7782, 7783, 7784, 7785, 7786, 7787, 7788, 7789, 7790, 7791, 7792, 7793, 7794, 7795, 7796, 7797, 7798, 7799, 7800, 7801, 7802, 7803, 7804, 7805, 7806, 7807, 7808, 7809, 7810, 7811, 7812, 7813, 7814, 7815, 7816, 7817, 7818, 7819, 7820, 7821, 7822, 7823, 7824, 7825, 7826, 7827, 7828, 7829, 7830, 7831, 7832, 7833, 7834, 7835, 7840, 7841, 7842, 7843, 7844, 7845, 7846, 7847, 7848, 7849, 7850, 7851, 7852, 7853, 7854, 7855, 7856, 7857, 7858, 7859, 7860, 7861, 7862, 7863, 7864, 7865, 7866, 7867, 7868, 7869, 7870, 7871, 7872, 7873, 7874, 7875, 7876, 7877, 7878, 7879, 7880, 7881, 7882, 7883, 7884, 7885, 7886, 7887, 7888, 7889, 7890, 7891, 7892, 7893, 7894, 7895, 7896, 7897, 7898, 7899, 7900, 7901, 7902, 7903, 7904, 7905, 7906, 7907, 7908, 7909, 7910, 7911, 7912, 7913, 7914, 7915, 7916, 7917, 7918, 7919, 7920, 7921, 7922, 7923, 7924, 7925, 7926, 7927, 7928, 7929, 8304, 8305, 8308, 8309, 8310, 8311, 8312, 8313, 8320, 8321, 8322, 8323, 8324, 8325, 8326, 8327, 8328, 8329, 8528, 8529, 8530, 8531, 8532, 8533, 8534, 8535, 8536, 8537, 8538, 8539, 8540, 8541, 8542, 8543, 8544, 8545, 8546, 8547, 8548, 8549, 8550, 8551, 8552, 8553, 8554, 8555, 8556, 8557, 8558, 8559, 8560, 8561, 8562, 8563, 8564, 8565, 8566, 8567, 8568, 8569, 8570, 8571, 8572, 8573, 8574, 8575, 9312, 9313, 9314, 9315, 9316, 9317, 9318, 9319, 9320, 9321, 9322, 9323, 9324, 9325, 9326, 9327, 9328, 9329, 9330, 9331, 64256, 64257, 64258, 64259, 64260, 64261, 64262, 65296, 65297, 65298, 65299, 65300, 65301, 65302, 65303, 65304, 65305, 65313, 65314, 65315, 65316, 65317, 65318, 65319, 65320, 65321, 65322, 65323, 65324, 65325, 65326, 65327, 65328, 65329, 65330, 65331, 65332, 65333, 65334, 65335, 65336, 65337, 65338, 65345, 65346, 65347, 65348, 65349, 65350, 65351, 65352, 65353, 65354, 65355, 65356, 65357, 65358, 65359, 65360, 65361, 65362, 65363, 65364, 65365, 65366, 65367, 65368, 65369, 65370]
+priv const FOLD_TO: [str; 671] = ["a", "2", "3", "1", "o", "1 4", "1 2", "3 4", "a", "a", "a", "a", "a", "a", "c", "e", "e", "e", "e", "i", "i", "i", "i", "n", "o", "o", "o", "o", "o", "u", "u", "u", "u", "y", "a", "a", "a", "a", "a", "a", "c", "e", "e", "e", "e", "i", "i", "i", "i", "n", "o", "o", "o", "o", "o", "u", "u", "u", "u", "y", "y", "a", "a", "a", "a", "a", "a", "c", "c", "c", "c", "c", "c", "c", "c", "d", "d", "e", "e", "e", "e", "e", "e", "e", "e", "e", "e", "g", "g", "g", "g", "g", "g", "g", "g", "h", "h", "i", "i", "i", "i", "i", "i", "i", "i", "i", "ij", "ij", "j", "j", "k", "k", "l", "l", "l", "l", "l", "l", "l ", "l ", "n", "n", "n", "n", "n", "n", " n", "o", "o", "o", "o", "o", "o", "r", "r", "r", "r", "r", "r", "s", "s", "s", "s", "s", "s", "s", "s", "t", "t", "t", "t", "u", "u", "u", "u", "u", "u", "u", "u", "u", "u", "u", "u", "w", "w", "y", "y", "y", "z", "z", "z", "z", "z", "z", "s", "o", "o", "u", "u", "dz", "dz", "dz", "lj", "lj", "lj", "nj", "nj", "nj", "a", "a", "i", "i", "o", "o", "u", "u", "u", "u", "u", "u", "u", "u", "u", "u", "a", "a", "a", "a", "g", "g", "k", "k", "o", "o", "o", "o", "j", "dz", "dz", "dz", "g", "g", "n", "n", "a", "a", "a", "a", "a", "a", "e", "e", "e", "e", "i", "i", "i", "i", "o", "o", "o", "o", "r", "r", "r", "r", "u", "u", "u", "u", "s", "s", "t", "t", "h", "h", "a", "a", "e", "e", "o", "o", "o", "o", "o", "o", "o", "o", "y", "y", "a", "a", "b", "b", "b", "b", "b", "b", "c", "c", "d", "d", "d", "d", "d", "d", "d", "d", "d", "d", "e", "e", "e", "e", "e", "e", "e", "e", "e", "e", "f", "f", "g", "g", "h", "h", "h", "h", "h", "h", "h", "h", "h", "h", "i", "i", "i", "i", "k", "k", "k", "k", "k", "k", "l", "l", "l", "l", "l", "l", "l", "l", "m", "m", "m", "m", "m", "m", "n", "n", "n", "n", "n", "n", "n", "n", "o", "o", "o", "o", "o", "o", "o", "o", "p", "p", "p", "p", "r", "r", "r", "r", "r", "r", "r", "r", "s", "s", "s", "s", "s", "s", "s", "s", "s", "s", "t", "t", "t", "t", "t", "t", "t", "t", "u", "u", "u", "u", "u", "u", "u", "u", "u", "u", "v", "v", "v", "v", "w", "w", "w", "w", "w", "w", "w", "w", "w", "w", "x", "x", "x", "x", "y", "y", "z", "z", "z", "z", "z", "z", "h", "t", "w", "y", "a ", "s", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a", "a", "e", "e", "e", "e", "e", "e", "e", "e", "e", "e", "e", "e", "e", "e", "e", "e", "i", "i", "i", "i", "o", "o", "o", "o", "o", "o", "o", "o", "o", "o", "o", "o", "o", "o", "o", "o", "o", "o", "o", "o", "o", "o", "o", "o", "u", "u", "u", "u", "u", "u", "u", "u", "u", "u", "u", "u", "u", "u", "y", "y", "y", "y", "y", "y", "y", "y", "0", "i", "4", "5", "6", "7", "8", "9", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "1 7", "1 9", "1 10", "1 3", "2 3", "1 5", "2 5", "3 5", "4 5", "1 6", "5 6", "1 8", "3 8", "5 8", "7 8", "1 ", "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii", "l", "c", "d", "m", "i", "ii", "iii", "iv", "v", "vi", "vii", "viii", "ix", "x", "xi", "xii", "l", "c", "d", "m", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17", "18", "19", "20", "ff", "fi", "fl", "ffi", "ffl", "st", "st", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z"]

@@ -1,0 +1,108 @@
+namespace mint.ui
+
+// The Notes tab's list, drawn headless in a Demo course: the empty state, rows newest first,
+// search, no match, and a row that opens its note.
+
+priv fn notes_doc(id: str, title: str, body: str, format: Option<mint.model.NoteFormat>, updated_at: str) -> mint.model.NoteDoc {
+    mint.model.NoteDoc {
+        id: id.clone(),
+        class_id: "c1",
+        kind: .Note,
+        title: title.clone(),
+        body: body.clone(),
+        format,
+        authored_by: .Learner,
+        created_at: "2026-12-20T09:00:00.000Z",
+        updated_at: updated_at.clone(),
+    }
+}
+
+priv fn notes_samples() -> Vec<mint.model.NoteDoc> {
+    [
+        notes_doc("n-old", "Eigenvalues", "<p>The roots of ${notes_math_html("\\det(A-\\lambda I)")}.</p>", .Some(.Html), "2026-12-24T09:00:00.000Z"),
+        notes_doc("n-new", "Span", "<p>Every *combination* of the vectors.</p>", .Some(.Html), "2026-12-26T08:55:00.000Z"),
+        notes_doc("n-md", "", "Tutor **draft** with $$x^2$$", .None, "2026-12-25T09:00:00.000Z"),
+    ]
+}
+
+priv fn notes_tab(more: [str]) -> Vec<str> {
+    at(["root", "main", "workspace", "panel", "notes-page", "notes"], more)
+}
+
+priv fn notes_editor_path(more: [str]) -> Vec<str> {
+    at(["root", "main", "workspace", "panel", "notes-page", "note-editor-pane"], more)
+}
+
+test "notes are listed newest first and found by title, words or formula source" {
+    let shown = shown_notes(notes_samples().view_of(), "")
+    assert shown.map({ n => n.id.clone() }) == ["n-new", "n-md", "n-old"]
+    assert shown_notes(notes_samples().view_of(), "  SPAN ").map({ n => n.id.clone() }) == ["n-new"]
+    assert shown_notes(notes_samples().view_of(), "combination").map({ n => n.id.clone() }) == ["n-new"]
+    assert shown_notes(notes_samples().view_of(), "lambda").map({ n => n.id.clone() }) == ["n-old"]
+    assert shown_notes(notes_samples().view_of(), "draft").map({ n => n.id.clone() }) == ["n-md"]
+    assert shown_notes(notes_samples().view_of(), "kernel").is_empty()
+}
+
+test "a row's preview escapes the words and keeps formulas as formulas" {
+    let s = notes_samples()
+    assert snippet_markdown(s[1]) == "Every \\*combination\\* of the vectors."
+    assert snippet_markdown(s[0]) == "The roots of $$\\det(A-\\lambda I)$$."
+    assert snippet_markdown(notes_doc("e", "Empty", "<p></p>", .Some(.Html), "2026-12-26T08:00:00.000Z")) == ""
+}
+
+test "the time beside a note reads as in the original" {
+    let now = std.time.parse_rfc3339("2026-12-26T09:00:00.000Z") ?? std.time.Timestamp { ns: 0 }
+    assert note_time_ago("2026-12-26T08:59:50.000Z", now) == "just now"
+    assert note_time_ago("2026-12-26T08:55:00.000Z", now) == "5 min ago"
+    assert note_time_ago("2026-12-26T07:00:00.000Z", now) == "2 h ago"
+    assert note_time_ago("2026-12-23T09:00:00.000Z", now) == "3 d ago"
+}
+
+test "the Notes tab offers a first note, lists notes, searches them and opens one" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = chat_rig()?
+        click(mut r, ["root", "main", "workspace", "panel", "head", "tabs", "notes"])
+        assert r.screen.app.prefs.panel.tab == .Notes
+        assert shows(r, notes_tab(["notes-bar", "notes-search-box", "notes-search"]))
+        assert shows(r, notes_tab(["notes-bar", "note-new"]))
+        assert shows(r, notes_tab(["notes-list", "notes-empty", "note-first"]))
+        // The first note opens a blank editor; leaving it untouched just closes it.
+        press(mut r, notes_tab(["notes-list", "notes-empty", "note-first"]))
+        assert r.screen.app.notes.editor is .Some(_)
+        assert shows(r, notes_editor_path(["note-top", "note-status"]))
+        assert shows(r, notes_editor_path(["note-toolbar"]))
+        assert shows(r, notes_editor_path(["note-scroll", "title-row", "note-title"]))
+        press(mut r, notes_editor_path(["note-top", "note-back"]))
+        assert r.screen.app.notes.editor.is_none()
+        let .Some(ci) = r.screen.app.open_class_index() else {
+            assert false
+            return
+        }
+        for n in notes_samples() {
+            r.screen.app.loaded[ci].state.notes.push(n.clone())
+        }
+        redraw(mut r)
+        assert !shows(r, notes_tab(["notes-list", "notes-empty"]))
+        assert shows(r, notes_tab(["notes-list", "note-row-0", "head", "title"]))
+        assert shows(r, notes_tab(["notes-list", "note-row-0", "head", "time"]))
+        assert shows(r, notes_tab(["notes-list", "note-row-0", "snippet"]))
+        assert shows(r, notes_tab(["notes-list", "note-row-2"]))
+        app(mut r, .Notes(.SetQuery("lambda")))
+        assert shows(r, notes_tab(["notes-list", "note-row-0"]))
+        assert !shows(r, notes_tab(["notes-list", "note-row-1"]))
+        assert shows(r, notes_tab(["notes-bar", "notes-search-box", "notes-search-clear"]))
+        app(mut r, .Notes(.SetQuery("kernel")))
+        assert shows(r, notes_tab(["notes-list", "notes-empty", "notes-clear-search"]))
+        press(mut r, notes_tab(["notes-list", "notes-empty", "notes-clear-search"]))
+        assert r.screen.app.notes.query == ""
+        assert !shows(r, notes_tab(["notes-bar", "notes-search-box", "notes-search-clear"]))
+        // The newest row opens that note.
+        press(mut r, notes_tab(["notes-list", "note-row-0"]))
+        let .Some(d) = r.screen.app.notes.editor else {
+            assert false
+            return
+        }
+        assert d.id == .Some("n-new")
+        assert d.title == "Span"
+    }
+}

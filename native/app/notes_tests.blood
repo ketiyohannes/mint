@@ -1,0 +1,397 @@
+namespace mint.app
+
+// The notebook: the note editor's saving, the glossary, reference sheets, reviews, record
+// corrections, and the exports that follow every change.
+
+/// The editor's note writes queued so far, as (write count, notes written).
+priv fn notes_writes(s: State) -> Vec<(u64, Vec<mint.model.NoteDoc>)> {
+    let out: Vec<(u64, Vec<mint.model.NoteDoc>)> = []
+    for r in s.outbox {
+        if r is .Io(.Exports(.SaveNotes { write, file: .Notes(list), .. })) {
+            out.push((write, list.clone()))
+        }
+    }
+    out
+}
+
+/// The `SaveDue` timers an update asked for, as (delay in ms, edit).
+priv fn notes_save_timers(mut cmds: ui.Cmds<Msg>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    cmds.drain { move e =>
+        if e is .After { delay_ns, msg: .Notes(.SaveDue(edit)) } {
+            out.push((delay_ns / 1_000_000, edit))
+        }
+    }
+    out
+}
+
+priv fn notes_export_timers(mut cmds: ui.Cmds<Msg>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    cmds.drain { move e =>
+        if e is .After { delay_ns, msg: .Exports(.Due { change, .. }) } {
+            out.push((delay_ns / 1_000_000, change))
+        }
+    }
+    out
+}
+
+priv fn notes_of(s: State) -> Vec<mint.model.NoteDoc> {
+    let i = s.open_class_index() ?? 0
+    s.loaded[i].state.notes.clone()
+}
+
+priv fn notes_draft(s: State) -> NoteDraft {
+    s.notes.editor.clone() ?? NoteDraft { class_id: "", id: .None, kind: .Note, title: "", body: "" }
+}
+
+priv fn notes_body(html: str, first: str) -> Msg {
+    .Notes(.EditBody { html: html.clone(), first_line: first.clone(), empty: false })
+}
+
+test "a new note saves 600 ms after the last change, once, and says Saved when written" {
+    let s = importing_class()
+    send_now(mut s, .Notes(.NewNote))
+    assert notes_draft(s).status == .Idle && notes_draft(s).id.is_none()
+    let c1: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, .Notes(.EditTitle("Eigen in my words")), mut c1)
+    assert notes_save_timers(mut c1) == [(600, 1)]
+    let c2: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, notes_body("<p>Eigenvectors <strong>stretch</strong>.</p>", "Eigenvectors stretch."), mut c2)
+    assert notes_save_timers(mut c2) == [(600, 2)]
+    // The first timer is stale: only the last change's timer saves.
+    send_now(mut s, .Notes(.SaveDue(1)))
+    assert notes_writes(s).is_empty() && notes_of(s).is_empty()
+    send_now(mut s, .Notes(.SaveDue(2)))
+    let writes = notes_writes(s)
+    assert writes.len() == 1
+    let (write, list) = writes[0].clone()
+    assert write == 1 && list.len() == 1
+    assert list[0].title == "Eigen in my words" && list[0].format == .Some(.Html) && list[0].authored_by == .Learner
+    assert list[0].body == "<p>Eigenvectors <strong>stretch</strong>.</p>"
+    assert notes_draft(s).status == .Saving && notes_draft(s).id == .Some(list[0].id.clone())
+    let class_id = s.open_class_id.clone() ?? ""
+    send_now(mut s, .Notes(.Written { class_id, write: 1, error: .None }))
+    assert notes_draft(s).status == .Saved
+    // A later save of the same note updates it rather than adding another.
+    let _ = std.mem.replace(mut s.outbox, [])
+    send_now(mut s, notes_body("<p>Changed</p>", "Changed"))
+    send_now(mut s, .Notes(.SaveDue(3)))
+    assert notes_of(s).len() == 1 && notes_of(s)[0].body == "<p>Changed</p>"
+}
+
+test "a blank new note is not kept, and leaving it closes at once" {
+    let s = importing_class()
+    send_now(mut s, .Notes(.NewNote))
+    send_now(mut s, .Notes(.EditBody { html: "<p></p>", first_line: "", empty: true }))
+    send_now(mut s, .Notes(.Back))
+    assert s.notes.editor.is_none()
+    assert notes_writes(s).is_empty() && notes_of(s).is_empty()
+}
+
+test "an untitled note takes its first line, and a stored Untitled opens with a blank title" {
+    let s = importing_class()
+    send_now(mut s, .Notes(.NewNote))
+    send_now(mut s, notes_body("<p>First line here</p><p>more</p>", "First line here"))
+    send_now(mut s, .Notes(.SaveDue(1)))
+    assert notes_of(s)[0].title == "First line here"
+    send_now(mut s, .Notes(.NewNote))
+    send_now(mut s, .Notes(.EditTitle("   ")))
+    send_now(mut s, .Notes(.EditBody { html: "<p><span data-math=\"\"></span></p>", first_line: "", empty: false }))
+    send_now(mut s, .Notes(.SaveDue(2)))
+    let untitled = notes_of(s)[1].clone()
+    assert untitled.title == UNTITLED
+    send_now(mut s, .Notes(.OpenNote(untitled.id.clone())))
+    assert notes_draft(s).title == "" && notes_draft(s).id == .Some(untitled.id.clone())
+}
+
+test "back saves what changed and closes once it is written" {
+    let s = importing_class()
+    let class_id = s.open_class_id.clone() ?? ""
+    send_now(mut s, .Notes(.NewNote))
+    send_now(mut s, .Notes(.EditTitle("Quick")))
+    send_now(mut s, .Notes(.Back))
+    // Saved on leaving, without waiting for the timer.
+    assert notes_of(s).len() == 1 && notes_draft(s).closing
+    send_now(mut s, .Notes(.Written { class_id, write: 1, error: .None }))
+    assert s.notes.editor.is_none()
+}
+
+test "a failed save says Not saved, keeps the changes, and asks before leaving; leaving restores what was written" {
+    let s = importing_class()
+    let class_id = s.open_class_id.clone() ?? ""
+    send_now(mut s, .Notes(.NewNote))
+    send_now(mut s, .Notes(.EditTitle("Kept")))
+    send_now(mut s, .Notes(.SaveDue(1)))
+    send_now(mut s, .Notes(.Written { class_id: class_id.clone(), write: 1, error: .None }))
+    send_now(mut s, .Notes(.EditTitle("Lost")))
+    send_now(mut s, .Notes(.SaveDue(2)))
+    send_now(mut s, .Notes(.Written { class_id: class_id.clone(), write: 2, error: .Some("Something went wrong: disk full") }))
+    assert notes_draft(s).status == .Error && notes_draft(s).dirty
+    assert s.toasts.any { t => t.kind == .Error && t.text == "Something went wrong: disk full" }
+    // Back tries once more; that fails too, so it asks.
+    send_now(mut s, .Notes(.Back))
+    send_now(mut s, .Notes(.Written { class_id: class_id.clone(), write: 3, error: .Some("Something went wrong: disk full") }))
+    assert notes_draft(s).ask_leave && s.notes.editor.is_some()
+    send_now(mut s, .Notes(.StayInNote))
+    assert !notes_draft(s).ask_leave && notes_draft(s).title == "Lost"
+    send_now(mut s, .Notes(.Back))
+    send_now(mut s, .Notes(.Written { class_id: class_id.clone(), write: 4, error: .Some("Something went wrong: disk full") }))
+    let _ = std.mem.replace(mut s.outbox, [])
+    send_now(mut s, .Notes(.LeaveUnsaved))
+    assert s.notes.editor.is_none()
+    assert notes_of(s).len() == 1 && notes_of(s)[0].title == "Kept"
+    assert notes_writes(s).len() == 1
+}
+
+test "a failed write of a note through the real store comes back as Not saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all(FOLDER)?
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.NewCourseFromFolder(FOLDER))
+        let class_id = d.state.open_class_id.clone() ?? ""
+        d.send(.Notes(.NewNote))
+        d.send(.Notes(.EditTitle("On disk")))
+        d.send(.Notes(.SaveDue(1)))
+        assert notes_draft(d.state).status == .Saved
+        let path = std.path.join(std.path.join(data().class_path(class_id)?, "state"), "notes.json")
+        assert std.sys.Fs.read_text(path)?.contains("\"title\": \"On disk\"")
+        // A folder where the file goes: the next write fails.
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.make_dir_all(path)?
+        d.send(.Notes(.EditTitle("Not on disk")))
+        d.send(.Notes(.SaveDue(2)))
+        assert notes_draft(d.state).status == .Error
+        assert d.state.toasts.any { t => t.kind == .Error && t.text.starts_with(UNEXPECTED_PREFIX) }
+    }
+}
+
+test "deleting the open note removes it; deleting a new one just closes" {
+    let s = importing_class()
+    send_now(mut s, .Notes(.NewNote))
+    send_now(mut s, .Notes(.EditTitle("Gone soon")))
+    send_now(mut s, .Notes(.SaveDue(1)))
+    assert notes_of(s).len() == 1
+    send_now(mut s, .Notes(.DeleteOpen))
+    assert s.notes.editor.is_none() && notes_of(s).is_empty()
+    send_now(mut s, .Notes(.NewNote))
+    send_now(mut s, .Notes(.DeleteOpen))
+    assert s.notes.editor.is_none()
+}
+
+test "a tutor draft becomes the learner's once its body is edited" {
+    let s = importing_class()
+    let i = s.open_class_index() ?? 0
+    s.loaded[i].state.notes.push(mint.model.NoteDoc { id: "note_draft00001", class_id: s.loaded[i].meta.id.clone(), kind: .Reference, title: "Sheet", body: "## Key", format: .None, authored_by: .TutorDraft, created_at: "a", updated_at: "a" })
+    send_now(mut s, .Notes(.OpenNote("note_draft00001")))
+    assert notes_draft(s).kind == .Reference && notes_draft(s).body == ""
+    send_now(mut s, notes_body("<h2>Key</h2><p>mine</p>", "Key"))
+    send_now(mut s, .Notes(.SaveDue(1)))
+    let note = notes_of(s)[0].clone()
+    assert note.authored_by == .Learner && note.kind == .Reference && note.format == .Some(.Html) && note.title == "Sheet"
+}
+
+test "the search box clears and asks for the caret back" {
+    let s = importing_class()
+    send_now(mut s, .Notes(.SetQuery("stretch")))
+    assert s.notes.query == "stretch"
+    let before = s.notes.search_focus
+    send_now(mut s, .Notes(.ClearQuery))
+    assert s.notes.query == "" && s.notes.search_focus == before + 1
+}
+
+test "toolbar commands queue for the view until it applies them; the link field adds https" {
+    let s = importing_class()
+    send_now(mut s, .Notes(.NewNote))
+    send_now(mut s, .Notes(.Format(.Mark(.Bold))))
+    send_now(mut s, .Notes(.ToggleLink))
+    assert s.notes.view.linking == .Some("")
+    send_now(mut s, .Notes(.SetLinkDraft(" example.com/a ")))
+    send_now(mut s, .Notes(.ApplyLink))
+    assert s.notes.view.linking.is_none()
+    let (pending, sent) = pending_commands(s.notes)
+    assert pending == [NoteCommand.Mark(.Bold), NoteCommand.Link { href: "https://example.com/a", text: "example.com/a" }]
+    send_now(mut s, .Notes(.Applied(sent)))
+    assert pending_commands(s.notes).0.is_empty()
+    // In a link, the button removes it.
+    send_now(mut s, .Notes(.ViewState { active: NOTE_ACTIVE_LINK, can_undo: true, can_redo: false }))
+    send_now(mut s, .Notes(.ToggleLink))
+    assert pending_commands(s.notes).0 == [NoteCommand.Unlink]
+    send_now(mut s, .Notes(.MathSelected(.Some("x^2"))))
+    send_now(mut s, .Notes(.SetMathSource("x^3")))
+    send_now(mut s, .Notes(.LeaveMath))
+    assert s.notes.view.math.is_none()
+    assert pending_commands(s.notes).0 == [NoteCommand.Unlink, NoteCommand.SetMath("x^3"), NoteCommand.LeaveMath]
+}
+
+test "exports follow 400 ms after the last change, once, and on quit" {
+    let s = importing_class()
+    let class_id = s.open_class_id.clone() ?? ""
+    let c1: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, .Notes(.NewNote), mut c1)
+    update(mut s, .Notes(.EditTitle("A")), mut c1)
+    update(mut s, .Notes(.SaveDue(1)), mut c1)
+    let c2: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, .Notes(.EditTitle("B")), mut c2)
+    update(mut s, .Notes(.SaveDue(2)), mut c2)
+    assert notes_export_timers(mut c1) == [(400, 1)]
+    assert notes_export_timers(mut c2) == [(400, 2)]
+    let _ = std.mem.replace(mut s.outbox, [])
+    send_now(mut s, .Exports(.Due { class_id: class_id.clone(), change: 1 }))
+    assert !s.outbox.any { r => r is .Io(.Exports(.Write { .. })) }
+    send_now(mut s, .Exports(.Due { class_id: class_id.clone(), change: 2 }))
+    let found = false
+    for r in s.outbox {
+        if r is .Io(.Exports(.Write { set, .. })) {
+            found = set.files.any { f => f.path.starts_with("notes/b-") }
+        }
+    }
+    assert found
+    // Quitting writes what is still waiting, and nothing twice.
+    let _ = std.mem.replace(mut s.outbox, [])
+    send_now(mut s, .Notes(.EditTitle("C")))
+    send_now(mut s, .Notes(.SaveDue(3)))
+    let _ = std.mem.replace(mut s.outbox, [])
+    s.flush_exports()
+    assert s.outbox.len() == 1 && s.outbox.any { r => r is .Io(.Exports(.Write { .. })) }
+    let _ = std.mem.replace(mut s.outbox, [])
+    send_now(mut s, .Exports(.Due { class_id, change: 3 }))
+    assert s.outbox.is_empty()
+}
+
+test "a removed note's export file goes away" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all(FOLDER)?
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.NewCourseFromFolder(FOLDER))
+        let class_id = d.state.open_class_id.clone() ?? ""
+        let folder = data().class_path(class_id)?
+        d.send(.Notes(.NewNote))
+        d.send(.Notes(.EditTitle("Eigen")))
+        d.send(.Notes(.SaveDue(1)))
+        d.state.flush_exports()
+        d.send(.FlushPrefs)
+        let id = notes_of(d.state)[0].id.clone()
+        let file = std.path.join(folder, "notes/eigen-${id[id.len() - 6..id.len()]}.md")
+        assert std.sys.Fs.read_text(file)? == "# Eigen\n\n\n"
+        assert std.sys.Fs.read_text(std.path.join(folder, "GLOSSARY.md"))?.ends_with("## Terms\n\n(none yet)\n")
+        d.send(.Notes(.DeleteOpen))
+        d.state.flush_exports()
+        d.send(.FlushPrefs)
+        assert !std.sys.Fs.exists(file)?
+    }
+}
+
+test "a term joins the glossary only once the tutor accepts the learner's definition" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all(FOLDER)?
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.NewCourseFromFolder(FOLDER))
+        d.send(.Notes(.ProposeTerm { term: "  ", definition: "x", anchor: .None }))
+        assert (d.state.notes.term ?? TermCheck { term: "", checking: true, accepted: true, feedback: "" }).feedback == TERM_MISSING_MESSAGE
+        d.send(.Notes(.ProposeTerm { term: "eigenvalue", definition: "a scale", anchor: .None }))
+        let short = d.state.notes.term.clone() ?? TermCheck { term: "", checking: true, accepted: true, feedback: "" }
+        assert !short.accepted && !short.checking && short.feedback == "Try a fuller definition of \"eigenvalue\": say what it is, not just an example."
+        let anchor = mint.model.Anchor.Source { source_id: "src_111111111111", section_label: "6.1", ranges: [], quote: "eigenvalue" }
+        d.send(.Notes(.ProposeTerm { term: " eigenvalue ", definition: " the factor by which an eigenvector is scaled ", anchor: .Some(anchor) }))
+        let ok = d.state.notes.term.clone() ?? TermCheck { term: "", checking: true, accepted: false, feedback: "" }
+        assert ok.accepted && ok.feedback == "That matches your materials. Added in your words."
+        let i = d.state.open_class_index() ?? 0
+        let g = d.state.loaded[i].state.glossary.clone()
+        assert g.len() == 1 && g[0].term == "eigenvalue" && g[0].definition == "the factor by which an eigenvector is scaled"
+        assert g[0].source_ref == .Some(mint.model.SourceRef { source_id: "src_111111111111", section: "6.1", note: .None })
+        assert d.state.toasts.any { t => t.kind == .Info && t.text == "\"eigenvalue\" added to your glossary." }
+        d.send(.Notes(.ProposeTerm { term: "EIGENVALUE", definition: "again and again and again", anchor: .None }))
+        assert (d.state.notes.term ?? ok).feedback == "\"EIGENVALUE\" is already in your glossary."
+        d.send(.Notes(.UpdateTerm { id: g[0].id.clone(), term: .Some("  "), definition: .Some("A scale factor."), avoid: .Some([" size ", "", "a", "b", "c", "d", "e", "f"]) }))
+        let edited = d.state.loaded[i].state.glossary[0].clone()
+        assert edited.term == "eigenvalue" && edited.definition == "A scale factor." && edited.avoid == ["size", "a", "b", "c", "d", "e"]
+        d.send(.Notes(.RemoveTerm(g[0].id.clone())))
+        assert d.state.loaded[i].state.glossary.is_empty()
+    }
+}
+
+test "reference drafts come from the tutor below independence level 2 and are refused above" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all(FOLDER)?
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.NewCourseFromFolder(FOLDER))
+        d.send(.Notes(.DraftReference(.None)))
+        let notes = notes_of(d.state)
+        assert notes.len() == 1 && notes[0].kind == .Reference && notes[0].authored_by == .TutorDraft && notes[0].format.is_none()
+        assert notes[0].title.ends_with(": reference") && notes[0].body.contains("## Pitfalls")
+        let i = d.state.open_class_index() ?? 0
+        d.state.loaded[i].independence.level = 2
+        d.send(.Notes(.DraftReference(.None)))
+        assert d.state.toasts.any { t => t.text == REFERENCE_LEVEL_MESSAGE }
+        assert notes_of(d.state).len() == 1
+    }
+}
+
+test "a note review keeps the tutor's words; a blank or missing note is refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all(FOLDER)?
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.NewCourseFromFolder(FOLDER))
+        d.send(.Notes(.ReviewNote("note_nothere0001")))
+        assert d.state.toasts.any { t => t.text == NOTE_GONE_MESSAGE }
+        d.send(.Notes(.NewNote))
+        d.send(.Notes(.EditTitle("Mine")))
+        d.send(.Notes(.SaveDue(1)))
+        let id = notes_of(d.state)[0].id.clone()
+        d.send(.Notes(.ReviewNote(id.clone())))
+        assert d.state.toasts.any { t => t.text == REVIEW_EMPTY_MESSAGE }
+        d.send(.Notes(.EditBody { html: "<p>Eigen means own.</p>", first_line: "Eigen means own.", empty: false }))
+        d.send(.Notes(.SaveDue(2)))
+        d.send(.Notes(.ReviewNote(id.clone())))
+        let review = d.state.notes.review.clone() ?? NoteReview { note_id: "", text: "", done: false }
+        assert review.note_id == id && review.done && review.text.starts_with("This is a good start")
+    }
+}
+
+test "a side chat becomes a note to finish in the learner's own words" {
+    let s = importing_class()
+    let i = s.open_class_index() ?? 0
+    s.loaded[i].state.threads.push(mint.model.Thread {
+        id: "thr_side00000001",
+        class_id: s.loaded[i].meta.id.clone(),
+        anchor: .Source { source_id: "src_1", section_label: "6.1", ranges: [], quote: "only stretches" },
+        title: "only stretches",
+        messages: [
+            mint.model.ThreadMessage { id: "m1", role: .User, text: "Why?", at: "a", rung: .None, error: .None, widget: .None },
+            mint.model.ThreadMessage { id: "m2", role: .Tutor, text: "Because.", at: "a", rung: .None, error: .None, widget: .None },
+        ],
+        rung: 4,
+        pinned: false,
+        session_id: .None,
+        item_id: .None,
+        created_at: "a",
+        updated_at: "a",
+    })
+    send_now(mut s, .Notes(.FromThread("thr_side00000001")))
+    let note = notes_of(s)[0].clone()
+    assert note.title == "only stretches" && note.format.is_none()
+    assert note.body == "> only stretches\n\n**Me:** Why?\n\n**Tutor:** Because.\n\n## In my own words\n\n"
+    assert s.toasts.any { t => t.text == NOTE_FROM_THREAD_MESSAGE }
+    send_now(mut s, .Notes(.FromThread("thr_gone")))
+    assert s.toasts.any { t => t.text == THREAD_GONE_MESSAGE }
+}
+
+test "a record is superseded by a corrected one, once" {
+    let s = importing_class()
+    let i = s.open_class_index() ?? 0
+    s.loaded[i].state.records.push(mint.model.LearningRecord { id: "lr_old000000001", number: 3, slug: "old", title: "Old", body: "b", evidence: "e", kind: .Misconception, topic_id: .Some("t1"), session_id: .None, superseded_by: .None, created_at: "a" })
+    send_now(mut s, .Notes(.SupersedeRecord { record_id: "lr_old000000001", title: " ", body: "x" }))
+    assert s.toasts.any { t => t.text == RECORD_MISSING_MESSAGE }
+    send_now(mut s, .Notes(.SupersedeRecord { record_id: "lr_old000000001", title: "Corrected", body: "Now right." }))
+    let records = s.loaded[i].state.records.clone()
+    assert records.len() == 2
+    assert records[1].number == 4 && records[1].evidence == "Supersedes LR-0003." && records[1].kind == .Misconception && records[1].topic_id == .Some("t1")
+    assert records[0].superseded_by == .Some(records[1].id.clone())
+    send_now(mut s, .Notes(.SupersedeRecord { record_id: "lr_old000000001", title: "Again", body: "x" }))
+    assert s.toasts.any { t => t.text == RECORD_SUPERSEDED_MESSAGE }
+}

@@ -1,3 +1,165 @@
 namespace mint.jobs
 
-// Note review, reference and glossary jobs. Owned by U8.
+// Note review, reference sheet and glossary jobs (`src/main/jobs/index.ts:675-764`).
+
+/// A glossary check after the code check.
+@derive(std.Eq, Show)
+pub struct GlossaryCheck {
+    pub accepted: bool,
+    pub feedback: str,
+    /// The tightened definition when accepted; the learner's own text otherwise.
+    pub definition: str,
+    /// At most six looser synonyms to avoid, trimmed and non-empty.
+    pub avoid: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct GlossaryCheckOut {
+    accepted: bool,
+    feedback: str,
+    definition: str,
+    avoid: Vec<str>,
+}
+
+priv fn glossary_check_schema() -> str {
+    object_of([("accepted", bool_type()), ("feedback", string_type()), ("definition", string_type()), ("avoid", array_of(string_type()))])
+}
+
+/// Asks whether the learner's own definition of `term` is right per their materials. `context` is
+/// where they met it (a quoted passage and its section), or empty.
+pub fn build_glossary_check(ctx: ClassContext, term: str, definition: str, context: str) -> mint.agent.JobRequest {
+    let access = read_sources(ctx, [])
+    let instructions = """
+        ${tutor([.Glossary])}
+
+        Your job now: the learner wants to add a term to their glossary, defined in their own words. A term is added only when the learner understands it.
+        - accepted: true only if the definition is correct per their materials (minor wording issues are fine).
+        - feedback: one or two sentences. If not accepted, say what is off and cite where to check with [[cite:...]], without giving the definition away.
+        - definition: if accepted, a tightened version that keeps the learner's own wording (1 or 2 sentences, says what the term IS). If not accepted, return their text unchanged.
+        - avoid: looser synonyms to avoid (may be empty).
+        """
+    let where_met = if context.is_empty() { "" } else { "Where they met it: ${context}\n" }
+    let prompt = "${describe_class(ctx, false, false)}\n\nTerm: ${term}\nLearner's definition: ${definition}\n${where_met}\nCheck it now."
+    mint.agent.JobRequest {
+        purpose: "glossary-check",
+        system: system_blocks(instructions.trim_end(), access, prompt),
+        prompt: prompt.clone(),
+        schema: .Some(glossary_check_schema()),
+        effort: .Low,
+        tools: access.tools.clone(),
+        demo: demo_glossary_check(term, definition),
+    }
+}
+
+/// The check with the code rules: feedback cut to size, the definition trimmed, and at most six
+/// non-empty words to avoid.
+pub fn decode_glossary_check(text: str) -> GlossaryCheck fails { JobError } {
+    let out = parse<GlossaryCheckOut>(text)?
+    let avoid: Vec<str> = []
+    for a in out.avoid {
+        let t = a.trim()
+        if !t.is_empty() && avoid.len() < 6 {
+            avoid.push(take_chars(t, 120))
+        }
+    }
+    GlossaryCheck { accepted: out.accepted, feedback: take_chars(out.feedback.trim(), 1500), definition: take_chars(out.definition.trim(), 1200), avoid }
+}
+
+/// Accepted once the definition has six words or more (`demo.glossaryCheck`).
+priv fn demo_glossary_check(term: str, definition: str) -> str {
+    let ok = words(definition) >= 6
+    let feedback = if ok { "That matches your materials. Added in your words." } else { "Try a fuller definition of \"${term}\": say what it is, not just an example." }
+    std.json.encode(GlossaryCheckOut { accepted: ok, feedback, definition: definition.trim(), avoid: [] })
+}
+
+/// A reference sheet the tutor drafted.
+@derive(std.Json, std.Eq, Show)
+pub struct ReferenceDraft {
+    pub title: str,
+    pub body: str,
+}
+
+priv fn reference_draft_schema() -> str {
+    object_of([("title", string_type()), ("body", string_type())])
+}
+
+/// A one-page reference sheet on `topic`, or on the class so far when there is none.
+pub fn build_reference_draft(ctx: ClassContext, topic: Option<mint.model.Topic>) -> mint.agent.JobRequest {
+    let planned: Vec<mint.model.SourceRef> = if topic is .Some(t) { t.sources.clone() } else { [] }
+    let access = read_sources(ctx, planned)
+    let instructions = """
+        ${tutor([.Reference, .Glossary])}
+
+        Your job now: draft a one-page reference sheet (markdown): the compressed essence for quick review later, not a lesson. Use the learner's glossary terms, short definitions, key formulas or steps, one tiny worked example, and common pitfalls. Every key claim cites the materials with [[cite:...]]. At most ~350 words. The learner will edit it into their own words.
+        """
+    let focus = if topic is .Some(t) { describe_topic(ctx, t) } else { "Cover the class so far (mastered and in-progress topics)." }
+    let prompt = "${describe_class(ctx, false, true)}\n\n${focus}\n\nDraft it now."
+    mint.agent.JobRequest {
+        purpose: "reference-draft",
+        system: system_blocks(instructions.trim_end(), access, prompt),
+        prompt: prompt.clone(),
+        schema: .Some(reference_draft_schema()),
+        effort: .Medium,
+        tools: access.tools.clone(),
+        demo: demo_reference(ctx, topic),
+    }
+}
+
+/// The draft with its title trimmed and cut to 160 characters (`Reference` when blank). A blank
+/// body is no sheet and fails `Unusable`.
+pub fn decode_reference_draft(text: str) -> ReferenceDraft fails { JobError } {
+    let out = parse<ReferenceDraft>(text)?
+    if out.body.trim().is_empty() {
+        fail unusable("The reference sheet came back empty. Try again.")
+    }
+    let title = take_chars(out.title.trim(), 160)
+    ReferenceDraft { title: if title.is_empty() { "Reference" } else { title }, body: take_chars(out.body, 400000) }
+}
+
+priv fn demo_reference(ctx: ClassContext, topic: Option<mint.model.Topic>) -> str {
+    let title = if topic is .Some(t) { "${t.title}: reference" } else { "${ctx.meta.title}: reference" }
+    let terms: Vec<str> = []
+    for g in ctx.glossary {
+        terms.push("- **${g.term}**: ${g.definition}")
+    }
+    let terms_text = if terms.is_empty() { "- (add terms as you master them)" } else { std.text.join(terms, "\n") }
+    let objective = if topic is .Some(t) { t.objective.clone() } else { "The core ideas of this class." }
+    let body = "## Key ideas\n- ${objective}\n\n## Terms\n${terms_text}\n\n## Pitfalls\n- Confusing the idea with a nearby one: say how they differ.\n\n_Draft by the tutor. Rewrite it in your own words._"
+    std.json.encode(ReferenceDraft { title, body })
+}
+
+priv fn note_kind_text(kind: mint.model.NoteKind) -> str {
+    match kind {
+        .Note => "note",
+        .Reference => "reference",
+    }
+}
+
+/// A streamed review of the learner's own note or reference sheet: what is accurate, what is
+/// off, and one thing worth adding, without rewriting it.
+pub fn build_note_review(ctx: ClassContext, note: mint.model.NoteDoc) -> mint.agent.JobRequest {
+    let access = read_sources(ctx, [])
+    let instructions = """
+        ${tutor([.Reference])}
+
+        Your job now: review the learner's own note or reference sheet. Do not rewrite it. In at most 150 words: what is accurate, anything wrong or imprecise (cite where to check), and one thing worth adding. They will make the edits.
+        """
+    let prompt = "${describe_class(ctx, false, false)}\n\nTheir ${note_kind_text(note.kind)} \"${note.title}\":\n\n${note.body}"
+    mint.agent.JobRequest {
+        purpose: "note-review",
+        system: system_blocks(instructions.trim_end(), access, prompt),
+        prompt: prompt.clone(),
+        effort: .Low,
+        stream: true,
+        tools: access.tools.clone(),
+        demo: demo_note_review(note),
+    }
+}
+
+priv fn demo_note_review(note: mint.model.NoteDoc) -> str {
+    if words(note.body) < 20 {
+        "This is a good start, but it is short. Add the reason behind the main idea and one example, in your own words."
+    } else {
+        "This reads accurately and is in your own words. One thing worth adding: a short example that shows the idea at work, and where in your materials it comes from."
+    }
+}

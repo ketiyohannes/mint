@@ -1,0 +1,316 @@
+namespace mint.ui
+
+// The note editor end to end: Blood draws the editor headless, the AppKit note view lives in an
+// unshown window, and the view is driven as a learner would, through the toolbar's commands and
+// the keyboard. What the view writes back is the original's HTML.
+
+priv fn notes_screen(body: str, seq: u64) -> Screen {
+    let s = Screen.new(mint.app.State.new(std.time.Timestamp { ns: 0 }), false, "/data")
+    s.app.settings.theme = .Light
+    // A note is open only in a class, which only opens once boot is in.
+    s.app.booted = true
+    s.app.notes.editor = .Some(mint.app.NoteDraft { class_id: "c1", id: .None, kind: .Note, title: "", body: body.clone(), load_seq: seq })
+    s
+}
+
+priv fn notes_draw_editor(s: Screen, mut v: ui.View<Msg>) {
+    let f = frame_of(s)
+    v.col("root", ui.Box { w: .Fixed(600.0), h: .Fixed(700.0) }) { mut v =>
+        if s.app.notes.editor is .Some(d) {
+            note_editor(s, f, d, 600.0, mut v)
+        }
+    }
+}
+
+/// One window turn for the editor: draw, place the view, sync it. App messages are applied;
+/// the rest are returned.
+priv fn notes_turn(mut s: Screen, handle: u64) -> Vec<Msg> needs { mint.platform.NativeHost, NoteHost } {
+    let scene = ui.Scene.open<Msg>(8192, 700.0, 800.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, notes_draw_editor)
+    let placements: Vec<ui.engine.SurfacePlacement> = []
+    for p in scene.surfaces() {
+        placements.push(p)
+    }
+    let _ = mint.platform.place_surfaces(handle, placements.view_of())
+    let others: Vec<Msg> = []
+    let ms = note_turn(scene, handle, s, "assets/fonts")
+    for m in move ms {
+        match move m {
+            .App(a) => notes_send(mut s, move a),
+            other => others.push(other),
+        }
+    }
+    others
+}
+
+priv fn notes_send(mut s: Screen, move m: mint.app.Msg) {
+    let c: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, Msg.App(m), mut c)
+}
+
+/// The toolbar pressed: the command goes to the view on the next turn.
+priv fn notes_format(mut s: Screen, handle: u64, move cmd: mint.app.NoteCommand) needs { mint.platform.NativeHost, NoteHost } {
+    notes_send(mut s, .Notes(.Format(cmd)))
+    let _ = notes_turn(mut s, handle)
+    let _ = NoteHost.settle()
+}
+
+priv fn notes_body(s: Screen) -> str {
+    if s.app.notes.editor is .Some(d) { d.body.clone() } else { "" }
+}
+
+priv fn notes_type(handle: u64, text: str) needs { NoteHost } {
+    assert NoteHost.type_text(handle, mint.platform.SLOT_NOTE, std.bytes.of_str(text).view_of()) == 1
+}
+
+priv fn notes_key(handle: u64, key: u32) needs { NoteHost } {
+    assert NoteHost.key(handle, mint.platform.SLOT_NOTE, key, 0) == 1
+}
+
+priv fn notes_task_item(checked: bool, text: str) -> str {
+    let ticked = if checked { " checked=\"checked\"" } else { "" }
+    "<li data-checked=\"$checked\" data-type=\"taskItem\"><label><input type=\"checkbox\"$ticked><span></span></label><div><p>$text</p></div></li>"
+}
+
+priv fn notes_math_html(latex: str) -> str {
+    "<span latex=\"$latex\" display=\"false\" data-math=\"\" data-latex=\"$latex\" data-display=\"false\">$latex</span>"
+}
+
+/// A new, empty note in a fresh unshown window, its view mounted and focused.
+priv fn notes_open(handle: u64) -> Screen needs { mint.platform.NativeHost, NoteHost } {
+    assert mint.platform.NativeHost.offscreen(handle, 700.0, 800.0) == 1
+    let s = notes_screen("", 1)
+    let _ = notes_turn(mut s, handle)
+    assert NoteHost.focus(handle, mint.platform.SLOT_NOTE) == 1
+    s
+}
+
+test "every body the original's editor writes goes through the view and comes back byte for byte" {
+    provide { mint.platform.NativeHost, NoteHost, std.mem.Arena } {
+        let handle: u64 = 5801
+        assert mint.platform.NativeHost.offscreen(handle, 700.0, 800.0) == 1
+        let s = notes_screen("", 1)
+        let seq: u64 = 1
+        for html in note_fixture_round_trip() {
+            seq += 1
+            s.app.notes.editor = .Some(mint.app.NoteDraft { class_id: "c1", id: .None, kind: .Note, title: "", body: html.clone(), load_seq: seq })
+            let _ = notes_turn(mut s, handle)
+            assert NoteHost.loaded(handle, mint.platform.SLOT_NOTE) == seq
+            let .Some(lines) = read_note(handle, mint.platform.SLOT_NOTE) else {
+                assert false
+                return
+            }
+            assert note_html(note_from_lines(lines)) == html
+        }
+        // Loading is not an edit: nothing is saved by opening a note.
+        assert notes_body(s) == note_fixture_round_trip()[note_fixture_round_trip().len() - 1]
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "a stored Markdown note opens converted, and opening is no edit" {
+    provide { mint.platform.NativeHost, NoteHost, std.mem.Arena } {
+        let handle: u64 = 5802
+        assert mint.platform.NativeHost.offscreen(handle, 700.0, 800.0) == 1
+        let s = notes_screen("", 1)
+        let note = mint.model.NoteDoc { id: "n1", class_id: "c1", kind: .Note, title: "Md", body: "## In my own words\n\n- one\n- two", authored_by: .Learner, created_at: "", updated_at: "" }
+        s.app.notes.editor = .Some(mint.app.NoteDraft { class_id: "c1", id: .Some("n1"), kind: .Note, title: "Md", body: "", load_seq: 1, saved: .Some(note) })
+        let _ = notes_turn(mut s, handle)
+        let .Some(lines) = read_note(handle, mint.platform.SLOT_NOTE) else {
+            assert false
+            return
+        }
+        assert note_html(note_from_lines(lines)) == "<h2>In my own words</h2><ul><li><p>one</p></li><li><p>two</p></li></ul>"
+        assert notes_body(s) == ""
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "typing reaches the body as HTML; $...$ becomes a formula and prices stay text" {
+    provide { mint.platform.NativeHost, NoteHost, std.mem.Arena } {
+        let handle: u64 = 5803
+        let s = notes_open(handle)
+        notes_type(handle, "Energy is $$E=mc^2$$ and $$5 or $$10")
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s) == "<p>Energy is ${notes_math_html("E=mc^2")} and $$5 or $$10</p>"
+        let .Some(d) = s.app.notes.editor.clone() else {
+            assert false
+            return
+        }
+        assert d.first_line == "Energy is $$E=mc^2$$ and $$5 or $$10" && !d.empty && d.dirty
+        // A display formula from $$...$$.
+        notes_type(handle, " then $$$$x+1$$$$")
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s).contains("<span latex=\"x+1\" display=\"true\" data-math=\"\" data-latex=\"x+1\" data-display=\"true\">x+1</span>")
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "marks and headings come from the toolbar, show as active, and undo takes them back" {
+    provide { mint.platform.NativeHost, NoteHost, std.mem.Arena } {
+        let handle: u64 = 5804
+        let s = notes_open(handle)
+        notes_type(handle, "Bold words")
+        let _ = notes_turn(mut s, handle)
+        assert NoteHost.select(handle, mint.platform.SLOT_NOTE, 0, 4) == 1
+        notes_format(mut s, handle, .Mark(.Bold))
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s) == "<p><strong>Bold</strong> words</p>"
+        assert (s.app.notes.view.active & NOTE_MARK_BOLD) != 0 && s.app.notes.view.can_undo
+        // Commands the view applied are dropped from the queue.
+        assert s.app.notes.view.commands.is_empty() && s.app.notes.view.applied == s.app.notes.view.sent
+        notes_format(mut s, handle, .Heading(2))
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s) == "<h2><strong>Bold</strong> words</h2>"
+        assert (s.app.notes.view.active & NOTE_ACTIVE_H2) != 0
+        notes_format(mut s, handle, .Mark(.Italic))
+        notes_format(mut s, handle, .Mark(.Highlight))
+        notes_format(mut s, handle, .Mark(.Sub))
+        notes_format(mut s, handle, .Mark(.Sup))
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s) == "<h2><strong><em><mark><sub><sup>Bold</sup></sub></mark></em></strong> words</h2>"
+        notes_format(mut s, handle, .ClearFormatting)
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s) == "<p>Bold words</p>"
+        notes_format(mut s, handle, .Undo)
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s) == "<h2><strong><em><mark><sub><sup>Bold</sup></sub></mark></em></strong> words</h2>"
+        notes_format(mut s, handle, .Align(.Center))
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s).starts_with("<h2 style=\"text-align: center;\">") && (s.app.notes.view.active & NOTE_ACTIVE_CENTER) != 0
+        // Code takes no other mark.
+        notes_format(mut s, handle, .Mark(.Code))
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s) == "<h2 style=\"text-align: center;\"><code>Bold</code> words</h2>"
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "lists continue on Enter, a checklist item ticks, and Enter on an empty item leaves the list" {
+    provide { mint.platform.NativeHost, NoteHost, std.mem.Arena } {
+        let handle: u64 = 5805
+        let s = notes_open(handle)
+        notes_type(handle, "one")
+        notes_format(mut s, handle, .TaskList)
+        notes_key(handle, NOTE_KEY_RETURN)
+        notes_type(handle, "two")
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s) == "<ul data-type=\"taskList\">${notes_task_item(false, "one")}${notes_task_item(false, "two")}</ul>"
+        assert (s.app.notes.view.active & NOTE_ACTIVE_TASK) != 0
+        assert NoteHost.click_task(handle, mint.platform.SLOT_NOTE, 0) == 1
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s) == "<ul data-type=\"taskList\">${notes_task_item(true, "one")}${notes_task_item(false, "two")}</ul>"
+        notes_key(handle, NOTE_KEY_RETURN)
+        notes_key(handle, NOTE_KEY_RETURN)
+        notes_type(handle, "after")
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s) == "<ul data-type=\"taskList\">${notes_task_item(true, "one")}${notes_task_item(false, "two")}</ul><p>after</p>"
+        // A bulleted list, nested with Tab and back out with Shift+Tab.
+        notes_format(mut s, handle, .BulletList)
+        notes_key(handle, NOTE_KEY_RETURN)
+        notes_type(handle, "inner")
+        notes_key(handle, NOTE_KEY_TAB)
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s).ends_with("<ul><li><p>after</p><ul><li><p>inner</p></li></ul></li></ul>")
+        assert NoteHost.key(handle, mint.platform.SLOT_NOTE, NOTE_KEY_TAB, NOTE_MOD_SHIFT) == 1
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s).ends_with("<ul><li><p>after</p></li><li><p>inner</p></li></ul>")
+        notes_format(mut s, handle, .OrderedList)
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s).ends_with("<ol><li><p>after</p></li><li><p>inner</p></li></ol>")
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "the formula button opens a source box; what is typed there is the formula, and an empty one goes" {
+    provide { mint.platform.NativeHost, NoteHost, std.mem.Arena } {
+        let handle: u64 = 5806
+        let s = notes_open(handle)
+        notes_type(handle, "Area ")
+        notes_format(mut s, handle, .InsertMath)
+        let _ = notes_turn(mut s, handle)
+        assert s.app.notes.view.math == .Some("")
+        assert NoteHost.math_type(handle, mint.platform.SLOT_NOTE, std.bytes.of_str("\\pi r^2").view_of()) == 1
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s) == "<p>Area ${notes_math_html("\\pi r^2")}</p>"
+        assert NoteHost.math_enter(handle, mint.platform.SLOT_NOTE) == 1
+        notes_type(handle, " units")
+        let _ = notes_turn(mut s, handle)
+        assert s.app.notes.view.math.is_none()
+        assert notes_body(s) == "<p>Area ${notes_math_html("\\pi r^2")} units</p>"
+        // A formula left empty is deleted.
+        notes_format(mut s, handle, .InsertMath)
+        let _ = notes_turn(mut s, handle)
+        assert NoteHost.math_enter(handle, mint.platform.SLOT_NOTE) == 1
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s) == "<p>Area ${notes_math_html("\\pi r^2")} units</p>"
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "formulas are laid out by the shared math renderer for the view" {
+    let (metrics, items, bad) = formula_layout("x^2", false, 14.0)
+    assert !bad && metrics.len() == 3 && metrics[0] > 0.0 && metrics[1] > 0.0
+    // Two glyphs, five floats each, the second raised as a superscript.
+    assert items.len() == 10 && items[0] == 0.0 && items[5] == 0.0 && items[7] > items[2]
+    let (_, text_items, _) = formula_layout("\\text{if } x", false, 14.0)
+    assert text_items.contains(3.0) && text_items.contains(2.0)
+}
+
+test "links, code blocks, quotes and rules write the original's HTML" {
+    provide { mint.platform.NativeHost, NoteHost, std.mem.Arena } {
+        let handle: u64 = 5807
+        let s = notes_open(handle)
+        notes_type(handle, "see ")
+        notes_send(mut s, .Notes(.ToggleLink))
+        assert s.app.notes.view.linking == .Some("")
+        notes_send(mut s, .Notes(.SetLinkDraft("example.com")))
+        notes_send(mut s, .Notes(.ApplyLink))
+        let _ = notes_turn(mut s, handle)
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s) == "<p>see <a target=\"_blank\" rel=\"noopener noreferrer nofollow\" href=\"https://example.com\">example.com</a></p>"
+        notes_key(handle, NOTE_KEY_RETURN)
+        notes_type(handle, "x = 1")
+        notes_format(mut s, handle, .CodeBlock)
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s).ends_with("<pre><code>x = 1</code></pre>")
+        notes_format(mut s, handle, .CodeBlock)
+        notes_format(mut s, handle, .Quote)
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s).ends_with("<blockquote><p>x = 1</p></blockquote>")
+        notes_format(mut s, handle, .Quote)
+        notes_format(mut s, handle, .Rule)
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s).ends_with("<p>x = 1</p><hr><p></p>")
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "with the caret in a link, the link button removes it" {
+    provide { mint.platform.NativeHost, NoteHost, std.mem.Arena } {
+        let handle: u64 = 5808
+        assert mint.platform.NativeHost.offscreen(handle, 700.0, 800.0) == 1
+        let s = notes_screen("<p><a target=\"_blank\" rel=\"noopener noreferrer nofollow\" href=\"https://example.com/a\">link</a></p>", 1)
+        let _ = notes_turn(mut s, handle)
+        assert NoteHost.select(handle, mint.platform.SLOT_NOTE, 1, 0) == 1
+        let _ = notes_turn(mut s, handle)
+        assert (s.app.notes.view.active & NOTE_ACTIVE_LINK_BIT) != 0
+        notes_send(mut s, .Notes(.ToggleLink))
+        let _ = notes_turn(mut s, handle)
+        let _ = notes_turn(mut s, handle)
+        assert notes_body(s) == "<p>link</p>"
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "the toolbar wraps as the original's does, and its commands map to the view's" {
+    let sizes: Vec<u64> = [2, 3, 8, 3, 5, 4]
+    let narrow: Vec<Vec<u64>> = [[0, 1, 2, 3], [4, 5]]
+    assert toolbar_rows(sizes.view_of(), 560.0 - 16.0) == narrow
+    let wide: Vec<Vec<u64>> = [[0, 1, 2, 3, 4, 5]]
+    assert toolbar_rows(sizes.view_of(), 900.0) == wide
+    assert note_command_code(.Mark(.Sup)) == (4, "128")
+    assert note_command_code(.Link { href: "https://a.b", text: "a.b" }) == (14, "https://a.b\na.b")
+    assert note_command_code(.Focus { start: true }) == (18, "start")
+}
