@@ -17,7 +17,7 @@ Run these in `native/` with `~/.blood/bin` on `PATH`.
 | `out/mint --smoke [folder]`         | Runs a whole course headless on the Demo runtime. Never opens a window.     |
 | `out/mint --probe-api`              | Checks `ANTHROPIC_API_KEY` against the Anthropic API and prints the result; exits 1 unless it is ready. |
 | `out/mint`                          | Opens the app window.                                                       |
-| `scripts/bundle.sh [--release]`     | Builds `out/mint-blood-alpha.app`, signs it ad hoc and smoke-tests it; `--release` also writes the release zip and feed. See [Packaging](#packaging). |
+| `scripts/bundle.sh [--release]`     | Builds `out/mint-blood-alpha.app`, signs it ad hoc and smoke-tests it; `--release` also writes the release zip, feed and dmg. See [Packaging](#packaging). |
 
 Do not run `blood run` or `out/mint` without a flag to check a change: both open a window on your screen.
 
@@ -36,7 +36,7 @@ prints `smoke: failed at <step>`, keeps the folder for inspection and exits 1.
 ### The data folder
 
 The app keeps its data in `MINT_NATIVE_DATA_DIR` when set, else `~/Library/Application Support/mint-native/data`. It
-never reads the Electron app's `MINT_DATA_DIR`. A folder the app owns holds `mint-native.json`. The app writes that
+never keeps its own data in the Electron app's `MINT_DATA_DIR`; only the import reads that variable. A folder the app owns holds `mint-native.json`. The app writes that
 marker only into a folder that is new or empty, or whose every `class.json` it wrote itself (`schemaVersion` 1 or more,
 no `trustedDomains`) with nothing else it does not write. Any other folder, such as the Electron app's profile, is
 refused with "This folder belongs to the desktop mint app. Choose another data folder." and left byte for byte as it
@@ -49,9 +49,10 @@ panes are detached) and `mint-native.lock`. The lock keeps one copy of the app p
 
 ### Import from mint
 
-`DataDir.import_electron` copies the Electron app's classes from `~/Library/Application Support/mint/data` into the
-port's own folder and brings its settings over, field by field. It only reads that folder, which stays byte for byte as
-it was. Each class is copied into `classes/.import-<id>` and renamed into place once whole, stamped with
+`DataDir.import_electron` copies the Electron app's classes from its data folder into the port's own folder. As in that
+app, the folder is `MINT_DATA_DIR` when set and not empty, else `~/Library/Application Support/mint/data`
+(`electron_data_root`). Settings come over too, field by field. The import only reads that folder, which stays byte for
+byte as it was. Each class is copied into `classes/.import-<id>` and renamed into place once whole, stamped with
 `schemaVersion`; a class whose id is already there is left alone and counted. The API key is not copied: the learner
 types it again.
 
@@ -160,18 +161,22 @@ The bundle is `mint-blood-alpha.app` (`mint.platform.APP_BUNDLE`), so it sits ne
 
 ### Releasing
 
-`scripts/bundle.sh --release [--notes notes.html]` also writes into `out/release/`:
+`scripts/bundle.sh --release [--notes notes.html]` also writes into `out/release/`, through `scripts/release_assets.sh`:
 
 - `mint-blood-alpha-<version>-mac-<arch>.zip`: `mint-blood-alpha.app` at the top of the zip, made with `ditto`, as the updater unpacks it.
 - `latest-native-mac.yml`: the feed, written by `scripts/feed.sh` in electron-builder's shape: `version`, `files`
   (`url`, base64 `sha512`, `size`), `path`, `sha512`, `releaseDate`, and the notes as a `releaseNotes: |` block.
+- `mint-blood-alpha-<version>-mac-<arch>.dmg`: `mint-blood-alpha.app` beside a link to `/Applications`, for a first
+  install, as the Electron app's release ships a dmg too. The feed does not name it: the updater reads only the zip.
 
 Before it finishes, the script unpacks the zip again and checks it as `mint.platform.stage_update` will after a
-download: the version in its `Info.plist` and its signature. `scripts/feed_tests.blood` runs `feed.sh` on a stand-in
+download: the version in its `Info.plist` and its signature. It attaches the dmg without browsing it (`hdiutil attach
+-nobrowse`) and checks the bundle and the link inside the same way. `scripts/release_assets_tests.blood` runs the
+script on a small signed stand-in bundle. `scripts/feed_tests.blood` runs `feed.sh` on a stand-in
 zip and checks the feed against the updater itself: `parse_feed`, `pick_zip`, `checksum_matches`, and `check_feed` and
 `download_update` against a stubbed server.
 
-To publish, bump `NATIVE_VERSION` and `package.blood`'s version together, bundle with `--release`, and attach both files
+To publish, bump `NATIVE_VERSION` and `package.blood`'s version together, bundle with `--release`, and attach the three files
 to the GitHub release `v<version>` of `ketiyohannes/mint`. The app reads
 `https://github.com/ketiyohannes/mint/releases/latest/download/latest-native-mac.yml`, so the release must be the latest
 one; the Electron app's `latest-mac.yml` and zips can sit beside them, since every name differs. To try an update
@@ -186,8 +191,7 @@ address: the zip is fetched from beside it.
   --timestamp --sign "Developer ID Application: …"`, `xcrun notarytool submit --wait` and `xcrun stapler staple`.
 - A new ad-hoc signature each build means macOS asks again before an updated copy reads the saved API key from the
   Keychain.
-- Only the build machine's architecture: there is no universal or `x64` build, and no disk image (the updater reads
-  only the zip).
+- Only the build machine's architecture: there is no universal or `x64` build.
 
 ## Modules
 
