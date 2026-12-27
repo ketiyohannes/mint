@@ -1,9 +1,10 @@
 namespace mint.jobs
 
-// J7: the tutor's reply in a chat, streamed. The port has the Teach style only, so every reply is a
-// teacher's explanation (help rung 4).
+// J7: the tutor's reply in a chat, streamed, at a rung of the help ladder. Teach always answers at
+// rung 4, a teacher's full explanation; Coach starts lower and climbs one rung per "More help".
 
-/// What a reply needs beyond the class: the chat, the text around its anchor, and the open lesson.
+/// What a reply needs beyond the class: the chat, its rung, the text around its anchor, the
+/// diagram it is about, and the open lesson.
 @derive(std.Eq, Show)
 pub struct ReplyInput {
     pub thread: mint.model.Thread,
@@ -12,7 +13,17 @@ pub struct ReplyInput {
     pub anchor_context: str,
     /// The class's open lesson, shown in every chat's study box.
     pub lesson: Option<OpenLesson>,
+    /// The help rung, 1 to 4.
+    pub rung: u8 = mint.model.RUNG_EXPLANATION,
+    /// The diagram the chat is about (a diagram-part chat), when it still exists.
+    pub explorable: Option<mint.model.Explorable> = .None,
 }
+
+priv const RUNG_POINTER_RULE: str = "HELP RUNG 1 (POINTER). Do not explain and do not answer. In at most 60 words, point to the exact passage(s) in their materials that answer this, using [[cite:...]] directives, and say in one sentence what to look for there."
+
+priv const RUNG_QUESTION_RULE: str = "HELP RUNG 2 (GUIDING QUESTION). Do not state the answer. In at most 90 words, ask one or two guiding questions that lead the learner to work it out from the passage, and cite the passage with [[cite:...]]."
+
+priv const RUNG_HINT_RULE: str = "HELP RUNG 3 (HINT). Give a partial hint that unlocks the next step (a key relation, an analogy, or the first step) but leave the conclusion to the learner. At most 130 words. Cite the passage with [[cite:...]]."
 
 priv const RUNG_EXPLAIN: str = """
     EXPLAIN LIKE A TEACHER. Teach the idea completely, in your own words and in plain, friendly English. Never answer by pointing to the materials or restating them: first read what their materials say, then digest it for the learner.
@@ -26,31 +37,81 @@ priv const RUNG_EXPLAIN: str = """
     Take the space the idea needs and no more: short paragraphs, headings or numbered steps only for longer answers, no padding, and a short answer for a small question. End with one short question that checks understanding.
     """
 
-// The Electron app also offers code exercises and diagrams here; the port has only the quiz.
-priv const MAIN_CHAT_RULES: str = """
-    You are the tutor in the class's main chat. The learner's materials are open in a viewer beside the chat.
-    You have tools you can OFFER as buttons (the learner clicks to run them); offer at most one per reply, and only when it would genuinely help practice:
+/// The rule of help rung `rung` (`RUNG_RULES` in the Electron app); anything above 3 is rung 4.
+pub fn rung_rule(rung: u8) -> str {
+    match rung {
+        1 => RUNG_POINTER_RULE,
+        2 => RUNG_QUESTION_RULE,
+        3 => RUNG_HINT_RULE,
+        _ => RUNG_EXPLAIN.trim_end(),
+    }
+}
+
+priv const MAIN_CHAT_TOOLS: str = """
+    You have tools you can OFFER as buttons (the learner clicks to run them); offer at most one per reply, and only when it would genuinely help practice or see the idea:
     - [[offer:quiz|<focus>]] a short multiple-choice quiz on <focus>
+    - [[offer:code|<focus>]] a small coding exercise on <focus> (only if the subject involves code, algorithms or computation)
+    - [[offer:diagram|<what to draw>]] an interactive diagram
     """
+
+/// What is open beside the main chat depends on the class's mode.
+priv fn main_chat_rules(ctx: ClassContext) -> str {
+    let beside = if ctx.meta.class_mode() == .Quick { "The course mint wrote for the learner is open beside the chat." } else { "The learner's materials are open in a viewer beside the chat." }
+    "You are the tutor in the class's main chat. ${beside}\n${MAIN_CHAT_TOOLS.trim_end()}"
+}
 
 priv const STUDY_BOX_RULES: str = "The learner may point at anything in the study box (\"this question\", \"my answer\", \"the feedback\"); you can see it, so answer about it directly. For a check they have not passed yet, coach them toward their own answer instead of writing it for them (the help rung still decides how much you say), and judge a draft honestly against the question and their readings."
 
 priv const OUTSIDE_MATERIALS_RULE: str = "If the materials do not cover the question, say so in one sentence, then teach it anyway from general knowledge, labeled \"outside your materials\"."
 
+/// A quick course is written from the tutor's own knowledge: no question falls outside materials.
+priv const NO_MATERIALS_RULE: str = "This class has no source materials, so answer from your own knowledge and from the course mint wrote."
+
 /// How many of the latest messages the reply sees.
 pub const HISTORY_WINDOW: u64 = 12
 
-priv fn describe_anchor(anchor: mint.model.Anchor, anchor_context: str) -> str {
+/// The ids of a diagram's parts and sliders, for the tutor to point at while it talks.
+priv fn diagram_rules(e: mint.model.Explorable) -> str {
+    let parts: Vec<str> = []
+    for el in e.spec.elements {
+        parts.push("${el.id} (${el.label})")
+    }
+    let sliders: Vec<str> = []
+    for p in e.spec.params {
+        sliders.push("${p.id} (${p.label}, ${js_number(p.min)} to ${js_number(p.max)}, now ${js_number(p.value)})")
+    }
+    let slider_text = if sliders.is_empty() { "none" } else { std.text.join(sliders, ", ") }
+    "\nThe learner is looking at the interactive diagram \"${e.spec.title}\". Its parts: ${std.text.join(parts, ", ")}. Its sliders: ${slider_text}.\nPoint at parts while you talk: put [[highlight:<elementId>]] right where you mention a part, and [[set:<paramId>=<value>]] where moving a slider helps. Use only the ids above."
+}
+
+/// A number as JavaScript writes it: no ".0" on whole numbers.
+priv fn js_number(x: f64) -> str {
+    if x == x.round() && x.abs() < 1.0e15 { "${x.to_i64()}" } else { "$x" }
+}
+
+priv fn describe_anchor(anchor: mint.model.Anchor, anchor_context: str, explorable: Option<mint.model.Explorable>) -> str {
     match anchor {
         .Source { source_id, section_label, quote, .. } => "The learner highlighted this passage in source ${source_id}, section ${in_index("[${index_text(section_label)}]")}:\n${quote_material(quote)}\n\nSurrounding text:\n${quote_material(anchor_context)}",
         .Message { quote, .. } => "The learner highlighted part of an earlier tutor reply:\n\"${quote}\"\n\nThat reply in full:\n${anchor_context}",
-        .Diagram { element_id, label, .. } => "The learner clicked the part \"${label}\" (id ${element_id}) of a diagram. ${anchor_context}",
+        .Diagram { element_id, label, .. } => {
+            let title = if explorable is .Some(e) { e.spec.title.clone() } else { "" }
+            let about = ""
+            if explorable is .Some(e) {
+                for el in e.spec.elements {
+                    if el.id == element_id {
+                        about = el.description.clone()
+                    }
+                }
+            }
+            "The learner clicked the part \"${label}\" (id ${element_id}) of the diagram \"${title}\". ${about}"
+        },
         .General { context } => if context is .Some(c) && !c.is_empty() { "Context: ${c}" } else { "General question about the class." },
     }
 }
 
 pub fn build_tutor_reply(ctx: ClassContext, input: ReplyInput) -> mint.agent.JobRequest {
     let anchor = input.thread.anchor.clone()
+    let rung: u8 = if input.rung >= 1 && input.rung <= 3 { input.rung } else { mint.model.RUNG_EXPLANATION }
     // A highlight's own section comes inline even when the rest of the material is behind the tools.
     let planned: Vec<mint.model.SourceRef> = []
     if anchor is .Source { source_id, section_label, .. } {
@@ -58,28 +119,31 @@ pub fn build_tutor_reply(ctx: ClassContext, input: ReplyInput) -> mint.agent.Job
     }
     let access = read_sources(ctx, planned)
     let general = anchor is .General { .. }
-    let where_text = if general { MAIN_CHAT_RULES.trim_end() } else { "You are answering in a small Ask popover next to what the learner is reading." }
+    let where_text = if general { main_chat_rules(ctx) } else { "You are answering in a small Ask popover next to what the learner is reading." }
+    let no_materials = ctx.meta.class_mode() == .Quick && ctx.materials.is_empty()
+    let materials_rule = if no_materials { NO_MATERIALS_RULE } else { OUTSIDE_MATERIALS_RULE }
+    let diagram = if input.explorable is .Some(e) { diagram_rules(e) } else { "" }
     let box_rules = if input.lesson.is_some() { "\n${STUDY_BOX_RULES}" } else { "" }
-    let instructions = "${tutor([.Help, .Wisdom])}\n\n${where_text} ${RUNG_EXPLAIN.trim_end()}\n${OUTSIDE_MATERIALS_RULE}${box_rules}"
+    let instructions = "${tutor([.Help, .Wisdom])}\n\n${where_text} ${rung_rule(rung)}\n${materials_rule}${diagram}${box_rules}"
     let messages = input.thread.messages.clone()
     let from = if messages.len() > HISTORY_WINDOW { messages.len() - HISTORY_WINDOW } else { 0 }
     let history: Vec<str> = []
     for m in messages.slice(from, messages.len()) {
         let who = if m.role == .User { "Learner" } else { "Tutor" }
-        let rung = if m.rung is .Some(r) && r > 0 { " (rung ${r})" } else { "" }
-        history.push("${who}${rung}: ${m.text}")
+        let at = if m.rung is .Some(r) && r > 0 { " (rung ${r})" } else { "" }
+        history.push("${who}${at}: ${m.text}")
     }
     let study_box = if input.lesson is .Some(l) { "\n\n${describe_study_box(ctx, l)}" } else { "" }
-    let prompt = "${describe_class(ctx, false, true)}${study_box}\n\n${describe_anchor(anchor, input.anchor_context)}\n\nConversation so far:\n${std.text.join(history, "\n\n")}\n\nReply to the learner's last message now, following the help rung exactly."
+    let prompt = "${describe_class(ctx, false, true)}${study_box}\n\n${describe_anchor(anchor, input.anchor_context, input.explorable)}\n\nConversation so far:\n${std.text.join(history, "\n\n")}\n\nReply to the learner's last message now, following the help rung exactly."
     mint.agent.JobRequest {
-        purpose: "tutor-rung-4",
+        purpose: "tutor-rung-$rung",
         system: system_blocks(instructions, access, prompt),
         prompt: prompt.clone(),
-        effort: .Medium,
+        effort: if rung == mint.model.RUNG_EXPLANATION { .Medium } else { .Low },
         stream: true,
         tools: access.tools.clone(),
         max_tokens: STREAM_MAX_TOKENS,
-        demo: demo_tutor_reply(input),
+        demo: demo_tutor_reply(input, rung),
     }
 }
 
@@ -96,19 +160,36 @@ priv fn demo_study_box_note(lesson: Option<OpenLesson>) -> str {
     "In your study box you are on the **${phase_label(l.session.phase)}** step.${opening}\n\n"
 }
 
-priv fn demo_tutor_reply(input: ReplyInput) -> str {
+priv fn demo_tutor_reply(input: ReplyInput, rung: u8) -> str {
+    "${demo_study_box_note(input.lesson)}${demo_ladder_reply(input, rung)}"
+}
+
+/// The Demo answer at each rung, as `demo.ts` writes it.
+priv fn demo_ladder_reply(input: ReplyInput, rung: u8) -> str {
     let last = ""
     for m in input.thread.messages {
         if m.role == .User {
             last = m.text.clone()
         }
     }
-    let passage = match input.thread.anchor.clone() {
-        .Source { source_id, section_label, quote, .. } => "The passage [[cite:${source_id}|${section_label}|${first_words(quote, 6)}]] says: \"${take_chars(quote, 140)}\".",
+    let anchor = input.thread.anchor.clone()
+    let cite = match anchor.clone() {
+        .Source { source_id, section_label, quote, .. } => "[[cite:${source_id}|${section_label}|${first_words(quote, 6)}]]",
         _ => "",
     }
-    let reply = "Here is the full explanation. ${passage} In plain terms, it is describing a relationship, and the example in the text shows it at work.\n\nYou asked: \"${take_chars(last, 120)}\". The short answer is that the text builds the idea step by step, so re-read it slowly with that in mind.\n\n**Check:** can you restate it in one sentence of your own?"
-    "${demo_study_box_note(input.lesson)}${reply}"
+    if anchor is .Diagram { element_id, label, .. } && input.explorable is .Some(e) {
+        let set = if e.spec.params.get_view(0) is .Some(p) { "[[set:${p.id}=${js_number(p.max)}]]" } else { "" }
+        return "This part is ${label}. [[highlight:${element_id}]] Watch it as the value changes. ${set} What do you notice about how it responds? Try predicting before you move the slider yourself."
+    }
+    match rung {
+        1 => "The answer is in the passage you highlighted ${cite}. Re-read the sentence right after it and look for the reason it gives.",
+        2 => "Look again at ${cite}. What does the author say happens, and what causes it? Try answering that in one sentence.",
+        3 => "Hint: focus on the cause-and-effect in ${cite}. The key is the relationship between the first idea and the second. Can you finish the thought?",
+        _ => {
+            let passage = if anchor is .Source { quote, .. } { "The passage ${cite} says: \"${take_chars(quote, 140)}\"." } else { "" }
+            "Here is the full explanation. ${passage} In plain terms, it is describing a relationship, and the example in the text shows it at work.\n\nYou asked: \"${take_chars(last, 120)}\". The short answer is that the text builds the idea step by step, so re-read it slowly with that in mind.\n\n**Check:** can you restate it in one sentence of your own?"
+        },
+    }
 }
 
 /// The learner's message that starts an explain chat about `title`.
