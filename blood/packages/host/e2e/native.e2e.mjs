@@ -324,17 +324,22 @@ test(
     }
     const KINDS = ['MintPdfPages', 'MintPdfView', 'PDFDocument', 'PDFPage', 'CGPDFDocument', 'MintSecure', 'MintSecureField', 'MintWeb', 'WKWebView', 'MintSlotView']
     const hostPid = (await app.memory()).processes.find((p) => p.name === 'mint-testhost').pid
+    // PDFKit's rendering threads let go of a closed view and its document a moment after it
+    // closes, so the objects are counted once only the open PDF view is left, or after 10 s.
+    const counted = async () => {
+      let r = liveObjects(hostPid, KINDS)
+      for (let i = 0; i < 20 && r.ok && r.counts.MintPdfView > 1; i++) {
+        await delay(500)
+        r = liveObjects(hostPid, KINDS)
+      }
+      return r
+    }
     for (let i = 0; i < 3; i++) await cycle()
-    const open = liveObjects(hostPid, KINDS)
+    const open = await counted()
     t.ok(open.ok, 'heap read the test host: ' + (open.why ?? ''))
     const start = await lowest(6000)
     for (let i = 0; i < 20; i++) await cycle()
-    // PDFKit's rendering threads let go of a closed view and its document a moment after it closes.
-    let after = liveObjects(hostPid, KINDS)
-    for (let i = 0; i < 10 && JSON.stringify(after.counts) !== JSON.stringify(open.counts); i++) {
-      await delay(500)
-      after = liveObjects(hostPid, KINDS)
-    }
+    const after = await counted()
     t.equal(after.counts, open.counts, 'after 20 more opens and closes, as many views, documents and pages are alive as after 3: ' + JSON.stringify(open.counts))
     const end = await lowest(15000, start + 32)
     t.log('footprint of the test host after 3 opens of the PDF: ' + start.toFixed(1) + ' MiB; after 20 more opens and closes: ' + end.toFixed(1) + ' MiB')
@@ -345,7 +350,7 @@ test(
     await shows(app, 'Views', 0)
     t.equal((await app.slots()).slots, [], 'no view is left in the window')
     let left = liveObjects(hostPid, KINDS)
-    for (let i = 0; i < 10 && Object.values(left.counts).some((n) => n > 0); i++) {
+    for (let i = 0; i < 20 && Object.values(left.counts).some((n) => n > 0); i++) {
       await delay(500)
       left = liveObjects(hostPid, KINDS)
     }
