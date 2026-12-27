@@ -1,0 +1,70 @@
+namespace mint.scripts
+
+// `scripts/release_assets.sh` on a small signed stand-in for the bundle: it writes the zip the
+// updater reads, its feed, and the dmg the Electron app's release also ships. Runs the real script,
+// so it needs `/bin/sh`, `ditto`, `codesign` and `hdiutil`; the dmg is attached without browsing.
+
+// Two folders deep in `native/`, so the script is at `../../scripts` from inside it.
+priv const RELEASE_ASSETS_TEST_DIR: str = "out/release-assets-test"
+
+/// A shell command line that writes an ad-hoc signed `mint-blood-alpha.app` holding `version`
+/// into the current folder.
+priv fn release_assets_fake_app(version: str) -> str {
+    let plist = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>mint</string><key>CFBundleIdentifier</key><string>com.ketiyohannes.mint.native.test</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleShortVersionString</key><string>$version</string></dict></plist>"
+    "mkdir -p mint-blood-alpha.app/Contents/MacOS && printf '#!/bin/sh\\nexit 0\\n' > mint-blood-alpha.app/Contents/MacOS/mint && chmod +x mint-blood-alpha.app/Contents/MacOS/mint && printf '%s' '$plist' > mint-blood-alpha.app/Contents/Info.plist && codesign --force --deep --sign - mint-blood-alpha.app 2>/dev/null"
+}
+
+/// The exit code and output of `script` run by `/bin/sh` in `dir`, or `None` when it did not exit.
+priv fn release_assets_sh(dir: str, script: str) -> Option<(u8, str)> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "cd '$dir' && $script")
+    let out = (try std.sys.Process.run_status(cmd)).ok()
+    if out is .Some(o) && o.status is .Code { code } { .Some((code, o.stdout.clone())) } else { .None }
+}
+
+test "a release writes a dmg of the bundle beside the zip and its feed" {
+    provide { std.sys.Host } {
+        let dir = "$RELEASE_ASSETS_TEST_DIR-ok"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        let made = release_assets_sh(dir, release_assets_fake_app("9.9.9"))
+        assert made is .Some((0, _))
+        let ran = release_assets_sh(dir, "sh ../../scripts/release_assets.sh mint-blood-alpha.app 9.9.9 arm64 rel")
+        assert ran is .Some((0, _))
+
+        let dmg = "$dir/rel/mint-blood-alpha-9.9.9-mac-arm64.dmg"
+        let zip = "$dir/rel/mint-blood-alpha-9.9.9-mac-arm64.zip"
+        assert std.sys.Fs.exists(dmg)?
+        assert std.sys.Fs.exists(zip)?
+        // A UDIF disk image ends with its 512-byte "koly" trailer.
+        let trailer = release_assets_sh(dir, "tail -c 512 rel/mint-blood-alpha-9.9.9-mac-arm64.dmg | head -c 4")
+        assert trailer == .Some((0, "koly"))
+        // The image holds the bundle at this version and the link to drop it on.
+        let listed = release_assets_sh(dir, "hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint mnt rel/mint-blood-alpha-9.9.9-mac-arm64.dmg && plutil -extract CFBundleShortVersionString raw -o - mnt/mint-blood-alpha.app/Contents/Info.plist; readlink mnt/Applications; hdiutil detach -quiet mnt")
+        assert listed == .Some((0, "9.9.9\n/Applications\n"))
+
+        // The feed still names only the zip: the updater never reads the dmg.
+        let text = std.sys.Fs.read_text("$dir/rel/latest-native-mac.yml")?
+        let release = mint.platform.parse_feed(text) ?? mint.platform.FeedRelease { version: "" }
+        assert release.version == "9.9.9" && release.files.len() == 1
+        let picked = mint.platform.pick_zip(release.files, "arm64") ?? mint.platform.FeedFile { url: "", sha512: "" }
+        assert picked.url == "mint-blood-alpha-9.9.9-mac-arm64.zip"
+        assert !text.contains(".dmg")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "a release refuses a bundle of another version and writes nothing" {
+    provide { std.sys.Host } {
+        let dir = "$RELEASE_ASSETS_TEST_DIR-stale"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        assert release_assets_sh(dir, release_assets_fake_app("1.0.0")) is .Some((0, _))
+        let ran = release_assets_sh(dir, "sh ../../scripts/release_assets.sh mint-blood-alpha.app 1.0.1 arm64 rel 2>/dev/null")
+        assert ran is .Some((1, _))
+        assert !std.sys.Fs.exists("$dir/rel/mint-blood-alpha-1.0.1-mac-arm64.dmg")?
+        assert !std.sys.Fs.exists("$dir/rel/mint-blood-alpha-1.0.1-mac-arm64.zip")?
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

@@ -1,12 +1,14 @@
 #!/bin/sh
 # Builds the native app into a self-contained, ad-hoc signed `out/mint-blood-alpha.app`, checks it the way the
-# updater will, and with --release writes the release zip and its feed into `out/release/`.
+# updater will, and with --release writes the release zip, its feed and a dmg into `out/release/`.
 #
 #   scripts/bundle.sh [--release] [--notes FILE] [--skip-smoke]
 #
 #   --release      also write out/release/mint-blood-alpha-<version>-mac-<arch>.zip and
 #                  out/release/latest-native-mac.yml (scripts/feed.sh), the two assets the
-#                  native updater reads from a GitHub release.
+#                  native updater reads from a GitHub release, and
+#                  out/release/mint-blood-alpha-<version>-mac-<arch>.dmg for a first install
+#                  (scripts/release_assets.sh).
 #   --notes FILE   release notes (HTML, as GitHub releases write them) for the feed.
 #   --skip-smoke   do not run `mint-blood-alpha.app/Contents/MacOS/mint --smoke`.
 #
@@ -115,28 +117,12 @@ fi
 
 if [ "$release" = 1 ]; then
   rel="$out/release"
-  zip="$rel/mint-blood-alpha-$version-mac-$arch.zip"
-  step "writing $zip"
   rm -rf "$rel"
-  mkdir -p "$rel"
-  # ditto keeps the signature's extended layout intact, and the updater unpacks with ditto too.
-  (cd "$out" && ditto -c -k --sequesterRsrc --keepParent mint-blood-alpha.app "$zip")
   if [ -n "$notes" ]; then
-    sh "$here/feed.sh" "$zip" "$version" "$notes" > "$rel/latest-native-mac.yml"
+    sh "$here/release_assets.sh" "$app" "$version" "$arch" "$rel" "$notes"
   else
-    sh "$here/feed.sh" "$zip" "$version" > "$rel/latest-native-mac.yml"
+    sh "$here/release_assets.sh" "$app" "$version" "$arch" "$rel"
   fi
-
-  # What `mint.platform.stage_update` checks after a download: the zip holds mint-blood-alpha.app at its top,
-  # with this version, and the signature holds.
-  step "checking the zip as the updater will"
-  check=$(mktemp -d -t mint-bundle-zip)
-  ditto -x -k "$zip" "$check/unpacked"
-  found=$(plutil -extract CFBundleShortVersionString raw -o - "$check/unpacked/mint-blood-alpha.app/Contents/Info.plist")
-  [ "$found" = "$version" ] || { rm -rf "$check"; die "the zip holds version $found, expected $version"; }
-  codesign --verify --deep --strict "$check/unpacked/mint-blood-alpha.app" || { rm -rf "$check"; die "the zipped bundle's signature is broken"; }
-  rm -rf "$check"
-  step "feed $rel/latest-native-mac.yml"
 fi
 
 size=$(du -sh "$app" | cut -f1)
