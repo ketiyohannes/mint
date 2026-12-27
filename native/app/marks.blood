@@ -1,48 +1,109 @@
 namespace mint.app
 
-// Highlights, notes on passages and stickies: the class's annotations. Owned by U7.
+// Highlights and sticky notes on passages of the open class's sources (`NotebookService`
+// annotations in the Electron app), and stopping a side chat's reply. Owned by U7.
+
+/// Why an annotation is refused when it is not on a passage of a source.
+pub const SELECT_TEXT_MESSAGE: str = "Select some text first."
+/// The longest note a sticky keeps, as the Electron app cuts it.
+pub const MAX_NOTE_TEXT: u64 = 8000
 
 @derive(std.Eq)
 pub enum MarksMsg {
-    /// Keeps a highlight or a note on a passage of a source of the open class.
-    AddAnnotation(mint.model.Annotation),
-    RemoveAnnotation(str),
-    /// Hides or shows the stickies over the reader.
-    SetStickiesHidden(bool),
+    /// Keeps a highlight or a sticky note on a passage of a source of the open class. The anchor is
+    /// checked against the source; a note becomes `MarksState.created` for the window to open.
+    Create { anchor: mint.model.Anchor, kind: mint.model.AnnotationKind, text: Option<str> },
+    /// The text of a sticky note.
+    SetText { id: str, text: str },
+    Remove(str),
+    /// Stops the reply a side chat is waiting for.
+    StopThread(str),
 }
 
-@derive(std.Eq, Show, Copy)
+@derive(std.Eq, Show)
 pub struct MarksState {
-    pub stickies_hidden: bool = false,
+    /// The sticky note made last, for the window to open; `created_seq` counts them.
+    pub created: Option<str> = .None,
+    pub created_seq: u64 = 0,
 }
 
 priv fn update_marks(mut s: State, move m: MarksMsg) {
     match move m {
-        .AddAnnotation(a) => {
-            if !a.check() {
-                error(mut s, "A highlight has to be on a passage of a source.")
-                return
-            }
+        .Create { anchor, kind, text } => create_annotation(mut s, anchor, kind, text),
+        .SetText { id, text } => {
             let .Some(d) = take_open_class(mut s) else {
                 error(mut s, NO_CLASS_MESSAGE)
                 return
             }
-            d.state.annotations.retain { x => x.id != a.id }
-            d.state.annotations.push(a)
-            save_state(mut s, d, .Annotations)
+            let now = mint.model.iso(s.now)
+            let found = false
+            for a in mut d.state.annotations {
+                if a.id == id {
+                    a.text = .Some(mint.learning.clip(text, MAX_NOTE_TEXT))
+                    a.updated_at = now.clone()
+                    found = true
+                }
+            }
+            if found {
+                save_state(mut s, d, .Annotations)
+            }
             put_class(mut s, move d)
         },
-        .RemoveAnnotation(id) => {
+        .Remove(id) => {
             let .Some(d) = take_open_class(mut s) else {
                 error(mut s, NO_CLASS_MESSAGE)
                 return
             }
-            if d.state.annotations.find_index({ a => a.id == id }) is .Some(_) {
+            if d.state.annotations.any({ a => a.id == id }) {
                 d.state.annotations.retain { a => a.id != id }
                 save_state(mut s, d, .Annotations)
             }
             put_class(mut s, move d)
         },
-        .SetStickiesHidden(hidden) => s.marks.stickies_hidden = hidden,
+        .StopThread(thread_id) => {
+            let ids: Vec<str> = []
+            for j in s.jobs {
+                if holds(stoppable_thread(j.purpose), thread_id) {
+                    ids.push(j.id.clone())
+                }
+            }
+            for id in ids {
+                stop_job(mut s, id)
+            }
+        },
+    }
+}
+
+priv fn create_annotation(mut s: State, anchor: mint.model.Anchor, kind: mint.model.AnnotationKind, text: Option<str>) {
+    let ranged = if anchor is .Source { ranges, .. } { !ranges.is_empty() } else { false }
+    if !ranged {
+        error(mut s, SELECT_TEXT_MESSAGE)
+        return
+    }
+    let .Some(d) = take_open_class(mut s) else {
+        error(mut s, NO_CLASS_MESSAGE)
+        return
+    }
+    let .Some(clean) = clean_anchor(d, anchor) else {
+        error(mut s, mint.learning.SELECTION_NOT_FOUND)
+        put_class(mut s, move d)
+        return
+    }
+    let now = mint.model.iso(s.now)
+    let id = s.ids.next_id("ann")
+    d.state.annotations.push(mint.model.Annotation {
+        id: id.clone(),
+        class_id: d.meta.id.clone(),
+        anchor: clean,
+        kind,
+        text: text.clone().map({ move t => mint.learning.clip(t, MAX_NOTE_TEXT) }),
+        created_at: now.clone(),
+        updated_at: now,
+    })
+    save_state(mut s, d, .Annotations)
+    put_class(mut s, move d)
+    if kind == .Note {
+        s.marks.created = .Some(id)
+        s.marks.created_seq += 1
     }
 }
