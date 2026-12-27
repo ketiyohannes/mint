@@ -13,6 +13,11 @@ namespace mint.ui
 //
 // Paths, from the Sources page: `body/pdf/pages` (scroll), page `pages/list/#<i>/page`, the bar
 // `body/pdf/bar/frame` with `page-now` (or `page-input`), `zoom-out`, `zoom-level`, `zoom-in`.
+//
+// ⌘ or Ctrl with the wheel zooms the pages instead of scrolling them, keeping the point under the
+// pointer in place (PdfView.tsx): a wheel's notch is one zoom step, a trackpad zooms smoothly. The
+// handler is `pdf_wheel`, on the page view and on each page's marks layer, which takes the wheel
+// before the page view could.
 
 /// PDFKit's pages, through `platform/darwin/pdfview_darwin.m`. AppKit objects, main thread only.
 @target(os: "macos")
@@ -68,6 +73,32 @@ pub fn zoom_step(zoom: f64, up: bool) -> f64 {
     }
 }
 
+/// The zoom after one ⌘-scroll of the wheel by `dy` (down is positive): a notch of a mouse wheel is a
+/// step; a trackpad's points zoom by `e^(-dy/100)`, each event held to 30 points (PdfView.tsx).
+pub fn wheel_zoom(zoom: f64, dy: f32, precise: bool) -> f64 {
+    if dy == 0.0 {
+        return zoom
+    }
+    if !precise {
+        return zoom_step(zoom, dy < 0.0)
+    }
+    let step = std.num.clamp(dy, -30.0, 30.0).to_f64()
+    std.num.clamp(zoom * std.f64.exp(-step * 0.01), ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1])
+}
+
+/// What the page view does with input `e`: ⌘ or Ctrl with the wheel zooms around the pointer;
+/// everything else goes on (the wheel scrolls).
+pub fn pdf_wheel(e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Wheel { dy, precise, .. } => if (e.mods.cmd || e.mods.ctrl) && dy != 0.0 {
+            .Send(Msg.ReaderView(.WheelZoom { dy, precise, x: e.rect.x + e.x, y: e.rect.y + e.y }))
+        } else {
+            .Pass
+        },
+        _ => .Pass,
+    }
+}
+
 /// The page width that fits a column `col_w` points wide.
 pub fn fit_width(col_w: f32) -> f32 {
     std.num.clamp(col_w - 84.0, 240.0, MAX_PAGE_W)
@@ -101,6 +132,17 @@ pub fn pages_height(boxes: [PageBox]) -> f32 {
     }
     let last = boxes[boxes.len() - 1]
     last.top + last.h + PAGE_GAP + PAGES_BOTTOM
+}
+
+/// Where pages `w` wide start across a column `col_w` wide, before any pan: centered, or past the
+/// room for numbers when wider than the column.
+priv fn page_left(w: f32, col_w: f32) -> f32 {
+    if w + 2.0 * PAGES_SIDE > col_w { PAGES_SIDE } else { (col_w - w) / 2.0 }
+}
+
+/// How far pages `w` wide can be moved left in a column `col_w` wide.
+priv fn pan_room(w: f32, col_w: f32) -> f32 {
+    std.num.max(0.0, w + 2.0 * PAGES_SIDE - col_w)
 }
 
 /// The first page (0-based) whose bottom edge is below `y`.
@@ -292,16 +334,23 @@ priv fn pdf_scroll_turn(mut s: Screen, doc: mint.model.SourceDoc, at: f32, r: ui
     let now = s.app.now.ns
     let boxes = current_boxes(s, r.w)
     let target: Option<f32> = .None
-    // Zooming keeps the middle of the view where it was.
+    // Zooming keeps the point under the pointer (⌘-scroll) or the middle of the view where it was.
     if std.f64.abs(s.reader.zoom - s.reader.laid_zoom) > 0.0001 {
         let old = page_boxes(open.sizes, (fit_width(r.w).to_f64() * s.reader.laid_zoom).round().to_f32())
-        let fy = (at + r.h / 2.0) / std.num.max(1.0, pages_height(old))
+        let (px, py) = if s.reader.zoom_at is .Some((x, y)) { (std.num.clamp(x - r.x, 0.0, r.w), std.num.clamp(y - r.y, 0.0, r.h)) } else { (r.w / 2.0, r.h / 2.0) }
+        s.reader.zoom_at = .None
         s.reader.laid_zoom = s.reader.zoom
         s.reader.zoomed_at = now
-        if s.reader.zoom <= 1.0 {
-            s.reader.pan_x = 0.0
-        }
-        target = .Some(fy * pages_height(boxes) - r.h / 2.0)
+        // The same spot of the same page: a share of its height, or the same distance above it in
+        // the gap or margin.
+        let y = at + py
+        let i = page_at(old, y)
+        let (ob, nb) = (old[i], boxes[i])
+        let new_y = if y < ob.top { nb.top - (ob.top - y) } else { nb.top + (y - ob.top) / std.num.max(1.0, ob.h) * nb.h }
+        target = .Some(new_y - py)
+        let pan = std.num.clamp(s.reader.pan_x, 0.0, pan_room(ob.w, r.w))
+        let fx = (pan + px - page_left(ob.w, r.w)) / std.num.max(1.0, ob.w)
+        s.reader.pan_x = std.num.clamp(page_left(nb.w, r.w) + fx * nb.w - px, 0.0, pan_room(nb.w, r.w))
         out.redraw = true
     }
     if s.app.pending_jump(doc.meta.id) is .Some(j) {
@@ -494,6 +543,7 @@ pub fn pdf_view(s: Screen, f: Frame, meta: mint.model.SourceMeta, mut v: ui.View
         }
         page_bar(s, f, doc.sizes.len(), mut v)
     }
+    v.on_input { move e => pdf_wheel(e) }
 }
 
 priv fn page_view(s: Screen, f: Frame, source_id: str, i: u64, b: PageBox, dark: bool, flash: Option<Flash>, mut v: ui.View<Msg>) {
