@@ -1,0 +1,363 @@
+namespace mint.ui
+
+// Text boxes and code editors, end to end: Blood draws the box headless, the AppKit text views live
+// in an unshown window holding the shell's real view class, and the shim is driven as a learner
+// would drive it. Nothing here puts a window on the screen or touches the learner's clipboard.
+
+priv const BOX_KEY: str = "composer"
+priv const BOX_SLOT: u32 = 200
+priv const BOX_MIN: f32 = 40.0
+priv const BOX_MAX: f32 = 120.0
+
+priv fn screen() -> Screen {
+    let s = Screen.new(mint.app.State.new(std.time.Timestamp { ns: 0 }), false, "/data")
+    s.app.settings.theme = .Light
+    s
+}
+
+/// The composer: Enter sends, Escape and Up have their own messages, every edit is announced.
+priv fn composer_spec() -> TextSpec {
+    TextSpec {
+        key: BOX_KEY,
+        slot: BOX_SLOT,
+        placeholder: "Ask anything",
+        submit_on_enter: true,
+        on_submit: [Msg.SetKeyDraft("sent")],
+        on_escape: [Msg.SetKeyDraft("escape")],
+        on_up: [Msg.SetKeyDraft("up")],
+        on_change: [Msg.SetModelDraft("changed")],
+    }
+}
+
+priv fn editor_spec() -> CodeEditorSpec {
+    CodeEditorSpec { key: "code", language: "python", on_run: [Msg.SetKeyDraft("run")], min_lines: 3, max_lines: 6 }
+}
+
+priv fn draw_boxes(s: Screen, mut v: ui.View<Msg>) {
+    let f = frame_of(s)
+    v.col("root", ui.Box { w: .Fixed(460.0), gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        let _ = text_box(mut v, s.text, f, composer_spec(), .Fill, BOX_MIN, BOX_MAX)
+        let _ = code_editor(mut v, s.text, f, editor_spec(), .Fill)
+    }
+}
+
+/// A headless frame of `draw_boxes` with its slots placed in the unshown window `handle`.
+priv fn frame(s: Screen, handle: u64) -> ui.Scene<Msg> needs { mint.platform.NativeHost } {
+    let scene = ui.Scene.open<Msg>(4096, 900.0, 700.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_boxes)
+    let placements: Vec<ui.engine.SurfacePlacement> = []
+    for p in scene.surfaces() {
+        placements.push(p)
+    }
+    let _ = mint.platform.place_surfaces(handle, placements.view_of())
+    scene
+}
+
+/// One turn of the window loop for the boxes: text messages are applied, the rest are returned.
+priv fn turn(mut s: Screen, handle: u64) -> Vec<Msg> needs { mint.platform.NativeHost, TextHost } {
+    let scene = frame(s, handle)
+    let others: Vec<Msg> = []
+    let ms = text_turn(scene, handle, mut s, draw_boxes)
+    for m in move ms {
+        match move m {
+            .Text(t) => update_text(mut s, move t),
+            other => others.push(other),
+        }
+    }
+    others
+}
+
+priv fn typed(handle: u64, slot: u32, text: str) needs { TextHost } {
+    assert TextHost.type_text(handle, slot, std.bytes.of_str(text).view_of()) == 1
+}
+
+priv fn drafts(ms: Vec<Msg>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in ms {
+        match m {
+            .SetKeyDraft(d) => out.push(d.clone()),
+            .SetModelDraft(d) => out.push("model:$d"),
+            _ => out.push("other"),
+        }
+    }
+    out
+}
+
+test "the window loop reads each box's spec from the frame and mounts its view" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5201
+        assert mint.platform.NativeHost.offscreen(handle, 900.0, 700.0) == 1
+        let s = screen()
+        let _ = turn(mut s, handle)
+        assert s.text.specs.len() == 2
+        let .Some(spec) = s.text.specs.get_cloned(BOX_SLOT) else { assert false; return }
+        assert spec == composer_spec()
+        let .Some(code) = s.text.specs.get_cloned(mint.platform.SLOT_CODE_EDITOR) else { assert false; return }
+        assert code.code && code.language == "python" && code.font_size == CODE_EDITOR_SIZE
+        assert read_view(handle, BOX_SLOT) == .Some("")
+        assert mint.platform.drop_window(handle) == 2
+    }
+}
+
+test "typing reaches the box's value, Enter sends, Shift+Enter breaks the line, Escape and Up are the owner's" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5202
+        assert mint.platform.NativeHost.offscreen(handle, 900.0, 700.0) == 1
+        let s = screen()
+        let _ = turn(mut s, handle)
+        assert TextHost.focus(handle, BOX_SLOT) == 1
+        assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_UP, 0) == 1
+        typed(handle, BOX_SLOT, "Why is")
+        let got = drafts(turn(mut s, handle))
+        // Edits come before keys, so a key sees the text typed before it.
+        assert got == ["model:changed", "up"]
+        assert text_value(s.text, BOX_KEY) == "Why is"
+        assert s.text.focused == .Some(BOX_KEY)
+        assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_RETURN, TEXT_MOD_SHIFT) == 1
+        typed(handle, BOX_SLOT, "the sky blue?")
+        assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_RETURN, 0) == 1
+        assert drafts(turn(mut s, handle)) == ["model:changed", "sent"]
+        assert text_value(s.text, BOX_KEY) == "Why is\nthe sky blue?"
+        assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_ESCAPE, 0) == 1
+        assert drafts(turn(mut s, handle)) == ["escape"]
+        // Up away from the start is the caret's own.
+        assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_UP, 0) == 1
+        assert turn(mut s, handle).is_empty()
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "undo takes typing back step by step, and an owner's reset is not undone" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5203
+        assert mint.platform.NativeHost.offscreen(handle, 900.0, 700.0) == 1
+        let s = screen()
+        let _ = turn(mut s, handle)
+        typed(handle, BOX_SLOT, "first")
+        typed(handle, BOX_SLOT, " second")
+        assert read_view(handle, BOX_SLOT) == .Some("first second")
+        assert TextHost.undo(handle, BOX_SLOT) == 1
+        assert read_view(handle, BOX_SLOT) == .Some("first")
+        let _ = turn(mut s, handle)
+        assert text_value(s.text, BOX_KEY) == "first"
+        // Sending clears the box: the reset is the owner's, so undo has nothing left.
+        set_text(mut s.text, BOX_KEY, "")
+        let _ = turn(mut s, handle)
+        assert read_view(handle, BOX_SLOT) == .Some("")
+        assert TextHost.undo(handle, BOX_SLOT) == 0
+        // The same reset is put once: typing after it stays.
+        typed(handle, BOX_SLOT, "again")
+        let _ = turn(mut s, handle)
+        assert read_view(handle, BOX_SLOT) == .Some("again")
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "the box grows with its text up to its limit, then scrolls" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5204
+        assert mint.platform.NativeHost.offscreen(handle, 900.0, 700.0) == 1
+        let s = screen()
+        let _ = turn(mut s, handle)
+        let one = s.text.heights.get_cloned(BOX_KEY) ?? 0.0
+        assert one > 20.0 && one < BOX_MIN
+        assert box_height(s.text, BOX_KEY, BOX_MIN, BOX_MAX) == BOX_MIN
+        typed(handle, BOX_SLOT, "a")
+        assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_RETURN, TEXT_MOD_SHIFT) == 1
+        typed(handle, BOX_SLOT, "b")
+        assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_RETURN, TEXT_MOD_SHIFT) == 1
+        typed(handle, BOX_SLOT, "c")
+        let _ = turn(mut s, handle)
+        let three = s.text.heights.get_cloned(BOX_KEY) ?? 0.0
+        assert three > BOX_MIN && three < BOX_MAX
+        let scene = frame(s, handle)
+        let .Some(r) = scene.rect_of(ui.key("root").child(BOX_KEY)) else { assert false; return }
+        assert std.f32.abs(r.h - three) < 0.01
+        for _ in 0..12 {
+            assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_RETURN, TEXT_MOD_SHIFT) == 1
+            typed(handle, BOX_SLOT, "more")
+        }
+        let _ = turn(mut s, handle)
+        assert (s.text.heights.get_cloned(BOX_KEY) ?? 0.0) > BOX_MAX
+        let tall = frame(s, handle)
+        let .Some(capped) = tall.rect_of(ui.key("root").child(BOX_KEY)) else { assert false; return }
+        assert capped.h == BOX_MAX
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "Tab indents code by the language's step, Shift+Tab takes it back, Enter keeps the indent, Cmd+Enter runs" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5205
+        let slot = mint.platform.SLOT_CODE_EDITOR
+        assert mint.platform.NativeHost.offscreen(handle, 900.0, 700.0) == 1
+        let s = screen()
+        let _ = turn(mut s, handle)
+        typed(handle, slot, "def f(x):")
+        assert TextHost.key(handle, slot, TEXT_KEY_RETURN, 0) == 1
+        assert TextHost.key(handle, slot, TEXT_KEY_TAB, 0) == 1
+        typed(handle, slot, "return x")
+        assert TextHost.key(handle, slot, TEXT_KEY_RETURN, 0) == 1
+        assert read_view(handle, slot) == .Some("def f(x):\n    return x\n    ")
+        // Shift+Tab on the last line takes its indent back.
+        assert TextHost.key(handle, slot, TEXT_KEY_TAB, TEXT_MOD_SHIFT) == 1
+        assert read_view(handle, slot) == .Some("def f(x):\n    return x\n")
+        // Tab over two selected lines indents both.
+        assert TextHost.select(handle, slot, 0, 20) == 1
+        assert TextHost.key(handle, slot, TEXT_KEY_TAB, 0) == 1
+        assert read_view(handle, slot) == .Some("    def f(x):\n        return x\n")
+        assert TextHost.undo(handle, slot) == 1
+        assert read_view(handle, slot) == .Some("def f(x):\n    return x\n")
+        assert TextHost.key(handle, slot, TEXT_KEY_RETURN, TEXT_MOD_CMD) == 1
+        let got = drafts(turn(mut s, handle))
+        assert got == ["run"]
+        assert text_value(s.text, "code") == "def f(x):\n    return x\n"
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "code is coloured by its language, in UTF-16 units" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5206
+        let slot = mint.platform.SLOT_CODE_EDITOR
+        assert mint.platform.NativeHost.offscreen(handle, 900.0, 700.0) == 1
+        let s = screen()
+        let _ = turn(mut s, handle)
+        typed(handle, slot, "x = \"é😀\"  # note\ndef f(): return 1")
+        let _ = turn(mut s, handle)
+        let l = look_for(s.app.settings.theme, s.system_dark)
+        let string = packed_srgb(tok_color(.Str, l))
+        let comment = packed_srgb(tok_color(.Comment, l))
+        let keyword = packed_srgb(tok_color(.Keyword, l))
+        // `"é😀"` is 5 UTF-16 units from offset 4 (the emoji takes two); the comment follows.
+        assert TextHost.colour_at(handle, slot, 4) == string
+        assert TextHost.colour_at(handle, slot, 8) == string
+        assert TextHost.colour_at(handle, slot, 11) == comment
+        assert TextHost.colour_at(handle, slot, 18) == keyword
+        assert TextHost.colour_at(handle, slot, 0) == 0
+        let runs = colour_runs("s = 'é'", "python", l)
+        assert runs == [2u32, 1u32, packed_srgb(tok_color(.Operator, l)), 4u32, 3u32, string]
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "an input method composes in the box and its text is what comes out" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5207
+        assert mint.platform.NativeHost.offscreen(handle, 900.0, 700.0) == 1
+        let s = screen()
+        let _ = turn(mut s, handle)
+        typed(handle, BOX_SLOT, "say ")
+        assert TextHost.compose(handle, BOX_SLOT, std.bytes.of_str("ni").view_of(), std.bytes.of_str("你").view_of()) == 1
+        let _ = turn(mut s, handle)
+        assert text_value(s.text, BOX_KEY) == "say 你"
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "copies go to the clipboard once each, and the Copied moment ends" {
+    provide { TextHost, std.mem.Arena } {
+        assert TextHost.use_pasteboard(std.bytes.of_str("mint.tests.text").view_of()) == 1
+        let s = screen()
+        update_text(mut s, .CopyCode("print(1)"))
+        let out: Vec<Msg> = []
+        system_turn(s.text, COPIED_MS, mut out)
+        assert out.is_empty()
+        let buf: [u8] = std.slice.new<u8>(64, 0u8)
+        let len: u64 = 0
+        assert TextHost.clipboard(mut buf, mut len) == 1
+        assert std.text.from_utf8_lossy(buf[0u64..len]) == "print(1)"
+        // The same request is not written again, so a later copy elsewhere is kept.
+        assert TextHost.clip(s.text.clip_seq, std.bytes.of_str("other").view_of()) < COPIED_MS
+        assert TextHost.clipboard(mut buf, mut len) == 1
+        assert std.text.from_utf8_lossy(buf[0u64..len]) == "print(1)"
+        // Once the moment has passed, the button goes back to "Copy".
+        system_turn(s.text, 0, mut out)
+        assert out.len() == 1 && out[0] == Msg.Text(.CopiedDone)
+    }
+}
+
+test "a code editor is as tall as its lines, and as its window when expanded" {
+    assert code_lines_height(3) == 3.0 * CODE_EDITOR_LINE + 20.0
+    let t = TextLocal { focused: .None, selection: .None }
+    assert box_height(t, "code", code_lines_height(3), code_lines_height(6)) == code_lines_height(3)
+    t.heights.insert("code", 1000.0)
+    assert box_height(t, "code", code_lines_height(3), code_lines_height(6)) == code_lines_height(6)
+    let spec = code_editor_text_spec(editor_spec())
+    assert spec.code && spec.slot == mint.platform.SLOT_CODE_EDITOR && spec.on_run == [Msg.SetKeyDraft("run")]
+    assert is_text_slot(mint.platform.SLOT_CODE_EDITOR) && is_text_slot(250) && !is_text_slot(300) && !is_text_slot(mint.platform.SLOT_READER)
+    focus_box(mut t, "code")
+    assert t.focus_want == "code" && t.focus_seq == 1
+}
+
+// The window loop's side, as `main.blood` runs it: a runner window, its live scene leased for the
+// turn, and what `text_turn` returns sent back through the runner.
+
+@derive(std.Eq, Copy)
+priv enum BoxWin { Main }
+
+priv fn box_shell(s: Screen, mut sh: ui.app.Shell<BoxWin, Msg>) {
+    let look = look_for(s.app.settings.theme, s.system_dark)
+    sh.window_with(BoxWin.Main, "mint", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(900.0, 700.0), min: .None },
+        theme: look.kit(),
+        capacity: 8192,
+    })
+}
+
+priv fn box_window(w: BoxWin, s: Screen, mut v: ui.View<Msg>) {
+    match w {
+        .Main => draw_boxes(s, mut v),
+    }
+}
+
+priv fn box_update(mut s: Screen, move m: Msg, mut c: ui.Cmds<Msg>) {
+    update(mut s, move m, mut c)
+}
+
+/// `host_window` with the text views added: place the slots, then sync the views.
+priv fn host_boxes(mut r: ui.app.Runner<BoxWin, Msg>, mut s: Screen, w: BoxWin) -> u64 needs { mint.platform.NativeHost, TextHost, ui.WindowHost } {
+    let handle = r.window_handle(w)
+    let texts: Vec<Msg> = []
+    if r.find_slot(w) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lw) {
+            let placements: Vec<ui.engine.SurfacePlacement> = []
+            for at in lw.session.scene.surfaces() {
+                placements.push(at)
+            }
+            let _ = mint.platform.place_surfaces(handle, placements.view_of())
+            texts = text_turn(lw.session.scene, handle, mut s, { st, mut v => box_window(w, st, mut v) })
+            r.restore_slot(ix, move lw)
+        }
+    }
+    for m in move texts {
+        let _ = r.send(mut s, w, move m, box_update)
+    }
+    handle
+}
+
+test "inside the window loop, typed text reaches the screen and Enter reaches the owner" {
+    provide { ui.WindowHost, mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let r = ui.app.Runner.open_headless<BoxWin, Msg>(.Scale1x)
+        r.set_idle_wait_ms(0)
+        let s = screen()
+        let _ = r.next(mut s, box_shell, box_window, box_update)
+        let handle = r.window_handle(BoxWin.Main)
+        assert handle != 0
+        assert mint.platform.NativeHost.offscreen(handle, 900.0, 700.0) == 1
+        let _ = host_boxes(mut r, mut s, BoxWin.Main)
+        assert s.text.specs.len() == 2
+        typed(handle, BOX_SLOT, "hello")
+        assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_RETURN, 0) == 1
+        let _ = host_boxes(mut r, mut s, BoxWin.Main)
+        assert text_value(s.text, BOX_KEY) == "hello"
+        // The owner's messages went through `update`: on_change, then on_submit.
+        assert s.local.model_draft == .Some("changed")
+        assert s.local.key_draft == "sent"
+        let _ = r.next(mut s, box_shell, box_window, box_update)
+        assert mint.platform.drop_window(handle) == 2
+        r.close()
+    }
+}
