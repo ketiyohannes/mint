@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <libproc.h>
 #include <sys/resource.h>
+#include <dlfcn.h>
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #import <objc/runtime.h>
@@ -627,6 +628,39 @@ static NSView *web_in(NSView *v) {
 
 static uint64_t prop(NSView *v, NSString *key) { return [[v valueForKey:key] unsignedLongLongValue]; }
 
+// Every host web view ever made, so a view that is in no window (an exercise, an importer, a
+// slot not drawn) can still be reached. The host's MintWebView gets an init of its own that
+// records it and then runs WKWebView's, whoever else has wrapped that.
+static NSHashTable *g_host_webs;
+
+static id host_web_init(id self, SEL cmd, NSRect frame, id config) {
+    Class mine = NSClassFromString(@"MintWebView");
+    struct objc_super sup = { self, class_getSuperclass(mine) };
+    id v = ((id (*)(struct objc_super *, SEL, NSRect, id))objc_msgSendSuper)(&sup, cmd, frame, config);
+    if (v) [g_host_webs addObject:v];
+    return v;
+}
+
+static void record_host_webs(void) {
+    g_host_webs = [NSHashTable weakObjectsHashTable];
+    Class mine = NSClassFromString(@"MintWebView");
+    SEL s = @selector(initWithFrame:configuration:);
+    Method m = mine ? class_getInstanceMethod(mine, s) : NULL;
+    if (m) class_addMethod(mine, s, (IMP)host_web_init, method_getTypeEncoding(m));
+}
+
+// The host's web view `which`, in a window or not: the one inside the slot view naming it.
+static NSView *host_web(uint64_t which) {
+    for (NSView *c in slot_views()) if (prop(c, @"mintView") == which && web_in(c)) return web_in(c);
+    Class slot = NSClassFromString(@"MintSlotView");
+    for (NSView *w in g_host_webs) {
+        NSView *c = w.superview;
+        while (c && !(slot && [c isKindOfClass:slot])) c = c.superview;
+        if (c && prop(c, @"mintView") == which) return w;
+    }
+    return nil;
+}
+
 // A view's frame in Blood's logical points from the top left of its window's Blood view.
 static NSDictionary *logical_frame(NSView *v) {
     NSWindow *w = v.window;
@@ -709,8 +743,9 @@ static void cmd_js(id rid, NSDictionary *d) {
     Class wk = NSClassFromString(@"WKWebView");
     NSMutableArray *views = [NSMutableArray array];
     if (d[@"web"]) {
-        for (NSView *c in slot_views()) if (prop(c, @"mintView") == (uint64_t)which && web_in(c)) [views addObject:web_in(c)];
-        if (!views.count) { refuse(rid, [NSString stringWithFormat:@"the host has no view %llu in a window", (unsigned long long)which]); return; }
+        NSView *w = host_web((uint64_t)which);
+        if (w) [views addObject:w];
+        if (!views.count) { refuse(rid, [NSString stringWithFormat:@"the host has no view %llu", (unsigned long long)which]); return; }
     } else if (wk) {
         for (NSWindow *w in NSApp.windows) if (w.contentView) collect_web_views(w.contentView.superview ?: w.contentView, wk, views);
     }
@@ -728,6 +763,77 @@ static void cmd_js(id rid, NSDictionary *d) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(INPUT_LIMIT_S * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (!done) { done = true; refuse(rid, @"JavaScript did not answer within 10 s"); }
     });
+}
+
+// ---- what a host web view grants ----
+
+// Asks the view's UI delegate every permission WebKit can ask it for, as WebKit would, and
+// answers what it decided. Nothing reaches the system's permission service: the page never asks.
+// Each answer is the raw decision, named; a delegate that does not take a question says so.
+static void cmd_permissions(id rid, NSDictionary *d) {
+    double which = 0;
+    if (!number(d, @"web", &which) || which < 1) { refuse(rid, @"web must be the id of one of the host's views, from 1"); return; }
+    NSView *wv = host_web((uint64_t)which);
+    if (!wv) { refuse(rid, [NSString stringWithFormat:@"the host has no view %.0f", which]); return; }
+    id ui = [wv valueForKey:@"UIDelegate"];
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    __block NSInteger got;
+    typedef void (^Decide)(NSInteger);
+    Decide keep = ^(NSInteger x) { got = x; };
+    // WKPermissionDecision: 0 prompt, 1 grant, 2 deny. BOOL: 0 deny, 1 grant. Display capture and DOM paste: 0 deny.
+    struct { const char *name, *sel; int args; const char *scale; } asks[] = {
+        { "camera_microphone", "webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:", 4, "decision" },
+        { "geolocation", "_webView:requestGeolocationPermissionForOrigin:initiatedByFrame:decisionHandler:", 3, "decision" },
+        { "geolocation_frame", "_webView:requestGeolocationPermissionForFrame:decisionHandler:", 2, "bool" },
+        { "notifications", "_webView:requestNotificationPermissionForSecurityOrigin:decisionHandler:", 2, "bool" },
+        { "storage_access", "_webView:requestStorageAccessPanelForDomain:underCurrentDomain:completionHandler:", 3, "bool" },
+        { "screen_capture", "_webView:requestDisplayCapturePermissionForOrigin:initiatedByFrame:withSystemAudio:decisionHandler:", 4, "zero_denies" },
+        { "motion", "_webView:requestDeviceOrientationAndMotionPermissionForOrigin:initiatedByFrame:decisionHandler:", 3, "decision" },
+        { "paste", "_webView:requestDOMPasteAccessForCategory:elementRect:originIdentifier:completionHandler:", 4, "zero_denies" },
+        { "paste_older", "_webView:requestDOMPasteAccessWithElementRect:originIdentifier:completionHandler:", 3, "zero_denies" },
+    };
+    for (size_t i = 0; i < sizeof asks / sizeof *asks; i++) {
+        SEL sel = sel_registerName(asks[i].sel);
+        NSString *name = @(asks[i].name);
+        if (![ui respondsToSelector:sel]) { out[name] = @"not asked"; continue; }
+        got = -1;
+        id obj = nil;
+        switch (i) {
+        case 0: ((void (*)(id, SEL, id, id, id, NSInteger, Decide))objc_msgSend)(ui, sel, wv, obj, obj, 1, keep); break;
+        case 1: case 6: ((void (*)(id, SEL, id, id, id, Decide))objc_msgSend)(ui, sel, wv, obj, obj, keep); break;
+        case 2: case 3: ((void (*)(id, SEL, id, id, Decide))objc_msgSend)(ui, sel, wv, obj, keep); break;
+        case 4: ((void (*)(id, SEL, id, id, id, Decide))objc_msgSend)(ui, sel, wv, @"example.com", @"mint.local", keep); break;
+        case 5: ((void (*)(id, SEL, id, id, id, BOOL, Decide))objc_msgSend)(ui, sel, wv, obj, obj, NO, keep); break;
+        case 7: ((void (*)(id, SEL, id, NSInteger, CGRect, id, Decide))objc_msgSend)(ui, sel, wv, 0, CGRectZero, @"x", keep); break;
+        case 8: ((void (*)(id, SEL, id, CGRect, id, Decide))objc_msgSend)(ui, sel, wv, CGRectZero, @"x", keep); break;
+        }
+        NSString *scale = @(asks[i].scale);
+        NSString *said = got < 0 ? @"no answer" : [scale isEqual:@"decision"] ? (got == 2 ? @"deny" : got == 1 ? @"grant" : @"prompt")
+                       : [scale isEqual:@"bool"] ? (got ? @"grant" : @"deny") : (got == 0 ? @"deny" : @"grant");
+        out[name] = said;
+    }
+    answer(rid, out);
+}
+
+// Whether the view's Web Inspector shows, through WebKit's private _inspector.
+static void cmd_inspector(id rid, NSDictionary *d) {
+    double which = 0;
+    if (!number(d, @"web", &which) || which < 1) { refuse(rid, @"web must be the id of one of the host's views, from 1"); return; }
+    NSView *wv = host_web((uint64_t)which);
+    SEL get = NSSelectorFromString(@"_inspector"), vis = NSSelectorFromString(@"isVisible");
+    if (!wv || ![wv respondsToSelector:get]) { refuse(rid, @"no such view, or this WebKit has no inspector"); return; }
+    id i = ((id (*)(id, SEL))objc_msgSend)(wv, get);
+    bool shown = [i respondsToSelector:vis] && ((BOOL (*)(id, SEL))objc_msgSend)(i, vis);
+    NSMutableArray *windows = [NSMutableArray array];
+    for (NSWindow *w in NSApp.windows) [windows addObject:@{ @"class": NSStringFromClass([w class]), @"visible": @(w.isVisible), @"number": @(w.windowNumber) }];
+    answer(rid, @{ @"shown": @(shown), @"windows": windows, @"onscreen": @(mint_testhost_onscreen()) });
+}
+
+// Whether the host's hang timer runs, through the host's own mint_host_web_watching.
+static void cmd_watching(id rid) {
+    uint32_t (*f)(void) = (uint32_t (*)(void))dlsym(RTLD_MAIN_ONLY, "mint_host_web_watching");
+    if (!f) { refuse(rid, @"the host has no mint_host_web_watching"); return; }
+    answer(rid, @{ @"watching": @((bool)f()) });
 }
 
 // ---- reader-thread answers ----
@@ -753,7 +859,7 @@ static NSDictionary *polls(void) {
     return @{ @"polls": @(atomic_load(&g_polls)), @"waits": @(atomic_load(&g_waits)), @"waiting": @((bool)(atomic_load(&g_waiting) > 0)) };
 }
 
-static NSString *const COMMANDS = @"ping, windows, views, tree, click, right_click, key, type, ime, scroll, drag, js, slots, hit, polls, blocked, clipboard, memory, startup, quit";
+static NSString *const COMMANDS = @"ping, windows, views, tree, click, right_click, key, type, ime, scroll, drag, js, slots, hit, polls, blocked, clipboard, memory, startup, permissions, inspector, guarded, watching, quit";
 
 static void on_main(id rid, NSString *cmd, NSDictionary *d) {
     @try {
@@ -771,6 +877,15 @@ static void on_main(id rid, NSString *cmd, NSDictionary *d) {
         else if ([cmd isEqual:@"slots"]) cmd_slots(rid);
         else if ([cmd isEqual:@"hit"]) cmd_hit(rid, d);
         else if ([cmd isEqual:@"clipboard"]) answer(rid, @{ @"text": mint_testhost_clipboard() });
+        else if ([cmd isEqual:@"permissions"]) cmd_permissions(rid, d);
+        else if ([cmd isEqual:@"inspector"]) cmd_inspector(rid, d);
+        else if ([cmd isEqual:@"watching"]) cmd_watching(rid);
+        else if ([cmd isEqual:@"guarded"]) {
+            NSString *name = text(d, @"class");
+            Class c = name ? NSClassFromString(name) : Nil;
+            if (!c) refuse(rid, [NSString stringWithFormat:@"no class %@", name ?: @""]);
+            else answer(rid, mint_testhost_guards(c));
+        }
         else if ([cmd isEqual:@"quit"]) { answer(rid, @{ @"quitting": @YES }); [NSApp terminate:nil]; }
     } @catch (NSException *e) {
         refuse(rid, [NSString stringWithFormat:@"%@ raised %@: %@", cmd, e.name, e.reason]);
@@ -837,6 +952,7 @@ int32_t mint_testhost_driver_start(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         mint_testhost_measure_start();
+        record_host_webs();
         g_next_orig = swap([NSApplication class], @selector(nextEventMatchingMask:untilDate:inMode:dequeue:), (IMP)next_event);
         g_app_send_orig = swap([NSApplication class], @selector(sendEvent:), (IMP)app_send);
         g_window_send_orig = swap([NSWindow class], @selector(sendEvent:), (IMP)window_send);
