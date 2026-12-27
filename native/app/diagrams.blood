@@ -1,53 +1,153 @@
 namespace mint.app
 
-// Interactive diagrams: making, repairing, keeping and removing them. Owned by U9.
+// Interactive diagrams ("explorables"): making one for a chat, repairing it when the sandbox reports
+// an error (twice at most), keeping and removing it (`DiagramService` in
+// src/main/services/diagrams.ts). The sandbox itself is driven by the window (`ui/expand.blood`).
+// Owned by U9.
 
 @derive(std.Eq)
 pub enum DiagramsMsg {
     SetKept { explorable_id: str, kept: bool },
+    /// The sandbox reported `error` running the diagram: ask the tutor to fix its code.
+    Repair { explorable_id: str, error: str },
+    Remove { explorable_id: str },
 }
 
 @derive(std.Eq, Show, Copy)
 pub struct DiagramsState {}
 
+/// The most repairs one diagram gets.
+pub const MAX_REPAIRS: u64 = 2
+
+pub const REPAIRS_SPENT_MESSAGE: str = "This diagram still fails after two repairs. Try asking for it differently."
+pub const DIAGRAM_GONE_MESSAGE: str = "That diagram no longer exists."
+pub const EMPTY_DIAGRAM_REQUEST_MESSAGE: str = "Say what the diagram should show."
+
 priv fn update_diagrams(mut s: State, move m: DiagramsMsg) {
+    let .Some(d) = take_open_class(mut s) else {
+        error(mut s, NO_CLASS_MESSAGE)
+        return
+    }
     match move m {
         .SetKept { explorable_id, kept } => {
-            let .Some(d) = take_open_class(mut s) else {
-                error(mut s, NO_CLASS_MESSAGE)
-                return
-            }
             if d.state.explorables.find_index({ e => e.id == explorable_id }) is .Some(i) {
                 d.state.explorables[i].kept = kept
                 save_state(mut s, d, .Explorables)
             }
-            put_class(mut s, move d)
+        },
+        .Repair { explorable_id, error } => repair_diagram(mut s, d, explorable_id, error),
+        .Remove { explorable_id } => {
+            let before = d.state.explorables.len()
+            d.state.explorables.retain { e => e.id != explorable_id }
+            if d.state.explorables.len() != before {
+                save_state(mut s, d, .Explorables)
+            }
         },
     }
+    put_class(mut s, move d)
+}
+
+/// Whether a repair of `explorable_id` is on its way.
+pub fn repairing(s: State, explorable_id: str) -> bool {
+    s.jobs.any { j => j.purpose is .Diagrams(.Repair { explorable_id: id }) && id == explorable_id }
+}
+
+/// Asks for the diagram's code to be fixed, unless it had its two repairs or one is on its way.
+priv fn repair_diagram(mut s: State, d: ClassData, explorable_id: str, failure: str) {
+    let .Some(e) = d.state.explorables.find({ x => x.id == explorable_id }) else {
+        error(mut s, DIAGRAM_GONE_MESSAGE)
+        return
+    }
+    if e.repairs >= MAX_REPAIRS {
+        error(mut s, REPAIRS_SPENT_MESSAGE)
+        return
+    }
+    if repairing(s, explorable_id) {
+        return
+    }
+    let request = mint.jobs.build_diagram_repair(e.spec, mint.learning.clip(failure, 2000))
+    start_job(mut s, d, "Repairing the diagram", .Diagrams(.Repair { explorable_id: explorable_id.clone() }), move request)
+}
+
+/// `/diagram`: builds a diagram of `request` for the chat. `anchor` is what the learner was looking
+/// at, kept with the diagram.
+priv fn start_diagram(mut s: State, d: ClassData, thread_id: str, request: str, anchor: Option<mint.model.Anchor>) {
+    let asked = mint.learning.clip(request.trim(), 2000)
+    if asked.is_empty() {
+        error(mut s, EMPTY_DIAGRAM_REQUEST_MESSAGE)
+        return
+    }
+    let looking = match anchor.clone() {
+        .Some(.Source { source_id, section_label, quote, .. }) => "\"$quote\" (source $source_id, section [$section_label])",
+        .Some(.Message { quote, .. }) => "A tutor reply: \"$quote\"",
+        _ => "",
+    }
+    let job = mint.jobs.build_diagram(context(d), asked, looking)
+    start_job(mut s, d, "Building an interactive diagram", .Diagrams(.Create { thread_id: thread_id.clone(), request: asked, anchor: anchor.clone() }), move job)
 }
 
 /// Diagrams jobs, nested in `JobPurpose.Diagrams`.
 @derive(std.Eq, Show)
 pub enum DiagramsJob {
-    /// Makes the diagram a chat message offers.
-    Create { thread_id: str, message_id: str },
+    /// Makes the diagram a chat asked for.
+    Create { thread_id: str, request: str, anchor: Option<mint.model.Anchor> },
+    /// Fixes a diagram the sandbox could not run.
+    Repair { explorable_id: str },
 }
 
-/// The chat whose stop button stops the job, if any.
+/// The chat whose stop button stops the job, if any. A repair runs on its own, as in the Electron app.
 priv fn diagrams_job_thread(purpose: DiagramsJob) -> Option<str> {
     match purpose {
         .Create { thread_id, .. } => .Some(thread_id.clone()),
+        .Repair { .. } => .None,
     }
 }
 
-/// Uses a decoded, checked answer. Nothing starts these jobs yet, so an answer is refused.
+/// Uses a decoded, checked spec: a new diagram under a tutor message, or the repaired code.
 priv fn diagrams_job_answered(mut s: State, mut d: ClassData, job: PendingJob, purpose: DiagramsJob, text: str) fails { mint.jobs.JobError } {
-    fail unusable(UNUSED_ANSWER_MESSAGE)
+    let _ = job
+    match purpose {
+        .Create { thread_id, request, anchor } => {
+            let spec = mint.jobs.decode_diagram(text)?
+            let id = s.ids.next_id("exp")
+            d.state.explorables.push(mint.model.Explorable {
+                id: id.clone(),
+                class_id: d.meta.id.clone(),
+                spec,
+                prompt: request.clone(),
+                anchor: anchor.clone(),
+                kept: false,
+                repairs: 0,
+                created_at: mint.model.iso(s.now),
+            })
+            save_state(mut s, d, .Explorables)
+            card_append(mut s, mut d, thread_id, [card_message(mut s, .Tutor, "", .Some(mint.model.Widget.Diagram { explorable_id: id }))])
+        },
+        .Repair { explorable_id } => {
+            let spec = mint.jobs.decode_diagram(text)?
+            let .Some(i) = d.state.explorables.find_index({ e => e.id == explorable_id }) else {
+                fail unusable(DIAGRAM_GONE_MESSAGE)
+            }
+            d.state.explorables[i].spec = spec
+            d.state.explorables[i].repairs += 1
+            save_state(mut s, d, .Explorables)
+        },
+    }
 }
 
-/// Reports a job that failed or was stopped.
+/// Reports a job that failed or was stopped: in the chat for a new diagram, as a toast for a repair.
 priv fn diagrams_job_failed(mut s: State, mut d: ClassData, job: PendingJob, purpose: DiagramsJob, streamed: str, message: str, stopped: bool) {
-    if !stopped {
-        error(mut s, message)
+    let _ = job
+    let _ = streamed
+    match purpose {
+        .Create { thread_id, .. } => {
+            let text = if stopped { STOPPED_NOTE } else { "Sorry, that did not work: $message" }
+            card_note(mut s, mut d, thread_id, text, !stopped)
+        },
+        .Repair { .. } => {
+            if !stopped {
+                error(mut s, message)
+            }
+        },
     }
 }
