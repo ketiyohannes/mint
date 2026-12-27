@@ -1,15 +1,33 @@
 namespace mint.app
 
-// The reader: reading positions and original files. Owned by U6.
+// The reader: which source the Sources tab shows and where it jumps, reading positions, the
+// original file a PDF's pages are drawn from, and pasted transcripts. Owned by U6.
 
 @derive(std.Eq)
 pub enum ReaderMsg {
-    /// Where the learner is in a source, kept across restarts.
+    /// Where the learner is in a source, kept across restarts. Only the fields set change: the text
+    /// view sets `block_id` and `offset`, the page view `page` and `fraction`.
     SetPosition { source_id: str, position: mint.model.ReadingPosition },
+    /// Shows a source, jumping to a section and a quote when given (a cite chip). With neither,
+    /// a jump still waiting is dropped: the learner picked the source by hand.
+    Focus { source_id: str, section: Option<str>, quote: Option<str> },
+    /// The reader made jump `seq`; it is not made again.
+    JumpDone(u64),
     /// Reads a source's original file of the open class, for the page view.
     LoadOriginal(str),
     OriginalLoaded { source_id: str, bytes: Vec<u8> },
+    /// The source has no original file: it shows as text.
+    OriginalMissing(str),
     OriginalFailed { source_id: str, message: str },
+    /// Shows a PDF as its pages again after "Show as text".
+    ShowPages(str),
+    /// Shows a PDF as its extracted text.
+    ShowText(str),
+    /// Dark or light PDF pages; picking what the theme shows anyway (`theme_dark`, which the
+    /// window knows for the System theme) follows the theme again.
+    SetDarkPages { dark: bool, theme_dark: bool },
+    /// Attaches a pasted transcript to a video and says so.
+    SaveTranscript { source_id: str, text: str },
 }
 
 /// A source's original file as read.
@@ -19,36 +37,178 @@ pub struct OriginalBytes {
     pub bytes: Vec<u8>,
 }
 
+/// Why a source's pages cannot be shown.
+@derive(std.Eq, Show)
+pub struct OriginalFailure {
+    pub source_id: str,
+    pub message: str,
+}
+
+/// A jump to a citation, made once by the reader that shows its source.
+@derive(std.Eq, Show)
+pub struct Jump {
+    pub seq: u64,
+    pub source_id: str,
+    pub section: Option<str>,
+    pub quote: Option<str>,
+}
+
 @derive(std.Eq, Show)
 pub struct ReaderState {
     /// The original read last.
     pub original: Option<OriginalBytes> = .None,
+    /// The source whose original is being read.
+    pub loading: Option<str> = .None,
+    pub failed: Option<OriginalFailure> = .None,
+    /// PDFs shown as text: picked by the learner, or with no original to draw.
+    pub as_text: Vec<str> = [],
+    /// The jump waiting for its source to show.
+    pub jump: Option<Jump> = .None,
+    pub jump_seq: u64 = 0,
 }
+
+/// What a transcript saved says.
+pub const TRANSCRIPT_ADDED: str = "Transcript added."
 
 priv fn update_reader(mut s: State, move m: ReaderMsg) {
     match move m {
-        .SetPosition { source_id, position } => {
-            // Re-inserting moves the source to the end, so the oldest positions go first.
-            if s.prefs.reading_positions.remove(source_id) is .Some(_) {}
-            s.prefs.reading_positions.insert(source_id, position)
-            while s.prefs.reading_positions.len() > mint.model.MAX_READING_POSITIONS {
-                let .Some(oldest) = first_key(s.prefs.reading_positions) else {
-                    break
-                }
-                if s.prefs.reading_positions.remove(oldest) is .Some(_) {}
+        .SetPosition { source_id, position } => set_position(mut s, source_id, position),
+        .Focus { source_id, section, quote } => focus_source(mut s, source_id, section, quote),
+        .JumpDone(seq) => {
+            if s.reader.jump is .Some(j) && j.seq == seq {
+                s.reader.jump = .None
             }
-            s.prefs_changed()
+            // A section set by a reading or a chip is a jump too; it is made now.
+            if s.view.source is .Some(open) {
+                s.view.source = .Some(SourceView { source_id: open.source_id.clone(), section: .None })
+            }
         },
         .LoadOriginal(source_id) => {
             let .Some(class_id) = s.open_class_id.clone() else {
                 error(mut s, NO_CLASS_MESSAGE)
                 return
             }
+            if s.reader.loading == .Some(source_id.clone()) {
+                return
+            }
+            if s.reader.original is .Some(o) {
+                if o.source_id == source_id {
+                    return
+                }
+            }
+            s.reader.loading = .Some(source_id.clone())
+            s.reader.failed = .None
             s.outbox.push(.Io(.Reader(.Original { class_id, source_id })))
         },
-        .OriginalLoaded { source_id, bytes } => s.reader.original = .Some(OriginalBytes { source_id, bytes }),
-        .OriginalFailed { message, .. } => error(mut s, message),
+        .OriginalLoaded { source_id, bytes } => {
+            s.reader.loading = .None
+            s.reader.original = .Some(OriginalBytes { source_id, bytes })
+        },
+        .OriginalMissing(source_id) => {
+            s.reader.loading = .None
+            if !s.reader.as_text.contains(source_id) {
+                s.reader.as_text.push(source_id)
+            }
+        },
+        .OriginalFailed { source_id, message } => {
+            s.reader.loading = .None
+            s.reader.failed = .Some(OriginalFailure { source_id, message })
+        },
+        .ShowPages(source_id) => {
+            s.reader.as_text.retain { id => id != source_id }
+            if s.reader.failed is .Some(f) && f.source_id == source_id {
+                s.reader.failed = .None
+            }
+        },
+        .ShowText(source_id) => {
+            if !s.reader.as_text.contains(source_id) {
+                s.reader.as_text.push(source_id)
+            }
+        },
+        .SetDarkPages { dark, theme_dark } => {
+            s.prefs.pdf_pages = pdf_pages_choice(dark, theme_dark)
+            s.prefs_changed()
+        },
+        .SaveTranscript { source_id, text } => {
+            if text.trim().is_empty() {
+                return
+            }
+            let errors = s.toasts.len()
+            update_imports(mut s, .SetTranscript { source_id, text })
+            if s.toasts.len() == errors {
+                info(mut s, TRANSCRIPT_ADDED)
+            }
+        },
     }
+}
+
+/// Whether PDF pages show dark: the learner's choice, else the theme's.
+pub fn pdf_dark(prefs: mint.model.UiPrefs, theme_dark: bool) -> bool {
+    match prefs.pdf_pages {
+        .Some(.Dark) => true,
+        .Some(.Light) => false,
+        .None => theme_dark,
+    }
+}
+
+/// The override for dark pages `dark` when the theme shows `theme_dark`: none when they agree.
+priv fn pdf_pages_choice(dark: bool, theme_dark: bool) -> Option<mint.model.PdfPages> {
+    if dark == theme_dark { .None } else if dark { .Some(.Dark) } else { .Some(.Light) }
+}
+
+priv fn set_position(mut s: State, source_id: str, position: mint.model.ReadingPosition) {
+    // Re-inserting moves the source to the end, so the least recently read go first.
+    let kept = s.prefs.reading_positions.shift_remove(source_id) ?? mint.model.ReadingPosition {}
+    let merged = mint.model.ReadingPosition {
+        block_id: if position.block_id.is_some() { position.block_id.clone() } else { kept.block_id.clone() },
+        offset: if position.offset.is_some() { position.offset } else { kept.offset },
+        page: if position.page.is_some() { position.page } else { kept.page },
+        fraction: if position.fraction.is_some() { position.fraction } else { kept.fraction },
+    }
+    s.prefs.reading_positions.insert(source_id.clone(), merged)
+    while s.prefs.reading_positions.len() > mint.model.MAX_READING_POSITIONS {
+        let .Some(oldest) = first_key(s.prefs.reading_positions) else {
+            break
+        }
+        if s.prefs.reading_positions.shift_remove(oldest) is .Some(_) {}
+    }
+    s.prefs_changed()
+}
+
+priv fn focus_source(mut s: State, source_id: str, section: Option<str>, quote: Option<str>) {
+    open_source(mut s, source_id, .None)
+    if !(s.view.source is .Some(open) && open.source_id == source_id) {
+        return
+    }
+    let wants_quote = quote is .Some(q) && !q.trim().is_empty()
+    if section.is_none() && !wants_quote {
+        s.reader.jump = .None
+        return
+    }
+    s.reader.jump_seq += 1
+    s.reader.jump = .Some(Jump { seq: s.reader.jump_seq, source_id: source_id.clone(), section: section.clone(), quote: if wants_quote { quote.clone() } else { .None } })
+}
+
+/// The jump the reader of `source_id` should make: one asked with `Focus`, else the section a
+/// reading or a chip opened the source at (`seq` 0). `None` once made.
+pub fn State.pending_jump(s: State, source_id: str) -> Option<Jump> {
+    if s.reader.jump is .Some(j) && j.source_id == source_id {
+        return .Some(j.clone())
+    }
+    if s.view.source is .Some(open) && open.source_id == source_id && open.section is .Some(sec) {
+        return .Some(Jump { seq: 0, source_id: source_id.clone(), section: .Some(sec.clone()), quote: .None })
+    }
+    .None
+}
+
+/// The source the Sources tab shows in class `d`: the one opened, else the first.
+pub fn shown_source(s: State, d: ClassData) -> Option<u64> {
+    if s.view.source is .Some(open) {
+        if d.materials.find_index({ m => m.doc.meta.id == open.source_id }) is .Some(i) {
+            return .Some(i)
+        }
+    }
+    if d.materials.is_empty() { .None } else { .Some(0) }
 }
 
 /// Reader work for the IO worker.
@@ -63,13 +223,13 @@ priv fn run_reader_io(dir: mint.store.DataDir, request: ReaderIo) -> Msg needs {
             try {
                 match dir.read_original(class_id, source_id)? {
                     .Some(bytes) => .Reader(.OriginalLoaded { source_id: source_id.clone(), bytes }),
-                    .None => .Reader(.OriginalFailed { source_id: source_id.clone(), message: "This source has no original file." }),
+                    .None => .Reader(.OriginalMissing(source_id.clone())),
                 }
             } catch {
-                std.sys.IoError { kind, path } => .Reader(.OriginalFailed { source_id: source_id.clone(), message: unexpected("could not read the original (${kind} at ${path})") }),
+                std.sys.IoError { kind, path } => .Reader(.OriginalFailed { source_id: source_id.clone(), message: "could not read the original (${kind} at ${path})" }),
                 mint.store.Error.ClassGone { .. } => .Reader(.OriginalFailed { source_id: source_id.clone(), message: CLASS_GONE_MESSAGE }),
-                mint.store.Error.InvalidId { id } => .Reader(.OriginalFailed { source_id: source_id.clone(), message: unexpected("invalid id ${id}") }),
-                mint.store.Error.NoHome => .Reader(.OriginalFailed { source_id: source_id.clone(), message: unexpected("there is no home folder to keep data in") }),
+                mint.store.Error.InvalidId { id } => .Reader(.OriginalFailed { source_id: source_id.clone(), message: "invalid id ${id}" }),
+                mint.store.Error.NoHome => .Reader(.OriginalFailed { source_id: source_id.clone(), message: "there is no home folder to keep data in" }),
             }
         },
     }

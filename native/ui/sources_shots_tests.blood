@@ -1,0 +1,93 @@
+namespace mint.ui
+
+// The Sources tab drawn headless at the original's window size (1440 × 920, 1x) into `out/shots`,
+// beside the Electron app's `.shots/reader.png`, `pdf-zoom.png` and `pdf-dark.png`: the text
+// reader, the PDF's pages at 100 % and 150 %, and dark pages. Page images are rendered by PDFKit
+// and uploaded as the window loop does, through `reader_turn` and `pdf_images`.
+
+/// Draws `s` with the reader's turns between frames and saves it as `out/shots/<name>.png`.
+priv fn sources_shoot(mut s: Screen, name: str) -> str needs { ui.WindowHost, PdfPagesSys } {
+    // Images belong to the window that uploaded them; this is a new one.
+    s.reader.images = []
+    s.reader.images_window = 0
+    let r = ui.app.Runner.open_headless<ShotWin, Msg>(.Scale1x)
+    r.set_idle_wait_ms(0)
+    fill_faces(mut r, face_fills(FONTS, s.app.settings.font, s.app.settings.mono_font))
+    for _ in 0..8 {
+        let _ = r.next(mut s, shot_shell, { _w, st, mut v => draw(st, mut v) }, update)
+        let msgs: Vec<Msg> = []
+        if r.find_slot(ShotWin.Main) is .Some(ix) {
+            let leased = r.take_slot(ix)
+            if move leased is .Some(lw) {
+                let t = reader_turn(mut lw.session.scene, mut s)
+                let _ = pdf_images(mut lw.sh, mut s, t.here)
+                msgs = t.msgs
+                r.restore_slot(ix, move lw)
+            }
+        }
+        for m in move msgs {
+            let _ = r.send(mut s, ShotWin.Main, move m, update)
+        }
+        s.app.outbox = []
+        r.invalidate(ShotWin.Main)
+    }
+    let path = "$SHOTS/$name.png"
+    let ok = false
+    let _ = r.with_window(ShotWin.Main, { mut sh => ok = sh.screenshot(path) })
+    r.close()
+    assert ok
+    path
+}
+
+/// How many pixels of the PNG at `path` inside `at` (window points at 1x) are darker than `limit`
+/// on every channel.
+priv fn sources_dark_pixels(path: str, at: ui.Rect, limit: u8) -> u64 needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => [] }
+    let .Ok(img) = try image.decode(bytes.view_of(), image.Caps.default()) else {
+        return 0
+    }
+    let w = img.w.to_u64()
+    let n: u64 = 0
+    let x1 = std.num.min(w, (at.x + at.w).to_u64())
+    let y1 = std.num.min(img.h.to_u64(), (at.y + at.h).to_u64())
+    for y in at.y.to_u64()..y1 {
+        for x in at.x.to_u64()..x1 {
+            let i = (y * w + x) * 4
+            if img.pixels[i] < limit && img.pixels[i + 1] < limit && img.pixels[i + 2] < limit {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+test "the reader and the PDF's pages draw beside the Electron shots" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost, PdfPagesSys } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        let r = sources_rig()?
+        r.scene = ui.Scene.open<Msg>(16384, 1440.0, 920.0)
+        redraw(mut r)
+        let md = sources_doc(r, .Markdown)
+        let pdf = sources_doc(r, .Pdf)
+        app(mut r, .Reader(.Focus { source_id: md.meta.id.clone(), section: .None, quote: .None }))
+        let _ = sources_shoot(mut r.screen, "reader-text")
+        app(mut r, .Reader(.Focus { source_id: pdf.meta.id.clone(), section: .None, quote: .None }))
+        sources_turns(mut r)
+        assert r.screen.reader.doc.is_some()
+        let page_path = sources_shoot(mut r.screen, "reader")
+        // The page column: the PDF's black text is drawn on the white page.
+        let panel = ui.Rect.new(1440.0 - 556.0, 100.0, 556.0, 700.0)
+        let inked = provide { std.sys.SystemFs } { sources_dark_pixels(page_path, panel, 60) }
+        assert inked > 200
+        send(mut r, Msg.ReaderView(.ZoomIn))
+        send(mut r, Msg.ReaderView(.ZoomIn))
+        assert r.screen.reader.zoom == 1.5
+        let _ = sources_shoot(mut r.screen, "pdf-zoom")
+        send(mut r, Msg.ReaderView(.ZoomFit))
+        app(mut r, .Reader(.SetDarkPages { dark: true, theme_dark: false }))
+        let dark_path = sources_shoot(mut r.screen, "pdf-dark")
+        // Dark pages: the paper is near black, so most of the page column is dark.
+        let dark_px = provide { std.sys.SystemFs } { sources_dark_pixels(dark_path, ui.Rect.new(1440.0 - 470.0, 140.0, 380.0, 300.0), 60) }
+        assert dark_px > 380 * 300 / 2
+    }
+}

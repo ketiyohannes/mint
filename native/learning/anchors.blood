@@ -1,3 +1,408 @@
 namespace mint.learning
 
-// Checks that an anchor points at real text. Owned by U6.
+// Where a quote or a selection sits in a source (`lib/anchors.ts`, `services/anchors.ts`).
+// Offsets are UTF-16 units into a block's text, as the Electron app stores them, so anchors written
+// by either app point at the same words. Matching ignores case, quotes, punctuation and spacing,
+// and falls back to the longest matching prefix of three words or more.
+
+/// The most ranges one anchor keeps.
+pub const MAX_ANCHOR_RANGES: u64 = 50
+/// The longest quote an anchor keeps, in UTF-16 units.
+pub const MAX_QUOTE: u64 = 2000
+/// The longest section label an anchor keeps.
+priv const MAX_SECTION_LABEL: u64 = 300
+/// The longest source id an anchor keeps.
+priv const MAX_SOURCE_ID: u64 = 80
+/// Why a selection is refused when none of it lies on the source's blocks.
+pub const SELECTION_NOT_FOUND: str = "That selection could not be located in the source."
+
+/// A match inside one block: UTF-16 offsets, `end` past the last unit.
+@derive(std.Eq, Show)
+pub struct QuoteHit {
+    pub block_id: str,
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Normalized text and, for each byte of it, the UTF-16 offset and length of the character of the
+/// original it came from.
+priv struct Normalized {
+    text: str,
+    from: Vec<u64>,
+    units: Vec<u64>,
+}
+
+priv fn is_quote_mark(c: u32) -> bool {
+    c == '"' || c == '\'' || c == '`' || c == 0x201C || c == 0x201D || c == 0x2018 || c == 0x2019
+}
+
+/// `text` read as `normalize` reads it (TS `scan`): lower-cased letters and digits, one space per
+/// run of anything else, quote marks dropped, no space at either end.
+priv fn normalized(text: str) -> Normalized {
+    let out = Normalized { text: "", from: [], units: [] }
+    let space = true
+    let at: u64 = 0
+    let unit: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let width: u64 = if d.len == 4 { 2 } else { 1 }
+        if is_quote_mark(d.c) {
+            // Dropped without ending a word or starting a gap.
+        } else if std.text.is_alphanumeric(d.c) {
+            let before = out.text.len()
+            std.text.push_char(mut out.text, std.text.lower_char(d.c))
+            for _ in before..out.text.len() {
+                out.from.push(unit)
+                out.units.push(width)
+            }
+            space = false
+        } else if !space {
+            out.text.push(" ")
+            out.from.push(unit)
+            out.units.push(width)
+            space = true
+        }
+        at += d.len
+        unit += width
+    }
+    if out.text.ends_with(" ") {
+        out.text = out.text[0..out.text.len() - 1].clone()
+        let _ = out.from.pop() catch { NotFound { .. } => 0 }
+        let _ = out.units.pop() catch { NotFound { .. } => 0 }
+    }
+    out
+}
+
+/// The form quotes are compared in.
+pub fn normalize_quote(s: str) -> str {
+    normalized(s).text
+}
+
+priv fn index_of(hay: str, needle: str) -> Option<u64> {
+    if needle.is_empty() {
+        return .None
+    }
+    (try hay.find(needle)).ok()
+}
+
+/// The prefixes the fallback tries, longest first: the quote less one word, down to three words.
+priv fn prefixes(q: str) -> Vec<str> {
+    let words = q.split(" ")
+    let out: Vec<str> = []
+    let n = words.len()
+    while n > 3 {
+        n -= 1
+        out.push(std.text.join(words[0..n].to_vec(), " "))
+    }
+    out
+}
+
+priv fn hit_in(b: mint.model.SourceBlock, part: str) -> Option<QuoteHit> {
+    let n = normalized(b.text)
+    let .Some(idx) = index_of(n.text, part) else {
+        return .None
+    }
+    let last = idx + part.len() - 1
+    .Some(QuoteHit { block_id: b.id.clone(), start: n.from[idx], end: n.from[last] + n.units[last] })
+}
+
+/// The first block holding `quote` (TS `findQuote`), else the first holding its longest prefix of
+/// three words or more.
+pub fn find_quote(blocks: [mint.model.SourceBlock], quote: str) -> Option<QuoteHit> {
+    let q = normalize_quote(quote)
+    if q.is_empty() {
+        return .None
+    }
+    for b in blocks {
+        if hit_in(b, q) is .Some(h) {
+            return .Some(h)
+        }
+    }
+    for part in prefixes(q) {
+        for b in blocks {
+            if hit_in(b, part) is .Some(h) {
+                return .Some(h)
+            }
+        }
+    }
+    .None
+}
+
+/// Where `quote` sits in `text` (a PDF page's text, say), as UTF-16 offsets: the whole quote, else
+/// its longest prefix of three words or more (TS `rangeForQuote`).
+pub fn find_in_text(text: str, quote: str) -> Option<(u64, u64)> {
+    let q = normalize_quote(quote)
+    if q.is_empty() {
+        return .None
+    }
+    let n = normalized(text)
+    let tries: Vec<str> = [q.clone()]
+    for p in prefixes(q) {
+        tries.push(p.clone())
+    }
+    for part in tries {
+        if index_of(n.text, part) is .Some(idx) {
+            let last = idx + part.len() - 1
+            return .Some((n.from[idx], n.from[last] + n.units[last]))
+        }
+    }
+    .None
+}
+
+/// A quote mapped back to block ranges (TS `quoteToRanges`), spanning blocks when it crosses
+/// them; empty when not even a three-word prefix matches.
+pub fn quote_to_ranges(blocks: [mint.model.SourceBlock], quote: str) -> Vec<mint.model.TextRange> {
+    let q = normalize_quote(quote)
+    if q.is_empty() {
+        return []
+    }
+    // One normalized string over every block; a byte's owner is its block, or none for the space
+    // put between two blocks.
+    let all = ""
+    let owner: Vec<Option<u64>> = []
+    let from: Vec<u64> = []
+    let units: Vec<u64> = []
+    for bi in 0..blocks.len() {
+        let n = normalized(blocks[bi].text)
+        if n.text.is_empty() {
+            continue
+        }
+        if !all.is_empty() {
+            all.push(" ")
+            owner.push(.None)
+            from.push(0)
+            units.push(0)
+        }
+        for i in 0..n.text.len() {
+            owner.push(.Some(bi))
+            from.push(n.from[i])
+            units.push(n.units[i])
+        }
+        all.push(n.text)
+    }
+    let found: Option<(u64, u64)> = .None
+    if index_of(all, q) is .Some(idx) {
+        found = .Some((idx, q.len()))
+    } else {
+        for part in prefixes(q) {
+            if index_of(all, part) is .Some(idx) {
+                found = .Some((idx, part.len()))
+                break
+            }
+        }
+    }
+    let .Some((idx, len)) = found else {
+        return []
+    }
+    let ranges: Vec<mint.model.TextRange> = []
+    for i in idx..idx + len {
+        let .Some(bi) = owner[i] else {
+            continue
+        }
+        let id = blocks[bi].id.clone()
+        let end = from[i] + units[i]
+        let n = ranges.len()
+        if n > 0 && ranges[n - 1].block_id == id {
+            ranges[n - 1].end = end
+        } else {
+            ranges.push(mint.model.TextRange { block_id: id, start: from[i], end })
+        }
+    }
+    if ranges.len() > MAX_ANCHOR_RANGES {
+        return ranges[0..MAX_ANCHOR_RANGES].to_vec()
+    }
+    ranges
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sections
+// ---------------------------------------------------------------------------------------------
+
+/// A section label as the reader compares it (TS `normLabel`): lowercase, a leading page word as
+/// `p `, runs of anything but ASCII letters, digits and `:` as one space, trimmed.
+pub fn norm_label(s: str) -> str {
+    let low = std.text.lower(s)
+    let rest = low.clone()
+    for word in ["page", "pp.", "pp", "p.", "p"] {
+        if low.starts_with(word) {
+            let at = word.len()
+            while at < low.len() && is_label_space(low.byte(at)) {
+                at += 1
+            }
+            rest = "p ${low[at..low.len()]}"
+            break
+        }
+    }
+    let out = ""
+    let gap = false
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == ':' {
+            if gap && !out.is_empty() {
+                out.push(" ")
+            }
+            gap = false
+            out.push(rest[i..i + 1])
+        } else {
+            gap = true
+        }
+    }
+    out
+}
+
+priv fn is_label_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c || b == 0x0b
+}
+
+/// The section a citation names (Reader.tsx): its exact label, else the same label normalized,
+/// else the first label containing it or contained in it.
+pub fn find_section(sections: [mint.model.SourceSection], wanted: str) -> Option<u64> {
+    if sections.find_index({ s => s.label == wanted }) is .Some(i) {
+        return .Some(i)
+    }
+    let w = norm_label(wanted)
+    if sections.find_index({ s => norm_label(s.label) == w }) is .Some(i) {
+        return .Some(i)
+    }
+    sections.find_index({ s =>
+        let k = norm_label(s.label)
+        k.contains(w) || w.contains(k)
+    })
+}
+
+/// The page a section label names: its first number (`p. 12` is 12), as PdfView reads it.
+pub fn page_of_label(label: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < label.len() && !(label.byte(i) >= '0' && label.byte(i) <= '9') {
+        i += 1
+    }
+    if i == label.len() {
+        return .None
+    }
+    let j = i
+    while j < label.len() && label.byte(j) >= '0' && label.byte(j) <= '9' && j - i < 9 {
+        j += 1
+    }
+    (try std.num.parse_u64(label[i..j])).ok()
+}
+
+/// Where a citation lands in a source: the block holding its quote (searched in its section, then
+/// the whole source), else its section's first block. `None` when neither is found.
+pub fn citation_target(doc: mint.model.SourceDoc, section: Option<str>, quote: Option<str>) -> Option<QuoteHit> {
+    let sec: Option<u64> = if section is .Some(wanted) { find_section(doc.sections, wanted) } else { .None }
+    if quote is .Some(q) && !q.trim().is_empty() {
+        let pool: Vec<mint.model.SourceBlock> = []
+        match sec {
+            .Some(i) => for b in doc.sections[i].blocks {
+                pool.push(b.clone())
+            },
+            .None => for s in doc.sections {
+                for b in s.blocks {
+                    pool.push(b.clone())
+                }
+            },
+        }
+        if find_quote(pool, q) is .Some(h) {
+            return .Some(h)
+        }
+        if sec.is_some() {
+            let every: Vec<mint.model.SourceBlock> = []
+            for s in doc.sections {
+                for b in s.blocks {
+                    every.push(b.clone())
+                }
+            }
+            if find_quote(every, q) is .Some(h) {
+                return .Some(h)
+            }
+        }
+    }
+    let .Some(i) = sec else {
+        return .None
+    }
+    if doc.sections[i].blocks.is_empty() {
+        return .None
+    }
+    let first = doc.sections[i].blocks[0].clone()
+    .Some(QuoteHit { block_id: first.id, start: 0, end: 0 })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Checking anchors
+// ---------------------------------------------------------------------------------------------
+
+/// Ranges reduced to their known shape: a block, a start before the end, at most 50.
+priv fn clean_ranges(ranges: [mint.model.TextRange]) -> Vec<mint.model.TextRange> {
+    let out: Vec<mint.model.TextRange> = []
+    for r in ranges {
+        if !r.block_id.is_empty() && r.end > r.start && out.len() < MAX_ANCHOR_RANGES {
+            out.push(mint.model.TextRange { block_id: clip(r.block_id, MAX_SOURCE_ID), start: r.start, end: r.end })
+        }
+    }
+    out
+}
+
+/// A selection in `doc`, checked against it (TS `validateSourceAnchor`): only ranges on its real
+/// blocks that end within the block's text are kept. `None` when none is left; say
+/// `SELECTION_NOT_FOUND`.
+pub fn validate_source_anchor(doc: mint.model.SourceDoc, a: mint.model.Anchor) -> Option<mint.model.Anchor> {
+    let .Source { section_label, ranges, quote, .. } = a else {
+        return .None
+    }
+    let lengths: Map<str, u64> = Map.new()
+    for s in doc.sections {
+        for b in s.blocks {
+            lengths.insert(b.id.clone(), js_length(b.text))
+        }
+    }
+    let kept: Vec<mint.model.TextRange> = []
+    for r in clean_ranges(ranges) {
+        if lengths.get_cloned(r.block_id) is .Some(n) && r.end <= n {
+            kept.push(r.clone())
+        }
+    }
+    if kept.is_empty() {
+        return .None
+    }
+    .Some(.Source { source_id: doc.meta.id.clone(), section_label: clip(section_label, MAX_SECTION_LABEL), ranges: kept, quote: clip(quote, MAX_QUOTE) })
+}
+
+/// The text of `text` between UTF-16 offsets `start` and `end`, never splitting a character.
+priv fn slice16(text: str, start: u64, end: u64) -> str {
+    let at: u64 = 0
+    let unit: u64 = 0
+    let from: Option<u64> = .None
+    let to: u64 = text.len()
+    while at < text.len() {
+        if from.is_none() && unit >= start {
+            from = .Some(at)
+        }
+        if unit >= end {
+            to = at
+            break
+        }
+        let d = std.text.decode_char(text, at)
+        unit += if d.len == 4 { 2 } else { 1 }
+        at += d.len
+    }
+    let a = from ?? text.len()
+    if to <= a {
+        return ""
+    }
+    text[a..to].clone()
+}
+
+/// The character offset of UTF-16 offset `unit` in `text`, for drawing a range the selection
+/// code counts in characters.
+pub fn chars_at16(text: str, unit: u64) -> u64 {
+    let at: u64 = 0
+    let u: u64 = 0
+    let n: u64 = 0
+    while at < text.len() && u < unit {
+        let d = std.text.decode_char(text, at)
+        u += if d.len == 4 { 2 } else { 1 }
+        at += d.len
+        n += 1
+    }
+    n
+}

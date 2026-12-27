@@ -1,0 +1,326 @@
+namespace mint.ui
+
+// The Sources tab drawn headless at the original's window size, with its controls pressed through
+// the scene and `reader_turn` run after each frame as the window loop runs it.
+
+priv fn sources_put_folder() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let md = provide { std.sys.SystemFs } { std.sys.Fs.read("sources/testdata/eigen.md")? }
+    let pdf = provide { std.sys.SystemFs } { std.sys.Fs.read("sources/testdata/eigen.pdf")? }
+    std.sys.Fs.make_dir_all(FOLDER)?
+    std.sys.Fs.write("$FOLDER/eigen.md", md)?
+    std.sys.Fs.write("$FOLDER/eigen.pdf", pdf)?
+}
+
+/// A Demo course from the test folder with the Sources tab showing, in a window low enough for
+/// two pages of the PDF to scroll.
+priv fn sources_rig() -> Rig needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } fails { std.sys.IoError } {
+    sources_put_folder()?
+    let r = Rig { screen: Screen.new(mint.app.State.new(now()), false, "/data"), hold: false, held: [], scene: ui.Scene.open<Msg>(16384, 1440.0, 600.0) }
+    drain(mut r)
+    app(mut r, .SetProvider(.Demo))
+    send(mut r, .FolderPicked(.Some(FOLDER)))
+    app(mut r, .SetPanelTab(.Sources))
+    r
+}
+
+priv fn sources_path(more: [str]) -> Vec<str> {
+    at(["root", "main", "workspace", "panel", "sources"], more)
+}
+
+/// Runs the reader's turn as the window loop does, sending what it asks, until it asks nothing.
+priv fn sources_turns(mut r: Rig) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process, PdfPagesSys } {
+    for _ in 0..6 {
+        let t = reader_turn(mut r.scene, mut r.screen)
+        let quiet = t.msgs.is_empty() && !t.redraw
+        for m in move t.msgs {
+            send(mut r, move m)
+        }
+        redraw(mut r)
+        if quiet {
+            return
+        }
+    }
+}
+
+priv fn sources_meta(r: Rig, kind: mint.model.SourceKind) -> mint.model.SourceMeta {
+    let ci = r.screen.app.open_class_index() ?? 0
+    let d = r.screen.app.loaded[ci].clone()
+    let i = d.materials.find_index({ m => m.doc.meta.kind == kind }) ?? 0
+    d.materials[i].doc.meta.clone()
+}
+
+priv fn sources_doc(r: Rig, kind: mint.model.SourceKind) -> mint.model.SourceDoc {
+    let ci = r.screen.app.open_class_index() ?? 0
+    let d = r.screen.app.loaded[ci].clone()
+    let i = d.materials.find_index({ m => m.doc.meta.kind == kind }) ?? 0
+    d.materials[i].doc.clone()
+}
+
+priv fn sources_scroll(r: Rig, path: [str]) -> f32 {
+    r.scene.scroll_of(id_of(path))
+}
+
+test "the source bar's buttons ask for files, links and removal, and a chip picks its source" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = sources_rig()?
+        let md = sources_meta(r, .Markdown)
+        let pdf = sources_meta(r, .Pdf)
+        expect_shown(r, sources_path(["bar", "chips", "#0"]))
+        expect_shown(r, sources_path(["bar", "chips", "#1"]))
+        press(mut r, sources_path(["bar", "add-files"]))
+        assert r.screen.reader.picking_files
+        send(mut r, Msg.ReaderView(.FilesPicked))
+        assert !r.screen.reader.picking_files
+        press(mut r, sources_path(["bar", "add-link"]))
+        assert r.screen.app.setup.links_open
+        app(mut r, .Setup(.CloseLinks))
+        // The chip of the PDF shows it, with the Page / Text choice and the dark pages button.
+        let pdf_chip = if sources_meta(r, .Pdf).id == r.screen.app.loaded[0].materials[0].doc.meta.id { "#0" } else { "#1" }
+        click(mut r, sources_path(["bar", "chips", pdf_chip]))
+        assert r.screen.app.view.source is .Some(open) && open.source_id == pdf.id
+        expect_shown(r, sources_path(["bar", "view", "s0"]))
+        expect_shown(r, sources_path(["bar", "pdf-dark"]))
+        press(mut r, sources_path(["bar", "view", "s1"]))
+        assert r.screen.app.reader.as_text.contains(pdf.id)
+        assert !shows(r, sources_path(["bar", "pdf-dark"]))
+        expect_shown(r, sources_path(["body", "reader"]))
+        press(mut r, sources_path(["bar", "toggle-pins"]))
+        assert r.screen.reader.hide_pins
+        // Removing asks first, naming the source.
+        press(mut r, sources_path(["bar", "remove-source"]))
+        let .Some(c) = r.screen.local.confirm.clone() else {
+            assert false
+            return
+        }
+        assert c.text == "Remove \"${pdf.title}\" from this class?"
+        assert c.action == mint.app.Msg.Imports(.RemoveSource(pdf.id.clone()))
+        send(mut r, .ConfirmAsk)
+        let ci = r.screen.app.open_class_index() ?? 0
+        assert !r.screen.app.loaded[ci].materials.any({ m => m.doc.meta.id == pdf.id })
+        // The one left shows; removing it too leaves the empty page with its own buttons.
+        assert mint.app.shown_source(r.screen.app, r.screen.app.loaded[ci]) == .Some(0)
+        app(mut r, .Imports(.RemoveSource(md.id.clone())))
+        expect_shown(r, sources_path(["body", "empty", "text"]))
+        press(mut r, sources_path(["body", "empty", "actions", "add"]))
+        assert r.screen.reader.picking_files
+        press(mut r, sources_path(["body", "empty", "actions", "add-links"]))
+        assert r.screen.app.setup.links_open
+    }
+}
+
+test "an import running shows what it reads, on the empty page and over a source" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = sources_rig()?
+        let class_id = r.screen.app.open_class_id.clone() ?? ""
+        r.screen.app.imports.running = .Some(mint.app.ImportTask { class_id: class_id.clone(), target: .File("/more/notes.md") })
+        r.screen.app.imports.queue = [mint.app.ImportTask { class_id: class_id.clone(), target: .Link { url: "https://example.com/a", duplicate_check: true } }]
+        redraw(mut r)
+        expect_shown(r, sources_path(["importing", "label"]))
+        let ci = r.screen.app.open_class_index() ?? 0
+        assert import_label(r.screen, r.screen.app.loaded[ci]) == .Some("Reading notes.md (1 more waiting)")
+        r.screen.app.imports.queue = []
+        r.screen.app.imports.running = .Some(mint.app.ImportTask { class_id: class_id.clone(), target: .Link { url: "https://example.com/a/b", duplicate_check: true } })
+        assert import_label(r.screen, r.screen.app.loaded[ci]) == .Some("Reading example.com")
+        for m in r.screen.app.loaded[ci].materials.clone() {
+            r.screen.app.loaded[ci].materials.retain({ x => x.doc.meta.id != m.doc.meta.id })
+        }
+        redraw(mut r)
+        expect_shown(r, sources_path(["body", "empty", "status", "label"]))
+        assert !shows(r, sources_path(["body", "empty", "actions", "add"]))
+    }
+}
+
+test "a citation jumps once to its quote in the text view, lit, then the place is remembered" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = sources_rig()?
+        let doc = sources_doc(r, .Markdown)
+        let last = doc.sections[doc.sections.len() - 1].clone()
+        let quote_block = last.blocks[last.blocks.len() - 1].clone()
+        let words = quote_block.text.split(" ")
+        let quote = std.text.join(words[0..std.num.min(5, words.len())].to_vec(), " ")
+        app(mut r, .Reader(.Focus { source_id: doc.meta.id.clone(), section: .Some(last.label.clone()), quote: .Some(quote) }))
+        sources_turns(mut r)
+        assert r.screen.app.pending_jump(doc.meta.id).is_none()
+        let .Some(fl) = r.screen.reader.flash.clone() else {
+            assert false
+            return
+        }
+        assert fl.block_id == quote_block.id
+        assert fl.end > fl.start
+        let reader = sources_path(["body", "reader"])
+        let moved = sources_scroll(r, reader)
+        assert moved > 0.0
+        let page = sources_page_in(r.scene) ?? ui.Id.root()
+        let .Some(b) = reader_block_rect(r.scene, page, last.id, quote_block.id) else {
+            assert false
+            return
+        }
+        let .Some(view) = r.scene.rect_of(id_of(reader)) else {
+            assert false
+            return
+        }
+        assert b.y + b.h > view.y && b.y < view.y + view.h
+        // Made once: scrolling back stays back.
+        let _ = r.scene.eph.scroll_by(id_of(reader), -moved, moved, r.scene.now_ns)
+        redraw(mut r)
+        sources_turns(mut r)
+        assert sources_scroll(r, reader) < 1.0
+        // Scrolled by the learner, the place is kept by block.
+        let _ = r.scene.eph.scroll_by(id_of(reader), 200.0, 100000.0, r.scene.now_ns)
+        redraw(mut r)
+        sources_turns(mut r)
+        let saved = r.screen.app.prefs.reading_positions.get_cloned(doc.meta.id) ?? mint.model.ReadingPosition {}
+        assert saved.block_id.is_some()
+        assert saved.offset.is_some()
+    }
+}
+
+test "the page view opens the PDF, jumps to a cited page, goes to a typed page and steps its zoom" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = sources_rig()?
+        let pdf = sources_doc(r, .Pdf)
+        app(mut r, .Reader(.Focus { source_id: pdf.meta.id.clone(), section: .Some("p. 2"), quote: .None }))
+        sources_turns(mut r)
+        let .Some(doc) = r.screen.reader.doc.clone() else {
+            assert false
+            return
+        }
+        assert doc.error.is_none()
+        assert doc.sizes.len() == 2
+        assert doc.sizes[0] == (612.0, 792.0)
+        let pages = sources_path(["body", "pdf", "pages"])
+        let boxes = current_boxes(r.screen, r.screen.reader.col_w)
+        assert boxes[0].w == fit_width(r.screen.reader.col_w)
+        assert std.f32.abs(sources_scroll(r, pages) - (boxes[1].top - 12.0)) < 1.0
+        assert r.screen.reader.page_now == 2
+        assert r.screen.app.pending_jump(pdf.meta.id).is_none()
+        expect_shown(r, sources_path(["body", "pdf", "pages", "list", "#1", "page"]))
+        // The page box becomes a field; Enter goes, Escape leaves it.
+        press(mut r, sources_path(["body", "pdf", "bar", "frame", "page-now"]))
+        assert r.screen.reader.page_draft == .Some("2")
+        expect_shown(r, sources_path(["body", "pdf", "bar", "frame", "goto", "field", "page-input"]))
+        send(mut r, Msg.ReaderView(.SetPageDraft("1x")))
+        assert r.screen.reader.page_draft == .Some("1")
+        send(mut r, Msg.ReaderView(.GoToPage))
+        sources_turns(mut r)
+        assert std.f32.abs(sources_scroll(r, pages) - (boxes[0].top - 12.0)) < 1.0
+        assert r.screen.reader.page_now == 1
+        send(mut r, Msg.ReaderView(.SetPageDraft("9")))
+        send(mut r, Msg.ReaderView(.ClearPageDraft))
+        assert r.screen.reader.page_draft.is_none()
+        // Zoom steps 50 to 300 %, held at the ends; the level fits the width again.
+        let seen: Vec<f64> = []
+        for _ in 0..7 {
+            press(mut r, sources_path(["body", "pdf", "bar", "frame", "zoom-in"]))
+            seen.push(r.screen.reader.zoom)
+        }
+        assert seen == [1.25, 1.5, 2.0, 2.5, 3.0, 3.0, 3.0]
+        sources_turns(mut r)
+        let wide = current_boxes(r.screen, r.screen.reader.col_w)
+        assert wide[0].w == (fit_width(r.screen.reader.col_w) * 3.0).round()
+        press(mut r, sources_path(["body", "pdf", "bar", "frame", "zoom-level"]))
+        assert r.screen.reader.zoom == 1.0
+        for _ in 0..4 {
+            send(mut r, Msg.ReaderView(.ZoomOut))
+        }
+        assert r.screen.reader.zoom == 0.5
+        assert zoom_step(0.5, false) == 0.5
+        assert zoom_step(1.0, false) == 0.8
+    }
+}
+
+test "dark pages invert the paper and follow the theme until picked" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys, std.mem.Arena } {
+        let r = sources_rig()?
+        let pdf = sources_doc(r, .Pdf)
+        app(mut r, .Reader(.Focus { source_id: pdf.meta.id.clone(), section: .None, quote: .None }))
+        sources_turns(mut r)
+        press(mut r, sources_path(["bar", "pdf-dark"]))
+        assert r.screen.app.prefs.pdf_pages == .Some(.Dark)
+        assert mint.app.pdf_dark(r.screen.app.prefs, false)
+        press(mut r, sources_path(["bar", "pdf-dark"]))
+        assert r.screen.app.prefs.pdf_pages.is_none()
+        // The paper's white turns to the dark of `invert(0.9) hue-rotate(180deg)`; ink turns light.
+        let .Some(doc) = r.screen.reader.doc.clone() else {
+            assert false
+            return
+        }
+        let light: [u8] = std.slice.new<u8>(100 * 130 * 4, 0u8)
+        let dark: [u8] = std.slice.new<u8>(100 * 130 * 4, 0u8)
+        assert PdfPagesSys.render(doc.handle, 0, 100, 130, 0, mut light) == 0
+        assert PdfPagesSys.render(doc.handle, 0, 100, 130, 1, mut dark) == 0
+        assert light[0] == 255 && light[1] == 255 && light[2] == 255
+        assert dark[0] >= 24 && dark[0] <= 28
+        assert dark[1] == dark[0] && dark[2] == dark[0]
+        let inked_light: u64 = 0
+        let inked_dark: u64 = 0
+        let px: u64 = 100 * 130
+        for i in 0..px {
+            if light[i * 4] < 128 { inked_light += 1 }
+            if dark[i * 4] > 128 { inked_dark += 1 }
+        }
+        assert inked_light > 0
+        assert inked_dark == inked_light
+    }
+}
+
+test "a page's text and the boxes of a quote on it come from PDFKit" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read("sources/testdata/eigen.pdf")? }
+        let doc = open_pdf("x", bytes.view_of())
+        assert doc.error.is_none()
+        let text = page_text(doc, 0)
+        assert text.contains("Eigenvectors and Eigenvalues")
+        let boxes = quote_boxes(doc, 0, "These special vectors are called eigenvectors")
+        assert !boxes.is_empty()
+        assert boxes[0].x >= 0.0 && boxes[0].x < 1.0 && boxes[0].y > 0.0 && boxes[0].y < 1.0 && boxes[0].w > 0.0
+        let (picked, lines) = page_select(doc, 0, ui.canvas.Pt.new(0.0, 0.0), ui.canvas.Pt.new(1.0, 0.12))
+        assert picked.contains("Eigenvectors")
+        assert !lines.is_empty()
+        let bad = open_pdf("y", std.bytes.of_str("not a pdf").view_of())
+        assert bad.error == .Some("the file is not a readable PDF")
+        assert PdfPagesSys.close(doc.handle) == 1
+    }
+}
+
+test "the page view comes back to the page and place left, after a restart" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = sources_rig()?
+        let pdf = sources_doc(r, .Pdf)
+        app(mut r, .Reader(.Focus { source_id: pdf.meta.id.clone(), section: .None, quote: .None }))
+        sources_turns(mut r)
+        let pages = sources_path(["body", "pdf", "pages"])
+        let boxes = current_boxes(r.screen, r.screen.reader.col_w)
+        let want = boxes[1].top + boxes[1].h * 0.25
+        let _ = r.scene.eph.scroll_by(id_of(pages), want, 100000.0, r.scene.now_ns)
+        redraw(mut r)
+        sources_turns(mut r)
+        let saved = r.screen.app.prefs.reading_positions.get_cloned(pdf.meta.id) ?? mint.model.ReadingPosition {}
+        assert saved.page == .Some(2)
+        let frac = saved.fraction ?? 0.0
+        assert frac > 0.2 && frac < 0.3
+        app(mut r, .FlushPrefs)
+        // A new window over the same data folder.
+        let class_id = r.screen.app.open_class_id.clone() ?? ""
+        let again = Rig { screen: Screen.new(mint.app.State.new(now()), false, "/data"), hold: false, held: [], scene: ui.Scene.open<Msg>(16384, 1440.0, 600.0) }
+        drain(mut again)
+        assert again.screen.app.prefs.reading_positions.get_cloned(pdf.meta.id) == .Some(saved.clone())
+        app(mut again, .OpenClass(class_id))
+        app(mut again, .Reader(.Focus { source_id: pdf.meta.id.clone(), section: .None, quote: .None }))
+        sources_turns(mut again)
+        let back = current_boxes(again.screen, again.screen.reader.col_w)
+        assert std.f32.abs(sources_scroll(again, pages) - (back[1].top + back[1].h * frac.to_f32())) < 2.0
+    }
+}
+
+test "source text shows as written through the text renderer" {
+    let b = mint.model.SourceBlock { id: "b", kind: .Paragraph, text: "- The *characteristic* equation is det(A − λI) = 0 for $5 [sic]", level: .None, t: .None }
+    let md = source_markdown(b)
+    assert rich_block_text(md) == "- The *characteristic* equation is det(A − λI) = 0 for $5 [sic]".replace("- ", "-\u{a0}")
+    let numbered = mint.model.SourceBlock { id: "n", kind: .Heading, text: "2. The defining equation", level: .Some(2), t: .None }
+    assert rich_block_text(source_markdown(numbered)) == "2.\u{a0}The defining equation"
+    let code = mint.model.SourceBlock { id: "c", kind: .Code, text: "let x = `a`\n```\nend", level: .None, t: .None }
+    assert rich_block_text(source_markdown(code)) == "let x = `a`\n```\nend"
+    assert chars_in_shown("A  b c", "A b c", 4) == 3
+    assert video_at("abc", .Some(75.9)) == "https://www.youtube.com/watch?v=abc&t=75s"
+}

@@ -1,106 +1,187 @@
 namespace mint.ui
 
-// The Sources tab: the class's sources and the reader by section. Owned by U6.
+// The Sources tab (Workspace.tsx `page-sources`): a bar of source chips with the view, dark pages,
+// stickies, add and remove buttons, then the source picked (the first one until another is) in
+// the text reader or the page view. Owned by U6.
+//
+// Paths, from `.../sources`: `bar/chips/#<i>` per source, `bar/view/s0` (Page) and `s1` (Text),
+// `bar/pdf-dark`, `bar/toggle-pins`, `bar/add-link`, `bar/add-files`, `bar/remove-source`;
+// `importing` while an import runs; `body` holds `empty` (with `add` and `add-links`), `failed`
+// (with `show-text`), `loading`, `pdf` or `reader`.
 
 pub fn sources_page(s: Screen, f: Frame, mut v: ui.View<Msg>) {
     let .Some(ci) = s.app.open_class_index() else {
         return
     }
-    sources(s, f, s.app.loaded[ci], mut v)
-}
-
-priv fn kind_label(kind: mint.model.SourceKind) -> str {
-    match kind {
-        .Pdf => "PDF",
-        .Markdown => "Markdown",
-        .Text => "Text",
-        .Web => "Web page",
-        .Youtube => "YouTube",
-        .Docx => "Word",
-        .Html => "HTML",
+    let d = s.app.loaded[ci].clone()
+    let shown = mint.app.shown_source(s.app, d)
+    v.col("sources", ui.Box { h: .Fill, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        source_bar(s, f, d, shown, mut v)
+        let busy = import_label(s, d)
+        if busy is .Some(label) && shown.is_some() {
+            v.row("importing", ui.Box { w: .Fill, gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 6.0), style: v.style(ui.Style { bg: .Some(f.look.surface_2) }) }) { mut v =>
+                spinner(mut v, "spinner", 11.0, f.look.muted)
+                v.text("label", "$label…", v.style(type_of(f.look.fg_2, 12.0, .Regular)))
+            }
+        }
+        v.stack("body", ui.Box { h: .Fill }) { mut v =>
+            match shown {
+                .None => empty_sources(s, f, d, busy, mut v),
+                .Some(i) => source_body(s, f, d.materials[i].doc, mut v),
+            }
+        }
     }
 }
 
-priv fn sources(s: Screen, f: Frame, d: mint.app.ClassData, mut v: ui.View<Msg>) {
+/// The kind icon of a source chip (Sidebar.tsx `KIND_ICON`).
+pub fn source_icon(kind: mint.model.SourceKind) -> IconName {
+    match kind {
+        .Pdf => .Pdf,
+        .Web => .Globe,
+        .Youtube => .Video,
+        .Markdown => .File,
+        .Text => .File,
+        .Docx => .File,
+        .Html => .Globe,
+    }
+}
+
+/// What the running import of class `d` says (`Reading eigen.pdf`), with the files still to read.
+pub fn import_label(s: Screen, d: mint.app.ClassData) -> Option<str> {
+    if s.app.imports.running is .Some(task) && task.class_id == d.meta.id {
+        let what = match task.target {
+            .File(path) => std.path.file_name(path) ?? path.clone(),
+            .Link { url, .. } => host_of(url),
+            .Page { url, .. } => host_of(url),
+            .Playlist(_) => "the playlist",
+        }
+        let waiting = s.app.imports.queue.filter({ t => t.class_id == d.meta.id }).len()
+        return .Some(if waiting > 0 { "Reading $what (${waiting} more waiting)" } else { "Reading $what" })
+    }
+    if d.import is .Some(p) {
+        return .Some("Importing ${p.done} of ${p.total} files")
+    }
+    .None
+}
+
+priv fn host_of(url: str) -> str {
+    let start = if (try url.find("://")).ok() is .Some(i) { i + 3 } else { 0 }
+    let rest = url[start..url.len()].clone()
+    let end = (try rest.find("/")).ok() ?? rest.len()
+    rest[0..end].clone()
+}
+
+priv fn source_bar(s: Screen, f: Frame, d: mint.app.ClassData, shown: Option<u64>, mut v: ui.View<Msg>) {
     let l = f.look
-    if s.app.view.source is .Some(open) {
-        if d.materials.find_index({ m => m.doc.meta.id == open.source_id }) is .Some(i) {
-            reader(f, d.materials[i].doc, open.section, mut v)
+    let meta: Option<mint.model.SourceMeta> = if shown is .Some(i) { .Some(d.materials[i].doc.meta.clone()) } else { .None }
+    let pages = meta is .Some(m) && m.kind == .Pdf && !s.app.reader.as_text.contains(m.id)
+    let dark = mint.app.pdf_dark(s.app.prefs, l.dark)
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed(39.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 100000.0, 1.0), fill: l.border, pin_y: .End })
+        v.row("chips", ui.Box { w: .Fill, gap: 4.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            for i in 0..d.materials.len() {
+                let m = d.materials[i].doc.meta.clone()
+                let on = shown == .Some(i)
+                source_chip(f, i, m, on, mut v)
+            }
+        }
+        if meta is .Some(m) && m.kind == .Pdf {
+            segments(mut v, "view", ["Page", "Text"], if pages { 0 } else { 1 }, l) { k =>
+                if k == 0 { Msg.App(.Reader(.ShowPages(m.id.clone()))) } else { Msg.App(.Reader(.ShowText(m.id.clone()))) }
+            }
+        }
+        if pages {
+            icon_btn(mut v, "pdf-dark", if dark { .Sun } else { .Moon }, 14.0, l, IconState.on_if(dark), Msg.App(.Reader(.SetDarkPages { dark: !dark, theme_dark: l.dark })))
+        }
+        if meta.is_some() {
+            icon_btn(mut v, "toggle-pins", if s.reader.hide_pins { .EyeOff } else { .Eye }, 14.0, l, .Ready, Msg.ReaderView(.TogglePins))
+        }
+        icon_btn(mut v, "add-link", .Link, 13.0, l, .Ready, Msg.App(.Setup(.OpenLinks)))
+        icon_btn(mut v, "add-files", .Plus, 14.0, l, .Ready, Msg.ReaderView(.PickFiles))
+        if meta is .Some(m) {
+            let ask = Confirm { text: "Remove \"${m.title}\" from this class?", yes: "Remove", action: .Imports(.RemoveSource(m.id.clone())) }
+            icon_btn(mut v, "remove-source", .Trash, 13.0, l, .Ready, Msg.Ask(ask))
+        }
+    }
+}
+
+/// A source's chip (`.source-chip`): 26 high, at most 220 wide, kind icon and title.
+priv fn source_chip(f: Frame, i: u64, m: mint.model.SourceMeta, on: bool, mut v: ui.View<Msg>) {
+    let l = f.look
+    let style = ui.Style {
+        bg: .Some(if on { l.surface_3 } else { ui.Color.clear() }),
+        radius: RADIUS_SM,
+        pad: ui.Insets.xy(9.0, 0.0),
+    }
+    let ink_color = if on { l.fg } else { l.muted }
+    v.row_ix(i, ui.Box { w: .Hug, h: .Fixed(26.0), gap: 6.0, align: .Center, max_w: 220.0, style: v.style(style) }) { mut v =>
+        icon(mut v, "icon", source_icon(m.kind), 12.0, ink_color)
+        line_text(mut v, "title", m.title, type_of(ink_color, 12.0, .Regular), 180.0)
+        v.on_click(Msg.App(.Reader(.Focus { source_id: m.id.clone(), section: .None, quote: .None })))
+    }
+}
+
+/// No source yet (`EmptySources`): the import running, or how to add some.
+priv fn empty_sources(s: Screen, f: Frame, d: mint.app.ClassData, busy: Option<str>, mut v: ui.View<Msg>) {
+    let l = f.look
+    let mode = d.meta.class_mode()
+    v.col("empty", ui.Box { w: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 40.0) }) { mut v =>
+        if busy is .Some(label) {
+            v.row("status", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                spinner(mut v, "spinner", 11.0, l.fg_2)
+                v.text("label", "$label…", v.style(type_of(l.fg_2, 13.0, .Regular)))
+            }
             return
         }
+        if mode == .Quick {
+            v.text("text", "A quick course is written from your prompt, with no materials to add.", v.style(type_of(l.muted, 13.0, .Regular)))
+            return
+        }
+        let text = if mode == .Simple { "No sources yet. Drop files, a folder or a link here." } else { "No sources yet. Drop files, a folder or a link here, or let the tutor find trusted sources." }
+        v.text("text", text, v.style(type_of(l.muted, 13.0, .Regular)))
+        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+            btn_icon(mut v, "add", .Plus, "Add files", l, .Default, .Md, true, Msg.ReaderView(.PickFiles))
+            btn_icon(mut v, "add-links", .Link, "Add links", l, .Default, .Md, true, Msg.App(.Setup(.OpenLinks)))
+        }
     }
-    v.scroll("sources", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
-        if d.import is .Some(p) {
-            v.col("import", ui.Box { gap: 6.0 }) { mut v =>
-                v.text("label", "Importing ${p.done} of ${p.total} files…", v.style(l.small()))
-                let share: f32 = if p.total == 0 { 0.0 } else { p.done.to_f32() / p.total.to_f32() }
-                ui.kit.progress_bar(mut v, "bar", share, 320.0, l.kit())
-            }
+    let _ = s
+}
+
+priv fn source_body(s: Screen, f: Frame, doc: mint.model.SourceDoc, mut v: ui.View<Msg>) {
+    let l = f.look
+    let id = doc.meta.id.clone()
+    let pages = doc.meta.kind == .Pdf && !s.app.reader.as_text.contains(id)
+    if !pages {
+        text_reader(s, f, doc, mut v)
+        return
+    }
+    let failure: Option<str> = if s.app.reader.failed is .Some(fl) && fl.source_id == id {
+        .Some(fl.message.clone())
+    } else if s.reader.doc is .Some(d) && d.source_id == id && d.error is .Some(e) {
+        .Some(e.clone())
+    } else {
+        .None
+    }
+    if failure is .Some(message) {
+        v.col("failed", ui.Box { w: .Fill, gap: 12.0, align: .Center, pad: ui.Insets.xy(16.0, 40.0) }) { mut v =>
+            v.text("text", "This PDF could not be displayed: $message", v.style(type_of(l.muted, 13.0, .Regular)))
+            btn(mut v, "show-text", "Show as text", l, .Default, .Md, true, Msg.App(.Reader(.ShowText(id.clone()))))
         }
-        if d.materials.is_empty() && d.import.is_none() {
-            v.text("empty", "No sources in this class.", v.style(l.small()))
-        }
-        for i in 0..d.materials.len() {
-            let meta = d.materials[i].doc.meta.clone()
-            let sections = if meta.section_count == 1 { "1 section" } else { "${meta.section_count} sections" }
-            v.col_ix(i, ui.Box { gap: 1.0 }) { mut v =>
-                v.button_box("open", meta.title, .Fill, .Hug, v.style(l.row(false)), Msg.App(.OpenSource { source_id: meta.id.clone(), section: .None }))
-                v.text("meta", "${kind_label(meta.kind)} · $sections", v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), ..l.small() }))
-            }
-        }
+        return
+    }
+    if s.reader.doc is .Some(d) && d.source_id == id {
+        pdf_view(s, f, doc.meta, mut v)
+        return
+    }
+    v.col("loading", ui.Box { w: .Fill, align: .Center, pad: ui.Insets.xy(16.0, 40.0) }) { mut v =>
+        spinner(mut v, "spinner", 18.0, l.muted)
     }
 }
 
 /// The index of the section a cite or reading points at, by label or title.
 pub fn section_index(doc: mint.model.SourceDoc, wanted: str) -> Option<u64> {
-    let labels: Vec<str> = []
-    for sec in doc.sections {
-        labels.push(sec.label.clone())
-    }
-    if mint.learning.match_section(wanted, labels.view_of()) is .Some(label) {
-        return doc.sections.find_index { sec => sec.label == label }
+    if mint.learning.find_section(doc.sections, wanted) is .Some(i) {
+        return .Some(i)
     }
     doc.sections.find_index { sec => sec.title.clone() == .Some(wanted.clone()) }
-}
-
-priv fn reader(f: Frame, doc: mint.model.SourceDoc, section: Option<str>, mut v: ui.View<Msg>) {
-    let l = f.look
-    let target: Option<u64> = if section is .Some(wanted) { section_index(doc, wanted) } else { .None }
-    v.col("reader", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
-        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.button_styled("back", "← All sources", v.style(l.chip()), Msg.App(.CloseSource))
-        }
-        v.text("title", doc.meta.title, v.style(ink(l.text, 15.0, ui.FACE_SEMIBOLD)))
-        v.scroll("sections", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
-            // The cited section first, so a chip lands on it; then the whole source in order.
-            if target is .Some(t) {
-                section_view(f, doc.sections[t], 1000000 + t, true, mut v)
-            }
-            for i in 0..doc.sections.len() {
-                if target != .Some(i) {
-                    section_view(f, doc.sections[i], i, false, mut v)
-                }
-            }
-        }
-    }
-}
-
-priv fn section_view(f: Frame, sec: mint.model.SourceSection, ix: u64, cited: bool, mut v: ui.View<Msg>) {
-    let l = f.look
-    let style = if cited { ui.Style { bg: .Some(l.raised), border_w: 1.0, border: .Some(l.accent), radius: 8.0, pad: ui.Insets.all(10.0) } } else { ui.Style {} }
-    let heading = if sec.title is .Some(t) && t != sec.label { "${sec.label} · $t" } else { sec.label.clone() }
-    v.col_ix(ix, ui.Box { gap: 6.0, style: v.style(style) }) { mut v =>
-        v.text("label", heading, v.style(ink(if cited { l.accent } else { l.muted }, 12.0, ui.FACE_SEMIBOLD)))
-        for j in 0..sec.blocks.len() {
-            let b = sec.blocks[j].clone()
-            let st = match b.kind {
-                .Heading => ink(l.text, 14.0, ui.FACE_SEMIBOLD),
-                .Code => ink(l.text, 12.0, ui.FACE_MONO),
-                .Quote => ink(l.muted, 13.0, ui.FACE_REGULAR),
-                _ => ink(l.text, 13.0, ui.FACE_REGULAR),
-            }
-            let text = if b.kind == .ListItem { "• ${b.text}" } else { b.text.clone() }
-            v.text("b$j", text, v.style(st))
-        }
-    }
 }

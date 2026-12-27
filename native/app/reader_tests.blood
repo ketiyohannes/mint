@@ -1,0 +1,131 @@
+namespace mint.app
+
+// The reader's state: positions, jumps made once, originals for the page view, dark pages and
+// pasted transcripts.
+
+priv fn reader_driver() -> Driver needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let d = Driver.open(data(), at(NOW))
+    d.send(.SetProvider(.Demo))
+    d.send(.NewCourseFromFolder(FOLDER))
+    d.state.toasts = []
+    d
+}
+
+priv fn reader_source(d: Driver, kind: mint.model.SourceKind) -> mint.model.SourceMeta {
+    let c = class_of(d)
+    let i = c.state.sources.find_index({ m => m.kind == kind }) ?? 0
+    c.state.sources[i].clone()
+}
+
+test "a reading position keeps the other view's fields and the latest 200 sources" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = Driver.open(data(), at(NOW))
+        d.send(.Reader(.SetPosition { source_id: "a", position: mint.model.ReadingPosition { block_id: .Some("s1b2"), offset: .Some(-12.0) } }))
+        d.send(.Reader(.SetPosition { source_id: "a", position: mint.model.ReadingPosition { page: .Some(3), fraction: .Some(0.25) } }))
+        let p = d.state.prefs.reading_positions.get_cloned("a") ?? mint.model.ReadingPosition {}
+        assert p == mint.model.ReadingPosition { block_id: .Some("s1b2"), offset: .Some(-12.0), page: .Some(3), fraction: .Some(0.25) }
+        for i in 0..201 {
+            d.send(.Reader(.SetPosition { source_id: "s$i", position: mint.model.ReadingPosition { page: .Some(1), fraction: .Some(0.0) } }))
+        }
+        assert d.state.prefs.reading_positions.len() == mint.model.MAX_READING_POSITIONS
+        assert d.state.prefs.reading_positions.get_cloned("a").is_none()
+        assert d.state.prefs.reading_positions.get_cloned("s0").is_none()
+        assert d.state.prefs.reading_positions.get_cloned("s200").is_some()
+    }
+}
+
+test "a reading position survives a restart through ui.json" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = Driver.open(data(), at(NOW))
+        d.send(.Reader(.SetPosition { source_id: "src", position: mint.model.ReadingPosition { page: .Some(2), fraction: .Some(0.5) } }))
+        d.send(.FlushPrefs)
+        let again = Driver.open(data(), at(NOW))
+        assert again.state.prefs.reading_positions.get_cloned("src") == .Some(mint.model.ReadingPosition { page: .Some(2), fraction: .Some(0.5) })
+    }
+}
+
+test "a citation's jump waits for its source and is made once" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = reader_driver()
+        let md = reader_source(d, .Markdown)
+        d.send(.Reader(.Focus { source_id: md.id.clone(), section: .Some("The defining equation"), quote: .Some("A x equals lambda x") }))
+        assert d.state.prefs.panel.tab == .Sources
+        let .Some(j) = d.state.pending_jump(md.id) else {
+            assert false
+            return
+        }
+        assert j.quote == .Some("A x equals lambda x")
+        assert d.state.pending_jump("other").is_none()
+        d.send(.Reader(.JumpDone(j.seq)))
+        assert d.state.pending_jump(md.id).is_none()
+        // A reading opens a section without a quote: that is a jump too, made once.
+        d.send(.OpenSource { source_id: md.id.clone(), section: .Some("Why they matter") })
+        let .Some(r) = d.state.pending_jump(md.id) else {
+            assert false
+            return
+        }
+        assert r.seq == 0
+        d.send(.Reader(.JumpDone(0)))
+        assert d.state.pending_jump(md.id).is_none()
+        // Picking a source by hand drops a jump that is still waiting.
+        d.send(.Reader(.Focus { source_id: md.id.clone(), section: .Some("Why they matter"), quote: .None }))
+        d.send(.Reader(.Focus { source_id: md.id.clone(), section: .None, quote: .None }))
+        assert d.state.pending_jump(md.id).is_none()
+    }
+}
+
+test "the page view reads the original once, and a source without one shows as text" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = reader_driver()
+        let pdf = reader_source(d, .Pdf)
+        d.send(.Reader(.LoadOriginal(pdf.id.clone())))
+        let .Some(o) = d.state.reader.original.clone() else {
+            assert false
+            return
+        }
+        assert o.source_id == pdf.id
+        assert o.bytes == files.pdf
+        assert d.state.reader.loading.is_none()
+        d.state.reader.original = .None
+        d.send(.Reader(.OriginalMissing(pdf.id.clone())))
+        assert d.state.reader.as_text.contains(pdf.id)
+        d.send(.Reader(.ShowPages(pdf.id.clone())))
+        assert !d.state.reader.as_text.contains(pdf.id)
+        d.send(.Reader(.OriginalFailed { source_id: pdf.id.clone(), message: "broken" }))
+        assert d.state.reader.failed == .Some(OriginalFailure { source_id: pdf.id.clone(), message: "broken" })
+        assert d.state.toasts.is_empty()
+    }
+}
+
+test "dark pages follow the theme until picked, and picking the theme's own follows it again" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = Driver.open(data(), at(NOW))
+        assert !pdf_dark(d.state.prefs, false)
+        assert pdf_dark(d.state.prefs, true)
+        d.send(.Reader(.SetDarkPages { dark: true, theme_dark: false }))
+        assert d.state.prefs.pdf_pages == .Some(.Dark)
+        assert pdf_dark(d.state.prefs, false)
+        d.send(.Reader(.SetDarkPages { dark: false, theme_dark: false }))
+        assert d.state.prefs.pdf_pages.is_none()
+        d.send(.Reader(.SetDarkPages { dark: false, theme_dark: true }))
+        assert d.state.prefs.pdf_pages == .Some(.Light)
+        assert !pdf_dark(d.state.prefs, true)
+    }
+}
+
+test "a saved transcript says so, and a refused one says why instead" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = reader_driver()
+        let md = reader_source(d, .Markdown)
+        d.send(.Reader(.SaveTranscript { source_id: md.id.clone(), text: "0:00 a." }))
+        assert d.state.toasts.len() == 1
+        assert d.state.toasts[0].text == "Only a video can take a pasted transcript."
+        assert !d.state.toasts.any({ t => t.text == TRANSCRIPT_ADDED })
+    }
+}

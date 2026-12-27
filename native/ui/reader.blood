@@ -1,22 +1,609 @@
 namespace mint.ui
 
-// The reader of text sources. Owned by U6.
+// The reader of a source in the Sources tab (Reader.tsx): title, origin, the video and transcript
+// cards, then every section with its blocks, set through `rich.blood` so the text is selectable.
+// The PDF page view is in `pdf_page.blood`; the tab around both in `sources_page.blood`.
+//
+// Scrolling is the scene's, so what depends on it runs once a turn in `reader_turn`, after the
+// frame is laid out: a citation's jump (made once), coming back to where the learner left a source,
+// remembering where they are, the page in view, and the pages to draw.
+//
+// Paths, from the Sources page (`.../sources`): text reader `body/reader` (scroll), its column
+// `body/reader/doc`, section `doc/<section id>`, block `doc/<section id>/<block id>/text`. For
+// selection, marks and pins (U7): a block's text is drawn by `rich_text_in` with `block_id` set to
+// the block id, so `Msg.Text(.Select(..))` reports ranges in it; `reader_block_rect` gives a block's
+// place on screen, and `source_markdown` the text the selection offsets count in.
 
-/// The page number being typed into the PDF page field; `None` shows the current page.
+/// The text box of the transcript card. Its slot is far from the composer's.
+pub const TRANSCRIPT_SLOT: u32 = mint.platform.SLOT_TEXT_FIRST + 90
+/// How long the quote of a citation stays lit (Reader.tsx), and its block (`.block.flash`).
+priv const FLASH_TEXT_NS: i64 = 2_600_000_000
+priv const FLASH_BLOCK_NS: i64 = 2_200_000_000
+/// The quote of a citation on a PDF page stays lit this long (PdfView.tsx).
+priv const FLASH_PAGE_NS: i64 = 2_800_000_000
+
+/// A lit quote: in a block of the text view, or as boxes on a page (fractions of the page).
+@derive(std.Eq)
+pub struct Flash {
+    pub source_id: str,
+    pub block_id: str = "",
+    /// Characters into the block's shown text, as selection counts them.
+    pub start: u64 = 0,
+    pub end: u64 = 0,
+    /// 1-based; 0 in the text view.
+    pub page: u64 = 0,
+    pub boxes: Vec<ui.Rect> = [],
+    /// `Timestamp.ns` when the quote and the block stop being lit.
+    pub until: i64,
+    pub block_until: i64 = 0,
+}
+
+/// A page image uploaded to the window that shows the panel.
+@derive(std.Eq, Show, Copy)
+pub struct PageImage {
+    /// 0-based.
+    pub page: u64,
+    pub id: ui.ImageId,
+    pub w_px: u64,
+    pub dark: bool,
+}
+
+/// The PDF the page view shows, open in PDFKit.
+@derive(std.Eq, Show)
+pub struct PdfDoc {
+    pub source_id: str,
+    /// The shim's handle; 0 when it could not open.
+    pub handle: u64,
+    /// Each page's displayed width and height in points.
+    pub sizes: Vec<(f32, f32)>,
+    pub error: Option<str> = .None,
+}
+
+/// The reader's choices and measures on screen.
 @derive(std.Eq)
 pub struct ReaderLocal {
+    /// The page number being typed into the PDF page field; `None` shows the current page.
     pub page_draft: Option<str>,
+    /// Set by "Add files"; the window loop opens the file dialog.
+    pub picking_files: bool = false,
+    /// The eye button: pins and thread lines hidden.
+    pub hide_pins: bool = false,
+    /// PDF zoom against fitting the page to the column (1 fits).
+    pub zoom: f64 = 1.0,
+    /// How far a page wider than the column is moved left.
+    pub pan_x: f32 = 0.0,
+    /// The page in view, 1-based.
+    pub page_now: u64 = 1,
+    /// A page to go to, set by the page field and made by `reader_turn`.
+    pub goto: Option<u64> = .None,
+    pub doc: Option<PdfDoc> = .None,
+    pub images: Vec<PageImage> = [],
+    /// The host handle of the window the images belong to.
+    pub images_window: u64 = 0,
+    pub flash: Option<Flash> = .None,
+    /// The view the reader showed last turn (`<source>/text` or `<source>/pdf`).
+    pub shown: str = "",
+    /// Whether the view in `shown` has been put back where the learner left it.
+    pub placed: bool = false,
+    /// The scroll offset seen last turn, to tell when the learner scrolled.
+    pub last_at: f32 = -1.0,
+    /// The column's width and height, and the scroll offset, as last laid out.
+    pub col_w: f32 = 0.0,
+    pub view_h: f32 = 0.0,
+    pub at: f32 = 0.0,
+    /// The window's width in points, for the pixel scale of page images.
+    pub vp_w: f32 = 0.0,
+    /// The zoom the pages were laid out at last turn, and when it last changed.
+    pub laid_zoom: f64 = 1.0,
+    pub zoomed_at: i64 = 0,
 }
 
 @derive(std.Eq)
 pub enum ReaderViewMsg {
     SetPageDraft(str),
     ClearPageDraft,
+    /// Goes to the page typed in the page field.
+    GoToPage,
+    ZoomIn,
+    ZoomOut,
+    /// Fits the pages to the column again.
+    ZoomFit,
+    SetPan(f32),
+    TogglePins,
+    /// Asks the window loop for the file dialog.
+    PickFiles,
+    /// The file dialog closed; the window loop sends the picked paths on as `Imports(.AddFiles)`.
+    FilesPicked,
 }
 
 priv fn update_reader_view(mut s: Screen, move m: ReaderViewMsg) {
     match move m {
-        .SetPageDraft(text) => s.reader.page_draft = .Some(text),
+        .SetPageDraft(text) => s.reader.page_draft = .Some(digits_only(text)),
         .ClearPageDraft => s.reader.page_draft = .None,
+        .GoToPage => {
+            if s.reader.page_draft is .Some(t) && !t.is_empty() {
+                s.reader.goto = (try std.num.parse_u64(t)).ok()
+            }
+            s.reader.page_draft = .None
+        },
+        .ZoomIn => s.reader.zoom = zoom_step(s.reader.zoom, true),
+        .ZoomOut => s.reader.zoom = zoom_step(s.reader.zoom, false),
+        .ZoomFit => s.reader.zoom = 1.0,
+        .SetPan(x) => s.reader.pan_x = std.num.max(0.0, x),
+        .TogglePins => s.reader.hide_pins = !s.reader.hide_pins,
+        .PickFiles => s.reader.picking_files = true,
+        .FilesPicked => s.reader.picking_files = false,
     }
+}
+
+/// The digits of `text`, at most five (the page field).
+priv fn digits_only(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' && out.len() < 5 {
+            out.push(text[i..i + 1])
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Source text through the one text renderer
+// ---------------------------------------------------------------------------------------------
+
+/// A block's text as `rich.blood` source that shows it as written: Markdown's marks escaped, a
+/// leading list marker kept from turning the line into a list, code fenced. The text selection
+/// counts in (`rich_block_text`) is then the block's own, with runs of spaces as one.
+pub fn source_markdown(b: mint.model.SourceBlock) -> str {
+    if b.kind == .Code {
+        let fence = "```"
+        while b.text.contains(fence) {
+            fence.push("`")
+        }
+        return "$fence\n${b.text}\n$fence"
+    }
+    let out = ""
+    let at: u64 = 0
+    let text = b.text.trim()
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let c = d.c
+        if c == '\n' || c == '\r' || c == '\t' {
+            out.push(" ")
+        } else {
+            if c == '\\' || c == '`' || c == '*' || c == '_' || c == '$' || c == '[' || c == ']' || c == '~' || c == '#' || c == '|' || c == '<' || c == '>' {
+                out.push("\\")
+            }
+            out.push(text[at..at + d.len])
+        }
+        at += d.len
+    }
+    let body = keep_marker(out)
+    if b.kind == .Heading { "**$body**" } else { body }
+}
+
+/// `line` with the space after a leading `-`, `+` or `12.` marker made a no-break space, so it stays
+/// text instead of a list item. Same length in characters.
+priv fn keep_marker(line: str) -> str {
+    let marker: u64 = 0
+    if line.starts_with("- ") || line.starts_with("+ ") {
+        marker = 1
+    } else {
+        let i: u64 = 0
+        while i < line.len() && i < 9 && line.byte(i) >= '0' && line.byte(i) <= '9' {
+            i += 1
+        }
+        if i > 0 && i + 1 < line.len() && (line.byte(i) == '.' || line.byte(i) == ')') && line.byte(i + 1) == ' ' {
+            marker = i + 1
+        }
+    }
+    if marker == 0 {
+        return line.clone()
+    }
+    "${line[0..marker]}\u{a0}${line[marker + 1..line.len()]}"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing the text view
+// ---------------------------------------------------------------------------------------------
+
+/// The column width the reader draws at: measured last turn, else the panel's width.
+pub fn reader_col_w(s: Screen, mut v: ui.View<Msg>) -> f32 {
+    if s.reader.col_w > 0.0 {
+        return s.reader.col_w
+    }
+    let vp = v.vp()
+    panel_width(s, vp.w) - (SPLITTER_HIT - 1.0) / 2.0
+}
+
+priv fn cue_time(t: f64) -> str {
+    let all = std.num.max(0.0, t).floor().to_u64()
+    let h = all / 3600
+    let m = (all % 3600) / 60
+    let sec = all % 60
+    let ss = if sec < 10 { "0$sec" } else { "$sec" }
+    if h > 0 {
+        let mm = if m < 10 { "0$m" } else { "$m" }
+        "$h:$mm:$ss"
+    } else {
+        "$m:$ss"
+    }
+}
+
+/// The address that plays video `id` from `t` seconds, in the browser.
+pub fn video_at(id: str, t: Option<f64>) -> str {
+    let base = "https://www.youtube.com/watch?v="
+    std.url.encode_component(mut base, id)
+    match t {
+        .Some(sec) => "$base&t=${std.num.max(0.0, sec).floor().to_u64()}s",
+        .None => base,
+    }
+}
+
+/// The origin line under the title: author, where it came from, and "Open original".
+priv fn origin_line(m: mint.model.SourceMeta) -> str {
+    let out = ""
+    if m.author is .Some(a) && !a.trim().is_empty() {
+        out.push("$a · ")
+    }
+    if m.origin == .User {
+        out.push("Your material")
+    } else {
+        out.push("Found by mint")
+        if m.domain is .Some(dm) && !dm.is_empty() {
+            out.push(" · $dm")
+        }
+    }
+    out
+}
+
+/// The text view of `doc` (`.reader`).
+pub fn text_reader(s: Screen, f: Frame, doc: mint.model.SourceDoc, mut v: ui.View<Msg>) {
+    let l = f.look
+    let col_w = reader_col_w(s, mut v)
+    let inner = std.num.min(col_w, 760.0)
+    let side = std.num.max(0.0, (col_w - inner) / 2.0)
+    let width = std.num.max(120.0, inner - 112.0)
+    let now = s.app.now.ns
+    let flash: Option<Flash> = if s.reader.flash is .Some(fl) && fl.source_id == doc.meta.id && fl.page == 0 { .Some(fl.clone()) } else { .None }
+    v.scroll("reader", ui.Box { h: .Fill, pad: ui.Insets { top: 26.0, bottom: 120.0, left: side + 48.0, right: side + 64.0 } }) { mut v =>
+        v.col("doc", ui.Box { w: .Fixed(width), gap: 0.0 }) { mut v =>
+            v.text("title", doc.meta.title, v.style(ui.Style { pad: ui.Insets { bottom: 4.0 }, ..type_of(l.fg, 19.0, .Semibold) }))
+            v.row("origin", ui.Box { w: .Fill, gap: 0.0, align: .Center, pad: ui.Insets { bottom: 18.0 } }) { mut v =>
+                v.text("text", origin_line(doc.meta), v.style(l.small()))
+                if doc.meta.url is .Some(url) {
+                    v.text("dot", " · ", v.style(l.small()))
+                    v.button_styled("open-original", "Open original", v.style(ui.Style { color: .Some(l.fg_2), font: ui.Font.sized(12.0, FACE_SANS), hover_bg: .Some(l.surface_3), radius: 4.0 }), Msg.Text(.OpenLink(url.clone())))
+                }
+            }
+            if doc.meta.kind == .Youtube && doc.meta.video_id is .Some(vid) {
+                video_card(f, doc.meta.title, vid, width, mut v)
+            }
+            if doc.meta.needs_transcript == .Some(true) {
+                transcript_card(s, f, doc.meta.id, width, mut v)
+            }
+            for sec in doc.sections {
+                v.col(sec.id, ui.Box { w: .Fill, gap: 14.0, pad: ui.Insets { top: 26.0 } }) { mut v =>
+                    section_label(f, doc.meta, sec, mut v)
+                    for b in sec.blocks {
+                        let lit: Option<Flash> = if flash is .Some(fl) && fl.block_id == b.id { .Some(fl.clone()) } else { .None }
+                        reader_block(s, f, doc.meta, b, width, lit, now, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn section_label(f: Frame, m: mint.model.SourceMeta, sec: mint.model.SourceSection, mut v: ui.View<Msg>) {
+    let l = f.look
+    let style = type_of(l.muted, 11.5, .Semibold)
+    v.row("label", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
+        let label = std.text.upper(sec.label)
+        if sec.t is .Some(t) && m.video_id is .Some(vid) {
+            v.button_styled("seek", "▶ $label", v.style(ui.Style { hover_bg: .Some(l.surface_3), radius: 4.0, ..style }), Msg.Text(.OpenLink(video_at(vid, .Some(t)))))
+        } else {
+            v.text("text", label, v.style(style))
+        }
+        v.row("rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.border) }) }) { mut _v => }
+    }
+}
+
+priv fn reader_block(s: Screen, f: Frame, m: mint.model.SourceMeta, b: mint.model.SourceBlock, width: f32, lit: Option<Flash>, now: i64, mut v: ui.View<Msg>) {
+    let l = f.look
+    let block_lit = lit is .Some(fl) && now < fl.block_until
+    let bg: Option<ui.Color> = if block_lit { .Some(l.highlight_strong) } else { .None }
+    let o = RichOpts.selectable(width, b.id, s.text)
+    if lit is .Some(fl) && now < fl.until && fl.end > fl.start && o.selection.is_none() {
+        // The cited words show as a selection would, until the flash is over.
+        o.selection = .Some(mint.model.TextRange { block_id: b.id.clone(), start: fl.start, end: fl.end })
+    }
+    let level: u8 = b.level ?? 1
+    o.size = match b.kind {
+        .Heading => if level <= 2 { 14.0 * 1.15 } else { 14.0 * 1.04 },
+        .Code => 13.5,
+        _ => 14.0,
+    }
+    if b.kind == .Quote {
+        o.color = .Some(l.fg_2)
+    }
+    let source = source_markdown(b)
+    match b.kind {
+        .ListItem => v.row(b.id, ui.Box { w: .Fill, style: v.style(ui.Style { bg, radius: 4.0 }) }) { mut v =>
+            v.col("marker", ui.Box { w: .Fixed(20.0) }) { mut v =>
+                v.text("dot", "•", v.style(ui.Style { pad: ui.Insets { left: 4.0 }, ..type_of(l.muted, 14.0, .Regular) }))
+            }
+            o.width = std.num.max(60.0, width - 20.0)
+            let _ = rich_text_in(mut v, "text", source, f, o)
+        },
+        .Quote => v.row(b.id, ui.Box { w: .Fill, style: v.style(ui.Style { bg, radius: 4.0 }) }) { mut v =>
+            v.row("bar", ui.Box { w: .Fixed(3.0), h: .Fill, style: v.style(ui.Style { bg: .Some(l.border_strong) }) }) { mut _v => }
+            v.col("body", ui.Box { pad: ui.Insets { left: 14.0 } }) { mut v =>
+                o.width = std.num.max(60.0, width - 17.0)
+                let _ = rich_text_in(mut v, "text", source, f, o)
+            }
+        },
+        .Cue => v.row(b.id, ui.Box { w: .Fill, gap: 10.0, style: v.style(ui.Style { bg, radius: 4.0 }) }) { mut v =>
+            v.col("time", ui.Box { w: .Fixed(54.0), pad: ui.Insets { top: 4.0 } }) { mut v =>
+                if b.t is .Some(t) {
+                    let target: Msg = if m.video_id is .Some(vid) { Msg.Text(.OpenLink(video_at(vid, .Some(t)))) } else { Msg.ReaderView(.ClearPageDraft) }
+                    v.button_styled("seek", cue_time(t), v.style(ui.Style { hover_bg: .Some(l.surface_3), radius: 4.0, ..code_type_of(l.fg_2, 12.0) }), target)
+                }
+            }
+            o.width = std.num.max(60.0, width - 64.0)
+            let _ = rich_text_in(mut v, "text", source, f, o)
+        },
+        _ => v.col(b.id, ui.Box { w: .Fill, pad: ui.Insets { top: if b.kind == .Heading { 8.0 } else { 0.0 } }, style: v.style(ui.Style { bg, radius: 4.0 }) }) { mut v =>
+            let _ = rich_text_in(mut v, "text", source, f, o)
+        },
+    }
+}
+
+/// The video's place (`.video-frame`): mint has no player of its own, so it opens the video in
+/// the browser, and each timestamp opens it at that moment.
+priv fn video_card(f: Frame, title: str, video_id: str, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let h = std.num.min(width * 9.0 / 16.0, 380.0)
+    let style = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 1.0)), radius: 12.0, hover_bg: .Some(ui.Color.srgb(24, 24, 24, 1.0)) })
+    v.col("video", ui.Box { w: .Fill, pad: ui.Insets { bottom: 16.0 } }) { mut v =>
+        v.col("frame", ui.Box { w: .Fill, h: .Fixed(h), align: .Center, justify: .Center, gap: 10.0, style }) { mut v =>
+            icon(mut v, "play", .Play, 34.0, ui.Color.srgb(255, 255, 255, 1.0))
+            v.text("label", "Watch “$title” on YouTube", v.style(type_of(ui.Color.srgb(230, 230, 230, 1.0), 12.5, .Medium)))
+            v.on_click(Msg.Text(.OpenLink(video_at(video_id, .None))))
+        }
+    }
+    let _ = l
+}
+
+priv fn transcript_card(s: Screen, f: Frame, source_id: str, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let key = "transcript-$source_id"
+    let text = text_value(s.text, key)
+    v.col("transcript", ui.Box { w: .Fill, gap: 8.0, style: v.style(ui.Style { bg: .Some(l.surface_2), border_w: 1.0, border: .Some(l.border), radius: RADIUS, pad: ui.Insets.all(14.0) }) }) { mut v =>
+        v.text("title", "This video has no transcript yet", v.style(type_of(l.fg, 13.0, .Semibold)))
+        v.text("hint", "Paste one (from YouTube's \"Show transcript\", or your own notes with timestamps) so you can highlight and ask about it.", v.style(l.small()))
+        let spec = TextSpec { key: key.clone(), slot: TRANSCRIPT_SLOT, placeholder: "0:00 Welcome to the lecture…\n0:42 Today we cover…" }
+        let _ = text_box(mut v, s.text, f, spec, .Fixed(std.num.max(80.0, width - 28.0)), 80.0, 220.0)
+        v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+            btn(mut v, "save-transcript", "Save transcript", l, .Primary, .Sm, !text.trim().is_empty(), Msg.App(.Reader(.SaveTranscript { source_id: source_id.clone(), text: text.clone() })))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Once a turn: jumps, places, positions
+// ---------------------------------------------------------------------------------------------
+
+/// What one turn of the reader asks of the window loop.
+pub struct ReaderTurn {
+    /// Messages to send, in order.
+    pub msgs: Vec<Msg>,
+    /// The scene scrolled or the screen changed: draw again.
+    pub redraw: bool,
+    /// The Sources page is in this window: its page images belong here.
+    pub here: bool,
+}
+
+/// Where the Sources page may be in a window: the panel alone, either half of a split, or the
+/// panel's own window.
+pub fn sources_page_ids() -> Vec<ui.Id> {
+    let panel = ui.key("root").child("main").child("workspace").child("panel")
+    [
+        panel.child("sources"),
+        panel.child("split").child("a").child("sources"),
+        panel.child("split").child("b").child("sources"),
+        ui.key("panel-window").child("sources"),
+    ]
+}
+
+/// The Sources page in `scene`, if it shows there.
+pub fn sources_page_in(scene: ui.Scene<Msg>) -> Option<ui.Id> {
+    for id in sources_page_ids() {
+        if scene.rect_of(id) is .Some(_) {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// A text block's place on screen, under the Sources page `page`.
+pub fn reader_block_rect(scene: ui.Scene<Msg>, page: ui.Id, section_id: str, block_id: str) -> Option<ui.Rect> {
+    scene.rect_of(page.child("body").child("reader").child("doc").child(section_id).child(block_id))
+}
+
+/// The source the Sources page shows now, and whether as pages.
+priv fn shown_now(s: Screen) -> Option<(mint.model.SourceDoc, bool)> {
+    let ci = s.app.open_class_index()?
+    let d = s.app.loaded[ci].clone()
+    let i = mint.app.shown_source(s.app, d)?
+    let doc = d.materials[i].doc.clone()
+    let pages = doc.meta.kind == .Pdf && !s.app.reader.as_text.contains(doc.meta.id)
+    .Some((doc, pages))
+}
+
+/// The reader's work after a frame of the window whose scene is `scene`: opening the PDF, the
+/// jump, the learner's place, the page in view. Run it every turn, for every window.
+pub fn reader_turn(mut scene: ui.Scene<Msg>, mut s: Screen) -> ReaderTurn needs { PdfPagesSys } {
+    let out = ReaderTurn { msgs: [], redraw: false, here: false }
+    let now = s.app.now.ns
+    if s.reader.flash is .Some(fl) && now >= fl.until && now >= fl.block_until {
+        s.reader.flash = .None
+        out.redraw = true
+    }
+    let .Some((doc, pages)) = shown_now(s) else {
+        return out
+    }
+    if pages {
+        pdf_open_turn(mut s, doc, mut out)
+    }
+    let .Some(page) = sources_page_in(scene) else {
+        return out
+    }
+    out.here = true
+    s.reader.vp_w = scene.vp().w
+    let scroller = if pages { page.child("body").child("pdf").child("pages") } else { page.child("body").child("reader") }
+    let .Some(r) = scene.rect_of(scroller) else {
+        return out
+    }
+    if std.f32.abs(r.w - s.reader.col_w) > 0.5 {
+        s.reader.col_w = r.w
+        out.redraw = true
+    }
+    s.reader.view_h = r.h
+    let most = if scene.scroll_range(r.x + r.w / 2.0, r.y + r.h / 2.0) is .Some(range) { range.most } else { 0.0 }
+    let at = scene.scroll_of(scroller)
+    let key = "${doc.meta.id}/${if pages { "pdf" } else { "text" }}"
+    if key != s.reader.shown {
+        s.reader.shown = key
+        s.reader.placed = false
+        s.reader.last_at = -1.0
+        s.reader.page_draft = .None
+        if !pages {
+            s.reader.zoom = 1.0
+            s.reader.pan_x = 0.0
+        }
+    }
+    let target: Option<f32> = if pages {
+        pdf_scroll_turn(mut s, doc, at, r, mut out)
+    } else {
+        text_scroll_turn(scene, mut s, doc, page, at, r, mut out)
+    }
+    if target is .Some(t) {
+        let want = std.num.clamp(t, 0.0, std.num.max(most, 0.0))
+        if std.f32.abs(want - at) > 0.5 {
+            let _ = scene.eph.scroll_by(scroller, want - at, most, scene.now_ns)
+            out.redraw = true
+        }
+        at = scene.scroll_of(scroller)
+        // A place set this turn is not the learner scrolling.
+        s.reader.last_at = at
+    }
+    s.reader.at = at
+    out
+}
+
+/// The text view's turn: the scroll offset to go to, if any.
+priv fn text_scroll_turn(scene: ui.Scene<Msg>, mut s: Screen, doc: mint.model.SourceDoc, page: ui.Id, at: f32, r: ui.Rect, mut out: ReaderTurn) -> Option<f32> {
+    let now = s.app.now.ns
+    if s.app.pending_jump(doc.meta.id) is .Some(j) {
+        out.msgs.push(Msg.App(.Reader(.JumpDone(j.seq))))
+        s.reader.placed = true
+        let .Some(hit) = mint.learning.citation_target(doc, j.section, j.quote) else {
+            return .None
+        }
+        let .Some(sec) = section_of_block(doc, hit.block_id) else {
+            return .None
+        }
+        let .Some(b) = reader_block_rect(scene, page, doc.sections[sec].id, hit.block_id) else {
+            return .None
+        }
+        let text = block_text_of(doc, hit.block_id)
+        let shown = rich_block_text(source_markdown(block_of(doc, hit.block_id)))
+        let start = chars_in_shown(text, shown, hit.start)
+        let end = chars_in_shown(text, shown, hit.end)
+        s.reader.flash = .Some(Flash { source_id: doc.meta.id.clone(), block_id: hit.block_id.clone(), start, end, until: if end > start { now + FLASH_TEXT_NS } else { now }, block_until: now + FLASH_BLOCK_NS })
+        out.redraw = true
+        // Centered in the view.
+        return .Some(at + (b.y + b.h / 2.0) - (r.y + r.h / 2.0))
+    }
+    if !s.reader.placed {
+        s.reader.placed = true
+        let saved = s.app.prefs.reading_positions.get_cloned(doc.meta.id) ?? mint.model.ReadingPosition {}
+        let .Some(block_id) = saved.block_id else {
+            return .None
+        }
+        let .Some(sec) = section_of_block(doc, block_id) else {
+            return .None
+        }
+        let .Some(b) = reader_block_rect(scene, page, doc.sections[sec].id, block_id) else {
+            return .None
+        }
+        return .Some(at + (b.y - r.y) - (saved.offset ?? 0.0).to_f32())
+    }
+    if std.f32.abs(at - s.reader.last_at) > 0.5 {
+        s.reader.last_at = at
+        // The first block whose bottom is below the top of the view.
+        for sec in doc.sections {
+            for b in sec.blocks {
+                if reader_block_rect(scene, page, sec.id, b.id) is .Some(br) && br.y + br.h > r.y {
+                    let offset = (br.y - r.y).round().to_f64()
+                    out.msgs.push(Msg.App(.Reader(.SetPosition { source_id: doc.meta.id.clone(), position: mint.model.ReadingPosition { block_id: .Some(b.id.clone()), offset: .Some(offset) } })))
+                    return .None
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn section_of_block(doc: mint.model.SourceDoc, block_id: str) -> Option<u64> {
+    doc.sections.find_index({ sec => sec.blocks.any({ b => b.id == block_id }) })
+}
+
+priv fn block_of(doc: mint.model.SourceDoc, block_id: str) -> mint.model.SourceBlock {
+    for sec in doc.sections {
+        for b in sec.blocks {
+            if b.id == block_id {
+                return b.clone()
+            }
+        }
+    }
+    mint.model.SourceBlock { id: block_id.clone(), kind: .Paragraph, text: "", level: .None, t: .None }
+}
+
+priv fn block_text_of(doc: mint.model.SourceDoc, block_id: str) -> str {
+    block_of(doc, block_id).text
+}
+
+/// The character offset in `shown` (a block's text as drawn, runs of spaces as one) of UTF-16
+/// offset `unit` in the block's `text`.
+pub fn chars_in_shown(text: str, shown: str, unit: u64) -> u64 {
+    let trimmed = text.trim()
+    let lead = text.len() - text.trim_start().len()
+    let at: u64 = 0
+    let u: u64 = 0
+    // UTF-16 units of the leading blanks the drawn text drops.
+    while at < lead {
+        let d = std.text.decode_char(text, at)
+        u += if d.len == 4 { 2 } else { 1 }
+        at += d.len
+    }
+    if unit <= u {
+        return 0
+    }
+    let n: u64 = 0
+    let i: u64 = 0
+    let blank = false
+    while i < trimmed.len() && u < unit {
+        let d = std.text.decode_char(trimmed, i)
+        let is_blank = d.c == ' ' || d.c == '\n' || d.c == '\t' || d.c == '\r'
+        if !(is_blank && blank) {
+            n += 1
+        }
+        blank = is_blank
+        u += if d.len == 4 { 2 } else { 1 }
+        i += d.len
+    }
+    std.num.min(n, char_count(shown))
 }

@@ -1,3 +1,561 @@
 namespace mint.ui
 
-// The page view of PDF sources. Owned by U6.
+// The page view of PDF sources (PdfView.tsx). The original's pages are drawn as images PDFKit
+// renders (`platform/darwin/pdfview_darwin.m`), fitted to the column (less 84 points, 240 to 980)
+// times the zoom, on `surface_2`, 14 points apart, each with its number at its left. Only pages
+// within 1200 points of the view are rendered; the others give their image back. A page bar at the
+// bottom right shows "3 / 12" (pressed, a field to go to a page) and − / 100% / + zoom steps.
+//
+// Why images and not an embedded PDFView: Blood's popovers, the selection toolbar and pins then
+// draw above the page, and pages show in headless screenshots. Where text sits on a page comes from
+// PDFKit as fractions of the page (`page_text`, `page_rects`, `page_select`), for marks and
+// selection (U7) to draw over it.
+//
+// Paths, from the Sources page: `body/pdf/pages` (scroll), page `pages/list/#<i>/page`, the bar
+// `body/pdf/bar/frame` with `page-now` (or `page-input`), `zoom-out`, `zoom-level`, `zoom-in`.
+
+/// PDFKit's pages, through `platform/darwin/pdfview_darwin.m`. AppKit objects, main thread only.
+@target(os: "macos")
+pub extern service PdfPagesSys {
+    fn open(data: [u8]) -> i64 = "mint_pages_open"
+    fn close(handle: u64) -> i32 = "mint_pages_close"
+    fn count(handle: u64) -> i64 = "mint_pages_count"
+    fn size(handle: u64, page: u64, mut out: [f32]) -> i32 = "mint_pages_size"
+    fn render(handle: u64, page: u64, w: u64, h: u64, dark: u32, mut out: [u8]) -> i32 = "mint_pages_render"
+    fn text(handle: u64, page: u64, mut out: [u8]) -> i64 = "mint_pages_text"
+    fn rects(handle: u64, page: u64, start: u64, len: u64, mut out: [f32]) -> i64 = "mint_pages_rects"
+    fn select(handle: u64, page: u64, x0: f32, y0: f32, x1: f32, y1: f32, mut out: [f32], mut text: [u8], mut text_len: u64) -> i64 = "mint_pages_select"
+}
+
+/// Zoom steps against fitting the column (PdfView.tsx `ZOOM_STEPS`).
+pub const ZOOM_STEPS: [f64; 9] = [0.5, 0.67, 0.8, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
+/// The widest a fitted page gets.
+priv const MAX_PAGE_W: f32 = 980.0
+/// Padding of the page column, top and bottom, and the room each side for numbers and pins.
+pub const PAGES_TOP: f32 = 20.0
+priv const PAGES_BOTTOM: f32 = 80.0
+priv const PAGES_SIDE: f32 = 42.0
+pub const PAGE_GAP: f32 = 14.0
+/// Pages this far outside the view are rendered ahead, and released past it.
+priv const RENDER_MARGIN: f32 = 1200.0
+/// Page images are drawn again this long after the zoom settles; until then they stretch.
+priv const RENDER_SETTLE_NS: i64 = 140_000_000
+/// At most this many pages are rendered in one turn, so scrolling stays smooth.
+priv const RENDERS_PER_TURN: u64 = 2
+/// Height over width of a page whose size is not known (A4 and Letter are near it).
+priv const DEFAULT_RATIO: f32 = 1.294
+/// The most line boxes one quote or selection gives.
+priv const MAX_BOXES: u64 = 64
+
+/// `zoom` one step in or out, held at the ends.
+pub fn zoom_step(zoom: f64, up: bool) -> f64 {
+    if up {
+        for z in ZOOM_STEPS {
+            if z > zoom + 0.001 {
+                return z
+            }
+        }
+        ZOOM_STEPS[ZOOM_STEPS.len() - 1]
+    } else {
+        let i = ZOOM_STEPS.len()
+        while i > 0 {
+            i -= 1
+            if ZOOM_STEPS[i] < zoom - 0.001 {
+                return ZOOM_STEPS[i]
+            }
+        }
+        ZOOM_STEPS[0]
+    }
+}
+
+/// The page width that fits a column `col_w` points wide.
+pub fn fit_width(col_w: f32) -> f32 {
+    std.num.clamp(col_w - 84.0, 240.0, MAX_PAGE_W)
+}
+
+/// Where a page sits in the page column, from its top.
+@derive(std.Eq, Show, Copy)
+pub struct PageBox {
+    pub top: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+/// The boxes of pages with `sizes` at width `w`.
+pub fn page_boxes(sizes: [(f32, f32)], w: f32) -> Vec<PageBox> {
+    let out: Vec<PageBox> = []
+    let top = PAGES_TOP
+    for sz in sizes {
+        let ratio = if sz.0 > 0.0 { sz.1 / sz.0 } else { DEFAULT_RATIO }
+        let h = (w * ratio).round()
+        out.push(PageBox { top, w, h })
+        top += h + PAGE_GAP
+    }
+    out
+}
+
+/// The height of the whole page column.
+pub fn pages_height(boxes: [PageBox]) -> f32 {
+    if boxes.is_empty() {
+        return PAGES_TOP + PAGES_BOTTOM
+    }
+    let last = boxes[boxes.len() - 1]
+    last.top + last.h + PAGE_GAP + PAGES_BOTTOM
+}
+
+/// The first page (0-based) whose bottom edge is below `y`.
+pub fn page_at(boxes: [PageBox], y: f32) -> u64 {
+    for i in 0..boxes.len() {
+        if boxes[i].top + boxes[i].h > y {
+            return i
+        }
+    }
+    if boxes.is_empty() { 0 } else { boxes.len() - 1 }
+}
+
+/// The page boxes the view draws now.
+pub fn current_boxes(s: Screen, col_w: f32) -> Vec<PageBox> {
+    let .Some(doc) = s.reader.doc else {
+        return []
+    }
+    page_boxes(doc.sizes, (fit_width(col_w).to_f64() * s.reader.zoom).round().to_f32())
+}
+
+/// The page of `doc` that a citation's section or quote names (1-based).
+pub fn cited_page(doc: mint.model.SourceDoc, section: Option<str>, quote: Option<str>, pages: u64) -> Option<u64> {
+    let page: Option<u64> = if section is .Some(sec) { mint.learning.page_of_label(sec) } else { .None }
+    if page.is_none() && quote is .Some(q) {
+        for sec in doc.sections {
+            if mint.learning.page_of_label(sec.label) is .Some(n) && !mint.learning.quote_to_ranges(sec.blocks, q).is_empty() {
+                page = .Some(n)
+                break
+            }
+        }
+    }
+    let .Some(n) = page else {
+        return .None
+    }
+    if n < 1 || n > pages { .None } else { .Some(n) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// PDFKit
+// ---------------------------------------------------------------------------------------------
+
+/// Opens `bytes` in PDFKit with each page's size.
+pub fn open_pdf(source_id: str, bytes: [u8]) -> PdfDoc needs { PdfPagesSys } {
+    provide { std.mem.Arena } { open_pdf_in(source_id, bytes) }
+}
+
+priv fn open_pdf_in(source_id: str, bytes: [u8]) -> PdfDoc needs { PdfPagesSys, std.mem.Arena } {
+    let h = PdfPagesSys.open(bytes)
+    if h == -2 {
+        return PdfDoc { source_id: source_id.clone(), handle: 0, sizes: [], error: .Some("the PDF is locked with a password") }
+    }
+    if h <= 0 {
+        return PdfDoc { source_id: source_id.clone(), handle: 0, sizes: [], error: .Some("the file is not a readable PDF") }
+    }
+    let handle = h.to_u64()
+    let n = PdfPagesSys.count(handle)
+    let sizes: Vec<(f32, f32)> = []
+    let buf: [f32] = std.slice.new<f32>(2, 0.0)
+    for i in 0..std.num.max(n, 0).to_u64() {
+        if PdfPagesSys.size(handle, i, mut buf) == 0 {
+            sizes.push((buf[0], buf[1]))
+        } else {
+            sizes.push((612.0, 792.0))
+        }
+    }
+    if sizes.is_empty() {
+        let _ = PdfPagesSys.close(handle)
+        return PdfDoc { source_id: source_id.clone(), handle: 0, sizes: [], error: .Some("the PDF has no pages") }
+    }
+    PdfDoc { source_id: source_id.clone(), handle, sizes }
+}
+
+/// The text of page `page` (0-based), whose UTF-16 offsets `page_rects` reads.
+pub fn page_text(doc: PdfDoc, page: u64) -> str needs { PdfPagesSys } {
+    provide { std.mem.Arena } { page_text_in(doc, page) }
+}
+
+priv fn page_text_in(doc: PdfDoc, page: u64) -> str needs { PdfPagesSys, std.mem.Arena } {
+    if doc.handle == 0 {
+        return ""
+    }
+    let buf: [u8] = std.slice.new<u8>(16 * 1024, 0u8)
+    let n = PdfPagesSys.text(doc.handle, page, mut buf)
+    if n <= 0 {
+        return ""
+    }
+    let len = n.to_u64()
+    if len > buf.len() {
+        buf = std.slice.new<u8>(len, 0u8)
+        let _ = PdfPagesSys.text(doc.handle, page, mut buf)
+    }
+    std.text.from_utf8_lossy(buf[0..len])
+}
+
+priv fn boxes_of(buf: [f32], n: i64) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    let count = std.num.min(std.num.max(n, 0).to_u64(), MAX_BOXES)
+    for i in 0..count {
+        out.push(ui.Rect.new(buf[i * 4], buf[i * 4 + 1], buf[i * 4 + 2], buf[i * 4 + 3]))
+    }
+    out
+}
+
+/// The line boxes of the text between UTF-16 offsets `start` and `end` of page `page`, as
+/// fractions of the page from its top left.
+pub fn page_rects(doc: PdfDoc, page: u64, start: u64, end: u64) -> Vec<ui.Rect> needs { PdfPagesSys } {
+    provide { std.mem.Arena } { page_rects_in(doc, page, start, end) }
+}
+
+priv fn page_rects_in(doc: PdfDoc, page: u64, start: u64, end: u64) -> Vec<ui.Rect> needs { PdfPagesSys, std.mem.Arena } {
+    if doc.handle == 0 || end <= start {
+        return []
+    }
+    let buf: [f32] = std.slice.new<f32>(MAX_BOXES * 4, 0.0)
+    let n = PdfPagesSys.rects(doc.handle, page, start, end - start, mut buf)
+    boxes_of(buf, n)
+}
+
+/// What dragging from one point to another of page `page` selects (points as fractions of the
+/// page): its text and line boxes.
+priv fn page_select(doc: PdfDoc, page: u64, from: ui.canvas.Pt, to: ui.canvas.Pt) -> (str, Vec<ui.Rect>) needs { PdfPagesSys } {
+    provide { std.mem.Arena } { page_select_in(doc, page, from, to) }
+}
+
+priv fn page_select_in(doc: PdfDoc, page: u64, from: ui.canvas.Pt, to: ui.canvas.Pt) -> (str, Vec<ui.Rect>) needs { PdfPagesSys, std.mem.Arena } {
+    if doc.handle == 0 {
+        return ("", [])
+    }
+    let buf: [f32] = std.slice.new<f32>(MAX_BOXES * 4, 0.0)
+    let text: [u8] = std.slice.new<u8>(8 * 1024, 0u8)
+    let len: u64 = 0
+    let n = PdfPagesSys.select(doc.handle, page, from.x, from.y, to.x, to.y, mut buf, mut text, mut len)
+    if len > text.len() {
+        text = std.slice.new<u8>(len, 0u8)
+        n = PdfPagesSys.select(doc.handle, page, from.x, from.y, to.x, to.y, mut buf, mut text, mut len)
+    }
+    (std.text.from_utf8_lossy(text[0..std.num.min(len, text.len())]), boxes_of(buf, n))
+}
+
+/// Where `quote` sits on page `page`, as line boxes; empty when it is not found there.
+pub fn quote_boxes(doc: PdfDoc, page: u64, quote: str) -> Vec<ui.Rect> needs { PdfPagesSys } {
+    let text = page_text(doc, page)
+    let .Some((a, b)) = mint.learning.find_in_text(text, quote) else {
+        return []
+    }
+    page_rects(doc, page, a, b)
+}
+
+/// Opens the PDF of `doc` once its original is read, asking for it first; closes the one shown
+/// before.
+priv fn pdf_open_turn(mut s: Screen, doc: mint.model.SourceDoc, mut out: ReaderTurn) needs { PdfPagesSys } {
+    let id = doc.meta.id.clone()
+    if s.reader.doc is .Some(open) && open.source_id == id {
+        return
+    }
+    if s.app.reader.failed is .Some(f) && f.source_id == id {
+        return
+    }
+    if s.app.reader.original is .Some(o) && o.source_id == id {
+        close_pdf(mut s)
+        s.reader.doc = .Some(open_pdf(id, o.bytes.view_of()))
+        s.reader.page_now = 1
+        s.reader.zoom = 1.0
+        s.reader.pan_x = 0.0
+        out.redraw = true
+        return
+    }
+    if s.app.reader.loading != .Some(id.clone()) {
+        out.msgs.push(Msg.App(.Reader(.LoadOriginal(id))))
+    }
+}
+
+/// Forgets the open PDF. Its page images go with the next `pdf_images` of their window.
+priv fn close_pdf(mut s: Screen) needs { PdfPagesSys } {
+    if s.reader.doc is .Some(open) && open.handle != 0 {
+        let _ = PdfPagesSys.close(open.handle)
+    }
+    s.reader.doc = .None
+}
+
+/// The page view's turn: the scroll offset to go to, if any.
+priv fn pdf_scroll_turn(mut s: Screen, doc: mint.model.SourceDoc, at: f32, r: ui.Rect, mut out: ReaderTurn) -> Option<f32> needs { PdfPagesSys } {
+    let .Some(open) = s.reader.doc.clone() else {
+        return .None
+    }
+    if open.error.is_some() || open.sizes.is_empty() {
+        return .None
+    }
+    let now = s.app.now.ns
+    let boxes = current_boxes(s, r.w)
+    let target: Option<f32> = .None
+    // Zooming keeps the middle of the view where it was.
+    if std.f64.abs(s.reader.zoom - s.reader.laid_zoom) > 0.0001 {
+        let old = page_boxes(open.sizes, (fit_width(r.w).to_f64() * s.reader.laid_zoom).round().to_f32())
+        let fy = (at + r.h / 2.0) / std.num.max(1.0, pages_height(old))
+        s.reader.laid_zoom = s.reader.zoom
+        s.reader.zoomed_at = now
+        if s.reader.zoom <= 1.0 {
+            s.reader.pan_x = 0.0
+        }
+        target = .Some(fy * pages_height(boxes) - r.h / 2.0)
+        out.redraw = true
+    }
+    if s.app.pending_jump(doc.meta.id) is .Some(j) {
+        out.msgs.push(Msg.App(.Reader(.JumpDone(j.seq))))
+        s.reader.placed = true
+        let .Some(n) = cited_page(doc, j.section, j.quote, boxes.len()) else {
+            return target
+        }
+        let b = boxes[n - 1]
+        let lit: Vec<ui.Rect> = if j.quote is .Some(q) { quote_boxes_now(s, n - 1, q) } else { [] }
+        s.reader.flash = .Some(Flash { source_id: doc.meta.id.clone(), page: n, boxes: lit.clone(), until: now + FLASH_PAGE_NS, block_until: now + FLASH_PAGE_NS })
+        out.redraw = true
+        // The page's top just under the view's, or the quote a third of the way down.
+        if !lit.is_empty() {
+            return .Some(b.top + lit[0].y * b.h - r.h / 3.0)
+        }
+        return .Some(b.top - 12.0)
+    }
+    if s.reader.goto is .Some(n) {
+        s.reader.goto = .None
+        let i = std.num.clamp(n, 1, boxes.len()) - 1
+        return .Some(boxes[i].top - 12.0)
+    }
+    if !s.reader.placed {
+        s.reader.placed = true
+        let saved = s.app.prefs.reading_positions.get_cloned(doc.meta.id) ?? mint.model.ReadingPosition {}
+        if saved.page is .Some(p) && p >= 1 && p <= boxes.len() {
+            let b = boxes[p - 1]
+            return .Some(b.top + (saved.fraction ?? 0.0).to_f32() * b.h)
+        }
+        return target
+    }
+    let now_page = page_at(boxes, at + r.h / 2.0) + 1
+    if now_page != s.reader.page_now {
+        s.reader.page_now = now_page
+        out.redraw = true
+    }
+    if target.is_none() && std.f32.abs(at - s.reader.last_at) > 0.5 {
+        s.reader.last_at = at
+        let top = page_at(boxes, at)
+        let b = boxes[top]
+        let frac = std.num.max(0.0, (at - b.top) / std.num.max(1.0, b.h)).to_f64()
+        out.msgs.push(Msg.App(.Reader(.SetPosition { source_id: doc.meta.id.clone(), position: mint.model.ReadingPosition { page: .Some(top + 1), fraction: .Some(frac) } })))
+    }
+    target
+}
+
+/// `quote_boxes` on the open PDF; none when no PDF is open.
+priv fn quote_boxes_now(s: Screen, page: u64, quote: str) -> Vec<ui.Rect> needs { PdfPagesSys } {
+    let .Some(open) = s.reader.doc else {
+        return []
+    }
+    quote_boxes(open, page, quote)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Page images
+// ---------------------------------------------------------------------------------------------
+
+/// Renders and uploads the page images the view needs in window `sh`, and gives back those it no
+/// longer needs. `here` says whether the Sources page shows in this window (`ReaderTurn.here`).
+/// Returns whether an image changed, so the window draws again.
+pub fn pdf_images(mut sh: ui.Window, mut s: Screen, here: bool) -> bool needs { PdfPagesSys, ui.WindowHost } {
+    provide { std.mem.Arena } { pdf_images_in(mut sh, mut s, here) }
+}
+
+priv fn pdf_images_in(mut sh: ui.Window, mut s: Screen, here: bool) -> bool needs { PdfPagesSys, ui.WindowHost, std.mem.Arena } {
+    let handle = sh.host_handle()
+    let changed = false
+    if s.reader.images_window != handle {
+        if here && s.reader.images_window != 0 {
+            // The images belong to another window; it releases them on its own turn when it can.
+            s.reader.images = []
+            s.reader.images_window = 0
+        }
+        if !here {
+            return false
+        }
+        s.reader.images_window = handle
+    }
+    let open: Option<PdfDoc> = s.reader.doc.clone()
+    let showing = here && open is .Some(d) && d.error.is_none() && d.handle != 0 && shows_pages(s, d.source_id)
+    if !showing {
+        changed = !s.reader.images.is_empty()
+        for img in s.reader.images {
+            sh.release_image(img.id)
+        }
+        s.reader.images = []
+        return changed
+    }
+    let .Some(doc) = open else {
+        return false
+    }
+    let boxes = current_boxes(s, s.reader.col_w)
+    let px = sh.pixel_size()
+    let scale: f32 = if px.w > 0 && s.reader.vp_w > 0.0 { std.num.clamp(px.w.to_f32() / s.reader.vp_w, 1.0, 2.0) } else { 1.0 }
+    let dark = mint.app.pdf_dark(s.app.prefs, look_for(s.app.settings.theme, s.system_dark).dark)
+    let lo = s.reader.at - RENDER_MARGIN
+    let hi = s.reader.at + s.reader.view_h + RENDER_MARGIN
+    let settled = s.app.now.ns - s.reader.zoomed_at >= RENDER_SETTLE_NS
+    // Far pages give their image back.
+    let kept: Vec<PageImage> = []
+    for img in s.reader.images {
+        let near = img.page < boxes.len() && boxes[img.page].top + boxes[img.page].h >= lo && boxes[img.page].top <= hi
+        if near && img.dark == dark {
+            kept.push(img)
+        } else {
+            sh.release_image(img.id)
+            changed = true
+        }
+    }
+    s.reader.images = kept
+    let rendered: u64 = 0
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        if b.top + b.h < lo || b.top > hi || rendered >= RENDERS_PER_TURN {
+            continue
+        }
+        let w_px = (b.w * scale).round().to_u64()
+        let h_px = (b.h * scale).round().to_u64()
+        let have = s.reader.images.find_index({ img => img.page == i })
+        if have is .Some(k) && (s.reader.images[k].w_px == w_px || !settled) {
+            continue
+        }
+        if w_px == 0 || h_px == 0 || w_px > 8192 || h_px > 8192 {
+            continue
+        }
+        let rgba: [u8] = std.slice.new<u8>(w_px * h_px * 4, 0u8)
+        if PdfPagesSys.render(doc.handle, i, w_px, h_px, if dark { 1 } else { 0 }, mut rgba) != 0 {
+            continue
+        }
+        rendered += 1
+        changed = true
+        match have {
+            .Some(k) => {
+                let id = sh.replace_image(s.reader.images[k].id, rgba, w_px, h_px)
+                s.reader.images[k] = PageImage { page: i, id, w_px, dark }
+            },
+            .None => {
+                let id = sh.upload_image(rgba, w_px, h_px)
+                s.reader.images.push(PageImage { page: i, id, w_px, dark })
+            },
+        }
+    }
+    changed
+}
+
+/// Whether the Sources tab shows `source_id` as pages now.
+priv fn shows_pages(s: Screen, source_id: str) -> bool {
+    if shown_now(s) is .Some((doc, pages)) { pages && doc.meta.id == source_id } else { false }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------------------------
+
+/// The page view (`.pdf-frame`).
+pub fn pdf_view(s: Screen, f: Frame, meta: mint.model.SourceMeta, mut v: ui.View<Msg>) {
+    let l = f.look
+    let .Some(doc) = s.reader.doc.clone() else {
+        return
+    }
+    let col_w = reader_col_w(s, mut v)
+    let boxes = current_boxes(s, col_w)
+    let dark = mint.app.pdf_dark(s.app.prefs, l.dark)
+    let wide = boxes.len() > 0 && boxes[0].w + 2.0 * PAGES_SIDE > col_w
+    let spare = if wide { boxes[0].w + 2.0 * PAGES_SIDE - col_w } else { 0.0 }
+    let pan = std.num.clamp(s.reader.pan_x, 0.0, spare)
+    let flash: Option<Flash> = if s.reader.flash is .Some(fl) && fl.source_id == meta.id && fl.page > 0 && s.app.now.ns < fl.until { .Some(fl.clone()) } else { .None }
+    v.stack("pdf", ui.Box { h: .Fill }) { mut v =>
+        v.scroll("pages", ui.Box { h: .Fill, pad: ui.Insets { top: PAGES_TOP, bottom: PAGES_BOTTOM }, style: v.style(ui.Style { bg: .Some(l.surface_2), clip_children: true }) }) { mut v =>
+            v.col("list", ui.Box { w: .Fill, gap: PAGE_GAP }) { mut v =>
+                for i in 0..boxes.len() {
+                    let b = boxes[i]
+                    let row = if wide { ui.Box { w: .Fill, h: .Fixed(b.h), pad: ui.Insets { left: PAGES_SIDE - pan } } } else { ui.Box { w: .Fill, h: .Fixed(b.h), justify: .Center } }
+                    let left = if wide { PAGES_SIDE - pan } else { (col_w - b.w) / 2.0 }
+                    v.row_ix(i, row) { mut v =>
+                        // The number sits in the margin left of the page, outside its clip.
+                        let num = "${i + 1}"
+                        let font = ui.Font.sized(11.0, FACE_SANS)
+                        let tw = v.measure_text(num, font)
+                        let _ = v.paint_text(num, ui.PaintText { at: ui.Rect.new(left - 10.0 - tw, 3.0, tw + 2.0, 14.0), color: l.muted, font })
+                        page_view(s, f, i, b, dark, flash, mut v)
+                    }
+                }
+            }
+        }
+        if wide {
+            pan_bar(f, col_w, spare, pan, mut v)
+        }
+        page_bar(s, f, doc.sizes.len(), mut v)
+    }
+}
+
+priv fn page_view(s: Screen, f: Frame, i: u64, b: PageBox, dark: bool, flash: Option<Flash>, mut v: ui.View<Msg>) {
+    let l = f.look
+    let paper = if dark { l.surface } else { ui.Color.srgb(255, 255, 255, 1.0) }
+    let image = s.reader.images.find_index({ img => img.page == i })
+    v.stack("page", ui.Box { w: .Fixed(b.w), h: .Fixed(b.h), style: v.style(ui.Style { bg: .Some(paper), border_w: 1.0, border: .Some(l.border), shadow_blur: 2.0, shadow_dy: 1.0, shadow_alpha: if l.dark { 0.4 } else { 0.06 } }) }) { mut v =>
+        if image is .Some(k) {
+            v.image("image", ui.Size { w: b.w, h: b.h }, s.reader.images[k].id)
+        }
+        if flash is .Some(fl) && fl.page == i + 1 {
+            for r in fl.boxes {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x * b.w - 1.0, r.y * b.h - 1.0, r.w * b.w + 2.0, r.h * b.h + 2.0), fill: ui.Color.with_alpha(l.highlight_strong, 0.55), radius: 2.0 })
+            }
+        }
+    }
+}
+
+/// A sideways scroll bar for pages wider than the column; dragging its thumb moves the pages.
+priv fn pan_bar(f: Frame, col_w: f32, spare: f32, pan: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let track = std.num.max(40.0, col_w - 24.0)
+    let thumb = std.num.max(30.0, track * col_w / (col_w + spare))
+    let x = if spare > 0.0 { (track - thumb) * pan / spare } else { 0.0 }
+    v.col("pan", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: 12.0, bottom: 4.0 } }) { mut v =>
+        v.row("track", ui.Box { w: .Fixed(track), h: .Fixed(8.0) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 1.0, thumb, 6.0), fill: l.scroll_thumb, radius: 3.0 })
+            v.on_drag({ e =>
+                if e.kind == .Start {
+                    return .None
+                }
+                let share = std.num.clamp((e.x - 12.0 - thumb / 2.0) / std.num.max(1.0, track - thumb), 0.0, 1.0)
+                .Some(Msg.ReaderView(.SetPan(share * spare)))
+            })
+        }
+    }
+}
+
+/// The page and zoom bar (`.pdf-zoom`), at the bottom right.
+priv fn page_bar(s: Screen, f: Frame, pages: u64, mut v: ui.View<Msg>) {
+    let l = f.look
+    let mono = ui.Font.sized(11.5, FACE_CODE)
+    let level = ui.Style { color: .Some(l.fg_2), font: mono, radius: 5.0, hover_bg: .Some(l.surface_3), pad: ui.Insets.xy(7.0, 0.0) }
+    let zoom = s.reader.zoom
+    v.col("bar", ui.Box { w: .Fill, h: .Fill, align: .End, justify: .End, pad: ui.Insets { right: 18.0, bottom: 16.0 } }) { mut v =>
+        let frame = l.key_shadow(ui.Style { bg: .Some(l.surface), border_w: 1.0, border: .Some(l.border), radius: RADIUS_SM, pad: ui.Insets.all(3.0) })
+        v.row("frame", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: v.style(frame) }) { mut v =>
+            match s.reader.page_draft {
+                .None => v.button_box("page-now", "${s.reader.page_now} / $pages", .Hug, .Fixed(24.0), v.style(level), Msg.ReaderView(.SetPageDraft("${s.reader.page_now}"))),
+                .Some(draft) => v.row("goto", ui.Box { gap: 5.0, align: .Center, pad: ui.Insets { left: 4.0, right: 7.0 } }) { mut v =>
+                    v.row("field", ui.Box { w: .Fixed(38.0), h: .Fixed(22.0) }) { mut v =>
+                        text_input(mut v, "page-input", "Go to page", draft, l, .Sm) { move t => Msg.ReaderView(.SetPageDraft(t)) }
+                        v.on_key(.Enter, ui.Mods {}, if draft.is_empty() { Msg.ReaderView(.ClearPageDraft) } else { Msg.ReaderView(.GoToPage) })
+                        v.on_key(.Escape, ui.Mods {}, Msg.ReaderView(.ClearPageDraft))
+                    }
+                    v.text("total", "/ $pages", v.style(ui.Style { color: .Some(l.muted), font: mono }))
+                },
+            }
+            v.row("sep", ui.Box { w: .Fixed(1.0), h: .Fixed(14.0), style: v.style(ui.Style { bg: .Some(l.border) }) }) { mut _v => }
+            icon_btn_sized(mut v, "zoom-out", .Minus, 13.0, 24.0, l, if zoom <= ZOOM_STEPS[0] + 0.001 { .Off } else { .Ready }, Msg.ReaderView(.ZoomOut))
+            v.button_box("zoom-level", "${(zoom * 100.0).round().to_u64()}%", .Hug, .Fixed(24.0), v.style(level), Msg.ReaderView(.ZoomFit))
+            icon_btn_sized(mut v, "zoom-in", .Plus, 13.0, 24.0, l, if zoom >= ZOOM_STEPS[ZOOM_STEPS.len() - 1] - 0.001 { .Off } else { .Ready }, Msg.ReaderView(.ZoomIn))
+        }
+    }
+}
