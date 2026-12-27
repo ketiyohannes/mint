@@ -89,6 +89,14 @@ pub fn focus_timer(s: Screen, f: Frame, mut v: ui.View<Msg>) {
     }
 }
 
+/// How wide `focus_timer` draws: its icon button, or the pill with the time.
+pub fn focus_timer_width(s: Screen, mut v: ui.View<Msg>) -> f32 {
+    let .Some(label) = focus_label(s.app.prefs.focus_state, s.app.settings.focus, mint.app.now_millis(s.app)) else {
+        return 26.0
+    }
+    20.0 + 13.0 + 6.0 + v.measure_text(label, ui.Font.sized(12.0, FACE_SANS))
+}
+
 /// The popover's left edge: right-aligned under the timer button, which sits before the pane
 /// head's swap, panel and class-menu buttons.
 pub fn focus_menu_x(s: Screen, vp_w: f32) -> f32 {
@@ -110,6 +118,7 @@ pub fn focus_menu(s: Screen, f: Frame, mut v: ui.View<Msg>) {
     let at = MenuAt { x: focus_menu_x(s, v.vp().w), y: 43.0, w: FOCUS_MENU_WIDTH, gap: 10.0, pad: 12.0 }
     menu_layer(mut v, FOCUS_MENU, at, l, Msg.Overlay(.CloseMenu)) { mut v =>
         v.describe_dialog()
+        menu_tools_key(s, mut v)
         v.row("head", ui.Box { align: .Center }) { mut v =>
             v.text("phase", std.text.upper(timer.phase.name()), v.style(type_of(l.fg_2, 11.5, .Semibold)))
             v.space()
@@ -194,7 +203,7 @@ pub fn check_row(mut v: ui.View<Msg>, key: str, label: str, on: bool, l: Look, m
 
 /// Tells the timer the time zone, starts its ticks when a phase runs with none due (after a
 /// restart), and announces the phase ends `update` queued: a chime, and a notification when mint
-/// is not the frontmost app.
+/// is not the frontmost app. Ends macOS posted no notification for show again once mint is.
 pub fn focus_turn<W: std.Copy + std.Eq + std.Storable>(mut r: ui.app.Runner<W, Msg>, w: W, mut s: Screen) needs { SystemSys, ui.desktop.Host, ui.WindowHost, std.sys.Clock } {
     let offset = (try std.sys.Clock.zone_offset(std.sys.Clock.wall())).ok() ?? s.app.focus.zone_offset
     if offset != s.app.focus.zone_offset {
@@ -204,18 +213,30 @@ pub fn focus_turn<W: std.Copy + std.Eq + std.Storable>(mut r: ui.app.Runner<W, M
         s.app.now = std.sys.Clock.wall()
         let _ = r.send(mut s, w, Msg.App(.Focus(.Tick)), update)
     }
+    let active = SystemSys.active() == 1
+    if active && !s.app.focus.unseen.is_empty() {
+        let _ = r.send(mut s, w, Msg.App(.Focus(.Returned)), update)
+    }
     let alerts = s.app.take_focus_alerts()
     if alerts.is_empty() {
         return
     }
-    let active = SystemSys.active() == 1
     for a in alerts {
         if a.chime {
             let _ = SystemSys.play(chime_wav().view_of())
         }
         if !active {
-            // Without a bundle or permission there is no notification; the toast still tells.
-            let _ = try ui.desktop.notify(ui.desktop.Notification { title: a.title.clone(), body: a.body.clone() })
+            try {
+                ui.desktop.notify(ui.desktop.Notification { title: a.title.clone(), body: a.body.clone() })?
+            } catch {
+                // Outside an app bundle, or with notifications turned off for mint, macOS posts none,
+                // and the toast closes before the learner is back: it shows again then.
+                ui.desktop.Error.Unsupported => s.app.focus_unannounced(a),
+                ui.desktop.Error.Failed { .. } => s.app.focus_unannounced(a),
+                // A title or body macOS refused: the toast's words still show again.
+                ui.desktop.Error.InvalidInput { .. } => s.app.focus_unannounced(a),
+                ui.desktop.Error.InvalidUrl { .. } => s.app.focus_unannounced(a),
+            }
         }
     }
 }
