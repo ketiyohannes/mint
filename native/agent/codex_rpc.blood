@@ -47,6 +47,8 @@ pub enum RpcMessage {
     Notification { method: str, params: str },
     /// A request from the child. `id` is its id as JSON text, sent back as is.
     Request { id: str, method: str, params: str },
+    /// A JSON object that is none of the above, as its line: the `claude` CLI's messages.
+    Other(str),
 }
 
 /// A running child and the calls still waiting on it. Consume it with `RpcClient.shutdown`.
@@ -58,16 +60,26 @@ pub struct RpcClient {
     priv err: std.bytes.Bytes,
     priv stderr_tail: Vec<str>,
     priv next_id: u64,
-    priv pending: Vec<u64>,
-    priv pending_methods: Vec<str>,
+    priv pending: Vec<PendingCall>,
     /// Replies that came while the caller waited for another.
-    priv done_ids: Vec<u64>,
-    priv done: Vec<std.Result<str, RpcError>>,
+    priv done: Vec<DoneCall>,
     /// Set once the child has gone; every later call fails with it.
     priv exited: Option<RpcError>,
     /// Time spent in reads that ended with nothing to read. Deadlines are counted in it: a model
     /// worker holds no clock, and time the child spends answering is time it is alive.
     priv waited_ns: u64,
+}
+
+/// A request still waiting for its reply.
+priv struct PendingCall {
+    id: u64,
+    method: str,
+}
+
+/// A reply not yet collected by `wait`.
+priv struct DoneCall {
+    id: u64,
+    outcome: std.Result<str, RpcError>,
 }
 
 /// Starts `cmd` with piped stdio. A program that cannot be run fails `Process`.
@@ -85,8 +97,6 @@ pub fn RpcClient.start(cmd: std.sys.Command) -> RpcClient needs { std.sys.Proces
         stderr_tail: [],
         next_id: 1,
         pending: [],
-        pending_methods: [],
-        done_ids: [],
         done: [],
         exited: .None,
         waited_ns: 0,
@@ -119,12 +129,10 @@ pub fn RpcClient.request(mut c: RpcClient, method: str, params: Option<str>) -> 
     let id = c.next_id
     c.next_id += 1
     if c.exited is .Some(e) {
-        c.done_ids.push(id)
-        c.done.push(.Err(e.clone()))
+        c.done.push(DoneCall { id, outcome: .Err(e.clone()) })
         return id
     }
-    c.pending.push(id)
-    c.pending_methods.push(method.clone())
+    c.pending.push(PendingCall { id, method: method.clone() })
     let line = "{\"id\":$id,\"method\":${std.json.encode(method)}"
     if params is .Some(p) {
         line.push(",\"params\":")
@@ -152,10 +160,7 @@ pub fn RpcClient.notify(mut c: RpcClient, method: str, params: Option<str>) {
 /// Gives up on the reply to `id`: a late one is dropped.
 pub fn RpcClient.forget(mut c: RpcClient, id: u64) {
     drop_pending(mut c, id)
-    if c.done_ids.find_index({ d => d == id }) is .Some(i) {
-        let _ = try c.done_ids.swap_remove(i)
-        let _ = try c.done.swap_remove(i)
-    }
+    c.done.retain({ d => d.id != id })
 }
 
 /// Waits for the reply to `id`, for up to `timeout_ns` of silence from the child (0 waits as
@@ -169,14 +174,13 @@ pub fn RpcClient.wait(
     timeout_ns: u64,
     cancel: std.tasks.CancelSource,
     on_message: (RpcMessage) -> RpcAnswer,
-) -> str needs { std.sys.Process } fails { RpcError } {
+) -> str fails { RpcError } {
     let started = c.waited_ns
     loop {
-        if c.done_ids.find_index({ d => d == id }) is .Some(i) {
-            let _ = try c.done_ids.swap_remove(i)
+        if c.done.find_index({ d => d.id == id }) is .Some(i) {
             let taken = try c.done.swap_remove(i)
             match move taken {
-                .Ok(outcome) => match move outcome {
+                .Ok(call) => match move call.outcome {
                     .Ok(result) => return result,
                     .Err(e) => fail e,
                 },
@@ -198,7 +202,7 @@ pub fn RpcClient.wait(
 
 /// Reads what the child sent within `slice_ns` and handles it: replies are kept for `wait`,
 /// everything else goes to `on_message`. Notices the child's exit.
-pub fn RpcClient.pump(mut c: RpcClient, slice_ns: u64, on_message: (RpcMessage) -> RpcAnswer) needs { std.sys.Process } {
+pub fn RpcClient.pump(mut c: RpcClient, slice_ns: u64, on_message: (RpcMessage) -> RpcAnswer) {
     pump(mut c, slice_ns, on_message)
 }
 
@@ -207,34 +211,45 @@ pub fn RpcClient.pump(mut c: RpcClient, slice_ns: u64, on_message: (RpcMessage) 
 pub fn RpcClient.shutdown(move c: RpcClient, grace_ns: u64) needs { std.sys.Process } {
     c.child.close_stdin()
     if c.exited.is_none() {
-        let _ = try c.child.wait_within(grace_ns)
+        match try c.child.wait_within(grace_ns) {
+            .Ok(_) => {},
+            // Still running, or the wait failed: `abort` kills it either way.
+            .Err(_) => {},
+        }
     }
     std.sys.IoChild.abort(move c.child)
+}
+
+/// Sends one line as it is. Nothing is sent once the child has gone.
+pub fn RpcClient.send(mut c: RpcClient, line: str) {
+    if c.exited.is_none() {
+        send_line(mut c, line)
+    }
 }
 
 priv fn send_line(mut c: RpcClient, line: str) {
     let bytes = std.bytes.Bytes.new()
     bytes.push_str(line)
     bytes.push_byte('\n')
-    // A child that has died fails the write with a broken pipe; its exit is reported by `pump`.
-    let _ = try c.child.write_all(bytes.view_of())
+    match try c.child.write_all(bytes.view_of()) {
+        .Ok(_) => {},
+        // A child that has died fails the write with a broken pipe; its exit is reported by `pump`.
+        .Err(_) => {},
+    }
 }
 
 priv fn pending_method(c: RpcClient, id: u64) -> str {
-    match c.pending.find_index({ p => p == id }) {
-        .Some(i) => c.pending_methods[i].clone(),
+    match c.pending.find_index({ p => p.id == id }) {
+        .Some(i) => c.pending[i].method.clone(),
         .None => "",
     }
 }
 
 priv fn drop_pending(mut c: RpcClient, id: u64) {
-    if c.pending.find_index({ p => p == id }) is .Some(i) {
-        let _ = try c.pending.swap_remove(i)
-        let _ = try c.pending_methods.swap_remove(i)
-    }
+    c.pending.retain({ p => p.id != id })
 }
 
-priv fn pump(mut c: RpcClient, slice_ns: u64, on_message: (RpcMessage) -> RpcAnswer) needs { std.sys.Process } {
+priv fn pump(mut c: RpcClient, slice_ns: u64, on_message: (RpcMessage) -> RpcAnswer) {
     if c.exited.is_some() {
         return
     }
@@ -267,9 +282,10 @@ priv fn read_stderr(mut c: RpcClient) {
     }
     for line in take_lines(mut c.err) {
         c.stderr_tail.push(strip_ansi(line))
-        if c.stderr_tail.len() > STDERR_TAIL_LINES {
-            let _ = try c.stderr_tail.remove(0)
-        }
+    }
+    let kept = c.stderr_tail.len()
+    if kept > STDERR_TAIL_LINES {
+        c.stderr_tail = c.stderr_tail[kept - STDERR_TAIL_LINES..kept].to_vec()
     }
 }
 
@@ -328,10 +344,9 @@ priv fn handle_line(mut c: RpcClient, line: str, on_message: (RpcMessage) -> Rpc
     let .Some(message) = parse_rpc_line(line) else { return }
     match move message {
         .Reply { id, outcome } => {
-            if c.pending.find_index({ p => p == id }) is .Some(_) {
+            if c.pending.find_index({ p => p.id == id }) is .Some(_) {
                 drop_pending(mut c, id)
-                c.done_ids.push(id)
-                c.done.push(outcome.clone())
+                c.done.push(DoneCall { id, outcome: outcome.clone() })
             }
             let _ = on_message(.Reply { id, outcome })
         },
@@ -346,6 +361,9 @@ priv fn handle_line(mut c: RpcClient, line: str, on_message: (RpcMessage) -> Rpc
                 .Unhandled => "{\"id\":$id,\"error\":{\"code\":$RPC_METHOD_NOT_FOUND,\"message\":${std.json.encode("Method not supported: $method")}}}",
             }
             send_line(mut c, reply)
+        },
+        .Other(text) => {
+            let _ = on_message(.Other(text))
         },
     }
 }
@@ -395,7 +413,7 @@ pub fn parse_rpc_line(line: str) -> Option<RpcMessage> {
                 }
                 .Some(RpcMessage.Reply { id: n, outcome })
             },
-            (.None, .None) => .None,
+            (.None, .None) => .Some(RpcMessage.Other(line.clone())),
         }
     } catch {
         std.json.Bad { .. } => .None,
@@ -419,11 +437,9 @@ priv fn child_exited(mut c: RpcClient) {
         message.push(std.text.join(c.stderr_tail, "\n"))
     }
     let error = RpcError.Process { message, code }
-    for id in c.pending {
-        c.done_ids.push(id)
-        c.done.push(.Err(error.clone()))
+    for p in c.pending {
+        c.done.push(DoneCall { id: p.id, outcome: .Err(error.clone()) })
     }
     c.pending.clear()
-    c.pending_methods.clear()
     c.exited = .Some(error)
 }

@@ -123,7 +123,7 @@ priv struct CodexClientInfo {
     version: str,
 }
 
-@derive(std.Json)
+@derive(std.Json, Copy)
 priv struct CodexCapabilities {
     @std.Json(rename: "experimentalApi") experimental_api: bool = true,
     @std.Json(rename: "requestAttestation") request_attestation: bool = false,
@@ -299,7 +299,7 @@ priv fn request_ns(config: CodexConfig) -> u64 {
 }
 
 /// Asks `method` and waits for its result, answering whatever the server asks meanwhile.
-priv fn codex_call(mut rpc: RpcClient, config: CodexConfig, method: str, params: str, cancel: std.tasks.CancelSource) -> str needs { std.sys.Process } fails { AgentError } {
+priv fn codex_call(mut rpc: RpcClient, config: CodexConfig, method: str, params: str, cancel: std.tasks.CancelSource) -> str fails { AgentError } {
     let id = rpc.request(method, .Some(params.clone()))
     try { rpc.wait(id, request_ns(config), cancel) { m => codex_idle_answer(m) }? } catch { e => fail codex_error(e, method) }
 }
@@ -311,7 +311,7 @@ priv struct CodexAccount {
     requires_auth: bool,
 }
 
-priv fn codex_account(mut rpc: RpcClient, config: CodexConfig, cancel: std.tasks.CancelSource) -> CodexAccount needs { std.sys.Process } fails { AgentError } {
+priv fn codex_account(mut rpc: RpcClient, config: CodexConfig, cancel: std.tasks.CancelSource) -> CodexAccount fails { AgentError } {
     let reply = codex_call(mut rpc, config, "account/read", r#"{"refreshToken":false}"#, cancel)?
     let bytes = std.bytes.of_str(reply)
     try {
@@ -355,7 +355,7 @@ priv fn codex_models(config: CodexConfig) -> Vec<mint.model.ModelOption> needs {
     with_codex(config, cancel) { mut rpc => try codex_model_pages(mut rpc, config, cancel) }?
 }
 
-priv fn codex_model_pages(mut rpc: RpcClient, config: CodexConfig, cancel: std.tasks.CancelSource) -> Vec<mint.model.ModelOption> needs { std.sys.Process } fails { AgentError } {
+priv fn codex_model_pages(mut rpc: RpcClient, config: CodexConfig, cancel: std.tasks.CancelSource) -> Vec<mint.model.ModelOption> fails { AgentError } {
     let models: Vec<mint.model.ModelOption> = []
     let cursor = "null"
     for _ in 0..CODEX_MODEL_PAGES {
@@ -447,7 +447,7 @@ priv fn codex_job(
     cancel: std.tasks.CancelSource,
     on_event: (move StreamEvent) -> (),
     on_tool: (ToolCall) -> ToolOutput,
-) -> str needs { std.sys.Process } fails { AgentError } {
+) -> str fails { AgentError } {
     // Fail fast with the login hint rather than waiting for the model call to be refused. A
     // failed read is not fatal: the turn reports a real sign-in failure itself.
     if (try codex_account(mut rpc, config, cancel)) is .Ok(account) && account.kind.is_none() && account.requires_auth {
@@ -463,7 +463,11 @@ priv fn codex_job(
     // Ephemeral threads are never saved, but the server keeps them loaded until released.
     if rpc.alive() {
         let id = rpc.request("thread/unsubscribe", .Some(std.json.encode(CodexThreadRef { thread_id })))
-        let _ = try rpc.wait(id, CODEX_GOODBYE_NS, cancel) { m => codex_idle_answer(m) }
+        match try rpc.wait(id, CODEX_GOODBYE_NS, cancel, { m => codex_idle_answer(m) }) {
+            .Ok(_) => {},
+            // Shutting the server down next releases the thread anyway.
+            .Err(_) => {},
+        }
     }
     match move outcome {
         .Ok(text) => text,
@@ -480,7 +484,7 @@ priv fn codex_turn(
     cancel: std.tasks.CancelSource,
     on_event: (move StreamEvent) -> (),
     on_tool: (ToolCall) -> ToolOutput,
-) -> str needs { std.sys.Process } fails { AgentError } {
+) -> str fails { AgentError } {
     let started = rpc.waited_ns()
     let id = rpc.request("turn/start", .Some(codex_turn_params(state.thread_id, request)))
     let reply = try rpc.wait(id, request_ns(config), cancel) { m => codex_on_message(mut state, m, request, on_tool) }
@@ -554,7 +558,7 @@ priv fn budget_text(ms: u64) -> str {
 
 /// Asks the server to stop the turn and gives it a moment to confirm. Nothing to do before the
 /// turn has an id: the server is shut down next either way.
-priv fn codex_interrupt(mut rpc: RpcClient, state: CodexTurnState, cancel: std.tasks.CancelSource) needs { std.sys.Process } {
+priv fn codex_interrupt(mut rpc: RpcClient, state: CodexTurnState, cancel: std.tasks.CancelSource) {
     if state.turn_id.is_empty() || !rpc.alive() {
         return
     }
@@ -562,7 +566,11 @@ priv fn codex_interrupt(mut rpc: RpcClient, state: CodexTurnState, cancel: std.t
     let id = rpc.request("turn/interrupt", .Some(params))
     // `cancel` has fired by now, so wait on a source of our own.
     let own = std.tasks.CancelSource.new()
-    let _ = try rpc.wait(id, CODEX_GOODBYE_NS, own) { m => codex_idle_answer(m) }
+    match try rpc.wait(id, CODEX_GOODBYE_NS, own, { m => codex_idle_answer(m) }) {
+        .Ok(_) => {},
+        // The server may end the turn without confirming; it is shut down next either way.
+        .Err(_) => {},
+    }
     std.tasks.CancelSource.close(move own)
     let _ = cancel
 }
@@ -582,7 +590,11 @@ priv fn flush_deltas(mut state: CodexTurnState, request: JobRequest, on_event: (
 priv fn codex_on_message(mut state: CodexTurnState, m: RpcMessage, request: JobRequest, on_tool: (ToolCall) -> ToolOutput) -> RpcAnswer {
     match m {
         .Notification { method, params } => {
-            let _ = try codex_note(mut state, method, params)
+            match try codex_note(mut state, method, params) {
+                .Ok(_) => {},
+                // A notification mint cannot read changes nothing it follows.
+                .Err(_) => {},
+            }
             .Unhandled
         },
         .Request { method, params, .. } => {
@@ -592,6 +604,7 @@ priv fn codex_on_message(mut state: CodexTurnState, m: RpcMessage, request: JobR
             codex_answer(method)
         },
         .Reply { .. } => .Unhandled,
+        .Other(_) => .Unhandled,
     }
 }
 
