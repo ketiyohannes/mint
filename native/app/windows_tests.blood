@@ -1,0 +1,140 @@
+namespace mint.app
+
+// The lesson and the panel in windows of their own: the rules of `tests/unit/windows.test.ts`, as
+// the one `State` keeps them. The window loop's part (opening, placing, polling the frame) is in
+// `ui/lesson_window_tests.blood`.
+
+priv fn windows_driver() -> Driver needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let d = Driver.open(data(), at(NOW))
+    d.state.open_class_id = .Some("class_a")
+    d
+}
+
+priv fn windows_bounds(x: f64, y: f64, width: f64, height: f64) -> mint.model.WindowBounds {
+    mint.model.WindowBounds { x, y, width, height }
+}
+
+test "one window per part, and closing it puts the part back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = windows_driver()
+        d.send(.Windows(.Detach(.Lesson)))
+        // Again: still the one window, still to be placed once.
+        d.send(.Windows(.Detach(.Lesson)))
+        assert d.state.windows.lesson_detached && !d.state.windows.panel_detached
+        assert d.state.windows.placing == [mint.model.PopoutKind.Lesson]
+
+        d.send(.Windows(.Detach(.Panel)))
+        assert d.state.windows.lesson_detached && d.state.windows.panel_detached
+
+        d.send(.Windows(.Attach(.Lesson)))
+        assert !d.state.windows.lesson_detached && d.state.windows.panel_detached
+        assert d.state.windows.placing == [mint.model.PopoutKind.Panel]
+        d.send(.Windows(.Attach(.Panel)))
+        assert !d.state.windows.panel_detached && d.state.windows.placing.is_empty()
+        assert d.dir.read_windows()?.open.is_empty()
+    }
+}
+
+test "a part cannot leave the main window with no class open" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = Driver.open(data(), at(NOW))
+        d.send(.Windows(.Detach(.Lesson)))
+        assert !d.state.windows.lesson_detached
+        assert d.state.toasts.any({ t => t.text == WINDOWS_NO_CLASS })
+    }
+}
+
+test "a window reopens at the size and place it was left" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = windows_driver()
+        // Never opened: the first size, and no place to go to.
+        assert d.state.windows.open_size(.Lesson) == (560.0, 760.0)
+        assert d.state.windows.open_size(.Panel) == (920.0, 820.0)
+        d.send(.Windows(.Detach(.Lesson)))
+        assert d.state.windows.place_for(.Lesson).is_none()
+        d.send(.Windows(.Placed(.Lesson)))
+
+        let left = windows_bounds(300.0, 120.0, 640.0, 700.0)
+        d.send(.Windows(.Moved { kind: .Lesson, bounds: left }))
+        d.send(.Windows(.Attach(.Lesson)))
+        assert d.dir.read_windows()?.lesson == .Some(left)
+
+        d.send(.Windows(.Detach(.Lesson)))
+        assert d.state.windows.open_size(.Lesson) == (640.0, 700.0)
+        assert d.state.windows.place_for(.Lesson) == .Some((300.0, 120.0))
+        // Once placed, a resize must not pull the window back there.
+        d.send(.Windows(.Placed(.Lesson)))
+        assert d.state.windows.place_for(.Lesson).is_none()
+
+        // Saved smaller than the window may get: its smallest size.
+        d.send(.Windows(.Moved { kind: .Lesson, bounds: windows_bounds(0.0, 0.0, 100.0, 50.0) }))
+        assert d.state.windows.open_size(.Lesson) == (420.0, 360.0)
+    }
+}
+
+test "both places are remembered when both windows move" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = windows_driver()
+        d.send(.Windows(.Detach(.Lesson)))
+        d.send(.Windows(.Detach(.Panel)))
+        let lesson = windows_bounds(40.0, 50.0, 600.0, 700.0)
+        let panel = windows_bounds(700.0, 60.0, 900.0, 800.0)
+        d.send(.Windows(.Moved { kind: .Lesson, bounds: lesson }))
+        d.send(.Windows(.Moved { kind: .Panel, bounds: panel }))
+        let saved = d.dir.read_windows()?
+        assert saved.lesson == .Some(lesson) && saved.panel == .Some(panel)
+        // A window put back no longer moves anything.
+        d.send(.Windows(.Attach(.Panel)))
+        d.send(.Windows(.Moved { kind: .Panel, bounds: windows_bounds(1.0, 2.0, 900.0, 800.0) }))
+        assert d.dir.read_windows()?.panel == .Some(panel)
+    }
+}
+
+test "the windows open again after a restart, where they were" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = windows_driver()
+        d.send(.Windows(.Detach(.Panel)))
+        let at_place = windows_bounds(700.0, 60.0, 900.0, 800.0)
+        d.send(.Windows(.Moved { kind: .Panel, bounds: at_place }))
+        assert d.dir.read_windows()?.open == [mint.model.PopoutKind.Panel]
+
+        let next = Driver.open(data(), at(NOW))
+        assert next.state.windows.panel_detached && !next.state.windows.lesson_detached
+        assert next.state.windows.place_for(.Panel) == .Some((700.0, 60.0))
+        assert next.state.windows.open_size(.Panel) == (900.0, 800.0)
+    }
+}
+
+test "a window must keep still before its place is written" {
+    let w = WindowsState { panel_detached: true }
+    let b = windows_bounds(10.0, 20.0, 900.0, 800.0)
+    assert !w.settled(.Panel, b, 1_000)
+    assert !w.settled(.Panel, b, 1_000 + WINDOWS_SETTLE_NS - 1)
+    assert w.settled(.Panel, b, 1_000 + WINDOWS_SETTLE_NS)
+    // Dragged on: the clock starts again.
+    let dragged = windows_bounds(30.0, 20.0, 900.0, 800.0)
+    assert !w.settled(.Panel, dragged, 2_000 + WINDOWS_SETTLE_NS)
+    assert w.settled(.Panel, dragged, 2_000 + 2 * WINDOWS_SETTLE_NS)
+    // Where it is saved already: nothing to write.
+    w.bounds.panel = .Some(dragged)
+    assert !w.settled(.Panel, dragged, 3_000 + 3 * WINDOWS_SETTLE_NS)
+}
+
+test "quitting writes where a moving window was last seen" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = windows_driver()
+        d.send(.Windows(.Detach(.Lesson)))
+        let b = windows_bounds(5.0, 6.0, 500.0, 600.0)
+        assert !d.state.windows.settled(.Lesson, b, 0)
+        windows_at_quit(mut d.state)
+        d.release()
+        assert d.dir.read_windows()?.lesson == .Some(b)
+        assert d.dir.read_windows()?.open == [mint.model.PopoutKind.Lesson]
+    }
+}
+
+test "titles name the class and the part" {
+    assert popout_title(.Lesson, .Some("Linear algebra")) == "Linear algebra · Lesson"
+    assert popout_title(.Panel, .Some("Linear algebra")) == "Linear algebra · Sources and notes"
+    assert popout_title(.Panel, .None) == "Sources and notes"
+}

@@ -13,6 +13,11 @@
 #import "host_darwin.h"
 #import <WebKit/WebKit.h>
 
+// The browser's profile, UI delegate and navigation rules (`browser_darwin.m`).
+WKWebsiteDataStore *mint_browser_store(void);
+void mint_browser_adopt(WKWebView *view);
+WKNavigationActionPolicy mint_browser_policy(WKNavigationAction *action);
+
 // Kinds of view. Keep in step with `WEB_*` in platform/webview.blood.
 enum {
     KIND_SANDBOX = 0,
@@ -181,7 +186,7 @@ static NSString *resolve_path(NSString *root, NSString *url) {
 - (void)webView:(WKWebView *)view decidePolicyForNavigationAction:(WKNavigationAction *)action decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
     (void)view;
     if (self.kind == KIND_BROWSER) {
-        decide(WKNavigationActionPolicyAllow);
+        decide(mint_browser_policy(action));
         return;
     }
     NSString *url = action.request.URL.absoluteString ?: @"";
@@ -241,7 +246,7 @@ static MintWeb *web_at(uint64_t handle, uint32_t slot) {
 static WKWebView *make_view(MintWeb *w, NSRect frame) {
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
     if (w.kind == KIND_BROWSER) {
-        cfg.websiteDataStore = WKWebsiteDataStore.defaultDataStore;
+        cfg.websiteDataStore = mint_browser_store();
     } else {
         cfg.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
         [cfg setURLSchemeHandler:w forURLScheme:SCHEME];
@@ -251,6 +256,7 @@ static WKWebView *make_view(MintWeb *w, NSRect frame) {
     [cfg.userContentController addScriptMessageHandler:w name:@"mint"];
     WKWebView *v = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
     v.navigationDelegate = w;
+    if (w.kind == KIND_BROWSER) mint_browser_adopt(v);
     return v;
 }
 

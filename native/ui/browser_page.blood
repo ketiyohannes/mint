@@ -1,7 +1,162 @@
 namespace mint.ui
 
-// The Browser tab. Owned by U12.
+// The Browser tab (`views/BrowserPanel.tsx`): back, forward, reload or stop, the address field,
+// open in the system browser and "Add to class" over the page, a web view in `SLOT_BROWSER` with
+// its own persistent profile (`platform/darwin/browser_darwin.m`). `browser_turn` drives the view
+// once a turn from the window loop: it makes the view in whichever window shows the tab, runs what
+// the tab asked of it, and reports where it is. Keyed `browser`; the bar is `browser/bar` with
+// `back`, `forward`, `reload`, `address/input`, `open-external` and `add`.
+
+/// How high the bar is: a 28-point field with 6 points above and below, and its rule.
+pub const BROWSER_BAR: f32 = 41.0
+
+/// Reads the page as it shows, signed in and after its scripts ran. A page too big to pass back
+/// gives nothing, and the address is fetched instead.
+priv const BROWSER_READ_JS: str = "(function () { var h = document.documentElement.outerHTML; return h.length > 1000000 ? '' : h })()"
 
 pub fn browser_page(s: Screen, f: Frame, mut v: ui.View<Msg>) {
-    v.rect("browser-page", ui.Box { w: .Fill, h: .Fill })
+    let l = f.look
+    let b = s.app.browser
+    let url = b.page.url
+    let can_add = mint.app.browser_can_add(url) && s.app.open_class_id.is_some()
+    let adding = b.adding.is_some()
+    v.col("browser", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("bar", ui.Box { h: .Fixed(BROWSER_BAR), align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0, 6.0), style: v.style(ui.Style { bg: .Some(l.bg) }) }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-8.0, 0.0, 100000.0, 1.0), fill: l.border, pin_y: .End })
+            icon_btn(mut v, "back", .Back, 14.0, l, if b.page.back { .Ready } else { .Off }, Msg.App(.Browser(.Back)))
+            v.describe(0, "Back")
+            icon_btn(mut v, "forward", .Arrow, 14.0, l, if b.page.forward { .Ready } else { .Off }, Msg.App(.Browser(.Forward)))
+            v.describe(0, "Forward")
+            icon_btn(mut v, "reload", if b.page.loading { .X } else { .Refresh }, 13.0, l, .Ready, Msg.App(.Browser(.Reload)))
+            v.describe(0, if b.page.loading { "Stop" } else { "Reload" })
+            v.row("address", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                v.key(.Enter, ui.Mods {}, Msg.App(.Browser(.Go)))
+                v.key(.Escape, ui.Mods {}, Msg.App(.Browser(.CancelDraft)))
+                let shown = b.draft ?? url
+                text_input(mut v, "input", mint.app.BROWSER_PLACEHOLDER, shown, l, .Sm) { move t => Msg.App(.Browser(.SetDraft(t))) }
+            }
+            icon_btn(mut v, "open-external", .PopOut, 14.0, l, if mint.app.browser_is_web(url) { .Ready } else { .Off }, Msg.Text(.OpenLink(url.clone())))
+            v.describe(0, "Open this page in your browser")
+            if adding {
+                let busy = v.style(btn_style(l, .Default, .Sm, false))
+                v.row("add", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: busy }) { mut v =>
+                    spinner(mut v, "spinner", 10.0, l.muted)
+                    v.text("label", "Add to class", v.style(type_of(l.fg, 13.0, .Medium)))
+                }
+            } else {
+                btn_icon(mut v, "add", .Plus, "Add to class", l, .Default, .Sm, can_add, Msg.App(.Browser(.Add)))
+                let title = if b.page.title.is_empty() { url.clone() } else { b.page.title.clone() }
+                v.describe(0, if can_add { "Add \"$title\" to this class" } else { "Open a page to add it" })
+            }
+        }
+        v.col("host", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(l.surface) }) }) { mut v =>
+            v.surface("view", mint.platform.SLOT_BROWSER, .Fill, .Fill)
+        }
+    }
+}
+
+/// One window's turn with the browser view: when this window's frame shows the Browser tab, see
+/// `browser_drive`.
+pub fn browser_turn(scene: ui.Scene<Msg>, handle: u64, mut s: Screen) -> Vec<Msg> needs { mint.platform.WebHost } {
+    let shown = false
+    for p in scene.surfaces() {
+        if p.slot_id == mint.platform.SLOT_BROWSER && p.visible {
+            shown = true
+        }
+    }
+    if !shown {
+        return []
+    }
+    browser_drive(handle, mut s)
+}
+
+/// Makes the view in window `handle` (moving it from another window, at the page it was on),
+/// loads the open class's page when the class changed, runs what the tab asked for, and returns
+/// what the view reports: where it is, and pages read for "Add to class".
+pub fn browser_drive(handle: u64, mut s: Screen) -> Vec<Msg> needs { mint.platform.WebHost } {
+    let out: Vec<Msg> = []
+    let slot = mint.platform.SLOT_BROWSER
+    let class_id = s.app.open_class_id.clone()
+    let same_class = s.app.browser.view_class == class_id
+    let class_page = if class_id is .Some(id) { mint.app.browser_start_page(s.app, id) } else { mint.app.BROWSER_HOME }
+    if !s.app.browser.mounted || s.app.browser.view_handle != handle {
+        if s.app.browser.mounted {
+            let _ = mint.platform.WebHost.unmount(s.app.browser.view_handle, slot)
+        }
+        let start = if same_class && !s.app.browser.page.url.is_empty() { s.app.browser.page.url.clone() } else { class_page.clone() }
+        let rc = mint.platform.WebHost.mount(handle, slot, mint.platform.WEB_BROWSER, std.bytes.of_str("").view_of(), std.bytes.of_str(start).view_of())
+        if rc < 0 {
+            return out
+        }
+        s.app.browser.mounted = true
+        s.app.browser.view_handle = handle
+        if !same_class {
+            browser_new_class(mut s, class_id, class_page)
+        }
+    } else if !same_class {
+        let _ = mint.platform.WebHost.navigate(handle, slot, std.bytes.of_str(class_page).view_of())
+        browser_new_class(mut s, class_id, class_page)
+    }
+    for a in std.mem.replace(mut s.app.browser.pending, []) {
+        match a {
+            .Load(url) => {
+                let _ = mint.platform.WebHost.navigate(handle, slot, std.bytes.of_str(url).view_of())
+            },
+            .Back => {
+                let _ = mint.platform.WebHost.go(handle, slot, mint.platform.WEB_BACK)
+            },
+            .Forward => {
+                let _ = mint.platform.WebHost.go(handle, slot, mint.platform.WEB_FORWARD)
+            },
+            .Reload => {
+                let _ = mint.platform.WebHost.go(handle, slot, mint.platform.WEB_RELOAD)
+            },
+            .Stop => {
+                let _ = mint.platform.WebHost.go(handle, slot, mint.platform.WEB_STOP)
+            },
+            .Read(id) => {
+                if mint.platform.WebHost.eval(handle, slot, id, std.bytes.of_str(BROWSER_READ_JS).view_of()) < 0 {
+                    out.push(Msg.App(.Browser(.PageRead { id, html: "" })))
+                }
+            },
+        }
+    }
+    if mint.platform.web_info(handle, slot) is .Some(info) {
+        let page = mint.app.BrowserPage { url: info.url.clone(), title: info.title.clone(), loading: info.loading, back: info.back, forward: info.forward }
+        if page != s.app.browser.page && !info.url.is_empty() {
+            out.push(Msg.App(.Browser(.Shown(page))))
+        }
+    }
+    while mint.platform.web_message(handle, slot) is .Some(text) {
+        if browser_read_answer(text) is .Some(m) {
+            out.push(m)
+        }
+    }
+    out
+}
+
+/// The view now belongs to another class (or to none): it starts over on that class's page.
+priv fn browser_new_class(mut s: Screen, class_id: Option<str>, page: str) {
+    s.app.browser.view_class = class_id.clone()
+    s.app.browser.page = mint.app.BrowserPage { url: page.clone() }
+    s.app.browser.draft = .None
+    s.app.browser.adding = .None
+}
+
+/// A page read the view answered (`{"type":"eval","id":…,"ok":…,"value":…}`); a failed read is an
+/// empty page, so the address is fetched instead.
+pub fn browser_read_answer(text: str) -> Option<Msg> {
+    let v = (try std.json.Value.parse(text)).ok()?
+    if !v.is_object() || v.get_view("type")?.as_str()? != "eval" {
+        return .None
+    }
+    let id = v.get_view("id")?.as_f64()?
+    if !(id >= 0.0) {
+        return .None
+    }
+    // NSJSONSerialization writes the shim's boolean as 1 or 0.
+    let flag = v.get_view("ok")?
+    let ok = flag.as_bool() ?? ((flag.as_f64() ?? 0.0) != 0.0)
+    let value = if v.get_view("value") is .Some(x) { x.as_str() ?? "" } else { "" }
+    .Some(Msg.App(.Browser(.PageRead { id: id.to_u64(), html: if ok { value } else { "" } })))
 }

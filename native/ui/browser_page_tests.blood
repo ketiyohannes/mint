@@ -1,0 +1,92 @@
+namespace mint.ui
+
+// The Browser tab (`BrowserPanel.tsx`): its bar in each state, and the web view it drives. The
+// live test runs a real WebKit view of no window on `about:blank`, so nothing reaches the screen
+// or the network.
+
+priv fn browser_view_bar(more: [str]) -> Vec<str> {
+    at(["root", "main", "workspace", "panel", "browser", "bar"], more)
+}
+
+/// A Demo class with the Browser tab showing.
+priv fn browser_view_rig() -> Rig needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } fails { std.sys.IoError } {
+    let r = chat_rig()?
+    click(mut r, ["root", "main", "workspace", "panel", "head", "tabs", "browser"])
+    r
+}
+
+test "the browser tab draws its bar over the web view's slot" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = browser_view_rig()?
+        for key in ["back", "forward", "reload", "open-external", "add"] {
+            expect_shown(r, browser_view_bar([key.clone()]))
+        }
+        expect_shown(r, browser_view_bar(["address", "input"]))
+        assert r.scene.surfaces().any({ p => p.slot_id == mint.platform.SLOT_BROWSER && p.visible })
+        let bar = r.scene.rect_of(id_of(browser_view_bar([]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert bar.h == BROWSER_BAR
+        // Back and forward stay off until the page can go there.
+        press(mut r, browser_view_bar(["back"]))
+        assert r.screen.app.browser.pending.is_empty()
+        app(mut r, .Browser(.Shown(mint.app.BrowserPage { url: "https://members.example/a", title: "A", back: true })))
+        press(mut r, browser_view_bar(["back"]))
+        assert r.screen.app.browser.pending == [mint.app.BrowserAction.Back]
+        press(mut r, browser_view_bar(["reload"]))
+        assert r.screen.app.browser.pending == [mint.app.BrowserAction.Back, mint.app.BrowserAction.Reload]
+        // Adding shows the spinner until the import ends.
+        press(mut r, browser_view_bar(["add"]))
+        expect_shown(r, browser_view_bar(["add", "spinner"]))
+        // Another tab hides the view.
+        click(mut r, ["root", "main", "workspace", "panel", "head", "tabs", "sources"])
+        assert !r.scene.surfaces().any({ p => p.slot_id == mint.platform.SLOT_BROWSER && p.visible })
+    }
+}
+
+test "the view's answer to a page read becomes the page's HTML, and a failed read is empty" {
+    assert browser_read_answer(r#"{"type":"eval","id":3,"ok":true,"value":"<html></html>"}"#) == .Some(Msg.App(.Browser(.PageRead { id: 3, html: "<html></html>" })))
+    assert browser_read_answer(r#"{"id":3,"value":"<p>","type":"eval","ok":1}"#) == .Some(Msg.App(.Browser(.PageRead { id: 3, html: "<p>" })))
+    assert browser_read_answer(r#"{"type":"eval","id":3,"ok":0,"value":"TypeError"}"#) == .Some(Msg.App(.Browser(.PageRead { id: 3, html: "" })))
+    assert browser_read_answer(r#"{"type":"eval","id":3,"ok":false,"value":"TypeError"}"#) == .Some(Msg.App(.Browser(.PageRead { id: 3, html: "" })))
+    assert browser_read_answer(r#"{"type":"eval","id":-1,"ok":true,"value":""}"#) is .None
+    assert browser_read_answer(r#"{"type":"ready"}"#) is .None
+    assert browser_read_answer("not json") is .None
+}
+
+/// Drives the view until a message it returns passes `want`, delivering each to the screen.
+priv fn browser_view_until(mut s: Screen, ms: u64, want: |Msg| -> bool) -> bool needs { mint.platform.WebHost } {
+    let waited: u64 = 0
+    while waited < ms {
+        for m in browser_drive(mint.platform.RUNNER_HANDLE, mut s) {
+            let done = want(m)
+            let c: ui.Cmds<Msg> = ui.Cmds.new()
+            update(mut s, m.clone(), mut c)
+            if done {
+                return true
+            }
+        }
+        let _ = mint.platform.WebHost.spin(20)
+        waited += 20
+    }
+    false
+}
+
+test "the browser view loads, reports where it is, and reads its page for Add" {
+    provide { mint.platform.WebHost } {
+        let s = Screen.new(mint.app.State.new(now()), false, "/data")
+        s.app.booted = true
+        s.app.browser.page.url = "about:blank"
+        let shown = browser_view_until(mut s, 10000, { m => m is Msg.App(.Browser(.Shown(p))) && p.url == "about:blank" })
+        assert shown
+        assert s.app.browser.mounted && s.app.browser.view_handle == mint.platform.RUNNER_HANDLE
+        assert !s.app.browser.page.back
+        s.app.browser.read_id = 7
+        s.app.browser.pending.push(.Read(7))
+        let read = browser_view_until(mut s, 10000, { m => m is Msg.App(.Browser(.PageRead { id, html })) && id == 7 && html.contains("<html") })
+        assert read
+        // A file address is refused as the page: the view stays where it was.
+        s.app.browser.pending.push(.Load("file:///etc/hosts"))
+        let _ = browser_view_until(mut s, 1000, { _m => false })
+        assert s.app.browser.page.url == "about:blank"
+        assert mint.platform.WebHost.unmount(mint.platform.RUNNER_HANDLE, mint.platform.SLOT_BROWSER) == 1
+    }
+}

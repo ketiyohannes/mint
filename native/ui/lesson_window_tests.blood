@@ -1,0 +1,248 @@
+namespace mint.ui
+
+// The lesson and the panel in windows of their own, drawn from the one `Screen` the main window
+// draws (`Popout.tsx`; `tests/e2e/flow.spec.ts` "pops the lesson out"): the window's own head,
+// typing in it, putting the part back, the windows the loop declares at their saved size, and
+// frames of both into `out/shots` beside the Electron app's `lesson-window.png` and
+// `panel-window.png`.
+
+@derive(std.Eq, Copy)
+priv enum PopWin {
+    Main,
+    Lesson,
+    Panel,
+}
+
+priv fn pop_shell(s: Screen, mut sh: ui.app.Shell<PopWin, Msg>) {
+    let look = look_for(s.app.settings.theme, s.system_dark)
+    sh.window_with(PopWin.Main, "mint", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(1440.0, 920.0), min: .None },
+        theme: look.kit(),
+        capacity: 16384,
+    })
+    popout_shell(s, mut sh, PopWin.Lesson, PopWin.Panel)
+}
+
+priv fn pop_draw(w: PopWin, s: Screen, mut v: ui.View<Msg>) {
+    match w {
+        .Main => draw(s, mut v),
+        .Lesson => lesson_window(s, mut v),
+        .Panel => panel_window(s, mut v),
+    }
+}
+
+/// Runs a few turns of a headless loop over every window, with the windows' part of the loop.
+priv fn pop_turns(mut r: ui.app.Runner<PopWin, Msg>, mut s: Screen, n: u64) needs { ui.WindowHost, std.sys.Clock } {
+    for _ in 0..n {
+        let _ = r.next(mut s, pop_shell, { w, st, mut v => pop_draw(w, st, mut v) }, update)
+        popout_turn(mut r, PopWin.Main, PopWin.Lesson, PopWin.Panel, mut s)
+    }
+}
+
+/// The lesson window's frame for the rig's state, `w` × `h`.
+priv fn pop_lesson_scene(r: Rig, w: f32, h: f32) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(8192, w, h)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(r.screen, mut sh, ui.OutlineText {}, lesson_window)
+    scene
+}
+
+priv fn pop_panel_scene(r: Rig, w: f32, h: f32) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(8192, w, h)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(r.screen, mut sh, ui.OutlineText {}, panel_window)
+    scene
+}
+
+priv fn pop_lesson(more: [str]) -> Vec<str> {
+    at(["root", "lesson-window"], more)
+}
+
+priv fn pop_panel(more: [str]) -> Vec<str> {
+    at(["root", "panel-window"], more)
+}
+
+priv fn pop_shows(scene: ui.Scene<Msg>, path: [str]) -> bool {
+    scene.rect_of(id_of(path)) is .Some(_)
+}
+
+/// Presses the control at `path` in the lesson window.
+priv fn pop_press_lesson(mut r: Rig, mut scene: ui.Scene<Msg>, path: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let id = id_of(path)
+    assert scene.rect_of(id) is .Some(_)
+    scene.input_with(mut r.screen, .Activate { id }, lesson_window, on)
+    drain(mut r)
+    redraw(mut r)
+}
+
+priv fn pop_press_panel(mut r: Rig, mut scene: ui.Scene<Msg>, path: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let id = id_of(path)
+    assert scene.rect_of(id) is .Some(_)
+    scene.input_with(mut r.screen, .Activate { id }, panel_window, on)
+    drain(mut r)
+    redraw(mut r)
+}
+
+test "the lesson moves into its window and back, and the dock makes way for it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = lesson_rig()?
+        click(mut r, lesson_bar(["popout"]))
+        assert r.screen.app.windows.lesson_detached
+        // The main window no longer docks it; the Study tab says where it went.
+        assert !shows(r, lesson_frame())
+        let scene = pop_lesson_scene(r, 560.0, 760.0)
+        assert pop_shows(scene, pop_lesson(["head", "crumbs", "title"]))
+        assert pop_shows(scene, pop_lesson(["head", "where"]))
+        assert pop_shows(scene, pop_lesson(["body", "center", "session", "steps"]))
+        // Narrow windows keep the lesson whole; wide ones centre it at its widest.
+        let wide = pop_lesson_scene(r, 1200.0, 760.0)
+        let session = wide.rect_of(id_of(pop_lesson(["body", "center", "session"]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert session.w == 780.0 - 28.0
+        assert (session.x - (1200.0 - session.w) / 2.0).abs() < 1.0
+        pop_press_lesson(mut r, mut scene, pop_lesson(["head", "lesson-window-dock"]))
+        assert !r.screen.app.windows.lesson_detached
+        expect_shown(r, lesson_frame())
+    }
+}
+
+test "a draft typed in the lesson window shows in the dock" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = lesson_rig()?
+        app(mut r, .LessonStep(.Explain))
+        app(mut r, .Windows(.Detach(.Lesson)))
+        let scene = pop_lesson_scene(r, 560.0, 760.0)
+        let first = lesson_part(r, .Explain, 0)
+        // The answer box is the lesson window's: its slot is placed there, not in the main window.
+        assert pop_shows(scene, pop_lesson(["body", "center", "session", "check", "answer"]))
+        assert !shows(r, lesson_answer([]))
+        lesson_type(mut r, .Explain, first, "Typed in the lesson window")
+        let again = pop_lesson_scene(r, 560.0, 760.0)
+        pop_press_lesson(mut r, mut again, pop_lesson(["head", "lesson-window-dock"]))
+        expect_shown(r, lesson_answer([]))
+        assert text_value(r.screen.text, first) == "Typed in the lesson window"
+        assert r.screen.app.check_draft(.Explain) == "Typed in the lesson window"
+        app(mut r, .Lesson(.Fold(true)))
+        expect_shown(r, lesson_bar(["draft"]))
+    }
+}
+
+test "without a lesson the window lists the open ones and the next" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = lesson_rig()?
+        app(mut r, .Windows(.Detach(.Lesson)))
+        app(mut r, .CloseLesson)
+        let scene = pop_lesson_scene(r, 560.0, 760.0)
+        assert pop_shows(scene, pop_lesson(["body", "center", "empty", "lessons"]))
+        assert pop_shows(scene, pop_lesson(["head", "crumbs", "title"]))
+        assert !pop_shows(scene, pop_lesson(["head", "where"]))
+    }
+}
+
+test "the panel moves into its window with its tabs, split and pages, and back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = chat_rig()?
+        click(mut r, ["root", "main", "workspace", "panel", "head", "pop-out"])
+        assert r.screen.app.windows.panel_detached
+        assert !shows(r, ["root", "main", "workspace", "panel"])
+        let scene = pop_panel_scene(r, 920.0, 820.0)
+        assert pop_shows(scene, pop_panel(["head", "tabs", "sources"]))
+        assert pop_shows(scene, pop_panel(["sources"]))
+        assert !pop_shows(scene, pop_panel(["head", "pop-out"]))
+        // The head clears the traffic lights.
+        let tabs = scene.rect_of(id_of(pop_panel(["head", "tabs"]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert tabs.x >= POPOUT_LIGHTS
+        pop_press_panel(mut r, mut scene, pop_panel(["head", "tabs", "notes"]))
+        assert r.screen.app.prefs.panel.tab == .Notes
+        // The split fills the window: its halves meet at the ratio of the window's width.
+        app(mut r, .Shell(.SetSplit(.Some(mint.model.SplitPrefs { tab: .Sources }))))
+        let split = pop_panel_scene(r, 920.0, 820.0)
+        assert pop_shows(split, pop_panel(["split", "b", "sources"]))
+        let a = split.rect_of(id_of(pop_panel(["split", "a"]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert a.x == 0.0 && a.w == 460.0 - (SPLITTER_HIT - 1.0) / 2.0
+        app(mut r, .Shell(.SetSplit(.None)))
+        let back = pop_panel_scene(r, 920.0, 820.0)
+        pop_press_panel(mut r, mut back, pop_panel(["head", "pop-in"]))
+        assert !r.screen.app.windows.panel_detached
+        expect_shown(r, ["root", "main", "workspace", "panel", "head", "pop-out"])
+    }
+}
+
+test "the loop opens each part's window at its saved size and asks for its place once" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost } {
+        let r = chat_rig()?
+        r.screen.app.windows.bounds.panel = .Some(mint.model.WindowBounds { x: 300.0, y: 120.0, width: 1000.0, height: 700.0 })
+        app(mut r, .Windows(.Detach(.Panel)))
+        assert r.screen.app.windows.place_for(.Panel) == .Some((300.0, 120.0))
+        let runner = ui.app.Runner.open_headless<PopWin, Msg>(.Scale1x)
+        runner.set_idle_wait_ms(0)
+        pop_turns(mut runner, mut r.screen, 4)
+        assert runner.is_open(PopWin.Main) && runner.is_open(PopWin.Panel) && !runner.is_open(PopWin.Lesson)
+        let info = runner.window(PopWin.Panel) ?? ui.WindowInfo {}
+        assert info.w == 1000.0 && info.h == 700.0
+        // Placed once: a later resize must not pull the window back.
+        assert r.screen.app.windows.place_for(.Panel).is_none()
+        if popout_bounds(mut runner, PopWin.Panel) is .Some(b) {
+            assert b.width == 1000.0 && b.height == 700.0
+        }
+        // Closing the panel's window puts the panel back, and the window goes.
+        app(mut r, .Windows(.Attach(.Panel)))
+        pop_turns(mut runner, mut r.screen, 2)
+        assert !runner.is_open(PopWin.Panel)
+        runner.close()
+    }
+}
+
+test "the parts go back to the main window once their class is gone" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost } {
+        let r = chat_rig()?
+        app(mut r, .Windows(.Detach(.Panel)))
+        let runner = ui.app.Runner.open_headless<PopWin, Msg>(.Scale1x)
+        runner.set_idle_wait_ms(0)
+        pop_turns(mut runner, mut r.screen, 2)
+        assert r.screen.app.windows.class_shown == r.screen.app.open_class_id
+        r.screen.app.open_class_id = .None
+        pop_turns(mut runner, mut r.screen, 2)
+        assert !r.screen.app.windows.panel_detached
+        assert !runner.is_open(PopWin.Panel)
+        runner.close()
+    }
+}
+
+/// Draws window `w` of the runner and saves it as `out/shots/<name>.png`.
+priv fn pop_shoot(mut s: Screen, w: PopWin, name: str) -> str needs { ui.WindowHost } {
+    let runner = ui.app.Runner.open_headless<PopWin, Msg>(.Scale1x)
+    runner.set_idle_wait_ms(0)
+    fill_faces(mut runner, face_fills(FONTS, s.app.settings.font, s.app.settings.mono_font))
+    for _ in 0..4 {
+        let _ = runner.next(mut s, pop_shell, { win, st, mut v => pop_draw(win, st, mut v) }, update)
+    }
+    let path = "$SHOTS/$name.png"
+    let ok = false
+    let _ = runner.with_window(w, { mut sh => ok = sh.screenshot(path) })
+    runner.close()
+    assert ok
+    path
+}
+
+test "the lesson window, the panel window and the main window without its panel draw in mint's colours" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        let r = lesson_rig()?
+        app(mut r, .LessonStep(.Apply))
+        app(mut r, .Windows(.Detach(.Lesson)))
+        let lesson = pop_shoot(mut r.screen, PopWin.Lesson, "lesson-window")
+        app(mut r, .Windows(.Attach(.Lesson)))
+        app(mut r, .Windows(.Detach(.Panel)))
+        let panel = pop_shoot(mut r.screen, PopWin.Panel, "panel-window")
+        let main = pop_shoot(mut r.screen, PopWin.Main, "main-without-panel")
+        let checks: [(str, ui.Rect); 3] = [
+            (lesson, ui.Rect.new(0.0, 0.0, 560.0, 760.0)),
+            (panel, ui.Rect.new(0.0, 0.0, 920.0, HEAD_HEIGHT)),
+            (main, ui.Rect.new(0.0, 0.0, 1440.0, HEAD_HEIGHT)),
+        ]
+        for c in checks {
+            let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read(c.0)? }
+            assert kit_red_pixels(bytes.view_of(), [c.1]) == 0
+        }
+    }
+}

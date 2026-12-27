@@ -1,37 +1,287 @@
 namespace mint.app
 
-// The app's own updater: checks, downloads and installs. Owned by U12.
+// The app's own updater (`src/main/updater.ts`): checks the release feed shortly after start and
+// every few hours, downloads and verifies a new version on request, and installs it on restart or
+// the next time mint quits. Checks and downloads run on a model worker (`ModelRequest.Updates`),
+// which has the network and subprocesses; the swap runs on the window thread at quit
+// (`install_update`, `apply_update_on_quit`). Owned by U12.
 
-/// Shown until this build has an updater.
-pub const UPDATES_MISSING_REASON: str = "This build does not update itself."
+/// Shown in tests and in runs that never set the updater up.
+pub const UPDATES_OFF_IN_TESTS: str = "Updates are off during tests."
+pub const UPDATES_DEV_BUILD: str = "This is a development build; installed copies of mint update themselves."
+pub const UPDATES_INSTALL_FAILED: str = "The update could not be installed. Try again."
 
-@derive(std.Eq)
+/// The first check, after start, and the time between quiet checks.
+pub const UPDATES_FIRST_CHECK_NS: u64 = 15_000_000_000
+pub const UPDATES_EVERY_NS: u64 = 4 * 60 * 60 * 1_000_000_000
+
+/// Where an installed copy updates from and into, set up by the window at start.
+@derive(std.Eq, Show)
+pub struct UpdatesSetup {
+    /// The running app bundle.
+    pub bundle: str,
+    pub feed: str,
+    /// Where a download is unpacked, next to the user data.
+    pub staging: str,
+    pub home: str,
+    /// Where a copy run from a disk image installs, in order.
+    pub app_dirs: Vec<str>,
+}
+
+@derive(std.Eq, Show)
 pub enum UpdatesMsg {
+    /// The learner asked for a check.
     Check,
-    Status(mint.model.UpdateState),
+    /// The window loop's timer: a quiet check is due.
+    Tick,
+    /// Downloads and verifies the version on offer.
+    Download,
+    /// Restarts into the downloaded version.
+    Install,
+    /// Shows or hides the release notes in Settings.
+    ToggleNotes,
+    // The worker's answers.
+    Found { background: bool, check: mint.platform.FeedCheck },
+    CheckFailed { background: bool, message: str },
+    Progress(u64),
+    Staged { bundle: str, plan: mint.platform.InstallPlan },
+    DownloadFailed(str),
 }
 
 @derive(std.Eq, Show)
 pub struct UpdatesState {
-    pub status: mint.model.UpdateState = .Disabled { reason: UPDATES_MISSING_REASON },
+    pub status: mint.model.UpdateState = .Disabled { reason: UPDATES_OFF_IN_TESTS },
+    pub current_version: str = mint.platform.NATIVE_VERSION,
+    pub setup: Option<UpdatesSetup> = .None,
+    /// A check is in flight; a quiet one does not show as `Checking`.
+    pub checking: bool = false,
+    /// The newer version found, until it is downloaded.
+    pub offer: Option<mint.platform.FeedCheck> = .None,
+    /// The verified new bundle and where it goes.
+    pub staged: Option<str> = .None,
+    pub plan: Option<mint.platform.InstallPlan> = .None,
+    /// Wall time of the next quiet check, in nanoseconds.
+    pub next_check_ns: u64 = 0,
+    /// The learner asked to restart into the new version; the window loop swaps and quits.
+    pub install_now: bool = false,
+    /// The swap script has been started.
+    pub swapping: bool = false,
+    /// What an earlier run left in the staging folder has been removed.
+    pub cleared: bool = false,
+    /// The release notes are open under the status in Settings.
+    pub notes_shown: bool = false,
+}
+
+/// The updater for a run of the binary at `exe` with its data in `data_root`: on in an app
+/// bundle, off with a reason elsewhere.
+pub fn updates_for(exe: str, data_root: str, home: str, feed_env: Option<str>, now: std.time.Timestamp) -> UpdatesState {
+    let .Some(bundle) = mint.platform.bundle_of(exe) else {
+        return UpdatesState { status: .Disabled { reason: UPDATES_DEV_BUILD } }
+    }
+    let app_dirs: Vec<str> = ["/Applications"]
+    if !home.is_empty() {
+        app_dirs.push(std.path.join(home, "Applications"))
+    }
+    UpdatesState {
+        status: .Idle,
+        setup: .Some(UpdatesSetup { bundle, feed: mint.platform.feed_url(feed_env), staging: std.path.join(data_root, "updates"), home: home.clone(), app_dirs }),
+        next_check_ns: now.ns.to_u64() + UPDATES_FIRST_CHECK_NS,
+    }
+}
+
+/// The updater of this run, from where the binary is and its environment.
+pub fn updates_at_start(data_root: str, now: std.time.Timestamp) -> UpdatesState needs { std.os.Libc, std.sys.Env } {
+    let exe = if (try std.os.self_path()) is .Ok(path) { path } else { "" }
+    updates_for(exe, data_root, std.sys.Env.var("HOME") ?? "", std.sys.Env.var(mint.platform.FEED_ENV), now)
+}
+
+/// Whether a quiet check is due at `now`.
+pub fn updates_due(u: UpdatesState, now: std.time.Timestamp) -> bool {
+    u.setup.is_some() && u.next_check_ns > 0 && now.ns.to_u64() >= u.next_check_ns
 }
 
 priv fn update_updates(mut s: State, move m: UpdatesMsg) {
     match move m {
-        .Check => s.outbox.push(.Io(.Updates(.Check))),
-        .Status(status) => s.updates.status = status,
+        .Check => updates_check(mut s, false),
+        .Tick => {
+            s.updates.next_check_ns = s.now.ns.to_u64() + UPDATES_EVERY_NS
+            let st = s.updates.status
+            if st is .Idle || st is .Current { .. } || st is .Error { .. } || st is .Available { .. } {
+                updates_check(mut s, true)
+            }
+        },
+        .Download => {
+            let .Some(setup) = s.updates.setup.clone() else {
+                return
+            }
+            let .Some(mint.platform.FeedCheck.Available { version, url, sha512, size, .. }) = s.updates.offer.clone() else {
+                return
+            }
+            if !(s.updates.status is .Available { .. }) {
+                return
+            }
+            s.updates.status = .Downloading { version: version.clone(), percent: 0.0 }
+            s.outbox.push(.Model(.Updates(.Download { url, sha512, size, version, setup })))
+        },
+        .Install => {
+            if s.updates.status is .Ready { .. } && s.updates.staged.is_some() {
+                s.updates.install_now = true
+            }
+        },
+        .ToggleNotes => s.updates.notes_shown = !s.updates.notes_shown,
+        .Found { background, check } => {
+            s.updates.checking = false
+            // The learner started the download while a quiet check ran: that owns the state now.
+            if background && (s.updates.status is .Downloading { .. } || s.updates.status is .Ready { .. }) {
+                return
+            }
+            match check {
+                .Current => {
+                    s.updates.offer = .None
+                    s.updates.status = .Current { checked_at: std.time.format_rfc3339(s.now) }
+                },
+                .Available { version, notes, .. } => {
+                    s.updates.status = .Available { version: version.clone(), notes: notes.clone() }
+                    s.updates.offer = .Some(check.clone())
+                },
+            }
+        },
+        .CheckFailed { background, message } => {
+            s.updates.checking = false
+            // A quiet check that fails (offline, GitHub down) leaves an offer up.
+            if background && (s.updates.status is .Available { .. } || s.updates.status is .Downloading { .. } || s.updates.status is .Ready { .. }) {
+                return
+            }
+            s.updates.status = .Error { message }
+        },
+        .Progress(percent) => {
+            if s.updates.status is .Downloading { version, .. } {
+                s.updates.status = .Downloading { version: version.clone(), percent: std.num.min(100, percent).to_f64() }
+            }
+        },
+        .Staged { bundle, plan } => {
+            let .Downloading { version, .. } = s.updates.status.clone() else {
+                return
+            }
+            let notes: Option<str> = if s.updates.offer is .Some(mint.platform.FeedCheck.Available { notes, .. }) { notes.clone() } else { .None }
+            s.updates.staged = .Some(bundle)
+            s.updates.plan = .Some(plan)
+            s.updates.status = .Ready { version, notes }
+        },
+        .DownloadFailed(message) => {
+            if s.updates.status is .Downloading { .. } {
+                s.updates.status = .Error { message }
+            }
+        },
     }
+}
+
+/// `background`: the timer's own check. While an update is on offer it runs out of sight.
+priv fn updates_check(mut s: State, background: bool) {
+    let .Some(setup) = s.updates.setup.clone() else {
+        return
+    }
+    let st = s.updates.status
+    if s.updates.checking || st is .Checking || st is .Downloading { .. } || st is .Ready { .. } {
+        return
+    }
+    let quiet = background && st is .Available { .. }
+    if !s.updates.cleared {
+        s.updates.cleared = true
+        s.outbox.push(.Io(.Updates(.Clear)))
+    }
+    s.updates.checking = true
+    if !quiet {
+        s.updates.status = .Checking
+    }
+    s.outbox.push(.Model(.Updates(.Check { feed: setup.feed, current: s.updates.current_version.clone(), background })))
+}
+
+/// Whether `m` is an answer of the worker that runs updater jobs.
+pub fn updates_from_worker(m: UpdatesMsg) -> bool {
+    m is .Found { .. } || m is .CheckFailed { .. } || m is .Progress(_) || m is .Staged { .. } || m is .DownloadFailed(_)
+}
+
+/// Updater work for a model worker.
+@derive(std.Eq, Show)
+pub enum UpdatesJob {
+    Check { feed: str, current: str, background: bool },
+    Download { url: str, sha512: str, size: u64, version: str, setup: UpdatesSetup },
+}
+
+/// Runs `job`, sending its answers to `emit`: the check's outcome, or the download's progress and
+/// then the staged bundle or the reason it failed.
+pub fn run_updates_job(job: UpdatesJob, cancel: std.tasks.CancelSource, emit: (move Msg) -> ()) needs { http.Client, std.sys.Process } {
+    match job {
+        .Check { feed, current, background } => {
+            let arch = mint.platform.mac_arch()
+            match try mint.platform.check_feed(feed, current, arch) {
+                .Ok(check) => emit(.Updates(.Found { background, check })),
+                .Err(e) => emit(.Updates(.CheckFailed { background, message: e.message.clone() })),
+            }
+        },
+        .Download { url, sha512, size, version, setup } => {
+            let staged = try {
+                let plan = mint.platform.plan_install(setup.bundle, setup.app_dirs.view_of(), setup.home)
+                let zip = mint.platform.download_update(url, sha512, size, cancel) { percent => emit(.Updates(.Progress(percent))) }?
+                let bundle = mint.platform.stage_update(zip.view_of(), setup.staging, version)?
+                (bundle, plan)
+            }
+            match staged {
+                .Ok((bundle, plan)) => emit(.Updates(.Staged { bundle, plan })),
+                .Err(e) => emit(.Updates(.DownloadFailed(e.message.clone()))),
+            }
+        },
+    }
+}
+
+/// The learner asked to restart into the new version: starts the swap, which relaunches mint once
+/// it has quit. `true` when the window should quit now.
+pub fn install_update(mut s: State) -> bool needs { std.sys.Process } {
+    s.updates.install_now = false
+    if !(s.updates.status is .Ready { .. }) || s.updates.swapping {
+        return false
+    }
+    let (.Some(staged), .Some(plan)) = (s.updates.staged.clone(), s.updates.plan.clone()) else {
+        return false
+    }
+    if !mint.platform.swap_on_exit(plan, staged, true) {
+        s.updates.status = .Error { message: UPDATES_INSTALL_FAILED }
+        return false
+    }
+    s.updates.swapping = true
+    true
+}
+
+/// mint is quitting with an update downloaded but not installed: it is applied now, without a
+/// relaunch. No password prompt while quitting: one that needs an administrator waits for
+/// Restart to update.
+pub fn apply_update_on_quit(mut s: State) needs { std.sys.Process } {
+    if !(s.updates.status is .Ready { .. }) || s.updates.swapping {
+        return
+    }
+    let (.Some(staged), .Some(plan)) = (s.updates.staged.clone(), s.updates.plan.clone()) else {
+        return
+    }
+    if plan.admin {
+        return
+    }
+    s.updates.swapping = mint.platform.swap_on_exit(plan, staged, false)
 }
 
 /// Updater work for the IO worker.
 @derive(std.Eq, Show, Copy)
 pub enum UpdatesIo {
-    Check,
+    /// Removes what an earlier run left in the staging folder.
+    Clear,
 }
 
-priv fn run_updates_io(dir: mint.store.DataDir, request: UpdatesIo) -> Msg {
-    let _ = dir.root
+priv fn run_updates_io(dir: mint.store.DataDir, request: UpdatesIo) -> Msg needs { std.sys.Fs } {
     match request {
-        .Check => .Updates(.Status(.Disabled { reason: UPDATES_MISSING_REASON })),
+        .Clear => {
+            let staging = std.path.join(dir.root, "updates")
+            if (try std.sys.Fs.remove_tree(staging)) is .Err(_) {}
+            .Saved
+        },
     }
 }
