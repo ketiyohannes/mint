@@ -1,0 +1,163 @@
+namespace mint.ui
+
+// Every button on each main screen has a name a screen reader can say (X-1 in the parity review):
+// the icon buttons carry the original's title, so none is announced as a bare "button".
+
+priv const NAMES_NOW: str = "2026-12-26T09:00:00.000Z"
+priv const NAMES_FOLDER: str = "/materials/Linear Algebra"
+
+/// The largest icon button, in points: `icon_btn` squares run 18 to 28, a compact tab is 27 × 24.
+priv const NAMES_ICON_MAX: f32 = 32.0
+
+/// The screen and the scene it is drawn in, with model work run as it is asked for.
+priv struct NamesRig {
+    screen: Screen,
+    scene: ui.Scene<Msg>,
+}
+
+priv fn names_rig() -> NamesRig needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let now = std.time.parse_rfc3339(NAMES_NOW) ?? std.time.Timestamp { ns: 0 }
+    let r = NamesRig { screen: Screen.new(mint.app.State.new(now), false, "/data"), scene: ui.Scene.open<Msg>(16384, 1440.0, 2400.0) }
+    names_drain(mut r)
+    names_redraw(mut r)
+    r
+}
+
+priv fn names_on(mut s: Screen, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move m, mut c)
+    c
+}
+
+priv fn names_send(mut r: NamesRig, move m: Msg) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let c: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut r.screen, move m, mut c)
+    names_drain(mut r)
+    names_redraw(mut r)
+}
+
+priv fn names_app(mut r: NamesRig, move m: mint.app.Msg) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    names_send(mut r, Msg.App(m))
+}
+
+priv fn names_redraw(mut r: NamesRig) {
+    r.scene.invalidate()
+    let sh = ui.FakeShell {}
+    let _ = r.scene.step_with(r.screen, mut sh, ui.OutlineText {}, draw)
+}
+
+priv fn names_drain(mut r: NamesRig) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    while !r.screen.app.outbox.is_empty() {
+        let requests = std.mem.replace(mut r.screen.app.outbox, [])
+        for q in move requests {
+            match move q {
+                .Io(x) => {
+                    let m = mint.app.run_io(mint.store.DataDir { root: "/data" }, x)
+                    names_deliver(mut r.screen, move m)
+                },
+                .Model(x) => {
+                    let results: Vec<mint.app.Msg> = []
+                    let cancel = std.tasks.CancelSource.new()
+                    mint.app.run_model(x, cancel) { move m => results.push(m) }
+                    std.tasks.CancelSource.close(move cancel)
+                    for m in move results {
+                        names_deliver(mut r.screen, move m)
+                    }
+                },
+                .Cancel(_) => {},
+            }
+        }
+    }
+}
+
+priv fn names_deliver(mut s: Screen, move m: mint.app.Msg) {
+    let c: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, Msg.App(m), mut c)
+}
+
+/// How many icon buttons the scene's accessibility tree holds (small square buttons drawn with an
+/// `icon` child, as `icon_btn` and a compact tab draw them), and the ones among them with no name.
+priv fn names_buttons(scene: ui.Scene<Msg>) -> (u64, Vec<str>) {
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let removed: Vec<u64> = []
+    let bytes: Vec<u8> = []
+    let _ = scene.a11y.pack_full(mut nodes, mut removed, mut bytes)
+    let button = ui.engine.Role.Button.raw()
+    let total: u64 = 0
+    let unnamed: Vec<str> = []
+    for n in nodes {
+        if n.role != button || n.w > NAMES_ICON_MAX || n.h > NAMES_ICON_MAX || scene.rect_of(ui.Id { bits: n.id }.child("icon")).is_none() {
+            continue
+        }
+        total = total + 1
+        if n.label_len == 0u32 && n.value_len == 0u32 {
+            unnamed.push("an icon button at (${n.x}, ${n.y}), ${n.w} × ${n.h}")
+        }
+    }
+    (total, unnamed)
+}
+
+/// Asserts that the screen drawn now has at least `least` icon buttons and that each has a name.
+priv fn names_check(r: NamesRig, screen: str, least: u64) {
+    let (total, unnamed) = names_buttons(r.scene)
+    if !unnamed.is_empty() {
+        dbg("$screen: ${unnamed.len()} of $total icon buttons have no name; first: ${unnamed[0]}")
+    }
+    assert total >= least
+    assert unnamed.is_empty()
+}
+
+test "every icon button on each main screen has a name a screen reader can say" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let md = provide { std.sys.SystemFs } { std.sys.Fs.read("sources/testdata/eigen.md")? }
+        std.sys.Fs.make_dir_all(NAMES_FOLDER)?
+        std.sys.Fs.write("$NAMES_FOLDER/eigen.md", md)?
+        let r = names_rig()
+        names_check(r, "welcome", 4)
+
+        names_app(mut r, .SetProvider(.Demo))
+        names_send(mut r, .FolderPicked(.Some(NAMES_FOLDER)))
+        assert r.screen.app.classes.len() == 1
+        names_check(r, "class, Sources tab", 15)
+        names_app(mut r, .SetDraft("What does an eigenvector keep?"))
+        names_check(r, "a draft in the chat box", 16)
+        names_app(mut r, .SetDraft(""))
+        for tab in [mint.model.PanelTab.Lessons, .Study, .Notes, .Browser] {
+            names_app(mut r, .SetPanelTab(tab))
+            names_check(r, "class, ${tab} tab", 11)
+        }
+        // A note open in the editor: its formatting tools are icon buttons too.
+        names_app(mut r, .SetPanelTab(.Notes))
+        names_app(mut r, .Notes(.NewNote))
+        names_check(r, "note editor", 30)
+        names_app(mut r, .Notes(.Back))
+        names_app(mut r, .SetPanelTab(.Sources))
+        names_app(mut r, .Shell(.ToggleSplit { window_w: 1440.0 }))
+        names_check(r, "split view", 24)
+        names_app(mut r, .Shell(.SetSplit(.None)))
+        names_send(mut r, Msg.Overlay(.OpenMenu(FOCUS_MENU)))
+        names_check(r, "focus timer", 9)
+        names_send(mut r, Msg.Overlay(.CloseMenu))
+
+        // The intake, then a lesson in the dock.
+        names_app(mut r, .Send("I want to understand eigenvectors for graphics."))
+        names_check(r, "intake", 16)
+        let thread_id = r.screen.app.open_thread_id.clone() ?? ""
+        let card_id = r.screen.app.open_thread().map({ move t => t.messages[t.messages.len() - 1].id.clone() }) ?? ""
+        names_app(mut r, .AnswerWidget { thread_id, message_id: card_id, answer: .SkipQuestions })
+        names_app(mut r, .SetPanelTab(.Lessons))
+        names_check(r, "plan in the Lessons tab", 15)
+        let .Some(plan) = r.screen.app.loaded[0].state.curriculum.clone() else {
+            assert false
+            return
+        }
+        names_app(mut r, .StartTopic(plan.milestones[0].topics[0].id.clone()))
+        assert r.screen.app.open_lesson().is_some()
+        names_check(r, "lesson dock", 20)
+
+        names_app(mut r, .Shell(.ToggleSidebar))
+        names_check(r, "hidden sidebar", 17)
+        names_app(mut r, .Shell(.ToggleSidebar))
+        names_send(mut r, Msg.OpenSettings)
+        names_check(r, "settings", 4)
+    }
+}
