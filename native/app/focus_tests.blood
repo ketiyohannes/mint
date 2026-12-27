@@ -1,0 +1,251 @@
+namespace mint.app
+
+// The focus timer: the rules of `tests/unit/focus.test.ts` (`mint.model` FocusState), then the
+// timer as the app runs it: ticks, block ends, today's tally, restart and midnight.
+
+priv const FOCUS_MIN: i64 = 60_000
+priv const FOCUS_NOW: str = "2026-12-26T09:00:00.000Z"
+
+priv fn focus_spec() -> mint.model.FocusSpec {
+    mint.model.FocusSpec { focus_minutes: 25, short_break_minutes: 5, long_break_minutes: 15, rounds: 2 }
+}
+
+test "a block runs to a deadline, and pausing keeps the time left" {
+    let spec = focus_spec()
+    let idle = mint.model.FocusState.idle()
+    let running = idle.start(spec, 0)
+    assert running.ends_at == .Some(25 * FOCUS_MIN)
+    assert running.remaining(spec, 10 * FOCUS_MIN) == 15 * FOCUS_MIN
+    let paused = running.pause(spec, 10 * FOCUS_MIN)
+    assert paused.ends_at is .None && paused.left == .Some(15 * FOCUS_MIN)
+    // An hour away changes nothing while paused.
+    assert paused.remaining(spec, 70 * FOCUS_MIN) == 15 * FOCUS_MIN
+    assert paused.start(spec, 70 * FOCUS_MIN).ends_at == .Some(85 * FOCUS_MIN)
+    assert running.start(spec, 5 * FOCUS_MIN) == running
+}
+
+test "focus and short breaks alternate, and a long break starts a new cycle" {
+    let spec = focus_spec()
+    let s = mint.model.FocusState.idle().start(spec, 0).advance(spec, 25 * FOCUS_MIN, false)
+    assert s == mint.model.FocusState { phase: .Short, done: 1, ends_at: .None, left: .None }
+    s = s.advance(spec, 30 * FOCUS_MIN, true)
+    assert s == mint.model.FocusState { phase: .Focus, done: 1, ends_at: .Some(55 * FOCUS_MIN), left: .None }
+    s = s.advance(spec, 55 * FOCUS_MIN, true)
+    assert s.phase == .Long && s.done == 2 && s.ends_at == .Some(70 * FOCUS_MIN)
+    s = s.advance(spec, 70 * FOCUS_MIN, false)
+    assert s == mint.model.FocusState { phase: .Focus, done: 0, ends_at: .None, left: .None }
+    assert s.remaining(spec, 70 * FOCUS_MIN) == 25 * FOCUS_MIN
+}
+
+test "the clock shows minutes and seconds, rounding up until the very end" {
+    assert mint.model.focus_clock(25 * FOCUS_MIN) == "25:00"
+    assert mint.model.focus_clock(61_001) == "1:02"
+    assert mint.model.focus_clock(999) == "0:01"
+    assert mint.model.focus_clock(0) == "0:00"
+}
+
+test "the rhythm stays within its bounds" {
+    assert mint.model.FocusSpec {}.sanitized() == mint.model.FocusSpec {}
+    let wild = mint.model.FocusSpec { focus_minutes: 500, short_break_minutes: 0, long_break_minutes: 20, rounds: 9, auto_start: false, sound: false }
+    assert wild.sanitized() == mint.model.FocusSpec { focus_minutes: 120, short_break_minutes: 1, long_break_minutes: 20, rounds: 8, auto_start: false, sound: false }
+}
+
+test "the rhythm is saved with the settings, sanitized" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let dir = mint.store.DataDir { root: "/data" }
+        let d = Driver.open(dir, focus_at(FOCUS_NOW))
+        assert d.state.settings.focus == mint.model.FocusSpec {}
+        d.send(.SetFocusSpec(mint.model.FocusSpec { focus_minutes: 50, rounds: 99 }))
+        let (saved, _) = dir.read_settings_reported()?
+        assert saved.focus.focus_minutes == 50 && saved.focus.rounds == 8
+    }
+}
+
+priv fn focus_at(iso: str) -> std.time.Timestamp {
+    std.time.parse_rfc3339(iso) ?? std.time.Timestamp { ns: 0 }
+}
+
+/// A booted app at `iso` with the test rhythm.
+priv fn focus_state_at(iso: str) -> State {
+    let s = State.new(focus_at(iso))
+    s.booted = true
+    s.settings.focus = focus_spec()
+    s
+}
+
+/// One timed message `update` asked for.
+priv struct FocusLater {
+    millis: i64,
+    msg: Msg,
+}
+
+/// Applies `m` at the state's `now` and returns the messages it asked to have sent later.
+priv fn focus_send(mut s: State, move m: Msg) -> Vec<FocusLater> {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, move m, mut cmds)
+    let out: Vec<FocusLater> = []
+    while cmds.pop() is .Some(e) {
+        if e is .After { delay_ns, msg } {
+            out.push(FocusLater { millis: (delay_ns / 1_000_000).to_i64(), msg })
+        }
+    }
+    out
+}
+
+priv fn focus_ticks(later: [FocusLater]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for l in later {
+        if l.msg == .Focus(.Tick) {
+            out.push(l.millis)
+        }
+    }
+    out
+}
+
+/// Moves the clock on by `millis`.
+priv fn focus_wait(mut s: State, millis: i64) {
+    s.now = std.time.Timestamp { ns: s.now.ns + millis * 1_000_000 }
+}
+
+test "starting a block sets its deadline, keeps it in the interface state and ticks each second" {
+    let s = focus_state_at(FOCUS_NOW)
+    let later = focus_send(mut s, .Focus(.Toggle))
+    let start = now_millis(s)
+    assert s.prefs.focus_state.ends_at == .Some(start + 25 * FOCUS_MIN)
+    assert focus_ticks(later) == [1005]
+    assert later.any { l => l.msg == .FlushPrefs }
+    assert !s.focus_needs_tick()
+    // A tick in the middle of a second waits for the next one.
+    focus_wait(mut s, 1300)
+    assert focus_ticks(focus_send(mut s, .Focus(.Tick))) == [705]
+    assert s.prefs.focus_state.is_running()
+    // Pausing keeps what is left and stops the ticks.
+    focus_wait(mut s, 700)
+    let paused = focus_send(mut s, .Focus(.Toggle))
+    assert s.prefs.focus_state.left == .Some(25 * FOCUS_MIN - 2000)
+    assert focus_ticks(paused).is_empty()
+}
+
+test "a block that ends counts toward today, says so, and asks for the chime" {
+    let s = focus_state_at(FOCUS_NOW)
+    let _ = focus_send(mut s, .Focus(.Toggle))
+    focus_wait(mut s, 25 * FOCUS_MIN + 200)
+    let later = focus_send(mut s, .Focus(.Tick))
+    let timer = s.prefs.focus_state
+    assert timer.phase == .Short && timer.done == 1 && !timer.is_running()
+    assert focus_ticks(later).is_empty()
+    assert s.focus_today().blocks == 1 && s.focus_today().minutes == 25
+    assert s.toasts.any { t => t.kind == .Info && t.text == "Focus block done. Take a 5-minute break." }
+    let alerts = s.take_focus_alerts()
+    assert alerts == [FocusAlert { title: "Focus block done", body: "Focus block done. Take a 5-minute break.", chime: true }]
+    assert s.take_focus_alerts().is_empty()
+}
+
+test "with auto start the next phase runs on its own, and the long break comes after the last round" {
+    let s = focus_state_at(FOCUS_NOW)
+    s.settings.focus.auto_start = true
+    s.settings.focus.sound = false
+    let _ = focus_send(mut s, .Focus(.Toggle))
+    focus_wait(mut s, 25 * FOCUS_MIN)
+    let _ = focus_send(mut s, .Focus(.Tick))
+    assert s.prefs.focus_state.phase == .Short && s.prefs.focus_state.is_running()
+    focus_wait(mut s, 5 * FOCUS_MIN)
+    let _ = focus_send(mut s, .Focus(.Tick))
+    assert s.toasts.any { t => t.text == "Break over. Focusing for 25 minutes." }
+    focus_wait(mut s, 25 * FOCUS_MIN)
+    let _ = focus_send(mut s, .Focus(.Tick))
+    assert s.prefs.focus_state.phase == .Long
+    assert s.toasts.any { t => t.text == "2 focus blocks done. Take a 15-minute long break." }
+    let alerts = s.take_focus_alerts()
+    assert alerts.len() == 3 && alerts.all { a => !a.chime }
+    assert alerts[1].title == "Break over"
+}
+
+test "a break that ends without auto start waits for the learner" {
+    let s = focus_state_at(FOCUS_NOW)
+    let _ = focus_send(mut s, .Focus(.Skip))
+    assert s.prefs.focus_state.phase == .Short && !s.prefs.focus_state.is_running()
+    let _ = focus_send(mut s, .Focus(.Toggle))
+    focus_wait(mut s, 5 * FOCUS_MIN)
+    let _ = focus_send(mut s, .Focus(.Tick))
+    assert s.toasts.any { t => t.text == "Break over. Start the next focus block when you are ready." }
+    // Skipping counts nothing.
+    assert s.focus_today().blocks == 0
+}
+
+test "a block that ended long ago only shows the toast, and never starts the next phase" {
+    let s = focus_state_at(FOCUS_NOW)
+    s.settings.focus.auto_start = true
+    let _ = focus_send(mut s, .Focus(.Toggle))
+    focus_wait(mut s, 25 * FOCUS_MIN + FOCUS_LATE_MILLIS + 1)
+    let _ = focus_send(mut s, .Focus(.Tick))
+    assert s.prefs.focus_state.phase == .Short && !s.prefs.focus_state.is_running()
+    assert s.focus_today().blocks == 1
+    assert s.toasts.any { t => t.text == "Focus block done. Take a 5-minute break." }
+    assert s.take_focus_alerts().is_empty()
+}
+
+test "reset goes back to an idle block and a new cycle" {
+    let s = focus_state_at(FOCUS_NOW)
+    let _ = focus_send(mut s, .Focus(.Skip))
+    let _ = focus_send(mut s, .Focus(.Toggle))
+    assert !s.prefs.focus_state.is_pristine()
+    let _ = focus_send(mut s, .Focus(.Reset))
+    assert s.prefs.focus_state == mint.model.FocusState.idle() && s.prefs.focus_state.is_pristine()
+}
+
+test "a running block survives a restart and ends when mint is back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let dir = mint.store.DataDir { root: "/data" }
+        let first = Driver.open(dir, focus_at(FOCUS_NOW))
+        first.send(.Focus(.Toggle))
+        let deadline = first.state.prefs.focus_state.ends_at
+        assert deadline.is_some()
+        // The write `prefs_changed` asked for, as its timer sends it.
+        first.send(.FlushPrefs)
+
+        // Ten minutes later mint starts again: the block is still running, to the same deadline.
+        let again = Driver.open(dir, focus_at("2026-12-26T09:10:00.000Z"))
+        assert again.state.prefs.focus_state.ends_at == deadline
+        assert again.state.focus_needs_tick()
+        again.send(.Focus(.Tick))
+        assert again.state.prefs.focus_state.is_running() && !again.state.focus_needs_tick()
+
+        // Closed through the deadline: back after it, the block ends late, quietly.
+        let later = Driver.open(dir, focus_at("2026-12-26T11:00:00.000Z"))
+        assert later.state.focus_needs_tick()
+        later.send(.Focus(.Tick))
+        assert later.state.prefs.focus_state.phase == .Short
+        assert later.state.take_focus_alerts().is_empty()
+        assert later.state.focus_today().blocks == 1
+    }
+}
+
+test "today's tally starts again at local midnight" {
+    // 23:40 in a zone two hours east of UTC.
+    let s = focus_state_at("2026-12-26T21:40:00.000Z")
+    let _ = focus_send(mut s, .Focus(.Zone(7200)))
+    assert s.focus_day() == "2026-12-26"
+    let _ = focus_send(mut s, .Focus(.Toggle))
+    focus_wait(mut s, 25 * FOCUS_MIN)
+    let _ = focus_send(mut s, .Focus(.Tick))
+    // The block ended at 00:05 local: it counts for the new day.
+    assert s.focus_day() == "2026-12-27"
+    assert s.focus_today().blocks == 1
+    // The next midnight rolls the tally over without a write.
+    focus_wait(mut s, 24 * 60 * FOCUS_MIN)
+    assert s.focus_today() == mint.model.FocusToday { day: "2026-12-28", blocks: 0, minutes: 0 }
+    let _ = focus_send(mut s, .Focus(.Skip))
+    assert s.prefs.focus_state.phase == .Focus
+    let _ = focus_send(mut s, .Focus(.Toggle))
+    focus_wait(mut s, 25 * FOCUS_MIN)
+    let _ = focus_send(mut s, .Focus(.Tick))
+    assert s.focus_today().blocks == 1 && s.focus_today().minutes == 25
+}
+
+test "a tick is due at each change of the shown second" {
+    assert focus_tick_delay(10_000, 0) == 1005
+    assert focus_tick_delay(10_000, 300) == 705
+    assert focus_tick_delay(10_000, 10_000) == 5
+    assert focus_tick_delay(10_000, 12_000) == 5
+}
