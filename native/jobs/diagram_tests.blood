@@ -1,0 +1,84 @@
+namespace mint.jobs
+
+test "the diagram request carries the contract, what the learner is looking at, and up to 12 turns" {
+    let req = build_diagram(vectors_class(), "how a matrix stretches a vector", "\"Eigenvectors keep their direction\" (source src_1, section [Intro])")
+    assert req.purpose == "diagram-create" && req.effort == .Medium && req.max_turns == .Some(12) && req.schema.is_some()
+    assert req.system[0].text.contains("## Interactive diagrams") || req.system[0].text.contains("Diagrams")
+    assert req.system[0].text.contains("Your job now: build ONE interactive diagram (an \"explorable\") that helps the learner see the idea. It is rendered live in a sandbox.\n## Output\nReturn a DiagramSpec:")
+    assert req.system[0].text.ends_with("controls.update(); renderer.render(scene, camera) })")
+    assert req.prompt.ends_with("\n\nWhat the learner is looking at:\n\"Eigenvectors keep their direction\" (source src_1, section [Intro])\n\nRequest: how a matrix stretches a vector\n\nBuild the diagram now.")
+    let plain = build_diagram(vectors_class(), "a pendulum", "")
+    assert !plain.prompt.contains("What the learner is looking at") && plain.prompt.ends_with("\n\nRequest: a pendulum\n\nBuild the diagram now.")
+}
+
+test "the repair request sends the error and the spec, and reads no sources" {
+    let spec = decode_diagram(build_diagram(vectors_class(), "vectors", "").demo)?
+    let req = build_diagram_repair(spec, "ReferenceError: foo is not defined")
+    assert req.purpose == "diagram-repair" && req.tools.is_empty() && req.schema.is_some()
+    assert req.system[0].text.starts_with("You fix interactive diagram code for mint. Keep the same intent, elements and params unless they caused the error.\n## Output")
+    assert req.prompt.starts_with("This diagram failed in the sandbox with:\nReferenceError: foo is not defined\n\nCurrent spec:\n{\"engine\":\"p5\",\"title\":\"Vectors\"")
+    assert req.prompt.ends_with("\n\nReturn the corrected full spec.")
+    assert decode_diagram(req.demo)?.title == "Vectors"
+}
+
+test "a diagram is checked in code: parts, sliders and sizes" {
+    let text = r#"{"engine":"webgl","title":"   ","code":"draw()","caption":"  Try it  ",
+        "elements":[
+            {"id":" bob ","label":" ","description":"d"},
+            {"id":"bob","label":"Again","description":"dup"},
+            {"id":"  ","label":"No id","description":""},
+            {"id":"rod","label":"Rod","description":"r"}
+        ],
+        "params":[
+            {"id":"len","label":"Length","min":0,"max":10,"step":0,"value":50},
+            {"id":"bad","label":"Bad","min":5,"max":5,"step":1,"value":5},
+            {"id":"","label":"Angle in degrees","min":-90,"max":90,"step":500,"value":-100},
+            {"id":"len","label":"Dup","min":0,"max":1,"step":0.1,"value":0}
+        ]}"#
+    let spec = decode_diagram(text)?
+    assert spec.engine == .P5 && spec.title == "Explorable" && spec.caption == "Try it"
+    assert spec.elements == [
+        mint.model.DiagramElement { id: "bob", label: "bob", description: "d" },
+        mint.model.DiagramElement { id: "rod", label: "Rod", description: "r" },
+    ]
+    assert spec.params.len() == 2
+    // A step of 0 becomes a hundredth of the range; the start value is clamped into it.
+    assert spec.params[0] == mint.model.DiagramParam { id: "len", label: "Length", min: 0.0, max: 10.0, step: 0.1, value: 10.0 }
+    // No id: one made from the label. A step wider than the range is cut to it.
+    assert spec.params[1] == mint.model.DiagramParam { id: "angle-in-degrees", label: "Angle in degrees", min: -90.0, max: 90.0, step: 180.0, value: -90.0 }
+}
+
+test "at most 16 parts and 6 sliders are kept" {
+    let elements: Vec<str> = []
+    for i in 0..20 {
+        elements.push("{\"id\":\"e$i\",\"label\":\"E$i\",\"description\":\"\"}")
+    }
+    let params: Vec<str> = []
+    for i in 0..9 {
+        params.push("{\"id\":\"p$i\",\"label\":\"P$i\",\"min\":0,\"max\":1,\"step\":0.5,\"value\":0}")
+    }
+    let text = "{\"engine\":\"three\",\"title\":\"Many\",\"code\":\"x\",\"caption\":\"\",\"elements\":[${std.text.join(elements, ",")}],\"params\":[${std.text.join(params, ",")}]}"
+    let spec = decode_diagram(text)?
+    assert spec.engine == .Three && spec.elements.len() == 16 && spec.params.len() == 6
+    assert spec.elements[15].id == "e15" && spec.params[5].id == "p5"
+}
+
+test "a diagram without code, or with too much, is unusable" {
+    let blank = try decode_diagram(r#"{"engine":"p5","title":"t","code":"  \n ","elements":[],"params":[],"caption":""}"#)
+    assert blank is .Err(e) && e.kind == .Unusable && e.user_message() == "The diagram came back without any code."
+    let huge = std.text.repeat("x", DIAGRAM_MAX_CODE + 1)
+    let big = try decode_diagram("{\"engine\":\"p5\",\"title\":\"t\",\"code\":\"$huge\",\"elements\":[],\"params\":[],\"caption\":\"\"}")
+    assert big is .Err(e2) && e2.kind == .Unusable && e2.user_message() == "The diagram code is too large."
+    let fits = std.text.repeat("x", DIAGRAM_MAX_CODE)
+    assert (try decode_diagram("{\"engine\":\"p5\",\"title\":\"t\",\"code\":\"$fits\",\"elements\":[],\"params\":[],\"caption\":\"\"}")) is .Ok(_)
+}
+
+test "the demo diagram titles itself from the request" {
+    let spec = decode_diagram(build_diagram(vectors_class(), "show \"how a matrix stretches a vector!\" please", "").demo)?
+    assert spec.title == "How a matrix stretches a vector"
+    assert spec.engine == .P5 && spec.elements.len() == 3 && spec.params[0].id == "angle" && spec.params[0].value == 40.0
+    assert spec.code.contains("mint.region('origin', { circle: [cx, cy, 10] });")
+    assert spec.caption == "Drag the slider and click any labeled part to ask about it."
+    assert decode_diagram(build_diagram(vectors_class(), "a b c d e f g h", "").demo)?.title == "A b c d e f"
+    assert decode_diagram(build_diagram(vectors_class(), "!!!", "").demo)?.title == "Explorable"
+}

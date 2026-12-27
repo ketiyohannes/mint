@@ -1,3 +1,169 @@
 namespace mint.jobs
 
-// Code exercise and review jobs. Owned by U9.
+// J10 and J11: a small code exercise from `/code` or a tutor's offer chip, and the tutor's review of
+// the learner's submitted solution (`makeExercise` and `reviewCode` in src/main/jobs/index.ts). The
+// exercise runs offline in the sandbox's code runner, so it may use no packages and no network.
+
+@derive(std.Json)
+priv struct ExerciseOut {
+    title: str,
+    prompt: str,
+    // Text, so a language the schema does not name falls back in code instead of failing the answer.
+    language: str,
+    starter: str,
+    tests: str,
+    hint: str,
+}
+
+priv fn exercise_schema() -> str {
+    object_of([
+        ("title", string_type()),
+        ("prompt", string_type()),
+        ("language", enum_of(["javascript", "python"])),
+        ("starter", string_type()),
+        ("tests", string_type()),
+        ("hint", string_type()),
+    ])
+}
+
+/// The language `/code <arg>` asks for: JavaScript for "js", "javascript" or "node", Python for
+/// "py" or "python", as whole words in any case; `None` lets the tutor choose.
+pub fn exercise_language(arg: str) -> Option<mint.model.CodeLanguage> {
+    let words = exercise_words(std.text.lower(arg))
+    if words.any({ w => w == "js" || w == "javascript" || w == "node" }) {
+        return .Some(.Javascript)
+    }
+    if words.any({ w => w == "py" || w == "python" }) {
+        return .Some(.Python)
+    }
+    .None
+}
+
+/// The runs of letters, digits and underscores in `s`, as a regular expression's `\b` splits words.
+priv fn exercise_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in s.chars() {
+        let code: u32 = c
+        let inside = (code >= 'a' && code <= 'z') || (code >= 'A' && code <= 'Z') || (code >= '0' && code <= '9') || code == '_'
+        if inside {
+            std.text.push_scalar(mut word, c)
+        } else if !word.is_empty() {
+            out.push(std.mem.replace(mut word, ""))
+        }
+    }
+    if !word.is_empty() {
+        out.push(word)
+    }
+    out
+}
+
+priv fn exercise_language_name(language: mint.model.CodeLanguage) -> str {
+    match language {
+        .Javascript => "javascript",
+        .Python => "python",
+    }
+}
+
+pub fn build_exercise(ctx: ClassContext, focus: str, language: Option<mint.model.CodeLanguage>) -> mint.agent.JobRequest {
+    let access = read_sources(ctx, [])
+    let chosen = if language is .Some(l) { "\"${exercise_language_name(l)}\"" } else { "\"python\" unless the materials are about JavaScript or the web, then \"javascript\"" }
+    let instructions = """
+        ${tutor([.Practice])}
+
+        Your job now: write ONE small coding exercise (10 to 30 lines to solve) that makes the learner apply an idea from their materials. It runs offline in a sandbox with no packages and no network.
+        - language: ${chosen}.
+        - prompt: markdown task statement, with the function signature to implement and one example. Cite the passage it practices with [[cite:...]].
+        - starter: code with the function signature and a body that does not solve it (e.g. "pass" or "return null"), plus short comments.
+        - tests: 3 to 5 tests that call the learner's function. JavaScript: `test('name', () => { assertEqual(actual, expected) })` (assert(cond, msg) also exists). Python: functions named test_* using plain assert with a helpful message. Tests must pass with a correct solution and fail with the starter.
+        - hint: one sentence that nudges without giving the solution.
+        """
+    let prompt = "${describe_class(ctx, false, false)}\n\nFocus: ${focus}\n\nWrite the exercise now."
+    mint.agent.JobRequest {
+        purpose: "code-exercise",
+        system: system_blocks(instructions.trim_end(), access, prompt),
+        prompt: prompt.clone(),
+        schema: .Some(exercise_schema()),
+        effort: .Medium,
+        tools: access.tools.clone(),
+        demo: demo_exercise(focus, language),
+    }
+}
+
+/// The exercise with the code check: title at most 120 characters ("Exercise" when blank), prompt
+/// 6000, starter and tests 8000 each, hint 400 (none when blank); JavaScript only when the answer
+/// says so, else Python.
+pub fn decode_exercise(text: str) -> mint.model.CodeExercise fails { JobError } {
+    let out = parse<ExerciseOut>(text)?
+    let title = clip(out.title, 120)
+    let hint = clip(out.hint, 400)
+    mint.model.CodeExercise {
+        title: if title.is_empty() { "Exercise" } else { title },
+        prompt: take_chars(out.prompt, 6000),
+        language: if out.language == "javascript" { .Javascript } else { .Python },
+        starter: take_chars(out.starter, 8000),
+        tests: take_chars(out.tests, 8000),
+        hint: if hint.is_empty() { .None } else { .Some(hint) },
+    }
+}
+
+priv fn demo_exercise(focus: str, language: Option<mint.model.CodeLanguage>) -> str {
+    let out = if language == .Some(.Python) {
+        ExerciseOut {
+            title: "Scale a vector",
+            prompt: "Write `scale(v, k)` that returns a new list with every entry of `v` multiplied by `k` (this is what a matrix does to an eigenvector). Focus: ${focus}.\n\nExample: `scale([1, 2], 3)` returns `[3, 6]`.",
+            language: "python",
+            starter: "def scale(v, k):\n    # return a new list\n    pass\n",
+            tests: "def test_basic():\n    assert scale([1, 2], 3) == [3, 6], \"scale([1, 2], 3) should be [3, 6]\"\n\ndef test_negative():\n    assert scale([1, -2], -1) == [-1, 2], \"a negative k flips the vector\"\n\ndef test_new_list():\n    v = [1, 2]\n    scale(v, 2)\n    assert v == [1, 2], \"do not modify the input\"\n",
+            hint: "Build a new list with one multiplication per entry.",
+        }
+    } else {
+        ExerciseOut {
+            title: "Scale a vector",
+            prompt: "Write `scale(v, k)` that returns a new array with every entry of `v` multiplied by `k` (this is what a matrix does to an eigenvector). Focus: ${focus}.\n\nExample: `scale([1, 2], 3)` returns `[3, 6]`.",
+            language: "javascript",
+            starter: "function scale(v, k) {\n  // return a new array\n  return null\n}\n",
+            tests: "test('scales every entry', () => assertEqual(scale([1, 2], 3), [3, 6]))\ntest('negative k flips the vector', () => assertEqual(scale([1, -2], -1), [-1, 2]))\ntest('does not modify the input', () => { const v = [1, 2]; scale(v, 2); assertEqual(v, [1, 2]) })\n",
+            hint: "Use map to build a new array.",
+        }
+    }
+    std.json.encode(out)
+}
+
+/// The tutor's review of a submitted solution, streamed into the chat.
+pub fn build_code_review(ctx: ClassContext, exercise: mint.model.CodeExercise, code: str, result: mint.model.CodeRunResult) -> mint.agent.JobRequest {
+    let access = read_sources(ctx, [])
+    let passed: u64 = 0
+    let lines: Vec<str> = []
+    for t in result.tests {
+        if t.pass {
+            passed += 1
+        }
+        let message = if t.message is .Some(m) && !m.is_empty() { ": $m" } else { "" }
+        lines.push("- ${if t.pass { "PASS" } else { "FAIL" }} ${t.name}$message")
+    }
+    let total = result.tests.len()
+    let instructions = "${tutor([.Practice, .Help])}\n\nYour job now: review the learner's solution to a coding exercise. Do not rewrite their code or give a full solution. In at most 150 words: say whether it is correct (trust the test results), point out the single most important issue (bug, edge case, or clarity), connect it back to the idea in their materials with [[cite:...]], and if tests fail give one hint toward the fix. Use a short fenced code block only to point at a specific line."
+    let language = exercise_language_name(exercise.language)
+    let error = if result.error is .Some(e) && !e.is_empty() { "Error: $e" } else { "" }
+    let output = if result.output.is_empty() { "" } else { "Output:\n${std.text.join(result.output.slice(0, std.num.min(40, result.output.len())), "\n")}" }
+    let prompt = "Exercise: ${exercise.title}\n${exercise.prompt}\n\nLearner's $language code:\n```$language\n${take_chars(code, 8000)}\n```\n\nTest results: $passed/$total passed.\n${std.text.join(lines, "\n")}\n$error\n$output"
+    mint.agent.JobRequest {
+        purpose: "code-review",
+        system: system_blocks(instructions, access, prompt),
+        prompt: prompt.clone(),
+        effort: .Low,
+        stream: true,
+        tools: access.tools.clone(),
+        max_tokens: STREAM_MAX_TOKENS,
+        demo: demo_code_review(passed, total),
+    }
+}
+
+priv fn demo_code_review(passed: u64, total: u64) -> str {
+    if passed == total && total > 0 {
+        let math = r"$A x = \lambda x$"
+        return "All $total tests pass. Your function keeps the input untouched and scales each entry, which is exactly what $math does along an eigenvector. **Next:** what should `scale(v, 0)` return, and what does that mean geometrically?"
+    }
+    "$passed of $total tests pass. Look at the first failing test: what does it expect, and what does your function return for that input? Re-read the definition of scaling and try again."
+}

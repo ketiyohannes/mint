@@ -1,3 +1,258 @@
 namespace mint.jobs
 
-// Diagram jobs. Owned by U9.
+// J12 and J13: an interactive diagram (an "explorable") the sandbox runs, and its repair after the
+// sandbox reported an error (`createDiagram` and `repairDiagram` in src/main/jobs/index.ts). The model
+// writes browser JavaScript; code checks the spec's shape and sizes (`sanitizeDiagram` in
+// src/main/services/diagrams.ts) before any of it reaches the sandbox.
+
+/// The contract a diagram's code follows (`src/main/jobs/diagramContract.ts`), verbatim.
+pub const DIAGRAM_CONTRACT: str = r#"## Output
+Return a DiagramSpec: { engine: "p5" | "three", title, code, elements: [{id, label, description}], params: [{id, label, min, max, step, value}], caption }.
+- Choose "p5" (p5.js 1.11, 2D) by default. Choose "three" (three.js r187) only when the idea is genuinely 3D/spatial.
+- elements: every meaningful part the learner might click and ask about (3 to 8), ids short kebab-case. The tutor will later point at them by id.
+- params: the quantities worth exploring (0 to 3 sliders) with sensible ranges; value is the start value.
+- caption: one sentence telling the learner what to try (e.g. "Increase λ past 1 and watch the arrow").
+- Ground the content in the learner's materials; label axes and parts in the diagram itself.
+
+## Code rules (plain browser JavaScript, ES2022, runs in a locked sandbox)
+1. No network or assets: no fetch, loadImage(url), loadFont, loadJSON, import, external scripts. Draw procedurally.
+2. Draw into mint.stage, sized mint.width x mint.height (CSS px). Use a light background and clear, legible labels (textSize 13 to 16).
+   Palette (matches mint's quiet UI): near-black ink (40) and greys for structure, at most two accents: blue '#3a5fcd' and slate '#7c8798'. Avoid saturated greens, oranges and glow effects.
+3. Register EVERY element id every frame where it is drawn so it is clickable and can be highlighted:
+   - p5: mint.region(id, shape) in canvas coordinates. Shapes: {circle:[x,y,r]}, {rect:[x,y,w,h]}, {segment:[x1,y1,x2,y2], width:w}, {polygon:[[x,y],...]}.
+   - three: mint.object(id, object3D) and call mint.useCamera(camera, renderer) once.
+4. Read sliders with mint.param(id). Never create DOM sliders or buttons; the host renders them. mint.onParam((id, v) => ...) is optional.
+5. Never draw highlight effects yourself; the runtime does. (mint.isHighlighted(id) is optional extra emphasis.)
+6. p5: use GLOBAL mode (function setup(){ createCanvas(mint.width, mint.height) } and function draw(){...}); never call new p5(). Add function windowResized(){ resizeCanvas(mint.width, mint.height) }.
+7. three: the global THREE (with THREE.OrbitControls). Append renderer.domElement to mint.stage. Animate with renderer.setAnimationLoop.
+8. Code must run without errors on first load. Keep it under ~150 lines.
+
+## p5 example
+function setup() { createCanvas(mint.width, mint.height) }
+function draw() {
+  background(250)
+  const px = width / 2, py = 40, a = radians(mint.param('angle'))
+  const bx = px + mint.param('length') * sin(a), by = py + mint.param('length') * cos(a)
+  stroke(60); strokeWeight(3); line(px, py, bx, by); mint.region('rod', { segment: [px, py, bx, by], width: 3 })
+  noStroke(); fill(60); circle(px, py, 10); mint.region('pivot', { circle: [px, py, 5] })
+  fill('#3a6ea5'); circle(bx, by, 36); mint.region('bob', { circle: [bx, by, 18] })
+}
+function windowResized() { resizeCanvas(mint.width, mint.height) }
+
+## three example
+const scene = new THREE.Scene()
+const camera = new THREE.PerspectiveCamera(45, mint.width / mint.height, 0.1, 100); camera.position.set(0, 1.5, 5)
+const renderer = new THREE.WebGLRenderer({ antialias: true }); renderer.setPixelRatio(devicePixelRatio); renderer.setSize(mint.width, mint.height)
+mint.stage.appendChild(renderer.domElement); mint.useCamera(camera, renderer)
+const controls = new THREE.OrbitControls(camera, renderer.domElement)
+scene.add(new THREE.AmbientLight(0xffffff, 0.6)); const sun = new THREE.DirectionalLight(0xffffff, 2); sun.position.set(5, 3, 5); scene.add(sun)
+const globe = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 32), new THREE.MeshStandardMaterial({ color: 0x3a6ea5 })); scene.add(globe)
+mint.object('planet', globe)
+renderer.setAnimationLoop(() => { globe.rotation.z = THREE.MathUtils.degToRad(mint.param('tilt')); controls.update(); renderer.render(scene, camera) })"#
+
+/// The longest diagram code kept, in characters.
+pub const DIAGRAM_MAX_CODE: u64 = 60000
+pub const DIAGRAM_MAX_ELEMENTS: u64 = 16
+pub const DIAGRAM_MAX_PARAMS: u64 = 6
+
+@derive(std.Json)
+priv struct DiagramElementOut {
+    id: str,
+    label: str,
+    description: str,
+}
+
+@derive(std.Json)
+priv struct DiagramParamOut {
+    id: str,
+    label: str,
+    min: f64,
+    max: f64,
+    step: f64,
+    value: f64,
+}
+
+@derive(std.Json)
+priv struct DiagramOut {
+    // Text, so an engine the schema does not name falls back to p5 in code.
+    engine: str,
+    title: str,
+    code: str,
+    elements: Vec<DiagramElementOut>,
+    params: Vec<DiagramParamOut>,
+    caption: str,
+}
+
+priv fn diagram_number_type() -> str {
+    r#"{"type":"number"}"#
+}
+
+priv fn diagram_schema() -> str {
+    let element = object_of([("id", string_type()), ("label", string_type()), ("description", string_type())])
+    let param = object_of([
+        ("id", string_type()),
+        ("label", string_type()),
+        ("min", diagram_number_type()),
+        ("max", diagram_number_type()),
+        ("step", diagram_number_type()),
+        ("value", diagram_number_type()),
+    ])
+    object_of([
+        ("engine", enum_of(["p5", "three"])),
+        ("title", string_type()),
+        ("code", string_type()),
+        ("elements", array_of(element)),
+        ("params", array_of(param)),
+        ("caption", string_type()),
+    ])
+}
+
+/// The diagram a learner asked for. `anchor_context` says what they were looking at, when anything.
+pub fn build_diagram(ctx: ClassContext, request: str, anchor_context: str) -> mint.agent.JobRequest {
+    let access = read_sources(ctx, [])
+    let instructions = "${tutor([.Diagrams])}\n\nYour job now: build ONE interactive diagram (an \"explorable\") that helps the learner see the idea. It is rendered live in a sandbox.\n$DIAGRAM_CONTRACT"
+    let looking = if anchor_context.is_empty() { "" } else { "What the learner is looking at:\n$anchor_context\n\n" }
+    let prompt = "${describe_class(ctx, false, false)}\n\n${looking}Request: $request\n\nBuild the diagram now."
+    mint.agent.JobRequest {
+        purpose: "diagram-create",
+        system: system_blocks(instructions, access, prompt),
+        prompt: prompt.clone(),
+        schema: .Some(diagram_schema()),
+        effort: .Medium,
+        tools: access.tools.clone(),
+        max_turns: .Some(12),
+        demo: demo_diagram(request),
+    }
+}
+
+/// The same diagram fixed after the sandbox reported `error`. It reads no sources.
+pub fn build_diagram_repair(spec: mint.model.DiagramSpec, error: str) -> mint.agent.JobRequest {
+    let instructions = "You fix interactive diagram code for mint. Keep the same intent, elements and params unless they caused the error.\n$DIAGRAM_CONTRACT"
+    let prompt = "This diagram failed in the sandbox with:\n${take_chars(error, 2000)}\n\nCurrent spec:\n${std.json.encode(spec)}\n\nReturn the corrected full spec."
+    mint.agent.JobRequest {
+        purpose: "diagram-repair",
+        system: system_blocks(instructions, no_sources(), prompt),
+        prompt: prompt.clone(),
+        schema: .Some(diagram_schema()),
+        effort: .Medium,
+        demo: demo_diagram(spec.title),
+    }
+}
+
+/// The spec with the code check: code present and at most 60,000 characters; at most 16 parts with
+/// unique ids (80 characters, label 80, description 400); at most 6 sliders with unique ids, a range
+/// with min below max, a step above zero and no wider than the range, and a start value inside it;
+/// title 120 ("Explorable" when blank) and caption 300.
+pub fn decode_diagram(text: str) -> mint.model.DiagramSpec fails { JobError } {
+    let out = parse<DiagramOut>(text)?
+    if out.code.trim().is_empty() {
+        fail unusable("The diagram came back without any code.")
+    }
+    if char_count(out.code) > DIAGRAM_MAX_CODE {
+        fail unusable("The diagram code is too large.")
+    }
+    let elements: Vec<mint.model.DiagramElement> = []
+    let element_ids: Set<str> = Set.new()
+    for e in out.elements {
+        let id = take_chars(e.id.trim(), 80)
+        if id.is_empty() || element_ids.contains(id) || elements.len() == DIAGRAM_MAX_ELEMENTS {
+            continue
+        }
+        let _ = element_ids.insert(id.clone())
+        let label = take_chars(e.label.trim(), 80)
+        elements.push(mint.model.DiagramElement { id: id.clone(), label: if label.is_empty() { id.clone() } else { label }, description: take_chars(e.description, 400) })
+    }
+    let params: Vec<mint.model.DiagramParam> = []
+    let param_ids: Set<str> = Set.new()
+    for p in out.params {
+        if !std.f64.is_finite(p.min) || !std.f64.is_finite(p.max) || p.max <= p.min || params.len() == DIAGRAM_MAX_PARAMS {
+            continue
+        }
+        let own = take_chars(p.id.trim(), 60)
+        let id = if own.is_empty() { slugify(p.label, 30) } else { own }
+        if param_ids.contains(id) {
+            continue
+        }
+        let _ = param_ids.insert(id.clone())
+        let span = p.max - p.min
+        let step = if std.f64.is_finite(p.step) && p.step > 0.0 { std.num.min(p.step, span) } else { span / 100.0 }
+        let start = if std.f64.is_finite(p.value) { p.value } else { p.min }
+        let label = take_chars(p.label, 60)
+        params.push(mint.model.DiagramParam { id: id.clone(), label: if label.is_empty() { id.clone() } else { label }, min: p.min, max: p.max, step, value: std.num.min(p.max, std.num.max(p.min, start)) })
+    }
+    let title = take_chars(out.title.trim(), 120)
+    mint.model.DiagramSpec {
+        engine: if out.engine == "three" { .Three } else { .P5 },
+        title: if title.is_empty() { "Explorable" } else { title },
+        code: out.code.clone(),
+        elements,
+        params,
+        caption: take_chars(out.caption.trim(), 300),
+    }
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() {
+        n += 1
+    }
+    n
+}
+
+/// A short title from a request: its quoted part if any, up to six words of letters, digits and
+/// hyphens, first letter capitalised (`demoTitle` in src/main/jobs/demo.ts).
+priv fn diagram_demo_title(request: str) -> str {
+    let source = request.clone()
+    if (try request.find("\"")) is .Ok(open) {
+        if (try request.find_from("\"", open + 1)) is .Ok(close) && close > open + 1 {
+            source = request[(open + 1)..close].clone()
+        }
+    }
+    let kept = ""
+    for c in source.chars() {
+        if std.text.is_alphanumeric(c) || std.text.is_whitespace(c) || c == '-' {
+            std.text.push_scalar(mut kept, c)
+        }
+    }
+    let words = std.text.split_whitespace(kept)
+    let joined = std.text.join(words.slice(0, std.num.min(6, words.len())), " ")
+    if joined.is_empty() {
+        return "Explorable"
+    }
+    "${std.text.upper(take_chars(joined, 1))}${joined[take_chars(joined, 1).len()..joined.len()]}"
+}
+
+priv fn demo_diagram(request: str) -> str {
+    let code = """
+        function setup() {
+          createCanvas(mint.width, mint.height);
+        }
+        function draw() {
+          background(250);
+          const cx = width / 2, cy = height * 0.7, r = Math.min(width, height) * 0.35;
+          const a = radians(mint.param('angle'));
+          const x = cx + r * cos(a), y = cy - r * sin(a);
+          stroke(200); line(20, cy, width - 20, cy);
+          stroke(58, 95, 205); strokeWeight(4); line(cx, cy, x, y);
+          stroke(124, 135, 152); strokeWeight(3); line(cx, cy, x, cy);
+          noStroke(); fill(30); circle(cx, cy, 10);
+          fill(60); textSize(13); text('vector', x + 6, y - 6); text('projection', (cx + x) / 2 - 24, cy + 18);
+          mint.region('vector', { segment: [cx, cy, x, y], width: 8 });
+          mint.region('projection', { segment: [cx, cy, x, cy], width: 8 });
+          mint.region('origin', { circle: [cx, cy, 10] });
+        }
+        """
+    let out = DiagramOut {
+        engine: "p5",
+        title: diagram_demo_title(request),
+        code: code.trim_end(),
+        elements: [
+            DiagramElementOut { id: "vector", label: "Vector", description: "An arrow from the origin whose direction follows the angle." },
+            DiagramElementOut { id: "projection", label: "Projection", description: "The vector's shadow on the horizontal axis." },
+            DiagramElementOut { id: "origin", label: "Origin", description: "Where every arrow starts." },
+        ],
+        params: [DiagramParamOut { id: "angle", label: "Angle (degrees)", min: 0.0, max: 180.0, step: 1.0, value: 40.0 }],
+        caption: "Drag the slider and click any labeled part to ask about it.",
+    }
+    std.json.encode(out)
+}

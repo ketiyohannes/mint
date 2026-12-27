@@ -1,0 +1,69 @@
+namespace mint.jobs
+
+test "the exercise request names the language the learner asked for, or lets the tutor choose" {
+    let req = build_exercise(vectors_class(), "Vectors: Scale them", .Some(.Javascript))
+    assert req.purpose == "code-exercise" && req.effort == .Medium && req.schema.is_some() && !req.stream
+    assert req.system[0].text.contains("## Practice and feedback")
+    assert req.system[0].text.contains("Your job now: write ONE small coding exercise (10 to 30 lines to solve)")
+    assert req.system[0].text.contains("- language: \"javascript\".")
+    assert req.prompt.ends_with("\n\nFocus: Vectors: Scale them\n\nWrite the exercise now.")
+    // Records stay out of the class description, as in the Electron app.
+    assert !req.prompt.contains("## Learning records")
+    let open = build_exercise(vectors_class(), "x", .None)
+    assert open.system[0].text.contains("- language: \"python\" unless the materials are about JavaScript or the web, then \"javascript\".")
+}
+
+test "the language comes from whole words of the argument" {
+    assert exercise_language("eigenvectors in JS") == .Some(.Javascript)
+    assert exercise_language("node streams") == .Some(.Javascript)
+    assert exercise_language("JavaScript closures") == .Some(.Javascript)
+    assert exercise_language("lists (py)") == .Some(.Python)
+    assert exercise_language("Python generators") == .Some(.Python)
+    assert exercise_language("jsonify a matrix") is .None
+    assert exercise_language("happy paths") is .None
+    assert exercise_language("") is .None
+}
+
+test "an exercise is cut to size, and blank title and hint fall back" {
+    let long_prompt = std.text.repeat("p", 7000)
+    let text = "{\"title\":\"  \",\"prompt\":\"$long_prompt\",\"language\":\"ruby\",\"starter\":\"pass\",\"tests\":\"def test_a(): pass\",\"hint\":\"   \"}"
+    let e = decode_exercise(text)?
+    assert e.title == "Exercise" && e.prompt.len() == 6000 && e.language == .Python && e.hint is .None
+    let js = decode_exercise(r#"{"title":" Scale\n a vector ","prompt":"p","language":"javascript","starter":"s","tests":"t","hint":"Use map."}"#)?
+    assert js.title == "Scale a vector" && js.language == .Javascript && js.hint == .Some("Use map.")
+    let broken = try decode_exercise(r#"{"title":"t"}"#)
+    assert broken is .Err(err) && err.kind == .Schema
+}
+
+test "the demo exercises decode in both languages" {
+    let py = decode_exercise(build_exercise(vectors_class(), "eigen", .Some(.Python)).demo)?
+    assert py.language == .Python && py.title == "Scale a vector" && py.starter.starts_with("def scale(v, k):") && py.tests.contains("def test_new_list():")
+    assert py.prompt.contains("Focus: eigen.")
+    let js = decode_exercise(build_exercise(vectors_class(), "eigen", .None).demo)?
+    assert js.language == .Javascript && js.starter.contains("return null") && js.hint == .Some("Use map to build a new array.")
+}
+
+priv fn exercise_test_exercise() -> mint.model.CodeExercise {
+    mint.model.CodeExercise { title: "Scale a vector", prompt: "Write `scale`.", language: .Javascript, starter: "", tests: "", hint: .None }
+}
+
+test "the review sees the code, every test and the output, and streams" {
+    let result = mint.model.CodeRunResult {
+        ok: true,
+        output: ["scaling"],
+        tests: [mint.model.CodeTestResult { name: "scales", pass: true, message: .None }, mint.model.CodeTestResult { name: "copies", pass: false, message: .Some("Expected [1,2], got [2,4]") }],
+        error: .None,
+    }
+    let req = build_code_review(vectors_class(), exercise_test_exercise(), "function scale(v, k) { return v }", result)
+    assert req.purpose == "code-review" && req.stream && req.effort == .Low && req.schema.is_none()
+    assert req.system[0].text.contains("Your job now: review the learner's solution to a coding exercise. Do not rewrite their code or give a full solution. In at most 150 words")
+    assert req.prompt.starts_with("Exercise: Scale a vector\nWrite `scale`.\n\nLearner's javascript code:\n```javascript\nfunction scale(v, k) { return v }\n```\n\nTest results: 1/2 passed.\n- PASS scales\n- FAIL copies: Expected [1,2], got [2,4]\n")
+    assert req.prompt.ends_with("\nOutput:\nscaling")
+    assert req.demo == "1 of 2 tests pass. Look at the first failing test: what does it expect, and what does your function return for that input? Re-read the definition of scaling and try again."
+    let all = mint.model.CodeRunResult { ok: true, output: [], tests: [mint.model.CodeTestResult { name: "scales", pass: true, message: .None }], error: .None }
+    let praised = build_code_review(vectors_class(), exercise_test_exercise(), "x", all)
+    assert praised.demo.starts_with("All 1 tests pass.") && praised.demo.contains(r"$A x = \lambda x$")
+    let stopped = mint.model.CodeRunResult { ok: false, output: [], tests: [], error: .Some("Stopped after 5 s. Is there an infinite loop?") }
+    let req2 = build_code_review(vectors_class(), exercise_test_exercise(), "while (true) {}", stopped)
+    assert req2.prompt.contains("Test results: 0/0 passed.\n\nError: Stopped after 5 s. Is there an infinite loop?\n")
+}
