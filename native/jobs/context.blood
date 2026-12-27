@@ -70,8 +70,19 @@ priv fn no_sources() -> SourceAccess {
     SourceAccess { note: .None, material: .None, tools: [] }
 }
 
+/// Whether the source text is behind `read_section` and `search_sources` rather than inline.
 priv fn uses_tools(access: SourceAccess) -> bool {
-    !access.tools.is_empty()
+    access.tools.any({ t => t.name == READ_SECTION_TOOL })
+}
+
+/// Whether the job can read the written quick course with `read_course`.
+priv fn reads_course(access: SourceAccess) -> bool {
+    access.tools.any({ t => t.name == COURSE_TOOL })
+}
+
+/// Whether `request` offers `read_course`, so the job needs the class's written course to answer it.
+pub fn offers_course(request: mint.agent.JobRequest) -> bool {
+    request.tools.any({ t => t.name == COURSE_TOOL })
 }
 
 /// One of two phrasings, depending on whether the source text is inline or behind the tools.
@@ -146,10 +157,21 @@ priv fn reading_ref(ctx: ClassContext, source_id: str, section: str) -> str {
     in_index("${index_text(source_title(ctx, source_id))} [${index_text(section)}]")
 }
 
-/// The source text for a job. Everything goes inline when it fits `ctx.source_budget`; otherwise the job
+/// The source text for a job, and `read_course` when the class description lists a written course:
+/// the tutor reads that course before answering about it, as the Electron app has it read
+/// `COURSE.md`.
+priv fn read_sources(ctx: ClassContext, planned: Vec<mint.model.SourceRef>) -> SourceAccess {
+    let access = read_materials(ctx, planned)
+    if ctx.include_course && ctx.quick_course.is_some() {
+        access.tools.push(course_tool())
+    }
+    access
+}
+
+/// The materials for a job. Everything goes inline when it fits `ctx.source_budget`; otherwise the job
 /// gets the tools, plus the `planned` sections inline when they fit. An empty `planned` means the job
 /// is about the whole material.
-priv fn read_sources(ctx: ClassContext, planned: Vec<mint.model.SourceRef>) -> SourceAccess {
+priv fn read_materials(ctx: ClassContext, planned: Vec<mint.model.SourceRef>) -> SourceAccess {
     if ctx.materials.is_empty() {
         return no_sources()
     }
@@ -189,11 +211,16 @@ priv fn read_sources(ctx: ClassContext, planned: Vec<mint.model.SourceRef>) -> S
     SourceAccess { note: .Some("${SOURCE_TOOLS_NOTE}\n${MATERIAL_GUARD}"), material: .None, tools: source_tools() }
 }
 
+priv const READ_SECTION_TOOL: str = "read_section"
+priv const SEARCH_SOURCES_TOOL: str = "search_sources"
+/// Reads the written quick course, the native stand-in for the file tools that read `COURSE.md`.
+pub const COURSE_TOOL: str = "read_course"
+
 /// The two tools a job gets when the source text is too long to send inline.
 priv fn source_tools() -> Vec<mint.agent.ToolSpec> {
     [
         mint.agent.ToolSpec {
-            name: "read_section",
+            name: READ_SECTION_TOOL,
             description: r###"Read one section of a source, by its source id and its section label exactly as listed under Sources (the text inside "## [...]"). Returns the section as source text: every block ends with "^<blockId>"."###,
             input_schema: object_of([
                 ("source_id", r#"{"type":"string","description":"The source id, such as src_0123456789ab."}"#),
@@ -201,11 +228,24 @@ priv fn source_tools() -> Vec<mint.agent.ToolSpec> {
             ]),
         },
         mint.agent.ToolSpec {
-            name: "search_sources",
+            name: SEARCH_SOURCES_TOOL,
             description: "Find the blocks of the learner's materials that contain a phrase (case does not matter). Returns up to ${SEARCH_LIMIT} blocks, each with its source id, section label and ^blockId; a long block comes back as an excerpt around the match, so use read_section for the rest of it.",
             input_schema: object_of([("pattern", r#"{"type":"string","description":"A word or short phrase to look for."}"#)]),
         },
     ]
+}
+
+priv fn course_tool() -> mint.agent.ToolSpec {
+    mint.agent.ToolSpec {
+        name: COURSE_TOOL,
+        description: r###"Read the course mint wrote for the learner (its file, COURSE.md): the whole course, or one part by its number as listed under "The written course". A part not written yet reads "(not written yet)"."###,
+        input_schema: object_of([("part", r###"{"type":"integer","description":"The part's number as listed under \"The written course\", or 0 for the whole course."}"###)]),
+    }
+}
+
+@derive(std.Json, Copy)
+priv struct ReadCourseInput {
+    part: i64,
 }
 
 @derive(std.Json)
@@ -219,9 +259,13 @@ priv struct SearchSourcesInput {
     pattern: str,
 }
 
-/// Answers a `read_section` or `search_sources` call from the class's materials.
-pub fn answer_tool(call: mint.agent.ToolCall, materials: Vec<Material>) -> mint.agent.ToolOutput {
-    if call.name == "read_section" {
+/// Answers a `read_section` or `search_sources` call from the class's materials, and a `read_course`
+/// call from its written quick course.
+pub fn answer_tool(call: mint.agent.ToolCall, materials: Vec<Material>, course: Option<mint.model.QuickCourse>) -> mint.agent.ToolOutput {
+    if call.name == COURSE_TOOL {
+        return answer_course(call, course)
+    }
+    if call.name == READ_SECTION_TOOL {
         let input = try { std.json.decode<ReadSectionInput>(call.input)? } catch {
             e => return tool_error("The input did not match the tool's schema: ${e.format()}"),
         }
@@ -236,7 +280,7 @@ pub fn answer_tool(call: mint.agent.ToolCall, materials: Vec<Material>) -> mint.
         }
         return mint.agent.ToolOutput { content: "${content_header(m.content)}\n\n${text}" }
     }
-    if call.name == "search_sources" {
+    if call.name == SEARCH_SOURCES_TOOL {
         let input = try { std.json.decode<SearchSourcesInput>(call.input)? } catch {
             e => return tool_error("The input did not match the tool's schema: ${e.format()}"),
         }
@@ -247,6 +291,28 @@ pub fn answer_tool(call: mint.agent.ToolCall, materials: Vec<Material>) -> mint.
         return mint.agent.ToolOutput { content: search_blocks(materials, pattern) }
     }
     mint.agent.ToolOutput.unknown(call)
+}
+
+/// The whole course as `COURSE.md` holds it, or one part in the same form.
+priv fn answer_course(call: mint.agent.ToolCall, course: Option<mint.model.QuickCourse>) -> mint.agent.ToolOutput {
+    let .Some(c) = course else {
+        return tool_error("This class has no written course.")
+    }
+    let input = try { std.json.decode<ReadCourseInput>(call.input)? } catch {
+        e => return tool_error("The input did not match the tool's schema: ${e.format()}"),
+    }
+    if input.part == 0 {
+        return mint.agent.ToolOutput { content: mint.store.quick_course_md(c) }
+    }
+    let count = c.sections.len()
+    if input.part < 0 || input.part.to_u64() > count {
+        return tool_error("The course has parts 1 to ${count}; ask for 0 to read the whole course.")
+    }
+    let n = input.part.to_u64()
+    let section = c.sections[n - 1].clone()
+    // The same heading and placeholder as the part has in `mint.store.quick_course_md`.
+    let body = if section.body is .Some(b) { b.clone() } else { "(not written yet)" }
+    mint.agent.ToolOutput { content: "## ${n}. ${section.title}\n\n${body}" }
 }
 
 priv fn tool_error(message: str) -> mint.agent.ToolOutput {
@@ -427,9 +493,13 @@ priv fn summarize_labels(labels: Vec<str>) -> str {
     "${head} | … | ${tail} (${labels.len()} sections)"
 }
 
-/// What a job must know about a class that is not a course (`modeNote` with no file tools): it
-/// goes into the class description, so every job reads it. A course has none.
-priv fn mode_note(ctx: ClassContext) -> str {
+/// The rule for a job that can read the written quick course (`modeNote`'s `readCourse`).
+priv const READ_COURSE_RULE: str = " Before answering about the course, read its file, and keep to its terms and examples."
+
+/// What a job must know about a class that is not a course (`modeNote`): it goes into the class
+/// description, so every job reads it. A course has none. `course_file` is set when the job can
+/// read the written course with `read_course`, the native form of the Electron app's file tools.
+priv fn mode_note(ctx: ClassContext, course_file: bool) -> str {
     match ctx.meta.class_mode() {
         .Course => "",
         .Simple => "Mode: Simple. The learner opened this material to learn from it quickly. This class has no plan, no lessons and no checks: never mention them or suggest one. Explain what they ask about, from the material.",
@@ -438,19 +508,21 @@ priv fn mode_note(ctx: ClassContext) -> str {
             if !ctx.include_course {
                 return "Mode: Quick course. This class has no plan, no lessons and no checks: never mention them or suggest one.$no_sources"
             }
-            "Mode: Quick course. The learner described what they want to learn and mint wrote them a short course to read (under \"The written course\"). This class has no plan, no lessons and no checks: never mention them or suggest one.$no_sources"
+            let read_course = if course_file && ctx.quick_course.is_some() { READ_COURSE_RULE } else { "" }
+            "Mode: Quick course. The learner described what they want to learn and mint wrote them a short course to read (under \"The written course\"). This class has no plan, no lessons and no checks: never mention them or suggest one.$no_sources$read_course"
         },
     }
 }
 
 /// The class preamble every prompt starts with. No file paths: the source text reaches the model in a
-/// system block or through tools.
-priv fn describe_class(ctx: ClassContext, with_curriculum: bool, with_records: bool) -> str {
+/// system block or through tools, and the written course through `read_course` when `access` offers it.
+priv fn describe_class(ctx: ClassContext, access: SourceAccess, with_curriculum: bool, with_records: bool) -> str {
     let mission = ctx.meta.mission.clone()
     let intake = ctx.meta.intake.clone()
+    let course_file = reads_course(access)
     let lines: Vec<str> = [
         "# Class: ${ctx.meta.title}",
-        mode_note(ctx),
+        mode_note(ctx, course_file),
         "Mission: ${or_else(mission.why, "(not stated)")}",
         if mission.success_looks_like.is_empty() { "" } else { "Success looks like: ${std.text.join(mission.success_looks_like, "; ")}" },
         if mission.constraints.is_empty() { "" } else { "Constraints: ${std.text.join(mission.constraints, "; ")}" },
@@ -494,6 +566,9 @@ priv fn describe_class(ctx: ClassContext, with_curriculum: bool, with_records: b
     }
     if ctx.include_course && ctx.quick_course is .Some(course) {
         lines.push("## The written course: \"${course.title}\" (${mint.model.reading_time(course.minutes)} to read)")
+        if course_file {
+            lines.push("file: ${mint.store.QUICK_COURSE_FILE} (read it with read_course)")
+        }
         lines.push("The learner asked for: ${course.request}")
         for i in 0..course.sections.len() {
             let section = course.sections[i].clone()
@@ -697,6 +772,10 @@ priv fn describe_study_box(ctx: ClassContext, lesson: OpenLesson) -> str {
         lines.push("### ${phase_label(check_phase(kind))} check (${if passed { "passed" } else { "not passed yet" }})")
         if !prompt.is_empty() {
             lines.push("Question: ${prompt}")
+        }
+        if session.code_checks is .Some(codes) && check_text(codes, kind) is .Some(id) && !id.is_empty() {
+            let label = if mint.model.language_from_name(id) is .Some(l) { l.label() } else { id.clone() }
+            lines.push("The answer box is a code editor (${label}); the learner can add text to it.")
         }
         for i in 0..attempts.len() {
             lines.push("Attempt ${i + 1}: ${quoted(attempts[i].answer, 1500)}")

@@ -32,7 +32,7 @@ pub fn build_lesson_brief(ctx: ClassContext, topic: mint.model.Topic, kind: mint
         Stay inside the learner's zone of proximal development: use the learning records to pitch it.
         """
     let step = by_access(access, "Read the planned sections in the source text, then write the brief.", "Read the planned sections with your tools, then write the brief.")
-    let prompt = "${describe_class(ctx, false, true)}\n\n${describe_topic(ctx, topic)}\n\n${step}"
+    let prompt = "${describe_class(ctx, access, false, true)}\n\n${describe_topic(ctx, topic)}\n\n${step}"
     mint.agent.JobRequest {
         purpose: "session-brief",
         system: system_blocks(instructions.trim_end(), access, prompt),
@@ -79,12 +79,11 @@ priv fn demo_brief(ctx: ClassContext, topic: mint.model.Topic) -> str {
     std.json.encode(out)
 }
 
-/// A check's question. Checks are answered in writing.
+/// A check's question, and the language to answer in when it asks for code.
 @derive(std.Eq, Show)
 pub struct CheckQuestion {
     pub prompt: str,
-    /// Always `None`: code answers are not part of the port. Kept so callers of
-    /// `mint.learning.set_prompt` compile unchanged.
+    /// A `mint.model.LanguageId` id for a check answered in code; `None` for a written answer.
     pub language: Option<str>,
 }
 
@@ -104,36 +103,44 @@ pub fn check_question_from_brief(kind: mint.model.CheckKind, brief: Option<mint.
     .Some(CheckQuestion { prompt: "Without looking back at the text, explain in your own words:\n\n${std.text.join(items, "\n")}", language: .None })
 }
 
-/// What a check asks for depends on the subject, but every answer is written: the learner explains,
-/// traces or works it out, and never writes code to run.
+/// What a check asks for depends on the subject: prose is one form of answer, not the only one.
 priv fn check_form() -> str {
+    let ids: Vec<str> = []
+    for l in mint.model.LanguageId.all() {
+        ids.push("\"${l.id()}\"")
+    }
     """
     Fit the task to the subject. A written paragraph is one form of answer, not the default:
-    - Programming, algorithms, data structures, systems: ask the learner to trace given code or an algorithm by hand on one small input, step by step, to predict what it outputs and explain why, or to explain in words how they would solve a small problem. Any code you show is short, readable without running it, and in a fenced block with its language.
+    - Programming, algorithms, data structures, systems, or anything the learner will do in code: ask for code. A small function to write, a bug to find and fix, a snippet to complete, or output to predict and then explain. Use the language of their materials or their mission. It must be solvable in about 25 lines with only the standard library, and readable without running it. Put any code you give in a fenced block with its language.
     - Mathematics and other quantitative subjects: ask for a worked calculation, a derivation step or a short proof, with concrete numbers.
     - Anything else: a short written answer.
     Fields:
     - "prompt": the task, in 1 to 4 sentences (plus a short code block or formula when the task needs one). Do not include the answer or hints.
+    - "answer": "code" when the learner should answer mainly in code, otherwise "text".
+    - "language": for a code answer, one of ${std.text.join(ids, ", ")} ("plain" for pseudocode or any other language). For a text answer, "".
     """.trim_end()
 }
 
+/// `language` is "" for a written answer; a name the app does not know becomes plain text.
 @derive(std.Json)
 priv struct CheckPromptOut {
     prompt: str,
+    answer: str,
+    language: str,
 }
 
 priv fn check_prompt_schema() -> str {
-    object_of([("prompt", string_type())])
+    object_of([("prompt", string_type()), ("answer", enum_of(["text", "code"])), ("language", string_type())])
 }
 
 pub fn build_check_prompt(ctx: ClassContext, topic: mint.model.Topic, kind: mint.model.CheckKind) -> mint.agent.JobRequest {
     let access = read_sources(ctx, topic.sources)
     let what = match kind {
         .Explain => "an explain-back prompt: ask the learner to explain the core idea in their own words, as if teaching a friend",
-        .Apply => "an application task: a NEW concrete case (numbers, a scenario, a small problem, a piece of code to trace by hand, or the next step of their project) that requires using the idea, not restating it. Not a case from the reading.",
+        .Apply => "an application task: a NEW concrete case (numbers, a scenario, a small problem, a piece of code to write or fix, or the next step of their project) that requires using the idea, not restating it. Not a case from the reading.",
         .Distinguish => "a distinguish prompt: ask how this idea differs from one or two nearby ideas it is easily confused with (name them), and when each applies. For a subject done in code, the difference may be shown with two short snippets.",
     }
-    let prompt = "${describe_class(ctx, false, true)}\n\n${describe_topic(ctx, topic)}\n\nWrite the prompt now."
+    let prompt = "${describe_class(ctx, access, false, true)}\n\n${describe_topic(ctx, topic)}\n\nWrite the prompt now."
     mint.agent.JobRequest {
         purpose: "check-prompt-${check_name(kind)}",
         system: system_blocks("${tutor([.Practice, .Diagnostics])}\n\nYour job now: write ${what}.\n\n${check_form()}", access, prompt),
@@ -145,14 +152,23 @@ pub fn build_check_prompt(ctx: ClassContext, topic: mint.model.Topic, kind: mint
     }
 }
 
-/// The check's question, trimmed. A blank one fails `Schema`, so the job retries.
+/// The check's question, trimmed. A blank one, or an `answer` other than "text" or "code", fails
+/// `Schema`, so the job retries. The model names a language; code decides which of ours it is, and
+/// one we do not know is written as plain text.
 pub fn decode_check_prompt(text: str) -> CheckQuestion fails { JobError } {
     let out = parse<CheckPromptOut>(text)?
     let prompt = out.prompt.trim()
     if prompt.is_empty() {
         fail JobError { kind: .Schema, message: "prompt: expected a task, found blank text" }
     }
-    CheckQuestion { prompt, language: .None }
+    if out.answer != "text" && out.answer != "code" {
+        fail JobError { kind: .Schema, message: "answer: expected \"text\" or \"code\", found \"${out.answer}\"" }
+    }
+    if out.answer == "text" {
+        return CheckQuestion { prompt, language: .None }
+    }
+    let language = mint.model.language_from_name(out.language) ?? .Plain
+    CheckQuestion { prompt, language: .Some(language.id()) }
 }
 
 /// The lowercase words of `s`, split at anything that is not a letter, digit or underscore.
@@ -172,27 +188,37 @@ priv fn word_list(s: str) -> Vec<str> {
     out
 }
 
-/// A topic that is done in code: its application check asks for a trace by hand.
-priv fn is_code_topic(topic: mint.model.Topic) -> bool {
-    for w in word_list("${topic.title} ${topic.objective} ${topic.practice}") {
-        if w == "code" || w == "coding" || w.starts_with("program") || w == "function" || w == "algorithm" || w == "python" || w == "javascript" || w == "typescript" || w == "rust" || w == "zig" {
-            return true
+/// A topic that is done in code: its application check asks for code, in the language it names
+/// first (Python otherwise).
+priv fn code_language(topic: mint.model.Topic) -> Option<str> {
+    let words = word_list("${topic.title} ${topic.objective} ${topic.practice}")
+    let is_code = words.any({ w => w == "code" || w == "coding" || w.starts_with("program") || w == "function" || w == "algorithm" || w == "python" || w == "javascript" || w == "typescript" || w == "rust" || w == "zig" })
+    if !is_code {
+        return .None
+    }
+    for w in words {
+        if w == "javascript" || w == "typescript" || w == "rust" || w == "zig" {
+            return .Some(w.clone())
         }
     }
-    false
+    .Some("python")
+}
+
+priv fn demo_check_text(prompt: str) -> CheckPromptOut {
+    CheckPromptOut { prompt: prompt.clone(), answer: "text", language: "" }
 }
 
 priv fn demo_check_prompt(topic: mint.model.Topic, kind: mint.model.CheckKind) -> str {
-    let prompt = match kind {
-        .Explain => "Explain \"${topic.title}\" in your own words, as if to a friend who has not read it.",
-        .Apply => if is_code_topic(topic) {
-            "Pick one small, concrete input and trace by hand what code that uses \"${topic.title}\" does with it, step by step. Say what it ends with and why."
+    let out = match kind {
+        .Explain => demo_check_text("Explain \"${topic.title}\" in your own words, as if to a friend who has not read it."),
+        .Apply => if code_language(topic) is .Some(language) {
+            CheckPromptOut { prompt: "Write a small function that puts \"${topic.title}\" to work on one concrete input, and say in a comment what it returns.", answer: "code", language }
         } else {
-            "Here is a new situation: think of a concrete example from your own life or work where \"${topic.title}\" applies. Walk through how it applies, step by step."
+            demo_check_text("Here is a new situation: think of a concrete example from your own life or work where \"${topic.title}\" applies. Walk through how it applies, step by step.")
         },
-        .Distinguish => "\"${topic.title}\" is easy to confuse with nearby ideas. Name one, and explain how they differ and when each applies.",
+        .Distinguish => demo_check_text("\"${topic.title}\" is easy to confuse with nearby ideas. Name one, and explain how they differ and when each applies."),
     }
-    std.json.encode(CheckPromptOut { prompt })
+    std.json.encode(out)
 }
 
 priv fn verdict_schema() -> str {
@@ -243,6 +269,7 @@ pub fn build_judge_answer(ctx: ClassContext, topic: mint.model.Topic, session: m
         - feedback (markdown, at most 120 words): name what was right, then the single most important gap or misconception, and send them to the exact passage to fix it with a [[cite:...]] directive. Do not give a full model answer; the learner should do the repair.
         - misconceptions: short phrases for any wrong beliefs you can see (empty if none).
         - Code in the answer comes in fenced blocks. You cannot run it: read it, and trace it by hand on one small input and on any edge case the task names. Judge whether it does what the task asks. A slip a compiler would catch at once (a missing semicolon, a misspelled name) is a small slip unless the task is about syntax; style is not a reason to fail. To point at a line, quote that line in a fenced block; never write the corrected solution.
+        - When the task asked for code and the answer is only prose (or the other way round), judge what it shows and say which form the task needs.
         When there are earlier tries, this answer is the learner's repair after your feedback. Judge what they understand now, reading it together with their earlier tries: credit what they already got right (they need not repeat it), and judge whether they fixed the gap you named. Make your feedback continue from your earlier feedback: acknowledge the repair, and do not repeat a pointer they have already acted on. Misconceptions are the ones still present.
         Be honest; never pass an answer just to be encouraging.
         """
@@ -253,7 +280,7 @@ pub fn build_judge_answer(ctx: ClassContext, topic: mint.model.Topic, session: m
     let answer_label = if tries.is_empty() { "Learner's answer" } else { "Learner's new try" }
     let given = or_else(answer.trim(), "(empty)")
     let step = by_access(access, "Check the relevant passages in the source text, then judge.", "Check the relevant passages with your tools, then judge.")
-    let prompt = "${describe_class(ctx, false, false)}\n\n${describe_topic(ctx, topic)}\n${read_line}\n\nPrompt given to the learner:\n${check_text(session.prompts, kind) ?? ""}\n${tries_line}\n${answer_label}:\n${given}\n\n${step}"
+    let prompt = "${describe_class(ctx, access, false, false)}\n\n${describe_topic(ctx, topic)}\n${read_line}\n\nPrompt given to the learner:\n${check_text(session.prompts, kind) ?? ""}\n${tries_line}\n${answer_label}:\n${given}\n\n${step}"
     mint.agent.JobRequest {
         purpose: "judge-${check_name(kind)}",
         system: system_blocks(instructions.trim_end(), access, prompt),
@@ -334,7 +361,7 @@ pub fn build_lesson_wrap(ctx: ClassContext, topic: mint.model.Topic, session: mi
         - records: learning records ONLY for decision-grade evidence from this session: genuine understanding demonstrated (passed checks), a misconception corrected, or a stated piece of prior knowledge. Coverage is not learning; if nothing qualifies, return an empty list. Each needs evidence quoting the learner.
         - terms: glossary candidates ONLY for terms the learner used correctly in their own answers. Definition: one or two tight sentences in the learner's own wording where possible. "avoid": looser synonyms to avoid. Skip terms already in their glossary.
         """
-    let prompt = "${describe_class(ctx, false, true)}\n\n${describe_topic(ctx, topic)}\n\nSession (${session_kind}):\n${transcript}\n\nWrite the wrap-up now."
+    let prompt = "${describe_class(ctx, no_sources(), false, true)}\n\n${describe_topic(ctx, topic)}\n\nSession (${session_kind}):\n${transcript}\n\nWrite the wrap-up now."
     mint.agent.JobRequest {
         purpose: "session-wrap",
         system: system_blocks(instructions.trim_end(), no_sources(), prompt),

@@ -51,24 +51,21 @@ test "the check prompt request fits the task to the subject" {
     let system = req.system[0].text.clone()
     assert system.contains("## Practice and feedback") && system.contains("## Diagnostics and mastery")
     assert system.contains("Your job now: write an application task: a NEW concrete case")
-    assert system.ends_with(r#"- "prompt": the task, in 1 to 4 sentences (plus a short code block or formula when the task needs one). Do not include the answer or hints."#)
+    assert system.contains(r#"- "prompt": the task, in 1 to 4 sentences (plus a short code block or formula when the task needs one). Do not include the answer or hints."#)
     assert req.prompt.ends_with("\n\nWrite the prompt now.")
 }
 
 test "a check prompt is trimmed and needs its prompt" {
-    assert decode_check_prompt(r#"{"prompt":"  Do it. "}"#)? == CheckQuestion { prompt: "Do it.", language: .None }
+    assert decode_check_prompt(r#"{"prompt":"  Do it. ","answer":"text","language":""}"#)? == CheckQuestion { prompt: "Do it.", language: .None }
     let bad = try decode_check_prompt(r#"{"task":"p"}"#)
     assert bad is .Err(e) && e.kind == .Schema
 }
 
-test "demo check prompts decode, and a coding topic asks for a trace by hand" {
+test "demo check prompts decode as written answers on a subject not done in code" {
     for kind in mint.model.CheckKind.all() {
         let q = decode_check_prompt(build_check_prompt(vectors_class(), vectors_topic(), kind).demo)?
         assert q.language == .None && q.prompt.contains("\"Vectors\"")
     }
-    let sorting = topic("sort", "Sorting in Rust", [], "Vectors")
-    let q = decode_check_prompt(build_check_prompt(vectors_class(), sorting, .Apply).demo)?
-    assert q.language == .None && q.prompt.contains("trace by hand what code that uses \"Sorting in Rust\" does")
 }
 
 test "the judge request keeps the grader verbatim and shows earlier tries" {
@@ -83,6 +80,7 @@ test "the judge request keeps the grader verbatim and shows earlier tries" {
 - feedback (markdown, at most 120 words): name what was right, then the single most important gap or misconception, and send them to the exact passage to fix it with a [[cite:...]] directive. Do not give a full model answer; the learner should do the repair.
 - misconceptions: short phrases for any wrong beliefs you can see (empty if none).
 - Code in the answer comes in fenced blocks. You cannot run it: read it, and trace it by hand on one small input and on any edge case the task names. Judge whether it does what the task asks. A slip a compiler would catch at once (a missing semicolon, a misspelled name) is a small slip unless the task is about syntax; style is not a reason to fail. To point at a line, quote that line in a fenced block; never write the corrected solution.
+- When the task asked for code and the answer is only prose (or the other way round), judge what it shows and say which form the task needs.
 When there are earlier tries, this answer is the learner's repair after your feedback. Judge what they understand now, reading it together with their earlier tries: credit what they already got right (they need not repeat it), and judge whether they fixed the gap you named. Make your feedback continue from your earlier feedback: acknowledge the repair, and do not repeat a pointer they have already acted on. Misconceptions are the ones still present.
 Be honest; never pass an answer just to be encouraging."#)
     assert !req.prompt.contains("## Learning records")
@@ -149,26 +147,41 @@ test "the demo wrap records a passed check and decodes" {
     assert nothing.records.is_empty() && nothing.terms.is_empty() && nothing.summary.starts_with("You worked on \"Vectors\".")
 }
 
-test "a blank check prompt is a schema error so the job retries" {
-    let blank = try decode_check_prompt(r#"{"prompt":"   "}"#)
+test "a blank check prompt, or an answer form other than text or code, is a schema error so the job retries" {
+    let blank = try decode_check_prompt(r#"{"prompt":"   ","answer":"text","language":""}"#)
     assert blank is .Err(e) && e.kind == .Schema
-    let empty = try decode_check_prompt(r#"{"prompt":""}"#)
+    let empty = try decode_check_prompt(r#"{"prompt":"","answer":"text","language":""}"#)
     assert empty is .Err(e) && e.kind == .Schema
+    let form = try decode_check_prompt(r#"{"prompt":"Do it.","answer":"essay","language":""}"#)
+    assert form is .Err(e) && e.kind == .Schema
+    let missing = try decode_check_prompt(r#"{"prompt":"Do it."}"#)
+    assert missing is .Err(e) && e.kind == .Schema
 }
 
-test "check prompts ask for written answers or tracing, never for code to write" {
+test "check prompts fit the subject: code for code, with a language code knows" {
     let req = build_check_prompt(vectors_class(), vectors_topic(), .Apply)
     let system = req.system[0].text.clone()
-    for gone in ["ask for code", "25 lines", "\"language\"", "\"answer\"", "code to write or fix"] {
-        assert !system.contains(gone)
-    }
-    assert system.contains("trace")
+    assert system.contains("an application task: a NEW concrete case (numbers, a scenario, a small problem, a piece of code to write or fix, or the next step of their project)")
+    assert system.contains("\n- Programming, algorithms, data structures, systems, or anything the learner will do in code: ask for code. A small function to write, a bug to find and fix, a snippet to complete, or output to predict and then explain.")
+    assert system.ends_with("- \"answer\": \"code\" when the learner should answer mainly in code, otherwise \"text\".\n- \"language\": for a code answer, one of \"python\", \"javascript\", \"typescript\", \"c\", \"cpp\", \"rust\", \"zig\", \"go\", \"java\", \"csharp\", \"kotlin\", \"swift\", \"ruby\", \"sql\", \"shell\", \"haskell\", \"lua\", \"r\", \"plain\" (\"plain\" for pseudocode or any other language). For a text answer, \"\".")
     let schema = req.schema ?? ""
-    assert schema == r#"{"type":"object","properties":{"prompt":{"type":"string"}},"required":["prompt"],"additionalProperties":false}"#
-    assert decode_check_prompt(r#"{"prompt":"  Trace it. "}"#)? == CheckQuestion { prompt: "Trace it.", language: .None }
+    assert schema == r#"{"type":"object","properties":{"prompt":{"type":"string"},"answer":{"type":"string","enum":["text","code"]},"language":{"type":"string"}},"required":["prompt","answer","language"],"additionalProperties":false}"#
+    assert decode_check_prompt(r#"{"prompt":"  Explain it. ","answer":"text","language":"python"}"#)? == CheckQuestion { prompt: "Explain it.", language: .None }
+    assert decode_check_prompt(r#"{"prompt":"Fix it.","answer":"code","language":"C++"}"#)? == CheckQuestion { prompt: "Fix it.", language: .Some("cpp") }
+    assert decode_check_prompt(r#"{"prompt":"Fix it.","answer":"code","language":"COBOL"}"#)? == CheckQuestion { prompt: "Fix it.", language: .Some("plain") }
+    // The Demo asks for code on a subject done in code, in the language it names.
     let sorting = topic("sort", "Sorting in Rust", [], "Vectors")
     let q = decode_check_prompt(build_check_prompt(vectors_class(), sorting, .Apply).demo)?
-    assert q.language == .None && !q.prompt.contains("Write a small function")
+    assert q == CheckQuestion { prompt: "Write a small function that puts \"Sorting in Rust\" to work on one concrete input, and say in a comment what it returns.", language: .Some("rust") }
+    let loops = topic("loops", "Loops in a program", [], "Vectors")
+    assert decode_check_prompt(build_check_prompt(vectors_class(), loops, .Apply).demo)?.language == .Some("python")
+    let plain = decode_check_prompt(build_check_prompt(vectors_class(), vectors_topic(), .Apply).demo)?
+    assert plain.language == .None && plain.prompt.starts_with("Here is a new situation:")
+}
+
+test "the judge says which form a code task needs" {
+    let req = build_judge_answer(vectors_class(), vectors_topic(), lesson_session(), .Apply, "An answer.")
+    assert req.system[0].text.contains("never write the corrected solution.\n- When the task asked for code and the answer is only prose (or the other way round), judge what it shows and say which form the task needs.\nWhen there are earlier tries")
 }
 
 test "the brief decoder keeps the lesson rules of mint.learning" {

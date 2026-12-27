@@ -38,7 +38,7 @@ test "a main-chat reply streams a full explanation and offers a quiz, code or a 
     assert system.contains("## Explaining and the help ladder") && system.contains("## Wisdom")
     assert system.contains("\n\nYou are the tutor in the class's main chat. The learner's materials are open in a viewer beside the chat.\nYou have tools you can OFFER as buttons (the learner clicks to run them); offer at most one per reply, and only when it would genuinely help practice or see the idea:\n- [[offer:quiz|<focus>]] a short multiple-choice quiz on <focus>\n- [[offer:code|<focus>]] a small coding exercise on <focus> (only if the subject involves code, algorithms or computation)\n- [[offer:diagram|<what to draw>]] an interactive diagram EXPLAIN LIKE A TEACHER.")
     assert system.ends_with("End with one short question that checks understanding.\nIf the materials do not cover the question, say so in one sentence, then teach it anyway from general knowledge, labeled \"outside your materials\".")
-    for gone in ["HELP RUNG 1", "Coach", "file tools", "Read the files", "[[highlight:"] {
+    for gone in ["HELP RUNG 1", "file tools", "Read the files", "[[highlight:"] {
         assert !system.contains(gone)
     }
     assert req.prompt.contains("\n\nGeneral question about the class.\n\nConversation so far:\nLearner: What is a vector?\n\nReply to the learner's last message now, following the help rung exactly.")
@@ -155,4 +155,117 @@ test "explain asks for a topic in a general chat that points at its readings" {
     let thread = chat(mint.model.Anchor.General { context: .Some(context) }, [message("m1", .User, "Explain: Dot product")])
     let req = build_tutor_reply(vectors_class(), ReplyInput { thread, anchor_context: "", lesson: .None })
     assert req.prompt.contains("\n\nContext: The learner asked to have \"Dot product\" explained.")
+}
+
+// ---------------------------------------------------------------------------------------------
+// The quick-course tutor reads the course it wrote (SV-7, BG-13)
+// ---------------------------------------------------------------------------------------------
+
+/// A quick class with no materials and a two-part course, both parts written.
+priv fn course_class() -> ClassContext {
+    let ctx = empty_class()
+    ctx.meta.mode = .Some(mint.model.ClassMode.Quick)
+    let first = mint.model.QuickSection { id: "q1", title: "Why vectors", covers: "c", minutes: 4.0, body: .Some("A vector is a move: how far, and which way.") }
+    let second = mint.model.QuickSection { id: "q2", title: "Adding them", covers: "c", minutes: 5.0, body: .Some("Put the second arrow where the first one ends.") }
+    ctx.quick_course = .Some(mint.model.QuickCourse { title: "Vectors fast", summary: "Moves, then sums.", request: "teach me vectors", minutes: 9.0, sections: [first, second], status: .Ready, created_at: "", updated_at: "" })
+    ctx
+}
+
+priv fn course_call(input: str) -> mint.agent.ToolCall {
+    mint.agent.ToolCall { id: "t", name: COURSE_TOOL, input: input.clone() }
+}
+
+priv fn course_tool_names(request: mint.agent.JobRequest) -> Vec<str> {
+    let names: Vec<str> = []
+    for t in request.tools {
+        names.push(t.name.clone())
+    }
+    names
+}
+
+/// A runtime that calls `read_course` for part 2 when the job offers it, and answers with what
+/// the tool returned, as a model that reads the course before answering does.
+priv layer mint.agent.Runtime.CourseReader: mint.agent.Runtime {
+    fn run(
+        request: mint.agent.JobRequest,
+        cancel: std.tasks.CancelSource,
+        on_event: (move mint.agent.StreamEvent) -> (),
+        on_tool: (mint.agent.ToolCall) -> mint.agent.ToolOutput,
+    ) -> mint.agent.JobResult fails { mint.agent.AgentError } {
+        if !request.tools.any({ t => t.name == COURSE_TOOL }) {
+            return mint.agent.JobResult { text: request.demo.clone(), stop: .EndTurn }
+        }
+        let out = on_tool(mint.agent.ToolCall { id: "call_1", name: COURSE_TOOL, input: r#"{"part":2}"# })
+        on_event(.Delta(out.content.clone()))
+        mint.agent.JobResult { text: out.content, stop: .EndTurn }
+    }
+
+    fn check() -> mint.agent.ProviderCheck {
+        mint.agent.ProviderCheck { ok: true, message: "Course reader." }
+    }
+
+    fn list_models() -> Vec<mint.model.ModelOption> fails { mint.agent.AgentError } {
+        []
+    }
+}
+
+test "the quick-course tutor gets read_course and the rule to read the course before answering" {
+    let ctx = course_class()
+    let thread = chat(mint.model.Anchor.General { context: .None }, [message("m1", .User, "What did part 2 say?")])
+    let req = build_tutor_reply(ctx, ReplyInput { thread, anchor_context: "", lesson: .None })
+    assert course_tool_names(req) == [COURSE_TOOL]
+    assert offers_course(req)
+    let tool = req.tools[0].clone()
+    assert (try std.json.Value.parse(tool.input_schema)).is_ok()
+    assert tool.input_schema.contains(r#""required":["part"],"additionalProperties":false"#)
+    // The Electron app's rule, word for word, after the no-materials note.
+    assert req.prompt.contains("never write a [[cite:...]] directive. Before answering about the course, read its file, and keep to its terms and examples.\nMission:")
+    assert req.prompt.contains("## The written course: \"Vectors fast\" (9 min to read)\nfile: COURSE.md (read it with read_course)\nThe learner asked for: teach me vectors\n1. Why vectors\n2. Adding them\n")
+    // No materials: no source tools, and the source wording stays inline.
+    assert !req.tools.any({ t => t.name == "read_section" })
+}
+
+test "a job that cannot read the course is not told to" {
+    let ctx = course_class()
+    // The course writers give the outline themselves and read no course.
+    let plan = build_quick_plan(ctx, "teach me vectors", .None)
+    assert plan.tools.is_empty() && !plan.prompt.contains("read its file")
+    let section = build_quick_section(ctx, ctx.quick_course ?? mint.model.QuickCourse { title: "", summary: "", request: "", minutes: 0.0, sections: [], status: .Failed, created_at: "", updated_at: "" }, 1, false)
+    assert section.tools.is_empty() && !section.prompt.contains("read its file")
+    // A class with no course yet has nothing to read.
+    let none = empty_class()
+    none.meta.mode = .Some(mint.model.ClassMode.Quick)
+    let thread = chat(mint.model.Anchor.General { context: .None }, [message("m1", .User, "Hi")])
+    let bare = build_tutor_reply(none, ReplyInput { thread, anchor_context: "", lesson: .None })
+    assert bare.tools.is_empty() && !bare.prompt.contains("read its file") && !bare.prompt.contains("COURSE.md")
+}
+
+test "a turn that calls read_course gets the text of part 2" {
+    let ctx = course_class()
+    let thread = chat(mint.model.Anchor.General { context: .None }, [message("m1", .User, "What did part 2 say?")])
+    let req = build_tutor_reply(ctx, ReplyInput { thread, anchor_context: "", lesson: .None })
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let streamed: Vec<mint.agent.StreamEvent> = []
+    let result = provide { mint.agent.Runtime.CourseReader } {
+        mint.agent.Runtime.run(req, cancel, { move e => streamed.push(move e) }) { call => answer_tool(call, ctx.materials, ctx.quick_course) }?
+    }
+    assert result.text == "## 2. Adding them\n\nPut the second arrow where the first one ends."
+    assert streamed.len() == 1
+}
+
+test "read_course gives the whole course as COURSE.md, a part not written yet, or a plain error" {
+    let ctx = course_class()
+    let course = ctx.quick_course ?? mint.model.QuickCourse { title: "", summary: "", request: "", minutes: 0.0, sections: [], status: .Failed, created_at: "", updated_at: "" }
+    let whole = answer_tool(course_call(r#"{"part":0}"#), [], .Some(course.clone()))
+    assert !whole.is_error && whole.content == mint.store.quick_course_md(course)
+    assert whole.content.contains("## 1. Why vectors\n\nA vector is a move") && whole.content.contains("## 2. Adding them\n\n")
+    course.sections[1].body = .None
+    assert answer_tool(course_call(r#"{"part":2}"#), [], .Some(course.clone())).content == "## 2. Adding them\n\n(not written yet)"
+    let past = answer_tool(course_call(r#"{"part":3}"#), [], .Some(course.clone()))
+    assert past.is_error && past.content == "The course has parts 1 to 2; ask for 0 to read the whole course."
+    assert answer_tool(course_call(r#"{"part":-1}"#), [], .Some(course.clone())).is_error
+    assert answer_tool(course_call(r#"{"section":"Adding them"}"#), [], .Some(course.clone())).is_error
+    let missing = answer_tool(course_call(r#"{"part":1}"#), [], .None)
+    assert missing.is_error && missing.content == "This class has no written course."
 }

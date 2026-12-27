@@ -1,0 +1,58 @@
+namespace mint.app
+
+// The quick-course tutor reads the course it wrote: a reply job offers `read_course`, carries the
+// course, and the worker answers the call from it.
+
+/// Calls `read_course` for part 2 when the job offers it and answers with what came back.
+priv layer mint.agent.Runtime.QuickTutorReader: mint.agent.Runtime {
+    fn run(
+        request: mint.agent.JobRequest,
+        cancel: std.tasks.CancelSource,
+        on_event: (move mint.agent.StreamEvent) -> (),
+        on_tool: (mint.agent.ToolCall) -> mint.agent.ToolOutput,
+    ) -> mint.agent.JobResult fails { mint.agent.AgentError } {
+        if !mint.jobs.offers_course(request) {
+            return mint.agent.JobResult { text: request.demo.clone(), stop: .EndTurn }
+        }
+        let out = on_tool(mint.agent.ToolCall { id: "call_1", name: mint.jobs.COURSE_TOOL, input: r#"{"part":2}"# })
+        mint.agent.JobResult { text: out.content, stop: .EndTurn }
+    }
+
+    fn check() -> mint.agent.ProviderCheck {
+        mint.agent.ProviderCheck { ok: true, message: "Quick tutor reader." }
+    }
+
+    fn list_models() -> Vec<mint.model.ModelOption> fails { mint.agent.AgentError } {
+        []
+    }
+}
+
+test "a question about a quick course runs with the course, and read_course returns part 2" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let d = setup_quick_driver()
+        d.send(.Quick(.Start { request: "Teach me binary search", minutes: .Some(20) }))
+        let course = setup_course(d)
+        assert course.status == .Ready
+        let thread_id = d.state.open_thread_id.clone() ?? ""
+        d.hold_model = true
+        d.send(.Threads(.SendIn { thread_id, message: "What did part 2 say?" }))
+        let found: Option<ModelJob> = .None
+        for r in d.held {
+            if r is .Job(j) && j.request.purpose.starts_with("tutor-rung") {
+                found = .Some(j.clone())
+            }
+        }
+        let .Some(job) = found else {
+            assert false
+            return
+        }
+        assert mint.jobs.offers_course(job.request)
+        assert job.course == .Some(course.clone())
+        assert job.request.prompt.contains("Before answering about the course, read its file, and keep to its terms and examples.")
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let answer = provide { mint.agent.Runtime.QuickTutorReader } { run_on_runtime(job, cancel, { move _m => }) }
+        let part = course.sections[1].clone()
+        assert answer is .JobDone { text, .. } && text == "## 2. ${part.title}\n\n${part.body ?? ""}"
+    }
+}
