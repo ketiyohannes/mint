@@ -1,0 +1,238 @@
+namespace mint.sources
+
+// Ported from tests/unit/sources-net.test.ts. Every answer comes from `http.Client.Stub`.
+
+priv fn stub_headers(pairs: Vec<(str, str)>) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for (k, v) in pairs {
+        h.append(k, v) ?? ()
+    }
+    h
+}
+
+/// Answers `url` (as sent) with `status`, `headers` and `body`.
+priv fn serve_url(url: str, status: u16, headers: Vec<(str, str)>, body: str) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.add_route(http.StubRoute.any(http.StubMatch.Url { url: url.clone() }, http.StubReply.Ok { status, headers: stub_headers(headers), body: std.bytes.of_str(body) }))
+}
+
+priv fn serve_bytes(url: str, content_type: str, move body: Vec<u8>) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.add_route(http.StubRoute.any(http.StubMatch.Url { url: url.clone() }, http.StubReply.Ok { status: 200, headers: stub_headers([("content-type", content_type.clone())]), body }))
+}
+
+priv fn serve_html(url: str, body: str) needs { http.ClientStubCtrl } {
+    serve_url(url, 200, [("content-type", "text/html; charset=utf-8")], body)
+}
+
+priv fn redirect_to(url: str, location: str, status: u16) needs { http.ClientStubCtrl } {
+    serve_url(url, status, [("location", location.clone())], "")
+}
+
+priv fn fail_url(url: str, move kind: http.RequestError) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.add_route(http.StubRoute.any(http.StubMatch.Url { url: url.clone() }, http.StubReply.Err { kind }))
+}
+
+priv fn asked_urls() -> Vec<str> needs { http.ClientStubCtrl } {
+    let out: Vec<str> = []
+    for r in http.ClientStubCtrl.requests() {
+        out.push(r.url.clone())
+    }
+    out
+}
+
+priv fn fetch_error(url: str, opts: FetchOptions) -> str needs { http.Client } {
+    try {
+        safe_fetch(url, opts)?
+        "no error"
+    } catch {
+        ImportError { message } => message,
+    }
+}
+
+test "private and reserved addresses are blocked" {
+    let blocked: Vec<str> = ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254", "100.64.0.1", "100.127.255.255", "0.0.0.0", "224.0.0.1", "255.255.255.255", "::1", "::", "fe80::1", "fc00::1", "fd12:3456::1", "::ffff:127.0.0.1", "::ffff:7f00:1", "::ffff:10.0.0.1", "64:ff9b::a00:1", "2002:c0a8:0101::1", "ff02::1", "fe80::1%en0"]
+    for ip in blocked {
+        assert is_private_address(ip)
+    }
+}
+
+test "public addresses are allowed" {
+    let allowed: Vec<str> = ["8.8.8.8", "93.184.216.34", "172.32.0.1", "100.128.0.1", "2606:4700:4700::1111", "::ffff:8.8.8.8", "example.com"]
+    for ip in allowed {
+        assert !is_private_address(ip)
+    }
+}
+
+test "private hosts are refused before any request" {
+    provide { http.Client.Stub(.empty()) } {
+        let cases: Vec<(str, str)> = [
+            ("http://localhost:3000/", "localhost"),
+            ("http://app.localhost/", "app.localhost"),
+            ("http://printer.local/status", "printer.local"),
+            ("http://metadata.google.internal/", "metadata.google.internal"),
+            ("http://127.0.0.1/", "127.0.0.1"),
+            ("http://2130706433/", "127.0.0.1"),
+            ("http://0x7f.0.0.1/", "127.0.0.1"),
+            ("http://192.168.0.10/", "192.168.0.10"),
+            ("http://169.254.169.254/latest/meta-data", "169.254.169.254"),
+            ("http://[::1]/", "::1"),
+            ("http://[::ffff:10.0.0.1]/", "::ffff:a00:1"),
+        ]
+        for (url, host) in cases {
+            assert fetch_error(url, FetchOptions {}) == "Blocked: $host is a private address"
+        }
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "only http and https links are fetched" {
+    provide { http.Client.Stub(.empty()) } {
+        assert fetch_error("file:///etc/passwd", FetchOptions {}).contains("only http and https")
+        assert fetch_error("ftp://example.com/x", FetchOptions {}).contains("only http and https")
+        assert fetch_error("not a url", FetchOptions {}) == "\"not a url\" is not a valid link."
+    }
+}
+
+test "a fetch returns bytes, type and the address after redirects" {
+    provide { http.Client.Stub(.empty()) } {
+        redirect_to("https://example.com/start", "/middle", 301)
+        redirect_to("https://example.com/middle", "https://www.example.org/end", 307)
+        serve_html("https://www.example.org/end", "<p>hi</p>")
+        let got = safe_fetch("https://example.com/start", FetchOptions {})?
+        assert got.final_url == "https://www.example.org/end"
+        assert got.content_type == "text/html; charset=utf-8"
+        assert std.text.from_utf8(got.bytes)? == "<p>hi</p>"
+        let want: Vec<str> = ["https://example.com/start", "https://example.com/middle", "https://www.example.org/end"]
+        assert asked_urls() == want
+        for r in http.ClientStubCtrl.requests() {
+            assert (r.headers.get("User-Agent") ?? "").starts_with("Mozilla/5.0")
+        }
+    }
+}
+
+test "every redirect hop is checked again" {
+    provide { http.Client.Stub(.empty()) } {
+        redirect_to("https://example.com/", "http://127.0.0.1:8080/admin", 302)
+        serve_html("http://127.0.0.1:8080/admin", "secret")
+        assert fetch_error("https://example.com/", FetchOptions {}) == "Blocked: 127.0.0.1 is a private address"
+        let want: Vec<str> = ["https://example.com/"]
+        assert asked_urls() == want
+    }
+}
+
+test "a redirect to a private name or a resolved private address is refused" {
+    provide { http.Client.Stub(.empty()) } {
+        redirect_to("https://example.com/a", "http://metadata.google.internal/", 302)
+        assert fetch_error("https://example.com/a", FetchOptions {}) == "Blocked: metadata.google.internal is a private address"
+        // The live transport refuses to dial a name that resolves to a private address.
+        fail_url("https://rebind.example.com/", .Connect { detail: "private address 10.0.0.5 for rebind.example.com is not allowed" })
+        assert fetch_error("https://rebind.example.com/", FetchOptions {}) == "Blocked: rebind.example.com is a private address"
+    }
+}
+
+test "a fetch stops after five redirects and allows exactly five" {
+    provide { http.Client.Stub(.empty()) } {
+        for i in 0..10 {
+            redirect_to("https://example.com/$i", "/${i + 1}", 302)
+        }
+        assert fetch_error("https://example.com/0", FetchOptions {}).contains("Too many redirects")
+        assert http.ClientStubCtrl.request_count() == 6
+    }
+    provide { http.Client.Stub(.empty()) } {
+        for i in 0..5 {
+            redirect_to("https://example.com/$i", "/${i + 1}", 302)
+        }
+        serve_html("https://example.com/5", "ok")
+        assert safe_fetch("https://example.com/0", FetchOptions {})?.final_url == "https://example.com/5"
+    }
+}
+
+test "the size cap holds while the body arrives and against a declared length" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.set_chunk_size(1024)
+        let big: Vec<u8> = [0u8 for _ in 0u64..1024 * 1024]
+        serve_bytes("https://example.com/big", "application/pdf", move big)
+        assert fetch_error("https://example.com/big", FetchOptions { max_bytes: 4096 }) == "Page is larger than 4 KB"
+        assert http.ClientStubCtrl.open_body_count() == 0
+        serve_url("https://example.com/huge", 200, [("content-type", "text/plain"), ("content-length", "31457280")], "x")
+        assert fetch_error("https://example.com/huge", FetchOptions {}) == "Page is larger than 25 MB"
+    }
+}
+
+test "a slow server times out with a plain message" {
+    provide { http.Client.Stub(.empty()) } {
+        fail_url("https://slow.example.com/", .Timeout { phase: .Header })
+        assert fetch_error("https://slow.example.com/", FetchOptions { timeout_ms: 30 }) == "Timed out after 30 ms waiting for slow.example.com."
+        assert fetch_error("https://slow.example.com/", FetchOptions {}) == "Timed out after 20 s waiting for slow.example.com."
+    }
+}
+
+test "HTTP errors and network failures are reported clearly" {
+    provide { http.Client.Stub(.empty()) } {
+        serve_url("https://example.com/missing", 404, [], "nope")
+        assert fetch_error("https://example.com/missing", FetchOptions {}) == "example.com answered HTTP 404 Not Found."
+        assert fetch_error("https://example.com/down", FetchOptions {}).starts_with("Could not reach example.com")
+        fail_url("https://nowhere.example/", .Dns { host: "nowhere.example", detail: "NXDOMAIN" })
+        assert fetch_error("https://nowhere.example/", FetchOptions {}) == "Could not find nowhere.example. Check the link and your internet connection."
+    }
+}
+
+test "a cleartext link the transport refuses is fetched over https" {
+    provide { http.Client.Stub(.empty()) } {
+        fail_url("http://plain.example/page", .Insecure)
+        serve_html("https://plain.example/page", "<p>secure</p>")
+        let got = safe_fetch("http://plain.example/page", FetchOptions {})?
+        assert std.text.from_utf8(got.bytes)? == "<p>secure</p>"
+    }
+}
+
+test "a gzip body is unzipped" {
+    provide { http.Client.Stub(.empty()) } {
+        let zipped = std.compress.gzip.compress(std.bytes.of_str("<p>zipped</p>"))
+        http.ClientStubCtrl.add_route(http.StubRoute.any(http.StubMatch.Url { url: "https://example.com/z" }, http.StubReply.Ok { status: 200, headers: stub_headers([("content-type", "text/html"), ("content-encoding", "gzip")]), body: zipped }))
+        let got = safe_fetch("https://example.com/z", FetchOptions {})?
+        assert std.text.from_utf8(got.bytes)? == "<p>zipped</p>"
+    }
+}
+
+test "the download keeps the name the server gives it" {
+    assert disposition_file_name(.Some("attachment; filename=\"Linear algebra notes.docx\"; filename*=UTF-8''Linear%20algebra%20notes.docx")) == .Some("Linear algebra notes.docx")
+    assert disposition_file_name(.Some("attachment; filename=notes.pdf")) == .Some("notes.pdf")
+    assert disposition_file_name(.Some("inline")) == .None
+    assert disposition_file_name(.None) == .None
+}
+
+test "domains are lower case without www" {
+    assert domain_of("https://WWW.Example.COM/path") == "example.com"
+    assert domain_of("https://en.wikipedia.org/wiki/X") == "en.wikipedia.org"
+    assert domain_of("not a url") == ""
+}
+
+test "the allowlist matches domains and their subdomains" {
+    let allow: Vec<str> = ["wikipedia.org", "https://www.Khanacademy.org/", "*.mit.edu", "youtube.com"]
+    let cases: Vec<(str, bool)> = [
+        ("https://en.wikipedia.org/wiki/Eigenvalue", true),
+        ("https://wikipedia.org/", true),
+        ("https://www.khanacademy.org/math", true),
+        ("https://ocw.mit.edu/courses", true),
+        ("https://mit.edu/", true),
+        ("https://www.youtube.com/watch?v=abc", true),
+        ("https://m.youtube.com/watch?v=abc", true),
+        ("https://youtu.be/abc", true),
+        ("https://notwikipedia.org/", false),
+        ("https://wikipedia.org.evil.com/", false),
+        ("https://example.com/", false),
+        ("garbage", false),
+    ]
+    for (url, want) in cases {
+        assert is_domain_allowed(url, allow) == want
+    }
+    let only_wiki: Vec<str> = ["wikipedia.org"]
+    assert !is_domain_allowed("https://youtu.be/abc", only_wiki)
+}
+
+test "sizes read as megabytes or kilobytes" {
+    assert format_size(4096) == "4 KB"
+    assert format_size(25 * 1024 * 1024) == "25 MB"
+    assert format_size(1536 * 1024) == "1.5 MB"
+    assert format_size(10) == "1 KB"
+}

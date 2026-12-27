@@ -1,3 +1,151 @@
 namespace mint.ui
 
-// The model picker beside the composer. Owned by U2.
+// The provider · model pill in the prompt box (`ModelPicker.tsx`) and the menu it opens: the
+// models the current harness offers, a custom id, and the way to Settings. The choice applies to
+// every class; each harness remembers its own model, and an empty one is the harness default.
+
+pub fn provider_label(p: mint.model.Provider) -> str {
+    match p {
+        .Claude => "Claude",
+        .Codex => "Codex",
+        .Demo => "Demo",
+    }
+}
+
+/// The models `p` offers: what it listed last; Claude's known ones until it answers.
+pub fn model_options(app: mint.app.State, p: mint.model.Provider) -> Vec<mint.model.ModelOption> {
+    match p {
+        .Claude => if app.models.claude.is_empty() { mint.agent.claude_models() } else { app.models.claude.clone() },
+        .Codex => app.models.codex.clone(),
+        .Demo => [],
+    }
+}
+
+/// The model `p` is set to; empty is the harness default.
+pub fn chosen_model(settings: mint.model.Settings, p: mint.model.Provider) -> str {
+    settings.model_for(p)
+}
+
+/// Whether row `m` is the current choice: the default row stands for an empty setting.
+pub fn is_chosen(m: mint.model.ModelOption, chosen: str) -> bool {
+    if chosen.is_empty() { m.is_default == .Some(true) } else { m.id == chosen }
+}
+
+/// A short name for what is chosen: the model's label, or the default's (`modelLabel`).
+pub fn model_label(models: [mint.model.ModelOption], chosen: str) -> str {
+    let label = if chosen.is_empty() { "Default" } else { chosen.clone() }
+    for m in models {
+        if is_chosen(m, chosen) {
+            label = m.label.clone()
+        }
+    }
+    let lower = ascii_lower(label)
+    let tail = "(recommended)"
+    if lower.ends_with(tail) {
+        return label[0..label.len() - tail.len()].trim()
+    }
+    label
+}
+
+/// The message that saves `id` as `p`'s model; picking the default clears the setting.
+pub fn model_msg(p: mint.model.Provider, id: str) -> mint.app.Msg {
+    match p {
+        .Codex => .SetCodexModel(id.trim()),
+        _ => .SetModel(id.trim()),
+    }
+}
+
+/// The message for a row of the menu.
+priv fn pick_model(p: mint.model.Provider, m: mint.model.ModelOption) -> mint.app.Msg {
+    model_msg(p, if m.is_default == .Some(true) { "" } else { m.id.clone() })
+}
+
+/// The pill (`.provider-pill`), keyed `model`.
+pub fn model_pill(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    let l = f.look
+    let p = s.app.settings.provider
+    let open = s.composer.menu == .Some(MODELS_MENU)
+    let hovered = v.hover_within(v.scope_id().child("model"))
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), border_w: 1.0, border: .Some(if hovered || open { l.border_strong } else { l.border }), radius: 99.0, pad: ui.Insets.xy(9.0, 0.0) })
+    v.row("model", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 5.0, style: st }) { mut v =>
+        v.on_click(Msg.Composer(if open { .CloseMenu } else { .OpenMenu(MODELS_MENU) }))
+        icon(mut v, "icon", .Sparkle, 12.0, l.fg_2)
+        v.text("provider", provider_label(p), v.style(type_of(l.fg_2, 11.5, .Regular)))
+        if p != .Demo {
+            let label = model_label(model_options(s.app, p), chosen_model(s.app.settings, p))
+            line_text(mut v, "name", "· $label", type_of(l.muted, 11.5, .Regular), 180.0)
+        }
+        icon(mut v, "caret", .Caret, 10.0, l.fg_2)
+    }
+}
+
+/// The model menu over the pill (`.model-menu`).
+pub fn model_menu(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    if s.composer.menu != .Some(MODELS_MENU) {
+        return
+    }
+    let l = f.look
+    let p = s.app.settings.provider
+    let models = model_options(s.app, p)
+    let chosen = chosen_model(s.app.settings, p)
+    let at = menu_at(s, f, 42.0, 280.0, mut v)
+    menu_layer(mut v, "model-menu", at, l, Msg.Composer(.CloseMenu)) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(26.0), align: .Center, pad: ui.Insets { left: 6.0 } }) { mut v =>
+            v.text("title", "${provider_label(p)} models", v.style(type_of(l.muted, 11.5, .Medium)))
+            v.space()
+            if p != .Demo {
+                icon_btn_sized(mut v, "refresh", .Refresh, 12.0, 22.0, l, .Ready, Msg.App(.Models(.Refresh(p))))
+            }
+        }
+        if p == .Demo {
+            v.text("note", "Demo mode is scripted and has no models.", v.style(type_of(l.muted, 12.0, .Regular)))
+        } else {
+            for i in 0..models.len() {
+                let m = models[i].clone()
+                model_row(f, i, m.label, m.description, is_chosen(m, chosen), Msg.Composer(.Run(pick_model(p, m))), mut v)
+            }
+            if !chosen.is_empty() && !models.any({ m => m.id == chosen }) {
+                model_row(f, models.len(), chosen, "Custom model id", true, Msg.Composer(.CloseMenu), mut v)
+            }
+            if models.is_empty() {
+                let note = s.app.models.error.clone() ?? "Asking ${provider_label(p)} for its models…"
+                v.text("note", note, v.style(type_of(if s.app.models.error.is_some() { l.warn } else { l.muted }, 12.0, .Regular)))
+            }
+            if s.composer.custom_model is .Some(draft) {
+                v.row("custom", ui.Box { pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+                    text_input(mut v, "field", "e.g. claude-opus-5", draft, l, .Sm) { move t => Msg.Composer(.EditModel(.Some(t))) }
+                    v.on_key(.Enter, ui.Mods {}, Msg.Composer(.UseModel))
+                }
+            } else {
+                menu_item(mut v, "custom", .Some(.Compose), "Custom model id…", l, .Plain, true, Msg.Composer(.EditModel(.Some(chosen.clone()))))
+            }
+        }
+        menu_item(mut v, "settings", .Some(.Settings), "Switch harness in Settings…", l, .Plain, true, Msg.Composer(.ToSettings))
+    }
+}
+
+/// One model (`.model-row`): a check when chosen, the name over its description.
+priv fn model_row(f: Frame, i: u64, label: str, description: str, on: bool, move pick: Msg, mut v: ui.View<Msg>) {
+    let l = f.look
+    let st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(l.surface_3),
+        pressed_bg: .Some(ui.Color.over_srgb(l.surface_3, l.fg, 0.05)),
+        radius: RADIUS_SM,
+        pad: ui.Insets.xy(6.0, 5.0),
+    })
+    v.row_ix(i, ui.Box { align: .Start, gap: 6.0, style: st }) { mut v =>
+        v.on_click(pick)
+        v.col("check", ui.Box { w: .Fixed(14.0), pad: ui.Insets { top: 2.0 } }) { mut v =>
+            if on {
+                icon(mut v, "icon", .Check, 12.0, l.fg)
+            }
+        }
+        v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+            v.text("name", label, v.style(type_of(l.fg, 12.5, if on { .Medium } else { .Regular })))
+            if !description.is_empty() {
+                v.text("desc", description, v.style(type_of(l.muted, 11.5, .Regular)))
+            }
+        }
+    }
+}

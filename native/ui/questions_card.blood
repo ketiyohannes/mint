@@ -1,3 +1,150 @@
 namespace mint.ui
 
-// The goal questions card. Owned by U2.
+// The questions card (`QuestionsWidget.tsx`): multiple-choice questions asked one at a time, the
+// way a coding agent asks them. Tabs name each question and tick the answered ones; options have
+// descriptions and numbers, "Other" takes the learner's own words. A single choice moves on to the
+// next question. Number keys pick, arrows change question, Enter on the last one submits. Once
+// answered or skipped, the card shows what was chosen.
+
+/// The questions card under message `message_id`, `width` wide, keyed `card`.
+pub fn questions_card(s: Screen, f: Frame, thread_id: str, message_id: str, questions: [mint.model.ChoiceQuestion], answers: Option<Map<str, Vec<str>>>, skipped: Option<bool>, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    if skipped == .Some(true) || answers.is_some() {
+        let st = v.style(ui.Style { bg: .Some(l.surface), border_w: 1.0, border: .Some(l.border_strong), radius: 10.0, pad: ui.Insets.xy(14.0, 12.0) })
+        v.col("card", ui.Box { w: .Fixed(width), gap: 4.0, style: st }) { mut v =>
+            if skipped == .Some(true) {
+                v.text("skipped", "Skipped", v.style(type_of(l.muted, 12.5, .Regular)))
+                return
+            }
+            let given = answers ?? Map.new()
+            for i in 0..questions.len() {
+                let q = questions[i].clone()
+                let picked = given.get_cloned(q.id) ?? []
+                v.row_ix(i, ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    question_chip(f, "header", q.header, false, false, mut v)
+                    if picked.is_empty() {
+                        v.text("answer", "no answer", v.style(type_of(l.muted, 12.5, .Regular)))
+                    } else {
+                        v.text("answer", std.text.join(picked, ", "), v.style(type_of(l.fg, 12.5, .Regular)))
+                    }
+                }
+            }
+        }
+        return
+    }
+    if questions.is_empty() {
+        return
+    }
+    let index = std.num.min(s.composer.tabs.get_cloned(message_id) ?? 0, questions.len() - 1)
+    let q = questions[index].clone()
+    let key = pick_key(message_id, q.id)
+    let chosen = s.local.picks.get_cloned(key) ?? []
+    let other = s.local.others.get_cloned(key) ?? ""
+    let last = index + 1 >= questions.len()
+    let answers_now = card_answers(s.local, message_id, questions)
+    let submit = Msg.App(.AnswerWidget { thread_id: thread_id.clone(), message_id: message_id.clone(), answer: .Questions { answers: answers_now.clone(), note: .None } })
+    let st = v.style(ui.Style { bg: .Some(l.surface), border_w: 1.0, border: .Some(l.border_strong), radius: 10.0, pad: ui.Insets.xy(14.0, 12.0) })
+    v.col("card", ui.Box { w: .Fixed(width), gap: 10.0, style: st }) { mut v =>
+        // Keys while the card or one of its options has the keyboard.
+        for j in 0..q.options.len() {
+            if j < 9 {
+                let ch: u32 = '1' + j.to_u32()
+                v.on_key(.Char { ch }, ui.Mods {}, option_msg(message_id, q, j, index, questions.len()))
+            }
+        }
+        if index + 1 < questions.len() {
+            v.on_key(.Right, ui.Mods {}, Msg.Composer(.Tab { message_id: message_id.clone(), index: index + 1 }))
+        }
+        if index > 0 {
+            v.on_key(.Left, ui.Mods {}, Msg.Composer(.Tab { message_id: message_id.clone(), index: index - 1 }))
+        }
+        if last && !answers_now.is_empty() {
+            v.on_key(.Enter, ui.Mods {}, submit.clone())
+        }
+        v.row("tabs", ui.Box { gap: 4.0 }) { mut v =>
+            for j in 0..questions.len() {
+                let x = questions[j].clone()
+                let answered = answers_now.contains(x.id)
+                v.row_ix(j, ui.Box { w: .Hug }) { mut v =>
+                    v.on_click(Msg.Composer(.Tab { message_id: message_id.clone(), index: j }))
+                    question_chip(f, "tab", x.header, j == index, answered, mut v)
+                }
+            }
+        }
+        v.col_ix(index, ui.Box { gap: 10.0 }) { mut v =>
+            let _ = rich_text_in(mut v, "question", if q.question.contains("**") { q.question.clone() } else { "**${q.question}**" }, f, RichOpts { width: width - 28.0, size: 13.0 })
+            v.col("options", ui.Box { gap: 2.0 }) { mut v =>
+                for j in 0..q.options.len() {
+                    let o = q.options[j].clone()
+                    let on = chosen.contains(o.label)
+                    v.row_ix(j, ui.Box {}) { mut v =>
+                        let row = v.style(ui.Style {
+                            bg: .Some(if on { l.primary_soft } else { ui.Color.clear() }),
+                            hover_bg: .Some(if on { l.primary_soft } else { l.surface_2 }),
+                            pressed_bg: .Some(l.primary_soft),
+                            radius: RADIUS_SM,
+                            pad: ui.Insets.xy(8.0, 7.0),
+                        })
+                        v.row("option", ui.Box { align: .Start, gap: 10.0, style: row }) { mut v =>
+                            v.on_click(option_msg(message_id, q, j, index, questions.len()))
+                            option_key(f, if q.multi_select { if on { "■" } else { "□" } } else { "${j + 1}" }, on, mut v)
+                            v.col("label", ui.Box { gap: 1.0 }) { mut v =>
+                                rich_line(mut v, "text", o.label, f, width - 80.0, 13.0, l.fg)
+                                if o.description is .Some(desc) && !desc.is_empty() {
+                                    rich_line(mut v, "desc", desc, f, width - 80.0, 12.0, l.muted)
+                                }
+                            }
+                        }
+                    }
+                }
+                let typed = !other.trim().is_empty()
+                let row = v.style(ui.Style { bg: .Some(if typed { l.primary_soft } else { ui.Color.clear() }), radius: RADIUS_SM, pad: ui.Insets.xy(8.0, 3.0) })
+                v.row("other", ui.Box { align: .Center, gap: 10.0, style: row }) { mut v =>
+                    let n = q.options.len() + 1
+                    option_key(f, if q.multi_select { if typed { "■" } else { "□" } } else { "$n" }, typed, mut v)
+                    let field = v.style(ui.Style { bg: .Some(ui.Color.clear()), color: .Some(l.fg), caret_ink: .Some(l.fg), pad: ui.Insets.xy(0.0, 2.0), font: ui.Font.sized(13.0, FACE_SANS) })
+                    let mid = message_id.clone()
+                    let qid = q.id.clone()
+                    v.field("field", "Other: type your own answer", other, ui.FieldSpec { h: .Fixed(26.0), style: field }) { move t => Msg.SetOther { message_id: mid.clone(), question_id: qid.clone(), text: t } }
+                    v.on_key(.Enter, ui.Mods {}, if last { submit.clone() } else { Msg.Composer(.Tab { message_id: message_id.clone(), index: index + 1 }) })
+                }
+            }
+        }
+        v.row("foot", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            btn(mut v, "skip", "Skip", l, .Ghost, .Sm, true, Msg.App(.AnswerWidget { thread_id: thread_id.clone(), message_id: message_id.clone(), answer: .SkipQuestions }))
+            v.space()
+            v.text("count", "${if q.multi_select { "Pick any" } else { "Pick one" }} · ${index + 1}/${questions.len()}", v.style(type_of(l.muted, 12.0, .Regular)))
+            if last {
+                btn(mut v, "submit", "Submit", l, .Primary, .Sm, !answers_now.is_empty(), submit.clone())
+            } else {
+                btn(mut v, "next", "Next →", l, .Default, .Sm, true, Msg.Composer(.Tab { message_id: message_id.clone(), index: index + 1 }))
+            }
+        }
+    }
+}
+
+/// What picking option `j` of question `q` (the `index`th of `count`) sends.
+priv fn option_msg(message_id: str, q: mint.model.ChoiceQuestion, j: u64, index: u64, count: u64) -> Msg {
+    Msg.Composer(.PickOption { message_id: message_id.clone(), question_id: q.id.clone(), label: q.options[j].label.clone(), multi: q.multi_select, index, count })
+}
+
+/// A tab or an answer's header (`.qw-tab`, `.qw-chip`): 22 high, outlined, `fg` when chosen.
+priv fn question_chip(f: Frame, key: str, text: str, on: bool, answered: bool, mut v: ui.View<Msg>) {
+    let l = f.look
+    let ink_color = if on { l.fg } else if answered { l.fg_2 } else { l.muted }
+    let st = v.style(ui.Style { border_w: 1.0, border: .Some(if on { l.fg } else { l.border }), radius: RADIUS_SM, pad: ui.Insets.xy(8.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, gap: 4.0, style: st }) { mut v =>
+        if answered {
+            icon(mut v, "check", .Check, 11.0, ink_color)
+        }
+        v.text("label", text, v.style(type_of(ink_color, 11.5, .Regular)))
+    }
+}
+
+/// The number or box beside an option (`.qw-key`).
+priv fn option_key(f: Frame, text: str, on: bool, mut v: ui.View<Msg>) {
+    let l = f.look
+    v.row("key", ui.Box { w: .Fixed(18.0), justify: .Center }) { mut v =>
+        v.text("text", text, v.style(type_of(if on { l.fg } else { l.muted }, 13.0, if on { .Semibold } else { .Regular })))
+    }
+}

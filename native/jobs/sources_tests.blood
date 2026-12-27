@@ -1,0 +1,98 @@
+namespace mint.jobs
+
+// The trusted search job: its request, its Demo answer and the code check of its proposals.
+
+priv fn sources_trusted_class(topic: str) -> ClassContext {
+    let meta = class_meta("Linear algebra")
+    meta.mission.topic = topic.clone()
+    meta.trusted_domains = ["wikipedia.org", "britannica.com", "mit.edu"]
+    ClassContext { meta, materials: [], curriculum: .None, progress: Map.new(), records: [], glossary: [], independence_level: 0 }
+}
+
+priv fn sources_proposal_json(title: str, url: str, kind: str, why: str, covers: str) -> str {
+    "{\"title\":${std.json.encode(title)},\"url\":${std.json.encode(url)},\"kind\":${std.json.encode(kind)},\"why\":${std.json.encode(why)},\"covers\":${std.json.encode(covers)}}"
+}
+
+priv fn sources_proposals_error(text: str) -> JobError {
+    try {
+        decode_source_proposals(text, [], [])?
+        JobError { kind: .Unusable, message: "no error" }
+    } catch {
+        e => e,
+    }
+}
+
+test "the search may reach only the class's trusted domains and is told what the library has" {
+    let request = build_propose_sources(sources_trusted_class("Eigen values"), "eigenvectors", ["https://en.wikipedia.org/wiki/Matrix", ""])
+    assert request.purpose == "propose-sources"
+    assert request.web == .Some(mint.agent.WebAccess { allowed_domains: ["wikipedia.org", "britannica.com", "mit.edu"] })
+    assert request.effort == .Medium
+    assert request.max_turns == .Some(24)
+    assert request.tools.is_empty()
+    assert request.system[0].text.contains("Only use these trusted domains: wikipedia.org, britannica.com, mit.edu.")
+    assert request.prompt.contains("Focus for this search: eigenvectors\n")
+    assert request.prompt.contains("Already in the library (do not repeat): https://en.wikipedia.org/wiki/Matrix\n")
+    assert request.prompt.ends_with("Propose the sources now.")
+    let plain = build_propose_sources(sources_trusted_class("x"), " ", [])
+    assert !plain.prompt.contains("Focus for this search")
+    assert !plain.prompt.contains("Already in the library")
+}
+
+test "the Demo answer proposes the topic's encyclopedia pages" {
+    let request = build_propose_sources(sources_trusted_class("Eigen values & vectors"), "", [])
+    let found = decode_source_proposals(request.demo, [], ["wikipedia.org", "britannica.com"])?
+    assert found == [
+        FoundSource {
+            title: "Eigen values & vectors (Wikipedia)",
+            url: "https://en.wikipedia.org/wiki/Eigen_values_%26_vectors",
+            domain: "en.wikipedia.org",
+            kind: .Web,
+            why: "Community-reviewed encyclopedia article with references to primary sources.",
+            covers: "Definitions, history and the core ideas at an introductory level.",
+            new_domain: false,
+        },
+        FoundSource {
+            title: "Eigen values & vectors (Britannica)",
+            url: "https://www.britannica.com/search?query=Eigen%20values%20%26%20vectors",
+            domain: "britannica.com",
+            kind: .Web,
+            why: "Edited reference work written by subject experts.",
+            covers: "A second, independent overview to compare against.",
+            new_domain: false,
+        },
+    ]
+    let untitled = sources_trusted_class("")
+    assert build_propose_sources(untitled, "", []).demo.contains("Linear algebra (Wikipedia)")
+}
+
+test "proposals are checked: real web addresses once each, kind from the address, texts cut" {
+    let long = std.text.repeat("w", 500)
+    let text = "{\"proposals\":[${std.text.join([
+        sources_proposal_json("  MIT notes  ", " https://ocw.mit.edu/courses/18-06/ ", "web", " Course notes. ", long),
+        sources_proposal_json("Lecture", "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "web", "A lecture.", "All of it."),
+        sources_proposal_json("Again", "https://ocw.mit.edu/courses/18-06/", "web", "Dup.", "Dup."),
+        sources_proposal_json("Have it", "https://en.wikipedia.org/wiki/Matrix", "web", "Known.", "Known."),
+        sources_proposal_json("Not a page", "ftp://files.example.com/a.pdf", "web", "No.", "No."),
+        sources_proposal_json("Nonsense", "not a url", "web", "No.", "No."),
+        sources_proposal_json("", "https://news.example.com/story", "web", "Off list.", "News."),
+    ], ",")}]}"
+    let found = decode_source_proposals(text, ["https://en.wikipedia.org/wiki/Matrix"], ["mit.edu", "wikipedia.org"])?
+    assert found.len() == 3
+    assert found[0].title == "MIT notes"
+    assert found[0].url == "https://ocw.mit.edu/courses/18-06/"
+    assert found[0].domain == "ocw.mit.edu"
+    assert found[0].why == "Course notes."
+    assert found[0].covers.len() == 400
+    assert !found[0].new_domain
+    assert found[1].kind == .Youtube
+    assert found[1].new_domain
+    assert found[2].title == "news.example.com"
+    assert found[2].new_domain
+}
+
+test "a search with nothing usable says what to try" {
+    let none = sources_proposals_error("{\"proposals\":[${sources_proposal_json("Bad", "javascript:alert(1)", "web", "", "")}]}")
+    assert none == JobError { kind: .Unusable, message: NO_PROPOSALS_MESSAGE }
+    assert sources_proposals_error("{\"proposals\":[{\"title\":\"x\"}]}").kind == .Schema
+    assert sources_proposals_error("{\"proposals\":[${sources_proposal_json("Odd", "https://a.example/", "podcast", "", "")}]}").kind == .Schema
+}

@@ -1,0 +1,151 @@
+namespace mint.sources
+
+// Ported from tests/unit/sources.test.ts ("importHtml"), with the Readability rules the
+// article fixture does not reach.
+
+priv const ARTICLE_HTML: str = "sources/testdata/article.html"
+
+priv fn all_text(sections: [mint.model.SourceSection]) -> str {
+    let texts: Vec<str> = []
+    for s in sections {
+        for b in s.blocks { texts.push(b.text.clone()) }
+    }
+    std.text.join(texts, "\n")
+}
+
+priv fn section_named(sections: [mint.model.SourceSection], label: str) -> mint.model.SourceSection {
+    for s in sections {
+        if s.label == label { return s.clone() }
+    }
+    mint.model.SourceSection { id: "", label: "", title: .None, t: .None, blocks: [] }
+}
+
+priv fn html_error(html: str, url: Option<str>) -> str {
+    try { import_html(html, url, "x")?; "" } catch { ImportError { message } => message }
+}
+
+test "extracts the article and drops navigation, sidebar, and footer" {
+    let html = provide { std.sys.SystemFs } { std.sys.Fs.read_text(ARTICLE_HTML)? }
+    let source = import_html(html, .Some("https://www.mathnotes.example/posts/eigen"), "fallback")?
+    assert source.kind == mint.model.SourceKind.Web
+    assert source.domain == .Some("mathnotes.example")
+    assert source.url == .Some("https://www.mathnotes.example/posts/eigen")
+    assert source.title.contains("Understanding Eigenvalues")
+    assert source.author == .Some("Ada Lovelace")
+
+    let text = all_text(source.sections)
+    for junk in ["Subscribe to our newsletter", "Popular posts", "Advertisement", "Copyright 2026", "analytics"] {
+        assert !text.contains(junk)
+    }
+
+    let labels = labels_of(source.sections)
+    assert labels.contains("What an eigenvector is")
+    assert labels.contains("Computing them")
+    assert labels[0] == "Introduction"
+
+    let eigen = section_named(source.sections, "What an eigenvector is")
+    let items: Vec<str> = []
+    for b in eigen.blocks {
+        if b.kind == mint.model.BlockType.ListItem { items.push(b.text.clone()) }
+    }
+    let want: Vec<str> = ["Eigenvectors are directions that are preserved.", "Eigenvalues are the scale factors along those directions.", "A matrix can have repeated eigenvalues."]
+    assert items == want
+    let quote = ""
+    for b in eigen.blocks {
+        if b.kind == mint.model.BlockType.Quote && quote.is_empty() { quote = b.text.clone() }
+    }
+    assert quote == "The eigenvectors of a matrix are the skeleton on which its behaviour hangs."
+    // Inline <em> and <code> text is kept, with spacing intact.
+    assert eigen.blocks[0].text.contains("matrix A is a non-zero vector v that")
+
+    let computing = section_named(source.sections, "Computing them")
+    let kinds: Vec<mint.model.BlockType> = [b.kind for b in computing.blocks]
+    let want_kinds: Vec<mint.model.BlockType> = [.Paragraph, .Heading, .Code, .Paragraph]
+    assert kinds == want_kinds
+    assert computing.blocks[1].text == "A worked example in code"
+    assert computing.blocks[1].level == .Some(3)
+    assert computing.blocks[2].text == "import numpy as np\n\nA = np.array([[2, 0], [0, 3]])\nvalues, vectors = np.linalg.eig(A)\nprint(values)  # [2. 3.]"
+}
+
+test "is kind html for local files and falls back to the body for tiny pages" {
+    let source = import_html("<html><body><nav>Menu</nav><div>Short note<br>with a break</div><footer>foot</footer></body></html>", .None, "note")?
+    assert source.kind == mint.model.SourceKind.Html
+    assert source.domain == .None
+    assert source.title == "note"
+    assert all_text(source.sections) == "Short note with a break"
+}
+
+test "truncates long headings to 60-char labels and keeps the full title" {
+    let heading = "A very long heading that keeps going and going well past the sixty character limit"
+    let source = import_html("<body><h2>$heading</h2><p>Body.</p></body>", .None, "x")?
+    assert char_count(source.sections[0].label) <= 60
+    assert source.sections[0].label.ends_with("…")
+    assert source.sections[0].title == .Some(heading)
+}
+
+test "throws when there is no text" {
+    assert html_error("<html><body><script>x()</script></body></html>", .None).contains("readable text")
+    assert html_error("<html><body></body></html>", .Some("https://a.example/")) == "Could not find any readable text on this page. If it needs you to sign in, or fills in as it loads, open it in the Browser tab and add it from there."
+}
+
+priv fn long_paragraph(topic: str) -> str {
+    "<p>$topic is discussed here at length, with enough words, commas, and detail that the scoring treats it as real content, which it is, because it goes on for a while.</p>"
+}
+
+test "the byline and title come from JSON-LD and meta tags before the page" {
+    let body = "<div class=\"post\">${long_paragraph("Topology")}${long_paragraph("Geometry")}${long_paragraph("Algebra")}${long_paragraph("Analysis")}</div>"
+    let ld = "<script type=\"application/ld+json\">{\"@context\": \"https://schema.org\", \"@type\": \"NewsArticle\", \"headline\": \"Shapes and spaces\", \"author\": [{\"name\": \"Emmy Noether\"}, {\"name\": \"Henri Poincaré\"}]}</script>"
+    let source = import_html("<html><head><title>Site | Section | Page</title>$ld</head><body>$body</body></html>", .Some("https://a.example/p"), "x")?
+    assert source.title == "Shapes and spaces"
+    assert source.author == .Some("Emmy Noether, Henri Poincaré")
+
+    let meta = "<meta property=\"og:title\" content=\"From Open Graph &amp;amp; more\"><meta name=\"dc.creator\" content=\"by Sofia Kovalevskaya\">"
+    let from_meta = import_html("<html><head><title>Other</title>$meta</head><body>$body</body></html>", .Some("https://a.example/p"), "x")?
+    assert from_meta.title == "From Open Graph & more"
+    assert from_meta.author == .Some("Sofia Kovalevskaya")
+}
+
+test "the page title loses the site name around it" {
+    let d = parse_html("<title>Understanding Eigenvalues | Math Notes Blog</title>")
+    // Two words are too few, and the site name alone is too short, so the whole title stays.
+    assert article_title(d) == "Understanding Eigenvalues | Math Notes Blog"
+    assert article_title(parse_html("<title>Physics / Mechanics</title>")) == "Mechanics"
+    assert article_title(parse_html("<title>Eigenvalues and eigenvectors explained simply - Math Notes Blog</title>")) == "Eigenvalues and eigenvectors explained simply"
+    assert article_title(parse_html("<title>News: A much longer headline about something</title>")) == "A much longer headline about something"
+    assert article_title(parse_html("<title>Hi</title><h1>The one heading of the page</h1>")) == "The one heading of the page"
+}
+
+test "a byline element in the page is found and kept out of the text" {
+    let body = "<div class=\"post\"><p class=\"author-line\">Written by <span itemprop=\"name\">Mary Somerville</span></p>${long_paragraph("Astronomy")}${long_paragraph("Physics")}${long_paragraph("Optics")}${long_paragraph("Mechanics")}</div>"
+    let source = import_html("<html><body>$body</body></html>", .None, "x")?
+    assert source.author == .Some("Mary Somerville")
+    assert !all_text(source.sections).contains("Written by")
+}
+
+test "comment sections, share widgets and hidden text are left out" {
+    let body = "<div class=\"content\">${long_paragraph("Rivers")}${long_paragraph("Lakes")}${long_paragraph("Seas")}${long_paragraph("Oceans")}<div class=\"share-tools\"><p>Share this on every network</p><ul><li><a href=\"/t\">Post it</a></li></ul></div><p style=\"display: none\">Secret text</p></div><div id=\"comments\" class=\"comment-list\"><p>First! This comment is long enough to be scored as a paragraph, surely.</p></div>"
+    let text = all_text(import_html("<html><body>$body</body></html>", .None, "x")?.sections)
+    assert text.contains("Rivers is discussed")
+    assert !text.contains("Share this")
+    assert !text.contains("Secret text")
+    assert !text.contains("First!")
+}
+
+test "tables, nested lists and quotes keep their shape" {
+    let sections = normalize_sections(html_fragment_to_raw_sections("<h2>Data</h2><table><caption>Results</caption><tr><th>Name</th><th>Score</th></tr><tr><td>Ada</td><td>10</td></tr></table><ul><li>One<ul><li>Nested</li></ul></li><li>Two <b>bold</b></li></ul><blockquote><p>First.</p><p>Second.</p></blockquote>"))
+    let texts: Vec<str> = [b.text.clone() for b in sections[0].blocks]
+    let want: Vec<str> = ["Results", "Name | Score", "Ada | 10", "One", "Nested", "Two bold", "First.", "Second."]
+    assert texts == want
+}
+
+test "pages decode with the charset they declare" {
+    assert sniff_html_charset(std.bytes.of_str("<head><meta charset=\"windows-1252\"><p>x</p>")) == .Some("windows-1252")
+    let latin: Vec<u8> = [0x3c, 0x6d, 0x65, 0x74, 0x61, 0x20, 0x63, 0x68, 0x61, 0x72, 0x73, 0x65, 0x74, 0x3d, 0x69, 0x73, 0x6f, 0x2d, 0x38, 0x38, 0x35, 0x39, 0x2d, 0x31, 0x3e, 0x63, 0x61, 0x66, 0xe9]
+    assert decode_html(latin, .None) == "<meta charset=iso-8859-1>café"
+    assert sniff_html_charset(std.bytes.of_str("<META http-equiv=\"Content-Type\" content=\"text/html; charset=Shift_JIS\">")) == .Some("Shift_JIS")
+    let utf16: Vec<u8> = [0xff, 0xfe, 0x68, 0x00, 0x69, 0x00, 0x3d, 0xd8, 0x00, 0xde]
+    assert decode_text(utf16, "utf-16le") == "hi\u{1f600}"
+    let bom: Vec<u8> = [0xef, 0xbb, 0xbf, 0x61]
+    assert decode_html(bom, .Some("utf-8")) == "a"
+    assert decode_html(latin, .Some("utf-8")).ends_with("caf\u{fffd}")
+}

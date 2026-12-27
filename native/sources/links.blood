@@ -1,0 +1,338 @@
+namespace mint.sources
+
+// Links people share point at a viewer page (a Google Doc in its editor, a paper's abstract, a
+// file on GitHub), and a viewer page has none of the document's text in it. Each kind has an
+// address that serves the document itself; this is where a shared link is turned into that
+// address (src/main/sources/links.ts). Below it, the links found in pasted text
+// (src/shared/links.ts).
+
+/// The most links one request takes: a pasted page of text must not start hundreds of imports.
+pub const MAX_LINKS: u64 = 25
+
+/// A service whose documents may need sharing before they can be read.
+@derive(std.Eq, Copy, Show)
+pub enum LinkService {
+    Google,
+    Dropbox,
+}
+
+@derive(std.Eq, Show)
+pub struct ResolvedLink {
+    /// The address to fetch.
+    pub fetch_url: str,
+    /// The link as given: what the source keeps, so "open the original" shows the page the
+    /// learner knows.
+    pub page_url: str,
+    /// Set when the document may need sharing before it can be read.
+    pub service: Option<LinkService> = .None,
+}
+
+priv const GOOGLE_PRIVATE: str = "This Google file is not shared by link. In Google, choose Share, then \"Anyone with the link\", or download the file and add it."
+
+priv const DROPBOX_PRIVATE: str = "This Dropbox file is not shared by link. Share it with \"Anyone with the link\", or download the file and add it."
+
+/// `^[\w-]{20,}$`.
+priv fn is_file_id(id: str) -> bool {
+    if id.len() < 20 {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !is_word_byte(b) && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn all_digits_text(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// The `gid` a spreadsheet link's fragment names (`#gid=42`).
+priv fn gid_in_fragment(fragment: Option<str>) -> Option<str> {
+    let .Some(f) = fragment else {
+        return .None
+    }
+    let .Some(at) = (try f.find("gid=")).ok() else {
+        return .None
+    }
+    let start = at + 4
+    let end = start
+    while end < f.len() && std.text.is_ascii_digit(f.byte(end)) {
+        end += 1
+    }
+    if end == start {
+        return .None
+    }
+    .Some(f[start..end].clone())
+}
+
+priv fn google_export(u: Url) -> Option<str> {
+    let host = u.host.clone()
+    let parts = u.segments()
+    if host == "docs.google.com" {
+        // /document/d/<id>/edit, and /document/u/0/d/<id>/edit for a signed-in link.
+        let .Some(at) = parts.find_index({ p => p == "d" }) else {
+            return .None
+        }
+        if at == 0 || at + 1 >= parts.len() || !is_file_id(parts[at + 1]) {
+            return .None
+        }
+        let base = "https://docs.google.com/${parts[0]}/d/${parts[at + 1]}"
+        if parts[0] == "document" {
+            return .Some("$base/export?format=docx")
+        }
+        if parts[0] == "presentation" {
+            return .Some("$base/export/pdf")
+        }
+        if parts[0] == "spreadsheets" {
+            // The sheet that is open, when the link names one.
+            let gid = u.param("gid") ?? gid_in_fragment(u.fragment) ?? ""
+            let suffix = if all_digits_text(gid) { "&gid=$gid" } else { "" }
+            return .Some("$base/export?format=csv$suffix")
+        }
+        return .None
+    }
+    if host == "drive.google.com" {
+        let id: Option<str> = if parts.len() >= 3 && parts[0] == "file" && parts[1] == "d" {
+            .Some(parts[2].clone())
+        } else if parts.len() >= 1 && (parts[0] == "open" || parts[0] == "uc") && !u.has_param("export") {
+            u.param("id")
+        } else {
+            .None
+        }
+        if id is .Some(i) && is_file_id(i) {
+            return .Some("https://drive.google.com/uc?export=download&id=$i")
+        }
+    }
+    .None
+}
+
+/// `^[0-9a-f]{20,}$`, any case.
+priv fn is_gist_id(id: str) -> bool {
+    if id.len() < 20 {
+        return false
+    }
+    for i in 0..id.len() {
+        if hex_value(id.byte(i)).is_none() {
+            return false
+        }
+    }
+    true
+}
+
+/// The address that serves the document behind a shared link (the link itself when it already
+/// is one).
+pub fn resolve_link(link: str) -> ResolvedLink {
+    let same = ResolvedLink { fetch_url: link.clone(), page_url: link.clone() }
+    let u = parse_url(link) catch {
+        BadUrl { .. } => return same,
+    }
+    let host = if u.host.starts_with("www.") { u.host[4..u.host.len()].clone() } else { u.host.clone() }
+    let parts = u.segments()
+
+    if google_export(u) is .Some(fetch) {
+        return ResolvedLink { fetch_url: fetch, page_url: link.clone(), service: .Some(.Google) }
+    }
+
+    // A paper's abstract page: the paper is the PDF.
+    if (host == "arxiv.org" || host == "export.arxiv.org") && parts.len() >= 2 && parts[0] == "abs" {
+        let rest: Vec<str> = parts.slice(1, parts.len())
+        return ResolvedLink { fetch_url: "https://arxiv.org/pdf/${std.text.join(rest, "/")}", page_url: link.clone() }
+    }
+
+    // A file shown on GitHub: the file is on the raw host.
+    if host == "github.com" && parts.len() >= 5 && parts[2] == "blob" {
+        let rest: Vec<str> = parts.slice(3, parts.len())
+        return ResolvedLink { fetch_url: "https://raw.githubusercontent.com/${parts[0]}/${parts[1]}/${std.text.join(rest, "/")}", page_url: link.clone() }
+    }
+    if host == "gist.github.com" && parts.len() == 2 && is_gist_id(parts[1]) {
+        return ResolvedLink { fetch_url: "https://gist.githubusercontent.com/${parts[0]}/${parts[1]}/raw", page_url: link.clone() }
+    }
+
+    // Dropbox shows a preview unless asked for the file.
+    if host == "dropbox.com" && u.has_param("dl") {
+        return ResolvedLink { fetch_url: u.with_param("dl", "1").href(), page_url: link.clone(), service: .Some(.Dropbox) }
+    }
+    same
+}
+
+/// A document that is not shared answers with a web page (a sign-in form, a warning) instead of
+/// the file. What to tell the learner, or `None` when the answer can be the file.
+pub fn sign_in_wall(resolved: ResolvedLink, looks_like_html: bool) -> Option<str> {
+    if !looks_like_html {
+        return .None
+    }
+    match resolved.service {
+        .Some(.Google) => .Some(GOOGLE_PRIVATE),
+        .Some(.Dropbox) => .Some(DROPBOX_PRIVATE),
+        .None => .None,
+    }
+}
+
+/// The same, for a refusal: a private Google file answers 401 or 403 before any page.
+pub fn refusal_message(resolved: ResolvedLink, message: str) -> Option<str> {
+    if resolved.service == .Some(.Google) && (message.contains("HTTP 401") || message.contains("HTTP 403")) {
+        return .Some(GOOGLE_PRIVATE)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Links in text
+// ---------------------------------------------------------------------------------------------
+
+/// Punctuation that ends a sentence or wraps a link, not the link itself.
+priv fn is_trailing(c: u32) -> bool {
+    c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?' || c == '\'' || c == '"' || c == '>' || c == ']' || c == '}' || c == 0xbb || c == 0x201d || c == 0x2019
+}
+
+priv fn strip_trailing(link: str) -> str {
+    let end = link.len()
+    while end > 0 {
+        let start = char_before(link, end)
+        let (c, _) = char_at(link, start)
+        if !is_trailing(c) {
+            break
+        }
+        end = start
+    }
+    link[0..end].clone()
+}
+
+priv fn count_byte(s: str, b: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == b {
+            n += 1
+        }
+    }
+    n
+}
+
+/// A closing bracket belongs to the link only when the link opens one ("…/Rust_(language)").
+priv fn trim_bracket(link: str) -> str {
+    let out = link.clone()
+    while out.ends_with(")") && count_byte(out, '(') < count_byte(out, ')') {
+        out = out[0..out.len() - 1].clone()
+    }
+    out
+}
+
+/// The link without what surrounds it, if it is a web address with a dotted host.
+priv fn clean_link(raw: str) -> Option<str> {
+    let link = raw.clone()
+    loop {
+        let next = trim_bracket(strip_trailing(link))
+        if next == link {
+            break
+        }
+        link = next
+    }
+    let u = parse_url(link) catch {
+        BadUrl { .. } => return .None,
+    }
+    if (u.scheme == "http" || u.scheme == "https") && u.host.contains(".") { .Some(link) } else { .None }
+}
+
+/// Whether a link may run through this character (`[^\s<>"'`,]`).
+priv fn link_char(c: u32) -> bool {
+    !is_space(c) && c != '<' && c != '>' && c != '"' && c != '\'' && c != '`' && c != ','
+}
+
+/// The web links in a piece of text, in order and without repeats: pasted one per line,
+/// separated by spaces or commas, or in the middle of a sentence.
+pub fn links_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lower = std.text.ascii_lower_str(text)
+    let at: u64 = 0
+    while at < text.len() {
+        let scheme: u64 = if std.text.matches_at(lower, at, "https://") { 8 } else if std.text.matches_at(lower, at, "http://") { 7 } else { 0 }
+        if scheme == 0 {
+            let (_, len) = char_at(text, at)
+            at += len
+            continue
+        }
+        let end = at + scheme
+        while end < text.len() {
+            let (c, len) = char_at(text, end)
+            if !link_char(c) {
+                break
+            }
+            end += len
+        }
+        if end == at + scheme {
+            at = end
+            continue
+        }
+        let raw: str = text[at..end].clone()
+        if clean_link(raw) is .Some(link) && !out.contains(link) {
+            out.push(link)
+        }
+        at = end
+    }
+    out
+}
+
+/// `^[\w-]+(\.[\w-]+)+([/?#].*)?$`: an address typed without its scheme.
+priv fn looks_like_bare_address(s: str) -> bool {
+    let end = s.len()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    let host: str = s[0..end].clone()
+    let labels = host.split(".")
+    if labels.len() < 2 {
+        return false
+    }
+    for l in labels {
+        if l.is_empty() {
+            return false
+        }
+        for i in 0..l.len() {
+            let b = l.byte(i)
+            if !is_word_byte(b) && b != '-' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// What a learner typed into a field for links. A lone address without its scheme
+/// ("arxiv.org/abs/1706.03762") counts too: that is how people type one.
+pub fn links_from_input(text: str) -> Vec<str> {
+    let found = links_in(text)
+    if !found.is_empty() {
+        return found
+    }
+    let bare = text.trim()
+    if bare.is_empty() {
+        return []
+    }
+    let at: u64 = 0
+    while at < bare.len() {
+        let (c, len) = char_at(bare, at)
+        if is_space(c) {
+            return []
+        }
+        at += len
+    }
+    if !looks_like_bare_address(bare) {
+        return []
+    }
+    if clean_link("https://$bare") is .Some(link) { [link] } else { [] }
+}

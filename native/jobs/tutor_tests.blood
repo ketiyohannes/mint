@@ -29,19 +29,85 @@ priv fn source_anchor() -> mint.model.Anchor {
     }
 }
 
-test "a main-chat reply streams a full explanation and offers only quizzes" {
+test "a main-chat reply streams a full explanation and offers a quiz, code or a diagram" {
     let thread = chat(mint.model.Anchor.General { context: .None }, [message("m1", .User, "What is a vector?")])
     let req = build_tutor_reply(vectors_class(), ReplyInput { thread, anchor_context: "", lesson: .None })
     assert req.purpose == "tutor-rung-4" && req.stream && req.effort == .Medium && req.schema == .None
     assert req.max_tokens == STREAM_MAX_TOKENS
     let system = req.system[0].text.clone()
     assert system.contains("## Explaining and the help ladder") && system.contains("## Wisdom")
-    assert system.contains("\n\nYou are the tutor in the class's main chat. The learner's materials are open in a viewer beside the chat.\nYou have tools you can OFFER as buttons (the learner clicks to run them); offer at most one per reply, and only when it would genuinely help practice:\n- [[offer:quiz|<focus>]] a short multiple-choice quiz on <focus> EXPLAIN LIKE A TEACHER.")
+    assert system.contains("\n\nYou are the tutor in the class's main chat. The learner's materials are open in a viewer beside the chat.\nYou have tools you can OFFER as buttons (the learner clicks to run them); offer at most one per reply, and only when it would genuinely help practice or see the idea:\n- [[offer:quiz|<focus>]] a short multiple-choice quiz on <focus>\n- [[offer:code|<focus>]] a small coding exercise on <focus> (only if the subject involves code, algorithms or computation)\n- [[offer:diagram|<what to draw>]] an interactive diagram EXPLAIN LIKE A TEACHER.")
     assert system.ends_with("End with one short question that checks understanding.\nIf the materials do not cover the question, say so in one sentence, then teach it anyway from general knowledge, labeled \"outside your materials\".")
-    for gone in ["[[offer:code", "[[offer:diagram", "HELP RUNG 1", "Coach", "file tools", "Read the files", "[[highlight:"] {
+    for gone in ["HELP RUNG 1", "Coach", "file tools", "Read the files", "[[highlight:"] {
         assert !system.contains(gone)
     }
     assert req.prompt.contains("\n\nGeneral question about the class.\n\nConversation so far:\nLearner: What is a vector?\n\nReply to the learner's last message now, following the help rung exactly.")
+}
+
+test "each help rung has its rule, its purpose and its effort" {
+    let thread = chat(source_anchor(), [message("m1", .User, "Why?")])
+    let rules = ["HELP RUNG 1 (POINTER). Do not explain and do not answer.", "HELP RUNG 2 (GUIDING QUESTION). Do not state the answer.", "HELP RUNG 3 (HINT). Give a partial hint"]
+    for i in 0..3 {
+        let rung: u8 = (i + 1).to_u8()
+        let req = build_tutor_reply(vectors_class(), ReplyInput { thread: thread.clone(), anchor_context: "", lesson: .None, rung })
+        assert req.purpose == "tutor-rung-$rung" && req.effort == .Low && req.stream
+        assert req.system[0].text.contains("next to what the learner is reading. ${rules[i]}")
+        assert !req.system[0].text.contains("EXPLAIN LIKE A TEACHER")
+    }
+    // Anything off the ladder is the full explanation.
+    let odd = build_tutor_reply(vectors_class(), ReplyInput { thread, anchor_context: "", lesson: .None, rung: 9 })
+    assert odd.purpose == "tutor-rung-4" && odd.effort == .Medium
+}
+
+priv fn tutor_demo_at(thread: mint.model.Thread, rung: u8) -> str {
+    decode_text(build_tutor_reply(vectors_class(), ReplyInput { thread: thread.clone(), anchor_context: "", lesson: .None, rung }).demo) ?? ""
+}
+
+test "the demo answer follows the rung: pointer, question, hint, then the full explanation" {
+    let thread = chat(source_anchor(), [message("m1", .User, "Why does it need a direction?")])
+    let cite = "[[cite:src_0123456789ab|Vectors|A vector has a length and]]"
+    assert tutor_demo_at(thread, 1) == "The answer is in the passage you highlighted $cite. Re-read the sentence right after it and look for the reason it gives."
+    assert tutor_demo_at(thread, 2) == "Look again at $cite. What does the author say happens, and what causes it? Try answering that in one sentence."
+    assert tutor_demo_at(thread, 3) == "Hint: focus on the cause-and-effect in $cite. The key is the relationship between the first idea and the second. Can you finish the thought?"
+    assert tutor_demo_at(thread, 4).starts_with("Here is the full explanation. The passage $cite says:")
+}
+
+priv fn tutor_diagram() -> mint.model.Explorable {
+    mint.model.Explorable {
+        id: "exp_1",
+        class_id: "class_1",
+        spec: mint.model.DiagramSpec {
+            engine: .P5,
+            title: "How a matrix stretches a vector",
+            code: "",
+            elements: [mint.model.DiagramElement { id: "vector", label: "vector", description: "The vector before the matrix acts." }],
+            params: [mint.model.DiagramParam { id: "angle", label: "Angle (degrees)", min: 0.0, max: 180.0, step: 1.0, value: 40.0 }],
+            caption: "",
+        },
+        prompt: "how a matrix stretches a vector",
+        kept: true,
+        repairs: 0,
+        created_at: "a",
+    }
+}
+
+test "a chat about a diagram part names its parts and sliders, and the demo points at them" {
+    let anchor = mint.model.Anchor.Diagram { explorable_id: "exp_1", element_id: "vector", label: "vector" }
+    let thread = chat(anchor, [message("m1", .User, "What is this?")])
+    let req = build_tutor_reply(vectors_class(), ReplyInput { thread, anchor_context: "", lesson: .None, explorable: .Some(tutor_diagram()) })
+    assert req.system[0].text.contains("\nThe learner is looking at the interactive diagram \"How a matrix stretches a vector\". Its parts: vector (vector). Its sliders: angle (Angle (degrees), 0 to 180, now 40).\nPoint at parts while you talk: put [[highlight:<elementId>]] right where you mention a part, and [[set:<paramId>=<value>]] where moving a slider helps. Use only the ids above.")
+    assert req.prompt.contains("The learner clicked the part \"vector\" (id vector) of the diagram \"How a matrix stretches a vector\". The vector before the matrix acts.")
+    assert decode_text(req.demo)? == "This part is vector. [[highlight:vector]] Watch it as the value changes. [[set:angle=180]] What do you notice about how it responds? Try predicting before you move the slider yourself."
+}
+
+test "a quick course without materials answers from the course mint wrote" {
+    let ctx = vectors_class()
+    ctx.meta.mode = .Some(.Quick)
+    ctx.materials = []
+    let thread = chat(mint.model.Anchor.General { context: .None }, [message("m1", .User, "Why?")])
+    let system = build_tutor_reply(ctx, ReplyInput { thread, anchor_context: "", lesson: .None }).system[0].text.clone()
+    assert system.contains("You are the tutor in the class's main chat. The course mint wrote for the learner is open beside the chat.")
+    assert system.ends_with("This class has no source materials, so answer from your own knowledge and from the course mint wrote.")
 }
 
 test "a reply about a highlighted passage quotes it with its surroundings" {
