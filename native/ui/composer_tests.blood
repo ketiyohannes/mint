@@ -1,0 +1,109 @@
+namespace mint.ui
+
+// The chat box's ways to add materials: the actions menu's file dialog, and the offer of links
+// found in what is being typed (`Composer.tsx`, flow.spec "A link pasted into the chat box").
+
+priv fn composer_bar(more: [str]) -> Vec<str> {
+    at(["root", "main", "workspace", "chat", "composer", "bar"], more)
+}
+
+/// Types `text` in the chat box, as the hosted view reports a change.
+priv fn composer_type(mut r: Rig, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    set_text(mut r.screen.text, COMPOSER_BOX, text)
+    send(mut r, Msg.Composer(.Changed))
+}
+
+priv fn composer_asked(url: str) -> bool needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.requests().any({ q => q.url == url })
+}
+
+test "Add materials… in the actions menu opens the file dialog" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = chat_rig()?
+        click(mut r, composer_bar(["tools", "actions"]))
+        assert r.screen.composer.menu == .Some(ACTIONS_MENU)
+        click(mut r, ["root", "main", "workspace", "chat", "body", "actions-menu", "frame", "panel", "add-materials"])
+        assert r.screen.composer.menu.is_none()
+        assert r.screen.reader.picking_files
+    }
+}
+
+test "a link typed in the box is offered as material, and adding it keeps the rest of the text" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = chat_rig()?
+        assert !shows(r, composer_bar(["links"]))
+        composer_type(mut r, "see https://example.com/a")
+        assert offered_links(r.screen) == ["https://example.com/a"]
+        expect_shown(r, composer_bar(["links", "text", "link"]))
+        assert offer_label("https://www.britannica.com/search?query=Linear%20algebra") == "britannica.com/search?query=Linear%20algebra"
+        click(mut r, composer_bar(["links", "add"]))
+        assert composer_asked("https://example.com/a")
+        assert r.screen.app.draft() == "see https://example.com/a"
+        assert text_value(r.screen.text, COMPOSER_BOX) == "see https://example.com/a"
+        assert r.screen.text.focus_want == COMPOSER_BOX
+        // Added once, it is not offered again in this chat.
+        assert !shows(r, composer_bar(["links"]))
+    }
+}
+
+test "a box that held only links is cleared once they are added" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = chat_rig()?
+        composer_type(mut r, "https://example.com/a https://example.com/b")
+        expect_shown(r, composer_bar(["links", "text", "more"]))
+        click(mut r, composer_bar(["links", "add"]))
+        assert composer_asked("https://example.com/a") && composer_asked("https://example.com/b")
+        assert r.screen.app.draft() == ""
+        assert text_value(r.screen.text, COMPOSER_BOX) == ""
+        assert !shows(r, composer_bar(["links"]))
+    }
+}
+
+test "Do not add puts the offer away for this chat only" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = chat_rig()?
+        let first = r.screen.app.open_thread_id.clone()
+        composer_type(mut r, "see https://example.com/a")
+        click(mut r, composer_bar(["links", "skip"]))
+        assert !shows(r, composer_bar(["links"]))
+        assert !composer_asked("https://example.com/a")
+        assert r.screen.app.draft() == "see https://example.com/a"
+        // Typed again in the same chat, it stays settled; a new link is offered.
+        composer_type(mut r, "")
+        composer_type(mut r, "see https://example.com/a")
+        assert !shows(r, composer_bar(["links"]))
+        composer_type(mut r, "see https://example.com/a and https://example.com/c")
+        assert offered_links(r.screen) == ["https://example.com/c"]
+        // Another chat offers it again.
+        composer_type(mut r, "")
+        app(mut r, .NewChat)
+        assert r.screen.app.open_thread_id != first
+        composer_type(mut r, "see https://example.com/a")
+        expect_shown(r, composer_bar(["links", "add"]))
+    }
+}
+
+test "a quick class offers no links, having no materials" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = rig()
+        app(mut r, .SetProvider(.Demo))
+        app(mut r, .Setup(.StartEmpty(.Quick)))
+        assert r.screen.app.open_class_index().is_some()
+        composer_type(mut r, "teach me https://example.com/a")
+        assert offered_links(r.screen).is_empty()
+        assert !shows(r, composer_bar(["links"]))
+    }
+}
+
+test "the link offer draws beside the Electron shot" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        put_folder()?
+        let r = rig()
+        app(mut r, .SetProvider(.Demo))
+        send(mut r, .FolderPicked(.Some(FOLDER)))
+        composer_type(mut r, "https://www.britannica.com/search?query=Linear%20algebra")
+        expect_shown(r, composer_bar(["links", "add"]))
+        let _ = shoot(mut r.screen, "composer-link")
+    }
+}
