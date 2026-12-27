@@ -1,25 +1,246 @@
 namespace mint.app
 
-// The Browser tab: the page each class shows. Owned by U12.
+// The Browser tab (`views/BrowserPanel.tsx`): a small web browser for research beside the class.
+// Its page is a web view the window loop drives (`mint.ui.browser_turn`); this file keeps what the
+// tab shows and what it asked the view to do, and adds the page that is showing to the class. The
+// last page of each class is kept in the interface state (`mint.browser.pages`), so the tab opens
+// there again. Owned by U12.
 
-@derive(std.Eq)
-pub enum BrowserMsg {
-    /// The open class's Browser tab shows this address, kept across restarts.
-    Navigate(str),
+pub const BROWSER_HOME: str = "https://www.google.com/"
+pub const BROWSER_PLACEHOLDER: str = "Search Google or type a URL"
+
+/// Where the view is, as it reports it.
+@derive(std.Eq, Show)
+pub struct BrowserPage {
+    pub url: str = "",
+    pub title: str = "",
+    pub loading: bool = false,
+    pub back: bool = false,
+    pub forward: bool = false,
 }
 
-@derive(std.Eq, Show, Copy)
-pub struct BrowserState {}
+/// What the window loop does to the view next, in order.
+@derive(std.Eq, Show)
+pub enum BrowserAction {
+    Load(str),
+    Back,
+    Forward,
+    Reload,
+    Stop,
+    /// Reads the page's HTML as it shows; the answer comes back as `PageRead` with this id.
+    Read(u64),
+}
+
+@derive(std.Eq, Show)
+pub enum BrowserMsg {
+    /// The address field's text as the learner types it.
+    SetDraft(str),
+    /// Goes to what the address field holds: an address, or a Google search.
+    Go,
+    /// Puts the address of the page that is showing back in the field.
+    CancelDraft,
+    Back,
+    Forward,
+    /// Reloads the page, or stops it while it loads.
+    Reload,
+    /// Searches Google for `query` in the Browser tab ("Search" on a selection).
+    Search(str),
+    /// Adds the page that is showing to the open class.
+    Add,
+    /// Where the view is now.
+    Shown(BrowserPage),
+    /// The page's HTML, read for `Add`; empty when it could not be read, so the address is fetched.
+    PageRead { id: u64, html: str },
+}
+
+@derive(std.Eq, Show)
+pub struct BrowserState {
+    pub page: BrowserPage = BrowserPage {},
+    /// What the learner is typing in the address field; `None` shows the page's address.
+    pub draft: Option<str> = .None,
+    pub pending: Vec<BrowserAction> = [],
+    /// The address being added to the class, from the press of "Add to class" until its import
+    /// ends.
+    pub adding: Option<str> = .None,
+    /// The id of the page read `Add` waits for.
+    pub read_id: u64 = 0,
+    /// Whether a view is made, and the window and class it was made for; the window loop's.
+    pub mounted: bool = false,
+    pub view_handle: u64 = 0,
+    pub view_class: Option<str> = .None,
+}
 
 priv fn update_browser(mut s: State, move m: BrowserMsg) {
     match move m {
-        .Navigate(url) => {
-            let .Some(class_id) = s.open_class_id.clone() else {
+        .SetDraft(text) => s.browser.draft = .Some(text),
+        .Go => {
+            let typed = std.mem.replace(mut s.browser.draft, .None) ?? s.browser.page.url.clone()
+            browser_load(mut s, browser_url(typed))
+        },
+        .CancelDraft => s.browser.draft = .None,
+        .Back => {
+            if s.browser.page.back {
+                s.browser.pending.push(.Back)
+            }
+        },
+        .Forward => {
+            if s.browser.page.forward {
+                s.browser.pending.push(.Forward)
+            }
+        },
+        .Reload => s.browser.pending.push(if s.browser.page.loading { .Stop } else { .Reload }),
+        .Search(query) => {
+            let q = query.trim()
+            if q.is_empty() {
+                return
+            }
+            // Always a search: a selection like "Node.js" or "3.14" looks like an address, but is not one.
+            browser_load(mut s, browser_search_url(q))
+            if !s.windows.panel_detached {
+                s.prefs.panel.open = true
+            }
+            update_shell(mut s, .ShowTab { pane: .First, tab: .Browser })
+        },
+        .Add => {
+            let url = s.browser.page.url.clone()
+            if s.browser.adding.is_some() || !browser_can_add(url) {
+                return
+            }
+            if s.open_class_id.is_none() {
                 error(mut s, NO_CLASS_MESSAGE)
                 return
             }
-            s.prefs.browser_pages.insert(class_id, url)
-            s.prefs_changed()
+            s.browser.adding = .Some(url)
+            s.browser.read_id += 1
+            s.browser.pending.push(.Read(s.browser.read_id))
+        },
+        .Shown(page) => {
+            if page.url != s.browser.page.url && browser_is_web(page.url) && s.browser.view_class is .Some(class_id) {
+                s.prefs.browser_pages.insert(class_id.clone(), page.url.clone())
+                s.prefs_changed()
+            }
+            s.browser.page = page
+        },
+        .PageRead { id, html } => {
+            if id != s.browser.read_id {
+                return
+            }
+            let .Some(url) = s.browser.adding.clone() else {
+                return
+            }
+            // Read from what is showing, so a page behind a sign-in or built by scripts comes in as
+            // it is seen; `AddPage` fetches the address when there is no HTML.
+            s.inbox.push(.Imports(.AddPage { url, html }))
         },
     }
+}
+
+/// Asks the view to load `url`; the field shows it until the view reports where it is.
+priv fn browser_load(mut s: State, url: str) {
+    s.browser.draft = .None
+    s.browser.page.url = url.clone()
+    s.browser.pending.push(.Load(url.clone()))
+}
+
+/// The page the Browser tab of `class_id` opens on: the last one it showed, else Google.
+pub fn browser_start_page(s: State, class_id: str) -> str {
+    if s.prefs.browser_pages.get_cloned(class_id) is .Some(url) && browser_is_web(url) { url } else { BROWSER_HOME }
+}
+
+/// The import of a page `Add` started finished: `title` is the new source's, `None` when it failed
+/// (the import said why).
+pub fn browser_import_done(mut s: State, task: Option<ImportTask>, title: Option<str>) {
+    let .Some(adding) = s.browser.adding.clone() else {
+        return
+    }
+    let .Some(t) = task else {
+        return
+    }
+    let .Page { url, .. } = t.target else {
+        return
+    }
+    if url != adding.trim() {
+        return
+    }
+    s.browser.adding = .None
+    if title is .Some(name) {
+        info(mut s, "Added \"$name\" to your sources.")
+    }
+}
+
+/// Whether `url` is a web address.
+pub fn browser_is_web(url: str) -> bool {
+    let start = std.text.ascii_lower_str(url[0..std.num.min(url.len(), 8)].clone())
+    start.starts_with("http://") || start.starts_with("https://")
+}
+
+/// Whether the page at `url` can be added: a web page that is not a Google search.
+pub fn browser_can_add(url: str) -> bool {
+    if !browser_is_web(url) {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(url)
+    let prefix = "https://www.google."
+    if !lower.starts_with(prefix) {
+        return true
+    }
+    let rest = lower[prefix.len()..lower.len()].clone()
+    // `https://www.google.<tld>/` and its searches are Google's own pages.
+    let slash = rest.find("/") ?? rest.len()
+    if slash == rest.len() {
+        return true
+    }
+    let path = rest[slash + 1..rest.len()]
+    !(path.is_empty() || path.starts_with("search"))
+}
+
+pub fn browser_search_url(query: str) -> str {
+    let out = "https://www.google.com/search?q="
+    std.enc.push_percent(mut out, query.trim(), .Component)
+    out
+}
+
+/// What was typed, as an address: a web address as it is, a bare domain over HTTPS, anything else
+/// a Google search (`toUrl`).
+pub fn browser_url(input: str) -> str {
+    let t = input.trim()
+    if t.is_empty() {
+        return BROWSER_HOME
+    }
+    if browser_is_web(t) {
+        return t
+    }
+    if browser_bare_domain(t) {
+        return "https://$t"
+    }
+    browser_search_url(t)
+}
+
+/// `^[\w-]+(\.[\w-]+)+(\/\S*)?$`: labels of word characters and dashes joined by dots, then
+/// optionally a path without spaces.
+priv fn browser_bare_domain(t: str) -> bool {
+    let host_end = t.find("/") ?? t.len()
+    let host = t[0..host_end].clone()
+    let path = t[host_end..t.len()].clone()
+    for c in path.chars() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            return false
+        }
+    }
+    let labels = host.split(".")
+    if labels.len() < 2 {
+        return false
+    }
+    for label in labels {
+        if label.is_empty() {
+            return false
+        }
+        for c in label.chars() {
+            let word = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+            if !word {
+                return false
+            }
+        }
+    }
+    true
 }

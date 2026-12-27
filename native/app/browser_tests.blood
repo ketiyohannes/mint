@@ -1,0 +1,152 @@
+namespace mint.app
+
+// The Browser tab's state (`BrowserPanel.tsx`): what the address field turns into, back and
+// forward, reload or stop, the last page of each class, and adding the page that shows as a
+// source. The web view itself is driven in `ui/browser_page_tests.blood`.
+
+priv const BROWSER_PAGE: str = "https://members.example/lesson/3"
+
+/// A booted app with no class: actions before boot wait for it.
+priv fn browser_state() -> State {
+    let s = State.new(at(NOW))
+    s.booted = true
+    s
+}
+
+priv fn browser_page_at(url: str, back: bool, forward: bool, loading: bool) -> BrowserPage {
+    BrowserPage { url: url.clone(), title: "Lesson 3", loading, back, forward }
+}
+
+test "what is typed becomes an address or a Google search" {
+    assert browser_url("") == BROWSER_HOME
+    assert browser_url("  https://example.com/a b  ") == "https://example.com/a b"
+    assert browser_url("HTTP://Example.com") == "HTTP://Example.com"
+    assert browser_url("en.wikipedia.org/wiki/Eigenvalue") == "https://en.wikipedia.org/wiki/Eigenvalue"
+    assert browser_url("my-site.co.uk") == "https://my-site.co.uk"
+    assert browser_url("eigen vectors") == "https://www.google.com/search?q=eigen%20vectors"
+    assert browser_url("localhost") == "https://www.google.com/search?q=localhost"
+    assert browser_url("a.b/c d") == "https://www.google.com/search?q=a.b%2Fc%20d"
+    assert browser_search_url(" Node.js ") == "https://www.google.com/search?q=Node.js"
+}
+
+test "only web pages that are not Google's own can be added" {
+    assert browser_can_add(BROWSER_PAGE)
+    assert browser_can_add("https://www.google.com/maps/place/x")
+    assert !browser_can_add("https://www.google.com/")
+    assert !browser_can_add("https://www.google.co.uk/search?q=x")
+    assert !browser_can_add("about:blank")
+    assert !browser_can_add("file:///etc/hosts")
+    assert browser_is_web("HTTPS://x.example") && !browser_is_web("data:text/html,x")
+}
+
+test "back and forward go only where the page can go, and reload stops a loading page" {
+    let s = browser_state()
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, .Browser(.Back), mut cmds)
+    update(mut s, .Browser(.Forward), mut cmds)
+    assert s.browser.pending.is_empty()
+
+    update(mut s, .Browser(.Shown(browser_page_at(BROWSER_PAGE, true, false, false))), mut cmds)
+    update(mut s, .Browser(.Back), mut cmds)
+    update(mut s, .Browser(.Forward), mut cmds)
+    assert s.browser.pending == [BrowserAction.Back]
+
+    update(mut s, .Browser(.Shown(browser_page_at(BROWSER_PAGE, true, true, true))), mut cmds)
+    update(mut s, .Browser(.Forward), mut cmds)
+    update(mut s, .Browser(.Reload), mut cmds)
+    update(mut s, .Browser(.Shown(browser_page_at(BROWSER_PAGE, true, true, false))), mut cmds)
+    update(mut s, .Browser(.Reload), mut cmds)
+    assert s.browser.pending == [BrowserAction.Back, BrowserAction.Forward, BrowserAction.Stop, BrowserAction.Reload]
+}
+
+test "the address field goes where it is told, and Escape puts the page back" {
+    let s = browser_state()
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    update(mut s, .Browser(.Shown(browser_page_at(BROWSER_PAGE, false, false, false))), mut cmds)
+    update(mut s, .Browser(.SetDraft("eigen")), mut cmds)
+    assert s.browser.draft == .Some("eigen")
+    update(mut s, .Browser(.CancelDraft), mut cmds)
+    assert s.browser.draft.is_none()
+    update(mut s, .Browser(.SetDraft("en.wikipedia.org/wiki/Matrix")), mut cmds)
+    update(mut s, .Browser(.Go), mut cmds)
+    assert s.browser.draft.is_none()
+    assert s.browser.page.url == "https://en.wikipedia.org/wiki/Matrix"
+    assert s.browser.pending == [BrowserAction.Load("https://en.wikipedia.org/wiki/Matrix")]
+}
+
+test "a search opens the Browser tab on Google's results" {
+    let s = browser_state()
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    s.prefs.panel.open = false
+    update(mut s, .Browser(.Search("   ")), mut cmds)
+    assert s.browser.pending.is_empty()
+    update(mut s, .Browser(.Search("3.14")), mut cmds)
+    assert s.browser.pending == [BrowserAction.Load("https://www.google.com/search?q=3.14")]
+    assert s.prefs.panel.open && s.prefs.panel.tab == .Browser
+}
+
+test "each class's tab opens again on its last page" {
+    let s = browser_state()
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    assert browser_start_page(s, "class_a") == BROWSER_HOME
+    s.browser.view_class = .Some("class_a")
+    update(mut s, .Browser(.Shown(browser_page_at(BROWSER_PAGE, false, false, false))), mut cmds)
+    assert browser_start_page(s, "class_a") == BROWSER_PAGE
+    assert browser_start_page(s, "class_b") == BROWSER_HOME
+    // Pages that are not on the web are not kept.
+    update(mut s, .Browser(.Shown(browser_page_at("about:blank", false, false, false))), mut cmds)
+    assert browser_start_page(s, "class_a") == BROWSER_PAGE
+}
+
+test "the page that shows is added as a source, read as it is seen" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    let article = provide { std.sys.SystemFs } { imports_article_page() }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        imports_unknown_is_404()
+        let d = imports_open_class_driver()
+        let before = class_of(d).state.sources.len()
+
+        // Google's page cannot be added.
+        d.send(.Browser(.Shown(browser_page_at(BROWSER_HOME, false, false, false))))
+        d.send(.Browser(.Add))
+        assert d.state.browser.adding.is_none() && d.state.browser.pending.is_empty()
+
+        d.send(.Browser(.Shown(browser_page_at(BROWSER_PAGE, false, false, false))))
+        d.send(.Browser(.Add))
+        assert d.state.browser.adding == .Some(BROWSER_PAGE)
+        assert d.state.browser.pending == [BrowserAction.Read(1)]
+        // Pressed again while it is added: nothing more.
+        d.send(.Browser(.Add))
+        assert d.state.browser.pending.len() == 1
+
+        // An answer to an older read is ignored.
+        d.send(.Browser(.PageRead { id: 0, html: article.clone() }))
+        assert class_of(d).state.sources.len() == before
+        let asked = http.ClientStubCtrl.request_count()
+        d.send(.Browser(.PageRead { id: 1, html: article }))
+        // Nothing answers at this address: the source came from what the tab showed.
+        assert http.ClientStubCtrl.request_count() == asked
+        let c = class_of(d)
+        assert c.state.sources.len() == before + 1
+        assert c.state.sources[before].url == .Some(BROWSER_PAGE)
+        assert d.state.browser.adding.is_none()
+        assert imports_toast_texts(d).any({ t => t == "Added \"${c.state.sources[before].title}\" to your sources." })
+    }
+}
+
+test "a page that cannot be added stops the spinner and says why" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        imports_unknown_is_404()
+        let d = imports_open_class_driver()
+        d.send(.Browser(.Shown(browser_page_at(BROWSER_PAGE, false, false, false))))
+        d.send(.Browser(.Add))
+        // Too big to read in the tab: the address is fetched, and nothing answers there.
+        d.send(.Browser(.PageRead { id: 1, html: "" }))
+        assert d.state.browser.adding.is_none()
+        assert !imports_toast_texts(d).is_empty()
+        assert !imports_toast_texts(d).any({ t => t.starts_with("Added ") })
+    }
+}
