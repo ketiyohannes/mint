@@ -7,9 +7,6 @@ namespace mint.ui
 // what is being typed. `composer_sync` puts the draft back in the box when the app changed it
 // (a send cleared it, Try again restored it, another chat opened), and `chat_turn` runs it with
 // the bottom-follow of the messages once a window turn.
-//
-// Composer messages carry no `ui.Cmds`, so app messages they start go through `app_now`, which
-// keeps the app's timers for its next update.
 
 /// The composer's text box: its key in `TextLocal` and on screen (`composer/bar/input`).
 pub const COMPOSER_BOX: str = "input"
@@ -96,7 +93,7 @@ pub enum ComposerMsg {
 pub const ACTIONS_MENU: str = "actions"
 pub const MODELS_MENU: str = "models"
 
-priv fn update_composer(mut s: Screen, move m: ComposerMsg) {
+priv fn update_composer(mut s: Screen, move m: ComposerMsg, mut cmds: ui.Cmds<Msg>) {
     match move m {
         .OpenSlash => {
             s.composer.slash = .Some(0)
@@ -115,7 +112,7 @@ priv fn update_composer(mut s: Screen, move m: ComposerMsg) {
             let shown = slash_shown(s)
             if !shown.is_empty() {
                 let at = std.num.min(s.composer.slash ?? 0, shown.len() - 1)
-                complete(mut s, shown[at].command)
+                complete(mut s, shown[at].command, mut cmds)
             }
         },
         .CloseSlash => {
@@ -128,14 +125,14 @@ priv fn update_composer(mut s: Screen, move m: ComposerMsg) {
             s.composer.slash_off = false
             s.composer.shown = composer_key(s)
             if text != s.app.draft() {
-                app_now(mut s, .SetDraft(text))
+                app_update(mut s, .SetDraft(text), mut cmds)
             }
         },
-        .Submit => submit(mut s),
-        .Complete(command) => complete(mut s, command),
+        .Submit => submit(mut s, mut cmds),
+        .Complete(command) => complete(mut s, command, mut cmds),
         .Recall => {
             if text_value(s.text, COMPOSER_BOX).is_empty() && s.app.recall() is .Some(text) {
-                put_draft(mut s, text)
+                put_draft(mut s, text, mut cmds)
             }
         },
         .Escape => {
@@ -143,22 +140,22 @@ priv fn update_composer(mut s: Screen, move m: ComposerMsg) {
                 s.composer.slash = .None
                 s.composer.slash_off = true
             } else if s.app.open_chat_busy() {
-                app_now(mut s, .Stop)
+                app_update(mut s, .Stop, mut cmds)
             }
         },
         .Insert(text) => {
             s.composer.menu = .None
-            put_draft(mut s, text)
+            put_draft(mut s, text, mut cmds)
             focus_box(mut s.text, COMPOSER_BOX)
         },
         .Action(text) => {
             s.composer.menu = .None
             if text.ends_with(" ") {
-                put_draft(mut s, text)
+                put_draft(mut s, text, mut cmds)
                 focus_box(mut s.text, COMPOSER_BOX)
             } else if !s.app.open_chat_busy() {
                 s.composer.follow = true
-                app_now(mut s, .Send(text))
+                app_update(mut s, .Send(text), mut cmds)
             }
         },
         .OpenMenu(key) => {
@@ -166,7 +163,7 @@ priv fn update_composer(mut s: Screen, move m: ComposerMsg) {
                 s.composer.custom_model = .None
                 let p = s.app.settings.provider
                 if p != .Demo && model_options(s.app, p).is_empty() {
-                    app_now(mut s, .Models(.Refresh(p)))
+                    app_update(mut s, .Models(.Refresh(p)), mut cmds)
                 }
             }
             s.composer.menu = .Some(key)
@@ -180,7 +177,7 @@ priv fn update_composer(mut s: Screen, move m: ComposerMsg) {
         .UseModel => {
             if std.mem.replace(mut s.composer.custom_model, .None) is .Some(id) {
                 s.composer.menu = .None
-                app_now(mut s, model_msg(s.app.settings.provider, id))
+                app_update(mut s, model_msg(s.app.settings.provider, id), mut cmds)
             }
         },
         .Tab { message_id, index } => s.composer.tabs.insert(message_id, index),
@@ -200,7 +197,7 @@ priv fn update_composer(mut s: Screen, move m: ComposerMsg) {
         .Jump => s.composer.follow = true,
         .Run(app_msg) => {
             s.composer.menu = .None
-            app_now(mut s, move app_msg)
+            app_update(mut s, move app_msg, mut cmds)
         },
         .ToSettings => {
             s.composer.menu = .None
@@ -214,23 +211,9 @@ priv fn composer_key(s: Screen) -> str {
     mint.model.draft_key_of(s.app.open_class_id.clone() ?? "", s.app.open_thread_id)
 }
 
-/// Hands `m` to the app from a composer message. Its timers (the drafts' write, a toast's
-/// dismissal) wait for the app's next update, which sends them on.
-priv fn app_now(mut s: Screen, move m: mint.app.Msg) {
-    let inner: ui.Cmds<mint.app.Msg> = ui.Cmds.new()
-    mint.app.update(mut s.app, move m, mut inner)
-    while inner.pop() is .Some(e) {
-        match move e {
-            .After { delay_ns, msg } => s.app.after((delay_ns / 1000000).to_i64(), msg),
-            .Send { msg } => s.app.after(0, msg),
-            _ => {},
-        }
-    }
-}
-
 /// Makes `text` the open chat's draft and the box's text.
-priv fn put_draft(mut s: Screen, text: str) {
-    app_now(mut s, .SetDraft(text.clone()))
+priv fn put_draft(mut s: Screen, text: str, mut cmds: ui.Cmds<Msg>) {
+    app_update(mut s, .SetDraft(text.clone()), mut cmds)
     composer_sync(mut s)
 }
 
@@ -254,11 +237,11 @@ pub fn composer_sync(mut s: Screen) {
     }
 }
 
-priv fn submit(mut s: Screen) {
+priv fn submit(mut s: Screen, mut cmds: ui.Cmds<Msg>) {
     let shown = slash_shown(s)
     if !shown.is_empty() {
         let at = std.num.min(s.composer.slash ?? 0, shown.len() - 1)
-        complete(mut s, shown[at].command)
+        complete(mut s, shown[at].command, mut cmds)
         return
     }
     if s.app.draft().trim().is_empty() && s.app.quote().is_none() {
@@ -272,20 +255,20 @@ priv fn submit(mut s: Screen) {
     if s.app.open_class_index() is .Some(ci) && s.app.loaded[ci].meta.class_mode() == .Quick && s.app.loaded[ci].state.quick_course.is_none() {
         let request = s.app.draft().trim()
         if !request.is_empty() {
-            app_now(mut s, .SetDraft(""))
-            app_now(mut s, .Quick(.Start { request, minutes: s.composer.minutes }))
+            app_update(mut s, .SetDraft(""), mut cmds)
+            app_update(mut s, .Quick(.Start { request, minutes: s.composer.minutes }), mut cmds)
             composer_sync(mut s)
             focus_box(mut s.text, COMPOSER_BOX)
             return
         }
     }
-    app_now(mut s, .Threads(.SendDraft))
+    app_update(mut s, .Threads(.SendDraft), mut cmds)
     composer_sync(mut s)
     focus_box(mut s.text, COMPOSER_BOX)
 }
 
-priv fn complete(mut s: Screen, command: mint.model.ChatCommand) {
-    put_draft(mut s, "/${slash_word(command)} ")
+priv fn complete(mut s: Screen, command: mint.model.ChatCommand, mut cmds: ui.Cmds<Msg>) {
+    put_draft(mut s, "/${slash_word(command)} ", mut cmds)
     s.composer.slash = .Some(0)
     focus_box(mut s.text, COMPOSER_BOX)
 }
