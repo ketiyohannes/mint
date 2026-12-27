@@ -1,3 +1,379 @@
 namespace mint.ui
 
-// The bar over selected text. Owned by U7.
+// The bar over selected text (Popovers.tsx `SelectionToolbar`, ChatView.tsx's and
+// QuickCoursePanel.tsx's floating asks): ink on paper inverted, centred above the selection with
+// an 8-point gap, below it when there is no room, always on screen.
+//
+// What it offers depends on where the text was selected:
+//   a source, in the reader or on a PDF page: Chat, Side chat, Note, Highlight, Diagram, Term, Search
+//   a tutor reply in the chat: Chat (quoted, source "Tutor") and Side chat (a follow-up on it)
+//   a reply in a side chat: Ask about this (a side chat on that reply)
+//   the quick course: Ask in chat
+// The bar follows a reply that scrolls and goes when a source scrolls, as the original does.
+//
+// Paths: `root/marks/bar/at/bar` holds the buttons `sel-chat`, `sel-ask`, `sel-note`,
+// `sel-highlight`, `sel-diagram`, `sel-term`, `sel-search`, or `quote-in-chat` and
+// `ask-followup`, or `ask-followup` alone, or `course-quote`.
+
+/// How much of a selection a quote in the chat keeps (ChatView.tsx).
+priv const BAR_QUOTE: u64 = 600
+/// How much of a passage the diagram request and the web search take.
+priv const BAR_DIAGRAM_QUOTE: u64 = 300
+priv const BAR_SEARCH_QUOTE: u64 = 200
+/// The bar's height, and its gap to the selection and the window's edge.
+priv const BAR_H: f32 = 36.0
+priv const BAR_GAP: f32 = 8.0
+/// The bar goes below the selection when there is less than this above it (the window's head).
+priv const BAR_TOP_ROOM: f32 = 56.0
+
+/// Where the bar points: the selection's place on screen, for the selection `key`. `scroller`
+/// is the scroll the selection sits in; `follow` says whether the bar moves with it or goes.
+@derive(std.Eq)
+pub struct BarAt {
+    pub key: str,
+    pub rect: ui.Rect,
+    pub scroller: Option<ui.Id> = .None,
+    pub at: f32 = 0.0,
+    pub follow: bool = false,
+}
+
+/// A button of the bar.
+@derive(std.Eq, Copy, Show)
+pub enum BarAction {
+    Chat,
+    Side,
+    Note,
+    Highlight,
+    Diagram,
+    Term,
+    Search,
+    /// Ask about a passage of a side chat's reply, in a side chat of its own.
+    Follow,
+    /// Quote a passage of the quick course in the chat.
+    CourseQuote,
+}
+
+/// What the selected text is.
+@derive(std.Eq)
+pub enum BarKind {
+    /// A passage of a source, as an anchor on it.
+    Source(mint.model.Anchor),
+    /// A passage of a tutor reply in the open chat.
+    Reply { thread_id: str, message_id: str, quote: str },
+    /// A passage of a reply in the open side chat.
+    Follow { thread_id: str, message_id: str, quote: str },
+    /// A passage of the quick course, with where it is from.
+    Course { quote: str, source: str },
+}
+
+/// What the selection is, when there is one to act on.
+pub fn bar_kind(s: Screen) -> Option<BarKind> {
+    if s.sticky.page_sel is .Some(sel) && !sel.dragging && sel.anchor is .Some(a) {
+        return .Some(.Source(a.clone()))
+    }
+    let r = s.text.selection.clone()?
+    if r.block_id.starts_with("msg/") {
+        let mid = r.block_id["msg/".len()..r.block_id.len()].clone()
+        let t = s.app.open_thread()?
+        let m = t.messages.find({ x => x.id == mid })?
+        let quote = marks_squash(selection_quote(rich_block_text(m.text), r), BAR_QUOTE)
+        return if quote.is_empty() { .None } else { .Some(.Reply { thread_id: t.id.clone(), message_id: mid, quote }) }
+    }
+    if r.block_id.starts_with("side/") {
+        let mid = r.block_id["side/".len()..r.block_id.len()].clone()
+        let thread_id = marks_open_thread(s)?
+        let d = marks_class(s)?
+        let t = d.state.threads.find({ x => x.id == thread_id })?
+        let m = t.messages.find({ x => x.id == mid })?
+        let quote = marks_squash(selection_quote(rich_block_text(m.text), r), BAR_QUOTE)
+        return if quote.is_empty() { .None } else { .Some(.Follow { thread_id, message_id: mid, quote }) }
+    }
+    let d = marks_class(s)?
+    if r.block_id.starts_with("course/") {
+        let course = d.state.quick_course.clone()?
+        for sec in course.sections {
+            if course_block_id(sec.id) == r.block_id && sec.body is .Some(body) {
+                let quote = marks_squash(selection_quote(rich_block_text(body), r), BAR_QUOTE)
+                let source = if sec.title.is_empty() { course.title.clone() } else { "${course.title} · ${sec.title}" }
+                return if quote.is_empty() { .None } else { .Some(.Course { quote, source }) }
+            }
+        }
+        return .None
+    }
+    let i = mint.app.shown_source(s.app, d)?
+    let doc = d.materials[i].doc.clone()
+    for sec in doc.sections {
+        for b in sec.blocks {
+            if b.id == r.block_id {
+                let shown = rich_block_text(source_markdown(b))
+                let quote = marks_squash(selection_quote(shown, r), mint.learning.MAX_QUOTE)
+                if quote.is_empty() {
+                    return .None
+                }
+                let range = mint.model.TextRange { block_id: b.id.clone(), start: marks_units_in_block(b.text, r.start), end: marks_units_in_block(b.text, r.end) }
+                return .Some(.Source(.Source { source_id: doc.meta.id.clone(), section_label: sec.label.clone(), ranges: [range], quote }))
+            }
+        }
+    }
+    .None
+}
+
+/// The selection's own key, so the bar is placed once per selection.
+priv fn bar_key(s: Screen) -> Option<str> {
+    if s.sticky.page_sel is .Some(sel) && !sel.dragging && sel.anchor.is_some() {
+        return .Some("page/${sel.source_id}/${sel.page}/${sel.seq}")
+    }
+    if s.text.dragging {
+        return .None
+    }
+    let r = s.text.selection.clone()?
+    .Some("${r.block_id}/${r.start}/${r.end}")
+}
+
+/// The scroll a selection in block `block_id` sits in, and whether the bar moves with it.
+priv fn bar_scroller(scene: ui.Scene<Msg>, block_id: str) -> (Option<ui.Id>, bool) {
+    if block_id.starts_with("msg/") {
+        return (.Some(messages_id()), true)
+    }
+    if block_id.starts_with("side/") {
+        return (.Some(side_body_id()), true)
+    }
+    if block_id.starts_with("course/") {
+        return (.Some(course_scroll_id()), true)
+    }
+    if block_id.starts_with("page/") {
+        return (sources_page_in(scene).map({ move p => p.child("body").child("pdf").child("pages") }), false)
+    }
+    (sources_page_in(scene).map({ move p => p.child("body").child("reader") }), false)
+}
+
+/// Places the bar for a new selection, moves it with a reply that scrolls, and puts it away with
+/// a source that scrolls or a selection that went.
+priv fn bar_turn(scene: ui.Scene<Msg>, mut s: Screen, mut out: MarksTurn) {
+    let .Some(key) = bar_key(s) else {
+        if s.sticky.bar.is_some() && !s.text.dragging {
+            s.sticky.bar = .None
+            out.redraw = true
+        }
+        return
+    }
+    let fresh = if s.sticky.bar is .Some(b) { b.key != key } else { true }
+    if fresh {
+        let rect: Option<ui.Rect> = if key.starts_with("page/") { page_sel_rect(scene, s) } else { .None }
+        let place = rect ?? ui.Rect.new(s.sticky.pointer.0, s.sticky.pointer.1 - 11.0, 0.0, 22.0)
+        let (scroller, follow) = bar_scroller(scene, key)
+        let at = if scroller is .Some(id) { scene.scroll_of(id) } else { 0.0 }
+        s.sticky.bar = .Some(BarAt { key, rect: place, scroller, at, follow })
+        out.redraw = true
+        return
+    }
+    let .Some(b) = s.sticky.bar.clone() else {
+        return
+    }
+    let .Some(id) = b.scroller else {
+        return
+    }
+    let now = scene.scroll_of(id)
+    if std.f32.abs(now - b.at) <= 0.5 {
+        return
+    }
+    out.redraw = true
+    if b.follow {
+        s.sticky.bar = .Some(BarAt { rect: ui.Rect.new(b.rect.x, b.rect.y - (now - b.at), b.rect.w, b.rect.h), at: now, ..b })
+    } else {
+        // The bar is placed on the screen, not in the text: it would stay behind.
+        s.sticky.bar = .None
+        s.sticky.page_sel = .None
+        update_text(mut s, .ClearSelection)
+    }
+}
+
+/// The page selection's place in the window: its line boxes over the page as last laid out.
+priv fn page_sel_rect(scene: ui.Scene<Msg>, s: Screen) -> Option<ui.Rect> {
+    let sel = s.sticky.page_sel.clone()?
+    let page = sources_page_in(scene)?
+    let r = scene.rect_of(page.child("body").child("pdf").child("pages").child("list").index(sel.page - 1).child("page"))?
+    let first = sel.boxes.get_view(0)?
+    let x0 = first.x
+    let y0 = first.y
+    let x1 = first.x + first.w
+    let y1 = first.y + first.h
+    for b in sel.boxes {
+        x0 = std.num.min(x0, b.x)
+        y0 = std.num.min(y0, b.y)
+        x1 = std.num.max(x1, b.x + b.w)
+        y1 = std.num.max(y1, b.y + b.h)
+    }
+    .Some(ui.Rect.new(r.x + x0 * r.w, r.y + y0 * r.h, (x1 - x0) * r.w, (y1 - y0) * r.h))
+}
+
+/// The term a selection names: itself when it is short, without closing punctuation.
+pub fn term_of(quote: str) -> str {
+    let n: u64 = 0
+    for _ in quote.chars() {
+        n += 1
+    }
+    if n > 60 {
+        return ""
+    }
+    let t = quote.trim()
+    while t.len() > 0 {
+        let b = t.byte(t.len() - 1)
+        if b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' {
+            t = t[0..t.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    t
+}
+
+/// The address of a web search for `query` (BrowserPanel.tsx `searchUrl`).
+pub fn search_url(query: str) -> str {
+    let out = "https://www.google.com/search?q="
+    std.url.encode_component(mut out, query.trim())
+    out
+}
+
+/// Drops the selection the bar was for.
+priv fn clear_selection(mut s: Screen) {
+    s.sticky.bar = .None
+    s.sticky.page_sel = .None
+    update_text(mut s, .ClearSelection)
+}
+
+/// The title of source `source_id` with a section label, as a quote's source line.
+priv fn source_line(s: Screen, source_id: str, section: str) -> str {
+    let title = if marks_class(s) is .Some(d) && d.materials.find({ m => m.doc.meta.id == source_id }) is .Some(m) { m.doc.meta.title.clone() } else { "Source" }
+    if section.trim().is_empty() { title } else { "$title · $section" }
+}
+
+priv fn bar_action(mut s: Screen, action: BarAction, mut cmds: ui.Cmds<Msg>) {
+    let .Some(kind) = bar_kind(s) else {
+        clear_selection(mut s)
+        return
+    }
+    let rect: Option<ui.Rect> = if s.sticky.bar is .Some(b) { .Some(b.rect) } else { pointer_rect(s) }
+    match kind {
+        .Source(anchor) => {
+            let .Source { source_id, section_label, quote, .. } = anchor.clone() else {
+                return
+            }
+            match action {
+                .Chat => {
+                    clear_selection(mut s)
+                    app_update(mut s, .Threads(.Quote { text: quote, source: source_line(s, source_id, section_label) }), mut cmds)
+                },
+                .Side => {
+                    clear_selection(mut s)
+                    open_side(mut s, anchor, .None, rect, mut cmds)
+                },
+                .Note => {
+                    clear_selection(mut s)
+                    s.sticky.note_at = place_near(s, rect)
+                    s.sticky.note_wanted = true
+                    app_update(mut s, .Marks(.Create { anchor, kind: .Note, text: .Some("") }), mut cmds)
+                },
+                .Highlight => {
+                    clear_selection(mut s)
+                    app_update(mut s, .Marks(.Create { anchor, kind: .Highlight, text: .None }), mut cmds)
+                },
+                .Diagram => {
+                    clear_selection(mut s)
+                    app_update(mut s, .RunCommand { command: .Diagram, arg: "Help me understand: \"${mint.learning.clip(quote, BAR_DIAGRAM_QUOTE)}\"" }, mut cmds)
+                },
+                .Term => {
+                    clear_selection(mut s)
+                    open_term(mut s, anchor, quote, rect, mut cmds)
+                },
+                .Search => {
+                    clear_selection(mut s)
+                    app_update(mut s, .SetPanelTab(.Browser), mut cmds)
+                    app_update(mut s, .Browser(.Navigate(search_url(mint.learning.clip(quote, BAR_SEARCH_QUOTE)))), mut cmds)
+                },
+                _ => {},
+            }
+        },
+        .Reply { thread_id, message_id, quote } => {
+            clear_selection(mut s)
+            match action {
+                .Chat => app_update(mut s, .Threads(.Quote { text: quote, source: "Tutor" }), mut cmds),
+                .Side | .Follow => open_side(mut s, .Message { thread_id, message_id, quote }, .None, rect, mut cmds),
+                _ => {},
+            }
+        },
+        .Follow { thread_id, message_id, quote } => {
+            clear_selection(mut s)
+            if action == .Follow {
+                open_side(mut s, .Message { thread_id, message_id, quote }, .None, rect, mut cmds)
+            }
+        },
+        .Course { quote, source } => {
+            clear_selection(mut s)
+            if action == .CourseQuote {
+                app_update(mut s, .Threads(.Quote { text: quote, source }), mut cmds)
+            }
+        },
+    }
+}
+
+/// The bar's buttons for `kind`: key, icon, label, action.
+priv fn bar_buttons(kind: BarKind) -> Vec<(str, IconName, str, BarAction)> {
+    match kind {
+        .Source(_) => [
+            ("sel-chat", IconName.Chat, "Chat", BarAction.Chat),
+            ("sel-ask", IconName.Ask, "Side chat", BarAction.Side),
+            ("sel-note", IconName.Note, "Note", BarAction.Note),
+            ("sel-highlight", IconName.Highlight, "Highlight", BarAction.Highlight),
+            ("sel-diagram", IconName.Diagram, "Diagram", BarAction.Diagram),
+            ("sel-term", IconName.Term, "Term", BarAction.Term),
+            ("sel-search", IconName.Globe, "Search", BarAction.Search),
+        ],
+        .Reply { .. } => [("quote-in-chat", IconName.Chat, "Chat", BarAction.Chat), ("ask-followup", IconName.Ask, "Side chat", BarAction.Side)],
+        .Follow { .. } => [("ask-followup", IconName.Ask, "Ask about this", BarAction.Follow)],
+        .Course { .. } => [("course-quote", IconName.Chat, "Ask in chat", BarAction.CourseQuote)],
+    }
+}
+
+/// The bar (`.sel-toolbar`), when text is selected and no side chat covers it.
+pub fn selection_bar(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    let .Some(at) = s.sticky.bar.clone() else {
+        return
+    }
+    let .Some(kind) = bar_kind(s) else {
+        return
+    }
+    // A side chat open on the page takes the place of the reader's bar (Workspace.tsx).
+    if kind is .Source(_) && s.sticky.side.is_some() {
+        return
+    }
+    let l = f.look
+    let buttons = bar_buttons(kind)
+    let font = ui.Font.sized(13.0, FACE_SANS_MEDIUM)
+    let width: f32 = 8.0 + 2.0 * (buttons.len().to_f32() - 1.0)
+    for b in buttons {
+        width += v.measure_text(b.2, font) + 14.0 + 5.0 + 20.0
+    }
+    let vp = v.vp()
+    let left = std.num.min(vp.w - width - BAR_GAP, std.num.max(BAR_GAP, at.rect.x + at.rect.w / 2.0 - width / 2.0))
+    let above = at.rect.y - BAR_H - BAR_GAP
+    let top = if above >= BAR_TOP_ROOM { above } else { std.num.min(vp.h - BAR_H - BAR_GAP, at.rect.y + at.rect.h + BAR_GAP) }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.stack("bar", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.key(.Escape, ui.Mods {}, Msg.Text(.ClearSelection))
+        v.col("at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, top }, style: layer }) { mut v =>
+            let st = v.style(l.large_shadow(ui.Style { overlay: true, blocks_input: true, bg: .Some(l.fg), radius: 10.0, pad: ui.Insets.all(4.0) }))
+            v.row("bar", ui.Box { w: .Hug, h: .Fixed(BAR_H), align: .Center, gap: 2.0, style: st }) { mut v =>
+                let hover = if l.dark { ui.Color.srgb(0, 0, 0, 0.12) } else { ui.Color.srgb(255, 255, 255, 0.14) }
+                for b in buttons {
+                    let bst = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(hover), pressed_bg: .Some(hover), radius: 7.0 })
+                    v.row(b.0, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 5.0, pad: ui.Insets.xy(10.0, 0.0), style: bst }) { mut v =>
+                        v.on_click(Msg.Sticky(.Bar(b.3)))
+                        icon(mut v, "icon", b.1, 14.0, l.bg)
+                        v.text("label", b.2, v.style(type_of(l.bg, 13.0, .Medium)))
+                    }
+                }
+            }
+        }
+    }
+}

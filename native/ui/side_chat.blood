@@ -1,3 +1,333 @@
 namespace mint.ui
 
-// Side chats beside the text they are about. Owned by U7.
+// Side chats beside the text they are about (Popovers.tsx `AskPopover`, ThreadView.tsx): a
+// floating window 380 points wide, 760 × 860 once made bigger, on a passage of a source, a reply
+// or a diagram part. Its head names the place ("p. 3", "Follow-up on a reply", "Diagram"), goes
+// back to the chat a follow-up came from, saves the conversation to the notes, deletes it, grows,
+// and pins it as a sticky (or closes it while it has no thread). Escape pins it too, and so does
+// leaving it for another side chat. Selecting a reply in it offers "Ask about this".
+//
+// Paths: `root/marks/side/frame/panel` with `head/bar/...` (`back`, `save-note`, `delete`,
+// `expand`, `minimize`), `quote`, `body` (the messages' scroll; tutor replies `m<i>`, the
+// suggestions `suggestions/s<i>`, the stream `stream`), `rung` (Coach), and `composer` with the
+// box and `send` or `stop`.
+
+/// What a side chat suggests before its first message.
+pub const SIDE_SUGGESTIONS: [str; 4] = ["What does this mean?", "Why is this true?", "Give me an example", "How does this connect to what I know?"]
+/// What a side chat shows before the first words of a reply.
+pub const SIDE_READING: str = "Reading your materials…"
+
+/// The side chat open over the page.
+@derive(std.Eq)
+pub struct SideChat {
+    /// Counts the side chats opened, so a reply only lands in the one that asked.
+    pub key: u64,
+    pub anchor: mint.model.Anchor,
+    pub thread_id: Option<str>,
+    pub x: f32,
+    pub y: f32,
+    pub expanded: bool = false,
+    /// Saved to the notes once already.
+    pub saved: bool = false,
+}
+
+/// The messages' scroll of the side chat.
+pub fn side_body_id() -> ui.Id {
+    ui.key("root").child("marks").child("side").child("frame").child("panel").child("body")
+}
+
+/// Where a side chat on `anchor` is, for its head.
+pub fn side_place(anchor: mint.model.Anchor) -> str {
+    match anchor {
+        .Source { section_label, .. } => section_label.clone(),
+        .Message { .. } => "Follow-up on a reply",
+        .Diagram { .. } => "Diagram",
+        .General { .. } => "Ask",
+    }
+}
+
+/// The passage a side chat is about, for its quote line.
+pub fn side_quote(anchor: mint.model.Anchor) -> str {
+    match anchor {
+        .Source { quote, .. } => quote.clone(),
+        .Message { quote, .. } => quote.clone(),
+        .Diagram { label, .. } => "Diagram part: $label",
+        .General { .. } => "",
+    }
+}
+
+/// Keeps thread `id` as a sticky beside the page.
+priv fn pin_thread(mut s: Screen, id: str, mut cmds: ui.Cmds<Msg>) {
+    let .Some(d) = marks_class(s) else {
+        return
+    }
+    if d.state.threads.any({ t => t.id == id && !t.pinned }) {
+        app_update(mut s, .Threads(.SetPinned { thread_id: id.clone(), pinned: true }), mut cmds)
+    }
+}
+
+/// Pins the open side chat, when it has a thread.
+priv fn pin_side(mut s: Screen, mut cmds: ui.Cmds<Msg>) {
+    if marks_open_thread(s) is .Some(id) {
+        pin_thread(mut s, id, mut cmds)
+    }
+}
+
+/// Opens a side chat on `anchor` beside `rect`; the one it replaces is pinned if it had a thread.
+priv fn open_side(mut s: Screen, anchor: mint.model.Anchor, thread_id: Option<str>, rect: Option<ui.Rect>, mut cmds: ui.Cmds<Msg>) {
+    if marks_open_thread(s) is .Some(prev) && thread_id != .Some(prev.clone()) {
+        pin_thread(mut s, prev, mut cmds)
+    }
+    s.sticky.opened += 1
+    let at = place_near(s, rect)
+    s.sticky.side = .Some(SideChat { key: s.sticky.opened, anchor: anchor.clone(), thread_id: thread_id.clone(), x: at.0, y: at.1 })
+    set_text(mut s.text, SIDE_BOX, "")
+    focus_box(mut s.text, SIDE_BOX)
+}
+
+/// Sends `text` in the open side chat: the first message makes its thread. Whether it went.
+priv fn side_send(mut s: Screen, text: str, mut cmds: ui.Cmds<Msg>) -> bool {
+    let message = text.trim()
+    let .Some(side) = s.sticky.side.clone() else {
+        return false
+    }
+    if message.is_empty() {
+        return false
+    }
+    match side.thread_id {
+        .Some(id) => {
+            if mint.app.thread_busy(s.app, id) {
+                return false
+            }
+            app_update(mut s, .Threads(.SendIn { thread_id: id.clone(), message }), mut cmds)
+            true
+        },
+        .None => {
+            s.app.threads.asked = .None
+            app_update(mut s, .Threads(.Ask { anchor: side.anchor.clone(), message }), mut cmds)
+            let .Some(id) = s.app.threads.asked.clone() else {
+                return false
+            }
+            // Only the side chat that asked adopts the thread; if it is gone, keep it as a sticky.
+            if s.sticky.side.clone() is .Some(now) && now.key == side.key {
+                s.sticky.side = .Some(SideChat { thread_id: .Some(id), ..now })
+            } else {
+                pin_thread(mut s, id, mut cmds)
+            }
+            true
+        },
+    }
+}
+
+/// The chat a follow-up came from: the shown thread's, which a nested follow-up folds into, or
+/// the one the side chat was opened on.
+priv fn side_parent(d: mint.app.ClassData, side: SideChat, thread: Option<mint.model.Thread>) -> Option<mint.model.Thread> {
+    let anchor = if thread is .Some(t) { t.anchor.clone() } else { side.anchor.clone() }
+    let .Message { thread_id: parent_id, .. } = anchor else {
+        return .None
+    }
+    if thread is .Some(t) && t.id == parent_id {
+        return .None
+    }
+    d.state.threads.find({ t => t.id == parent_id })
+}
+
+/// The side chat's size on a window `vp` big: its width, and its fixed height once grown.
+priv fn side_size(side: SideChat, vp: ui.Size) -> (f32, Option<f32>) {
+    if side.expanded {
+        (std.num.min(SIDE_BIG_W, vp.w - 48.0), .Some(std.num.min(SIDE_BIG_H, vp.h - 88.0)))
+    } else {
+        (SIDE_W, .None)
+    }
+}
+
+/// The open side chat's window (`.popover.ask-popover`).
+pub fn side_window(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    let .Some(side) = s.sticky.side.clone() else {
+        return
+    }
+    let .Some(d) = marks_class(s) else {
+        return
+    }
+    let l = f.look
+    let vp = v.vp()
+    let thread: Option<mint.model.Thread> = if side.thread_id is .Some(id) { d.state.threads.find({ t => t.id == id }) } else { .None }
+    let busy = if side.thread_id is .Some(id) { mint.app.thread_busy(s.app, id) } else { false }
+    let ladder = s.app.settings.tutor_style == .Coach
+    let quote = side_quote(side.anchor)
+    let (w, fixed_h) = side_size(side, vp)
+    let max_h = std.num.min(560.0, std.num.min(vp.h * 0.76, std.num.max(240.0, vp.h - side.y - 12.0)))
+    let quote_h: f32 = if quote.is_empty() { 0.0 } else if side.expanded { 132.0 } else { 84.0 }
+    let rung_h: f32 = if ladder && (thread.is_some() || busy) { 33.0 } else { 0.0 }
+    let room = (fixed_h ?? max_h) - 43.0 - quote_h - 58.0 - rung_h
+    let parent = side_parent(d, side, thread)
+    let has_thread = thread.is_some()
+    let sizing: ui.Sizing = if fixed_h is .Some(h) { .Fixed(h) } else { .Hug }
+    floating(mut v, "side", side.x, side.y, w, sizing, if fixed_h.is_some() { 0.0 } else { max_h }, l) { mut v =>
+        // Escape pressed in the term form or a sticky is theirs, not the side chat's.
+        if s.sticky.term.is_none() && s.sticky.editing.is_none() {
+            v.key(.Escape, ui.Mods {}, Msg.Sticky(.SideEscape))
+        }
+        side_head(s, f, side, has_thread, parent, mut v)
+        if !quote.is_empty() {
+            quote_line(mut v, quote, l.thread_underline, l, w, if side.expanded { 120.0 } else { 72.0 })
+        }
+        let body_box = if fixed_h.is_some() { ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.xy(12.0, 8.0) } } else { ui.Box { w: .Fill, h: .Hug, max_h: std.num.max(60.0, room), gap: 10.0, pad: ui.Insets.xy(12.0, 8.0) } }
+        v.scroll("body", body_box) { mut v =>
+            side_messages(s, f, side, thread, busy, ladder, w - 24.0, mut v)
+        }
+        if rung_h > 0.0 {
+            side_rung(s, f, d, thread, busy, mut v)
+        }
+        side_composer(s, f, has_thread, busy, mut v)
+    }
+}
+
+priv fn side_head(s: Screen, f: Frame, side: SideChat, has_thread: bool, parent: Option<mint.model.Thread>, mut v: ui.View<Msg>) {
+    let l = f.look
+    v.col("head", ui.Box { w: .Fill }) { mut v =>
+        v.row("bar", ui.Box { w: .Fill, h: .Fixed(42.0), align: .Center, gap: 6.0, pad: ui.Insets { left: 12.0, right: 8.0 } }) { mut v =>
+            v.on_drag({ e =>
+                let start = e.kind == .Start
+                .Some(Msg.Sticky(.Move { which: .Side, start, dx: e.x - e.start_x, dy: e.y - e.start_y }))
+            })
+            icon(mut v, "icon", .Ask, 13.0, l.muted)
+            line_text(mut v, "place", side_place(side.anchor), type_of(l.muted, 12.5, .Regular), 170.0)
+            if parent.is_some() {
+                btn_icon(mut v, "back", .Back, "Back", l, .Ghost, .Sm, true, Msg.Sticky(.SideBack))
+            }
+            v.spacer("spacer", .Fill, .Fixed(1.0))
+            if has_thread {
+                icon_btn(mut v, "save-note", if side.saved { .Check } else { .Notebook }, 13.0, l, if side.saved { .Off } else { .Ready }, Msg.Sticky(.SideSaveNote))
+                icon_btn(mut v, "delete", .Trash, 13.0, l, .Ready, Msg.Sticky(.SideDelete))
+            }
+            icon_btn(mut v, "expand", if side.expanded { .Collapse } else { .Expand }, 13.0, l, IconState.on_if(side.expanded), Msg.Sticky(.SideExpand))
+            icon_btn(mut v, "minimize", if has_thread { .Minus } else { .X }, 13.0, l, .Ready, if has_thread { Msg.Sticky(.SideEscape) } else { Msg.Sticky(.SideClose) })
+        }
+        v.rect("rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.border) }) })
+    }
+}
+
+priv fn side_messages(s: Screen, f: Frame, side: SideChat, thread: Option<mint.model.Thread>, busy: bool, ladder: bool, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let messages: Vec<mint.model.ThreadMessage> = if thread is .Some(t) { t.messages.clone() } else { [] }
+    if messages.is_empty() && !busy && !(side.anchor is .General { .. }) {
+        side_suggestions(f, width, mut v)
+    }
+    for i in 0..messages.len() {
+        let m = messages[i].clone()
+        if m.role == .User {
+            v.row_ix(i, ui.Box { w: .Fixed(width), justify: .End }) { mut v =>
+                let bubble = v.style(ui.Style { bg: .Some(l.surface_3), radii: .Some(ui.CornerRadii { tl: 12.0, tr: 12.0, br: 4.0, bl: 12.0 }), pad: ui.Insets.xy(11.0, 7.0) })
+                v.col("bubble", ui.Box { w: .Hug, max_w: width * 0.86, style: bubble }) { mut v =>
+                    v.text("text", m.text, v.style(type_of(l.fg, 14.0, .Regular)))
+                }
+            }
+        } else {
+            v.col_ix(i, ui.Box { w: .Fixed(width), gap: 2.0 }) { mut v =>
+                if ladder && m.rung is .Some(r) {
+                    v.row("meta", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                        icon(mut v, "icon", .Sparkle, 11.0, l.muted)
+                        v.text("label", rung_label(r), v.style(type_of(l.muted, 11.0, .Regular)))
+                    }
+                }
+                let o = RichOpts { size: 14.0, ..RichOpts.selectable(width, "side/${m.id}", s.text) }
+                let _ = rich_text_in(mut v, "text", m.text, f, if m.error == .Some(true) { RichOpts { color: .Some(l.danger), ..o } } else { o })
+            }
+        }
+    }
+    let streamed: Option<str> = if thread is .Some(t) { s.app.stream_text(t.id) } else { .None }
+    if busy || streamed.is_some() {
+        let text = streamed ?? ""
+        v.col("stream", ui.Box { w: .Fixed(width) }) { mut v =>
+            if !text.trim().is_empty() {
+                let _ = rich_text_in(mut v, "text", text, f, RichOpts { width, size: 14.0, streaming: true })
+            } else {
+                v.text("reading", SIDE_READING, v.style(type_of(l.muted, 12.0, .Regular)))
+            }
+        }
+    }
+}
+
+/// The suggestions (`.chips`), as many to a row as fit.
+priv fn side_suggestions(f: Frame, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let font = ui.Font.sized(12.0, FACE_SANS_MEDIUM)
+    let rows: Vec<Vec<u64>> = [[]]
+    let used: f32 = 0.0
+    for i in 0..SIDE_SUGGESTIONS.len() {
+        let w = v.measure_text(SIDE_SUGGESTIONS[i], font) + 20.0
+        let last = rows.len() - 1
+        if !rows[last].is_empty() && used + 6.0 + w > width {
+            rows.push([i])
+            used = w
+        } else {
+            rows[last].push(i)
+            used += if rows[last].len() > 1 { 6.0 + w } else { w }
+        }
+    }
+    v.col("suggestions", ui.Box { w: .Fixed(width), gap: 6.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+        for r in 0..rows.len() {
+            v.row_ix(r, ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                for i in rows[r] {
+                    let st = v.style(ui.Style { bg: .Some(l.surface_3), hover_bg: .Some(ui.Color.over_srgb(l.surface_3, l.fg, 0.06)), radius: RADIUS_SM, pad: ui.Insets.xy(10.0, 0.0), color: .Some(l.fg), font })
+                    v.button_box("s$i", SIDE_SUGGESTIONS[i], .Hug, .Fixed(24.0), st, Msg.Sticky(.SideSuggest(SIDE_SUGGESTIONS[i])))
+                }
+            }
+        }
+    }
+}
+
+/// The help ladder (`.rung-bar`, Coach): four steps, the rung's name, and More help.
+priv fn side_rung(s: Screen, f: Frame, d: mint.app.ClassData, thread: Option<mint.model.Thread>, busy: bool, mut v: ui.View<Msg>) {
+    let l = f.look
+    let rung: u8 = if thread is .Some(t) { t.rung } else { std.num.clamp(d.independence.default_rung, 1, mint.model.RUNG_EXPLANATION) }
+    let answered = if thread is .Some(t) { t.messages.any({ m => m.role == .Tutor }) } else { false }
+    let can_more = answered && rung < mint.model.RUNG_EXPLANATION && !busy
+    v.rect("rung-rule", ui.Box { w: .Fill, h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.border) }) })
+    v.row("rung", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        v.row("steps", ui.Box { w: .Hug, gap: 3.0, align: .Center }) { mut v =>
+            for r in 1..5 {
+                let on = r.to_u8() <= rung
+                v.rect("r$r", ui.Box { w: .Fixed(16.0), h: .Fixed(5.0), style: v.style(ui.Style { bg: .Some(if on { l.fg_2 } else { l.surface_3 }), radius: 9.0 }) })
+            }
+        }
+        v.text("help", "Help:", v.style(type_of(l.muted, 12.0, .Regular)))
+        v.text("label", rung_label(rung), v.style(type_of(l.fg_2, 12.0, .Semibold)))
+        v.spacer("spacer", .Fill, .Fixed(1.0))
+        let target: Msg = if thread is .Some(t) { Msg.App(.Threads(.MoreHelp { thread_id: t.id.clone() })) } else { Msg.Sticky(.SideClose) }
+        btn_icon(mut v, "more-help", .Lifebuoy, "More help", l, .Ghost, .Sm, can_more, target)
+    }
+}
+
+priv fn side_composer(s: Screen, f: Frame, has_thread: bool, busy: bool, mut v: ui.View<Msg>) {
+    let l = f.look
+    let typed = !text_value(s.text, SIDE_BOX).trim().is_empty()
+    v.row("composer", ui.Box { w: .Fill, align: .End, gap: 6.0, pad: ui.Insets { left: 10.0, right: 10.0, top: 8.0, bottom: 10.0 } }) { mut v =>
+        let spec = TextSpec {
+            key: SIDE_BOX,
+            slot: SIDE_SLOT,
+            placeholder: if has_thread { "Reply…" } else { "Ask about this…" },
+            font_size: 13.5,
+            submit_on_enter: true,
+            on_submit: [Msg.Sticky(.SideSend)],
+            on_escape: [Msg.Sticky(.SideEscape)],
+        }
+        v.col("input", ui.Box { w: .Fill }) { mut v =>
+            let _ = text_box(mut v, s.text, f, spec, .Fill, 36.0, 140.0)
+        }
+        if busy {
+            v.row("stop-at", ui.Box { w: .Hug, pad: ui.Insets { bottom: 4.0 } }) { mut v =>
+                icon_btn_sized(mut v, "stop", .Stop, 13.0, 28.0, l, .Ready, Msg.Sticky(.SideStop))
+            }
+        } else {
+            let st = v.style(btn_style(l, .Primary, .Sm, typed))
+            v.row("send", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: st }) { mut v =>
+                if typed {
+                    v.on_click(Msg.Sticky(.SideSend))
+                }
+                icon(mut v, "icon", .Send, 14.0, l.primary_fg)
+            }
+        }
+    }
+}

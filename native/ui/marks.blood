@@ -1,3 +1,495 @@
 namespace mint.ui
 
-// Highlights and pins in text and pages. Owned by U7.
+// Highlights, sticky notes and side chats drawn where they were made (Reader.tsx `Block`,
+// PdfView.tsx marks and pins): in the text reader as marks in a block's text and pins in its right
+// gutter, on PDF pages as boxes over the words and pins at the page's right edge. Hiding the
+// stickies (`ReaderLocal.hide_pins`) hides the pins and the lines under side chats' passages.
+//
+// What needs PDFKit or the last frame's layout runs once a turn in `marks_turn`: where each mark
+// sits on a page, what a drag over a page selects, where the selection bar goes, a side chat for a
+// diagram part, and the note just made opening for writing.
+//
+// Offsets: anchors count UTF-16 units in a block's text, as the Electron app stores them; the
+// text reader's selection counts characters of the block as drawn (`rich_block_text`), so
+// `marks_units_in_block` and `chars_in_shown` convert between the two.
+
+/// How far apart pins on one line of a page stack.
+priv const MARKS_PIN_STEP: f32 = 24.0
+/// A pin's square.
+priv const MARKS_PIN: f32 = 22.0
+/// The pins' gutter right of a text block, and right of a page.
+priv const MARKS_TEXT_GUTTER: f32 = 18.0
+priv const MARKS_PAGE_GUTTER: f32 = 8.0
+
+/// A run of a block's text drawn marked: `fill` behind the words, `line` under them. Offsets are
+/// characters of the text as drawn.
+@derive(std.Eq, Copy)
+pub struct TextMark {
+    pub start: u64,
+    pub end: u64,
+    pub fill: Option<ui.Color> = .None,
+    pub line: Option<ui.Color> = .None,
+}
+
+/// What a mark is.
+@derive(std.Eq, Show, Copy)
+pub enum MarkKind {
+    Highlight,
+    Note,
+    Thread,
+}
+
+/// A mark on a PDF page: line boxes as fractions of the page.
+@derive(std.Eq)
+pub struct PageMark {
+    /// 1-based.
+    pub page: u64,
+    pub kind: MarkKind,
+    /// The annotation's or the thread's id.
+    pub id: str,
+    pub boxes: Vec<ui.Rect>,
+}
+
+/// A pin: a side chat ("?") or a sticky note ("✎").
+@derive(std.Eq, Show)
+pub struct Pin {
+    pub thread: bool,
+    pub id: str,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Offsets
+// ---------------------------------------------------------------------------------------------
+
+/// The UTF-16 offset in a block's `text` of character `n` of the text as drawn (`chars_in_shown`
+/// the other way): leading blanks skipped, each run of blanks one character.
+pub fn marks_units_in_block(text: str, n: u64) -> u64 {
+    let lead = text.len() - text.trim_start().len()
+    let trimmed = text.trim()
+    let u: u64 = 0
+    let at: u64 = 0
+    while at < lead {
+        let d = std.text.decode_char(text, at)
+        u += if d.len == 4 { 2 } else { 1 }
+        at += d.len
+    }
+    let seen: u64 = 0
+    let i: u64 = 0
+    let blank = false
+    while i < trimmed.len() {
+        let d = std.text.decode_char(trimmed, i)
+        let is_blank = d.c == ' ' || d.c == '\n' || d.c == '\t' || d.c == '\r'
+        if !(is_blank && blank) {
+            if seen == n {
+                return u
+            }
+            seen += 1
+        }
+        blank = is_blank
+        u += if d.len == 4 { 2 } else { 1 }
+        i += d.len
+    }
+    u
+}
+
+/// The length of `text` in UTF-16 units.
+pub fn marks_utf16_len(text: str) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        n += if d.len == 4 { 2 } else { 1 }
+        at += d.len
+    }
+    n
+}
+
+/// `text` on one line, runs of blanks as one space, at most `max` characters.
+pub fn marks_squash(text: str, max: u64) -> str {
+    let out = ""
+    let blank = false
+    let n: u64 = 0
+    for c in text.trim().chars() {
+        if n >= max {
+            break
+        }
+        let is_blank = c == ' ' || c == '\n' || c == '\t' || c == '\r'
+        if is_blank {
+            if !blank {
+                out.push(" ")
+                n += 1
+            }
+        } else {
+            std.text.push_scalar(mut out, c)
+            n += 1
+        }
+        blank = is_blank
+    }
+    out.trim()
+}
+
+// ---------------------------------------------------------------------------------------------
+// The text reader
+// ---------------------------------------------------------------------------------------------
+
+/// The side chat open in a floating window, if it has a thread.
+pub fn marks_open_thread(s: Screen) -> Option<str> {
+    if s.sticky.side is .Some(side) { side.thread_id.clone() } else { .None }
+}
+
+/// The open class's annotations and side chats on source `source_id`.
+priv fn marks_class(s: Screen) -> Option<mint.app.ClassData> {
+    let ci = s.app.open_class_index()?
+    .Some(s.app.loaded[ci].clone())
+}
+
+/// The marks in block `b` of source `source_id`, as drawn.
+pub fn block_marks(s: Screen, l: Look, source_id: str, b: mint.model.SourceBlock) -> Vec<TextMark> {
+    let out: Vec<TextMark> = []
+    let .Some(d) = marks_class(s) else {
+        return out
+    }
+    let shown = rich_block_text(source_markdown(b))
+    for a in d.state.annotations {
+        if a.anchor is .Source { source_id: sid, ranges, .. } && sid == source_id {
+            let fill = if a.kind == .Note { ui.Color.with_alpha(l.note_color, 0.18) } else { l.highlight }
+            for r in ranges {
+                if r.block_id == b.id && r.end > r.start {
+                    out.push(TextMark { start: chars_in_shown(b.text, shown, r.start), end: chars_in_shown(b.text, shown, r.end), fill: .Some(fill) })
+                }
+            }
+        }
+    }
+    if !s.reader.hide_pins {
+        for t in d.state.threads {
+            if t.anchor is .Source { source_id: sid, ranges, .. } && sid == source_id {
+                for r in ranges {
+                    if r.block_id == b.id && r.end > r.start {
+                        out.push(TextMark { start: chars_in_shown(b.text, shown, r.start), end: chars_in_shown(b.text, shown, r.end), line: .Some(l.thread_underline) })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The pins in the gutter of block `b`: a note's on the block where it starts, a side chat's
+/// while it is pinned or open.
+pub fn block_pins(s: Screen, source_id: str, block_id: str) -> Vec<Pin> {
+    let out: Vec<Pin> = []
+    if s.reader.hide_pins {
+        return out
+    }
+    let .Some(d) = marks_class(s) else {
+        return out
+    }
+    let open = marks_open_thread(s)
+    for a in d.state.annotations {
+        if a.kind == .Note && a.anchor is .Source { source_id: sid, ranges, .. } && sid == source_id && ranges.get_view(0) is .Some(r) && r.block_id == block_id {
+            out.push(Pin { thread: false, id: a.id.clone() })
+        }
+    }
+    for t in d.state.threads {
+        let shown = t.pinned || open == .Some(t.id.clone())
+        if shown && t.anchor is .Source { source_id: sid, ranges, .. } && sid == source_id && ranges.get_view(0) is .Some(r) && r.block_id == block_id {
+            out.push(Pin { thread: true, id: t.id.clone() })
+        }
+    }
+    out
+}
+
+/// One pin (`.pin`), keyed `q-<thread id>` or `n-<annotation id>`.
+priv fn marks_pin(mut v: ui.View<Msg>, l: Look, p: Pin) {
+    let key = if p.thread { "q-${p.id}" } else { "n-${p.id}" }
+    let st = v.style(ui.Style {
+        bg: .Some(if p.thread { l.thread_underline } else { l.note_color }),
+        hover_bg: .Some(ui.Color.over_srgb(if p.thread { l.thread_underline } else { l.note_color }, l.primary_fg, 0.12)),
+        radius: 6.0,
+        shadow_blur: 2.0,
+        shadow_dy: 1.0,
+        shadow_alpha: if l.dark { 0.4 } else { 0.08 },
+    })
+    v.row(key, ui.Box { w: .Fixed(MARKS_PIN), h: .Fixed(MARKS_PIN), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(if p.thread { Msg.Sticky(.PinThread(p.id.clone())) } else { Msg.Sticky(.Edit(p.id.clone())) })
+        v.text("mark", if p.thread { "?" } else { "✎" }, v.style(type_of(l.primary_fg, 11.0, .Semibold)))
+    }
+}
+
+/// The gutter of a text block `width` wide: its pins just right of it (`.gutter`). Drawn inside
+/// the block's stack, past its right edge.
+pub fn reader_pins(s: Screen, f: Frame, source_id: str, block_id: str, width: f32, mut v: ui.View<Msg>) {
+    let pins = block_pins(s, source_id, block_id)
+    if pins.is_empty() {
+        return
+    }
+    v.col("pins", ui.Box { w: .Fixed(width + MARKS_TEXT_GUTTER + MARKS_PIN), gap: 4.0, pad: ui.Insets { left: width + MARKS_TEXT_GUTTER, top: 2.0 } }) { mut v =>
+        for p in pins {
+            marks_pin(mut v, f.look, p)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// PDF pages
+// ---------------------------------------------------------------------------------------------
+
+/// The page selection being made or made, on source `source_id`.
+@derive(std.Eq)
+pub struct PageSel {
+    pub source_id: str,
+    /// 1-based.
+    pub page: u64,
+    /// Where the drag began and is now, as fractions of the page.
+    pub from: (f32, f32),
+    pub to: (f32, f32),
+    pub dragging: bool,
+    /// Counts drag changes; `done` is the last one `marks_turn` read.
+    pub seq: u64 = 0,
+    pub done: u64 = 0,
+    pub text: str = "",
+    pub boxes: Vec<ui.Rect> = [],
+    /// The selection as an anchor on the source, once the drag ends on some text.
+    pub anchor: Option<mint.model.Anchor> = .None,
+}
+
+/// Marks, the selection and pins of page `i` (0-based), drawn inside its stack, which is `b` big.
+pub fn page_marks(s: Screen, f: Frame, source_id: str, i: u64, b: PageBox, mut v: ui.View<Msg>) {
+    let l = f.look
+    let page = i + 1
+    let pins: Vec<(f32, Pin)> = []
+    if s.sticky.page_marks_source == source_id {
+        for m in s.sticky.page_marks {
+            if m.page != page || (m.kind == .Thread && s.reader.hide_pins) {
+                continue
+            }
+            for r in m.boxes {
+                let at = ui.Rect.new(r.x * b.w, r.y * b.h, r.w * b.w, r.h * b.h)
+                match m.kind {
+                    .Highlight => {
+                        let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.with_alpha(l.highlight, 0.7), radius: 2.0 })
+                    },
+                    .Note => {
+                        let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.with_alpha(l.note_color, 0.24), radius: 2.0 })
+                    },
+                    .Thread => {
+                        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(at.x, at.y + at.h, at.w, 2.0), fill: l.thread_underline })
+                    },
+                }
+            }
+            if m.boxes.len() > 0 && !s.reader.hide_pins {
+                let thread = m.kind == .Thread
+                let shown = if thread { marks_thread_pinned(s, m.id) } else { m.kind == .Note }
+                if shown {
+                    pins.push((m.boxes[0].y * b.h, Pin { thread, id: m.id.clone() }))
+                }
+            }
+        }
+    }
+    let dragging = if s.sticky.page_sel is .Some(sel) && sel.source_id == source_id && sel.page == page {
+        for r in sel.boxes {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(r.x * b.w, r.y * b.h, r.w * b.w, r.h * b.h), fill: ui.Color.with_alpha(l.selection, 0.55) })
+        }
+        sel.dragging
+    } else {
+        false
+    }
+    // Drags over the page select its words; everything else (the wheel, a pinch) goes on.
+    v.stack("marks", ui.Box { w: .Fixed(b.w), h: .Fixed(b.h) }) { mut _v => }
+    v.on_input { move e =>
+        let fx = if e.rect.w > 0.0 { std.num.clamp(e.x / e.rect.w, 0.0, 1.0) } else { 0.0 }
+        let fy = if e.rect.h > 0.0 { std.num.clamp(e.y / e.rect.h, 0.0, 1.0) } else { 0.0 }
+        match e.kind {
+            .Down { button: .Left, .. } => .Send(Msg.Sticky(.PageDown { page, x: fx, y: fy })),
+            .Move => if dragging { .Send(Msg.Sticky(.PageMove { page, x: fx, y: fy })) } else { .Pass },
+            .Up { .. } => if dragging { .Send(Msg.Sticky(.PageUp { page, x: fx, y: fy })) } else { .Pass },
+            _ => .Pass,
+        }
+    }
+    if pins.is_empty() {
+        return
+    }
+    // Two pins on one line would sit on top of each other: the later one moves down.
+    let tops: Vec<f32> = []
+    v.stack("pins", ui.Box { w: .Fixed(b.w + MARKS_PAGE_GUTTER + MARKS_PIN), h: .Fixed(b.h) }) { mut v =>
+        for k in 0..pins.len() {
+            let top = pins[k].0
+            while tops.any({ t => std.f32.abs(t - top) < MARKS_PIN_STEP }) {
+                top += MARKS_PIN_STEP
+            }
+            tops.push(top)
+            v.col_ix(k, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: b.w + MARKS_PAGE_GUTTER, top: std.num.max(0.0, top - 4.0) } }) { mut v =>
+                marks_pin(mut v, l, pins[k].1.clone())
+            }
+        }
+    }
+}
+
+priv fn marks_thread_pinned(s: Screen, thread_id: str) -> bool {
+    if marks_open_thread(s) == .Some(thread_id.clone()) {
+        return true
+    }
+    let .Some(d) = marks_class(s) else {
+        return false
+    }
+    d.state.threads.any({ t => t.id == thread_id && t.pinned })
+}
+
+/// The sections of `doc` on page `page` (1-based).
+priv fn marks_page_sections(doc: mint.model.SourceDoc, page: u64) -> Vec<mint.model.SourceSection> {
+    doc.sections.filter({ sec => mint.learning.page_of_label(sec.label) == .Some(page) })
+}
+
+/// The selection `text` on page `page` of `doc` as an anchor (PdfView.tsx `readSelection`): its
+/// words mapped back to the page's blocks, else the page's first block, so a question still has
+/// its context. `None` when the page has no section.
+pub fn page_anchor(doc: mint.model.SourceDoc, page: u64, text: str) -> Option<mint.model.Anchor> {
+    let quote = marks_squash(text, mint.learning.MAX_QUOTE)
+    if quote.is_empty() {
+        return .None
+    }
+    let sections = marks_page_sections(doc, page)
+    if sections.is_empty() {
+        return .None
+    }
+    let first = sections[0].clone()
+    let blocks: Vec<mint.model.SourceBlock> = []
+    for sec in sections {
+        for b in sec.blocks {
+            blocks.push(b.clone())
+        }
+    }
+    let ranges = mint.learning.quote_to_ranges(blocks, quote)
+    if ranges.is_empty() && !first.blocks.is_empty() {
+        let b0 = first.blocks[0].clone()
+        ranges = [mint.model.TextRange { block_id: b0.id.clone(), start: 0, end: marks_utf16_len(b0.text) }]
+    }
+    if ranges.is_empty() {
+        return .None
+    }
+    .Some(.Source { source_id: doc.meta.id.clone(), section_label: first.label.clone(), ranges, quote })
+}
+
+/// A fingerprint of what the open PDF's marks are made from, so they are found again only when
+/// it changes.
+priv fn marks_page_key(s: Screen, d: mint.app.ClassData, open: PdfDoc) -> str {
+    let key = "${open.source_id}/${open.handle}"
+    for a in d.state.annotations {
+        if a.anchor is .Source { source_id, section_label, quote, .. } && source_id == open.source_id {
+            key.push("|a${a.id}:${section_label}:${quote}")
+        }
+    }
+    for t in d.state.threads {
+        if t.anchor is .Source { source_id, section_label, quote, .. } && source_id == open.source_id {
+            key.push("|t${t.id}:${section_label}:${quote}")
+        }
+    }
+    key
+}
+
+/// Where the open PDF's annotations and side chats sit on its pages.
+priv fn marks_find_on_pages(d: mint.app.ClassData, open: PdfDoc) -> Vec<PageMark> needs { PdfPagesSys } {
+    let out: Vec<PageMark> = []
+    let pages = open.sizes.len()
+    for a in d.state.annotations {
+        if a.anchor is .Source { source_id, section_label, quote, .. } && source_id == open.source_id {
+            if mint.learning.page_of_label(section_label) is .Some(n) && n >= 1 && n <= pages {
+                let boxes = quote_boxes(open, n - 1, quote)
+                if !boxes.is_empty() {
+                    out.push(PageMark { page: n, kind: if a.kind == .Note { .Note } else { .Highlight }, id: a.id.clone(), boxes })
+                }
+            }
+        }
+    }
+    for t in d.state.threads {
+        if t.anchor is .Source { source_id, section_label, quote, .. } && source_id == open.source_id {
+            if mint.learning.page_of_label(section_label) is .Some(n) && n >= 1 && n <= pages {
+                let boxes = quote_boxes(open, n - 1, quote)
+                if !boxes.is_empty() {
+                    out.push(PageMark { page: n, kind: .Thread, id: t.id.clone(), boxes })
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Once a turn
+// ---------------------------------------------------------------------------------------------
+
+/// What one turn of the marks asks of the window loop.
+pub struct MarksTurn {
+    pub msgs: Vec<Msg>,
+    pub redraw: bool,
+}
+
+/// The marks' work after a frame of the main window, whose scene is `scene`.
+pub fn marks_turn(mut scene: ui.Scene<Msg>, mut s: Screen) -> MarksTurn needs { PdfPagesSys } {
+    let out = MarksTurn { msgs: [], redraw: false }
+    let vp = scene.vp()
+    s.sticky.vp = (vp.w, vp.h)
+    if scene.eph.pointer_x >= 0.0 && scene.eph.pointer_y >= 0.0 {
+        s.sticky.pointer = (scene.eph.pointer_x, scene.eph.pointer_y)
+    }
+    s.sticky.reader_at = if sources_page_in(scene) is .Some(page) { scene.rect_of(page) } else { .None }
+    marks_pages_turn(scene, mut s, mut out)
+    bar_turn(scene, mut s, mut out)
+    // A diagram part was clicked: a side chat opens on it.
+    if s.expand.ask_seq != s.sticky.ask_seen {
+        s.sticky.ask_seen = s.expand.ask_seq
+        if s.expand.ask is .Some(anchor) {
+            out.msgs.push(Msg.Sticky(.OpenSide { anchor: anchor.clone(), thread_id: .None }))
+        }
+    }
+    // A note just made opens for writing.
+    if s.app.marks.created_seq != s.sticky.created_seen {
+        s.sticky.created_seen = s.app.marks.created_seq
+        if s.app.marks.created is .Some(id) && s.sticky.note_wanted {
+            out.msgs.push(Msg.Sticky(.Edit(id.clone())))
+        }
+    }
+    term_turn(mut s, mut out)
+    out
+}
+
+/// The open PDF's marks, found again when they change, and what a drag over a page selects.
+priv fn marks_pages_turn(scene: ui.Scene<Msg>, mut s: Screen, mut out: MarksTurn) needs { PdfPagesSys } {
+    let .Some(open) = s.reader.doc.clone() else {
+        if !s.sticky.page_marks.is_empty() {
+            s.sticky.page_marks = []
+            s.sticky.page_marks_source = ""
+            s.sticky.page_marks_key = ""
+            out.redraw = true
+        }
+        return
+    }
+    let .Some(d) = marks_class(s) else {
+        return
+    }
+    if open.handle != 0 {
+        let key = marks_page_key(s, d, open)
+        if key != s.sticky.page_marks_key {
+            s.sticky.page_marks = marks_find_on_pages(d, open)
+            s.sticky.page_marks_key = key
+            s.sticky.page_marks_source = open.source_id.clone()
+            out.redraw = true
+        }
+    }
+    let .Some(sel) = s.sticky.page_sel.clone() else {
+        return
+    }
+    if sel.seq == sel.done || sel.source_id != open.source_id || open.handle == 0 {
+        return
+    }
+    let (text, boxes) = page_select(open, sel.page - 1, ui.canvas.Pt.new(sel.from.0, sel.from.1), ui.canvas.Pt.new(sel.to.0, sel.to.1))
+    let anchor: Option<mint.model.Anchor> = if sel.dragging || marks_squash(text, 10).is_empty() {
+        .None
+    } else {
+        let i = d.materials.find_index({ m => m.doc.meta.id == open.source_id })
+        if i is .Some(k) { page_anchor(d.materials[k].doc, sel.page, text) } else { .None }
+    }
+    s.sticky.page_sel = .Some(PageSel { done: sel.seq, text, boxes, anchor, ..sel })
+    out.redraw = true
+    let _ = scene
+}
