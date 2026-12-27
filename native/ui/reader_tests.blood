@@ -1,0 +1,269 @@
+namespace mint.ui
+
+// The reader's video player: cues and a section's ▶ play the video in place, the player stays in
+// view while the transcript scrolls, and the player page takes the seek as the embed API's
+// commands. The live tests load the player page in a web view of no window, with a blank page for
+// the embed: nothing reaches the screen or the network.
+
+priv const MEDIA_VIDEO_ID: str = "abc123DEF45"
+
+priv fn media_block(id: str, text: str, t: f64) -> mint.model.SourceBlock {
+    mint.model.SourceBlock { id: id.clone(), kind: .Cue, text: text.clone(), level: .None, t: .Some(t) }
+}
+
+/// A video with its transcript: forty cues 15 seconds apart, then a second part at 10:00.
+priv fn media_video(class_id: str) -> mint.model.SourceDoc {
+    let cues: Vec<mint.model.SourceBlock> = []
+    for i in 0..40u64 {
+        cues.push(media_block("c$i", "Cue $i of the lecture on eigenvectors.", (i * 15).to_f64()))
+    }
+    let meta = mint.model.SourceMeta {
+        id: "yt-1",
+        class_id: class_id.clone(),
+        kind: .Youtube,
+        title: "Eigenvectors & <you>",
+        origin: .User,
+        url: .Some("https://www.youtube.com/watch?v=$MEDIA_VIDEO_ID"),
+        domain: .Some("youtube.com"),
+        author: .None,
+        video_id: .Some(MEDIA_VIDEO_ID),
+        why: .None,
+        added_at: NOW,
+        word_count: 280,
+        section_count: 2,
+        original_file: .None,
+    }
+    mint.model.SourceDoc {
+        meta,
+        sections: [
+            mint.model.SourceSection { id: "s0", label: "0:00", title: .None, t: .Some(0.0), blocks: cues },
+            mint.model.SourceSection { id: "s1", label: "Part 2", title: .None, t: .Some(600.0), blocks: [media_block("d0", "The second part begins.", 600.0)] },
+        ],
+    }
+}
+
+/// The Sources rig with the video added to the open class and shown, in a window `h` points high
+/// (input only reaches controls on screen).
+priv fn media_rig(h: f32) -> Rig needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } fails { std.sys.IoError } {
+    let r = sources_rig()?
+    r.scene = ui.Scene.open<Msg>(16384, 1440.0, h)
+    let ci = r.screen.app.open_class_index() ?? 0
+    let doc = media_video(r.screen.app.loaded[ci].meta.id)
+    r.screen.app.loaded[ci].materials.push(mint.jobs.Material { doc: doc.clone(), content: "" })
+    app(mut r, .Reader(.Focus { source_id: doc.meta.id.clone(), section: .None, quote: .None }))
+    r
+}
+
+priv fn media_path(more: [str]) -> Vec<str> {
+    sources_path(at(["body", "reader", "doc"], more).view_of())
+}
+
+/// Runs `js` in the player page and gives back its value as text.
+priv fn media_eval(id: u64, js: str) -> str needs { mint.platform.WebHost } {
+    assert mint.platform.WebHost.eval(0, VIDEO_SLOT, id, std.bytes.of_str(js).view_of()) == 1
+    for _ in 0..250 {
+        while mint.platform.web_message(0, VIDEO_SLOT) is .Some(m) {
+            let .Ok(v) = try std.json.Value.parse(m) else {
+                continue
+            }
+            if v.get_view("id") is .Some(n) && n.as_f64() == .Some(id.to_f64()) {
+                return if v.get_view("value") is .Some(text) { text.as_str() ?? "" } else { "" }
+            }
+        }
+        let _ = mint.platform.WebHost.spin(20)
+    }
+    ""
+}
+
+/// Turns the run loop until the player page has loaded, for up to five seconds.
+priv fn media_wait_loaded() needs { mint.platform.WebHost } {
+    for _ in 0..250 {
+        if mint.platform.WebHost.loads(0, VIDEO_SLOT) >= 1 {
+            return
+        }
+        let _ = mint.platform.WebHost.spin(20)
+    }
+}
+
+test "a cue and a section's ▶ play the video in place, with no browser open" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = media_rig(4000.0)?
+        // The player sits at the top of the column, in its own slot.
+        expect_shown(r, media_path(["video", "frame", "player"]))
+        assert r.scene.surfaces().any({ p => p.slot_id == VIDEO_SLOT })
+        let opened = r.screen.text.open_seq
+        assert r.screen.reader.video_seek.is_none()
+        press(mut r, media_path(["s0", "c3", "body", "time", "seek"]))
+        assert r.screen.reader.video_seek == .Some(45.0)
+        press(mut r, media_path(["s1", "label", "seek"]))
+        assert r.screen.reader.video_seek == .Some(600.0)
+        // Nothing went to the browser.
+        assert r.screen.text.open_seq == opened
+        assert r.screen.text.open.is_empty()
+    }
+}
+
+test "a cue's seek reaches the player page as the embed API's seekTo and playVideo" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, mint.platform.WebHost } {
+        let r = media_rig(4000.0)?
+        let opened = r.screen.text.open_seq
+        press(mut r, media_path(["s0", "c3", "body", "time", "seek"]))
+        // The player is made in the window that draws its slot; the seek waits for its page.
+        assert video_drive(0, mut r.screen, true, "about:blank").is_empty()
+        assert r.screen.reader.video_id == MEDIA_VIDEO_ID
+        assert r.screen.reader.video_window == 0
+        media_wait_loaded()
+        assert mint.platform.WebHost.loads(0, VIDEO_SLOT) >= 1
+        assert video_drive(0, mut r.screen, true, "about:blank").is_empty()
+        assert r.screen.reader.video_seek.is_none()
+        let sent = ""
+        for i in 0..50u64 {
+            sent = media_eval(100 + i, "JSON.stringify(window.mintSent)")
+            if sent.contains("playVideo") {
+                break
+            }
+        }
+        assert sent == r#"[{"event":"command","func":"seekTo","args":[45,true]},{"event":"command","func":"playVideo","args":[]}]"#
+        assert r.screen.text.open_seq == opened
+        // The page is at the address YouTube sees as the referrer, and stays there.
+        assert media_eval(200, "location.href") == mint.platform.PLAYER_BASE
+        assert media_eval(201, "document.getElementById('player').getAttribute('sandbox')") == "allow-scripts allow-same-origin allow-presentation"
+        let denied = mint.platform.WebHost.denied(0, VIDEO_SLOT)
+        let _ = media_eval(202, "location.href = 'https://example.com/'; 'went'")
+        let _ = mint.platform.WebHost.spin(300)
+        assert mint.platform.WebHost.denied(0, VIDEO_SLOT) == denied + 1
+        assert media_eval(203, "location.href") == mint.platform.PLAYER_BASE
+        // Another source shown: the player goes, and the video stops with it.
+        let md = sources_doc(r, .Markdown)
+        app(mut r, .Reader(.Focus { source_id: md.meta.id.clone(), section: .None, quote: .None }))
+        assert video_drive(0, mut r.screen, false, "about:blank").is_empty()
+        assert r.screen.reader.video_id.is_empty()
+        assert mint.platform.WebHost.loads(0, VIDEO_SLOT) == -1
+    }
+}
+
+test "a window that stops drawing the player removes it; another window's turn leaves it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, mint.platform.WebHost } {
+        let r = media_rig(4000.0)?
+        assert video_drive(0, mut r.screen, true, "about:blank").is_empty()
+        assert mint.platform.WebHost.loads(0, VIDEO_SLOT) >= 0
+        // Another window that does not draw the slot leaves the player alone.
+        assert video_drive(7, mut r.screen, false, "about:blank").is_empty()
+        assert r.screen.reader.video_id == MEDIA_VIDEO_ID
+        assert mint.platform.WebHost.loads(0, VIDEO_SLOT) >= 0
+        // Its own window no longer draws it: it goes.
+        assert video_drive(0, mut r.screen, false, "about:blank").is_empty()
+        assert r.screen.reader.video_id.is_empty()
+        assert mint.platform.WebHost.loads(0, VIDEO_SLOT) == -1
+    }
+}
+
+test "with no player to be made, the moment opens in the browser" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, mint.platform.WebHost } {
+        let r = media_rig(4000.0)?
+        press(mut r, media_path(["s0", "c3", "body", "time", "seek"]))
+        // No window has this handle, so no view can be made in it.
+        let out = video_drive(987654321, mut r.screen, true, "about:blank")
+        assert out == [Msg.Text(.OpenLink("https://www.youtube.com/watch?v=$MEDIA_VIDEO_ID&t=45s"))]
+        assert r.screen.reader.video_seek.is_none()
+        assert r.screen.reader.video_id.is_empty()
+    }
+}
+
+test "the player stays in view, pinned over the reader, while the transcript scrolls" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = media_rig(600.0)?
+        sources_turns(mut r)
+        let reader = sources_path(["body", "reader"])
+        let pinned = sources_path(["body", "video-pinned", "frame", "player"])
+        let .Some(place) = r.scene.rect_of(id_of(media_path(["video", "frame"]))) else {
+            assert false
+            return
+        }
+        assert !r.screen.reader.video_pinned
+        assert !shows(r, pinned)
+        let _ = r.scene.eph.scroll_by(id_of(reader), 400.0, 100000.0, r.scene.now_ns)
+        redraw(mut r)
+        sources_turns(mut r)
+        assert r.screen.reader.video_pinned
+        // Pinned at the top of the reader, over the column, the size it was; its place keeps the room.
+        let .Some(view) = r.scene.rect_of(id_of(reader)) else {
+            assert false
+            return
+        }
+        let .Some(top) = r.scene.rect_of(id_of(pinned)) else {
+            assert false
+            return
+        }
+        assert std.f32.abs(top.y - view.y) < 0.5
+        assert std.f32.abs(top.x - place.x) < 0.5 && std.f32.abs(top.w - place.w) < 0.5 && std.f32.abs(top.h - place.h) < 0.5
+        assert !shows(r, media_path(["video", "frame", "player"]))
+        let .Some(room) = r.scene.rect_of(id_of(media_path(["video", "frame"]))) else {
+            assert false
+            return
+        }
+        assert std.f32.abs(room.h - place.h) < 0.5
+        let players: u64 = 0
+        for p in r.scene.surfaces() {
+            if p.slot_id == VIDEO_SLOT {
+                players += 1
+            }
+        }
+        assert players == 1
+        // Back at the top, it goes back to its place.
+        let _ = r.scene.eph.scroll_by(id_of(reader), -400.0, 100000.0, r.scene.now_ns)
+        redraw(mut r)
+        sources_turns(mut r)
+        assert !r.screen.reader.video_pinned
+        expect_shown(r, media_path(["video", "frame", "player"]))
+        assert !shows(r, pinned)
+    }
+}
+
+test "a citation of a moment plays the video from there" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = media_rig(4000.0)?
+        sources_turns(mut r)
+        assert r.screen.reader.video_seek.is_none()
+        app(mut r, .Reader(.Focus { source_id: "yt-1", section: .None, quote: .Some("Cue 12 of the lecture") }))
+        sources_turns(mut r)
+        assert r.screen.reader.video_seek == .Some(180.0)
+        // A part cited by its label plays from its first cue, though no words were quoted.
+        app(mut r, .Reader(.Focus { source_id: "yt-1", section: .Some("Part 2"), quote: .None }))
+        sources_turns(mut r)
+        assert r.screen.reader.video_seek == .Some(600.0)
+    }
+}
+
+test "the player page embeds youtube-nocookie as the original does" {
+    assert mint.platform.video_embed_url(MEDIA_VIDEO_ID) == "https://www.youtube-nocookie.com/embed/abc123DEF45?enablejsapi=1&rel=0&modestbranding=1"
+    assert mint.platform.video_embed_url("a/b c") == "https://www.youtube-nocookie.com/embed/a%2Fb%20c?enablejsapi=1&rel=0&modestbranding=1"
+    let page = mint.platform.player_page(mint.platform.video_embed_url(MEDIA_VIDEO_ID), "Eigenvectors & <you> \"now\"")
+    assert page.contains(" src=\"https://www.youtube-nocookie.com/embed/abc123DEF45?enablejsapi=1&amp;rel=0&amp;modestbranding=1\"")
+    assert page.contains(" title=\"Eigenvectors &amp; &lt;you&gt; &quot;now&quot;\"")
+    assert page.contains(" allow=\"encrypted-media; picture-in-picture; fullscreen\"")
+    assert page.contains(" referrerpolicy=\"strict-origin-when-cross-origin\"")
+    assert page.contains(" sandbox=\"allow-scripts allow-same-origin allow-presentation\"")
+    assert mint.platform.PLAYER_BASE == "https://mint.local/"
+    assert mint.platform.seek_message(45.0) == r#"{"type":"seek","t":45.0}"#
+    assert mint.platform.seek_message(-3.0) == r#"{"type":"seek","t":0.0}"#
+}
+
+test "the video reader draws its player frame at the top of the column" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost, PdfPagesSys } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        let r = media_rig(920.0)?
+        redraw(mut r)
+        let .Some(frame) = r.scene.rect_of(id_of(media_path(["video", "frame"]))) else {
+            assert false
+            return
+        }
+        // 16 : 9 across the column, under the title.
+        assert std.f32.abs(frame.h - frame.w * 9.0 / 16.0) < 1.0
+        let path = sources_shoot(mut r.screen, "reader-video")
+        // The frame is black where the web view goes (the headless window has no web view in it).
+        let inner = ui.Rect.new(frame.x + 12.0, frame.y + 12.0, frame.w - 24.0, frame.h - 24.0)
+        let dark = provide { std.sys.SystemFs } { sources_dark_pixels(path, inner, 8) }
+        assert dark.to_f32() > inner.w * inner.h * 0.95
+    }
+}

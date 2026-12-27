@@ -8,6 +8,8 @@ namespace mint.platform
 //                `send` posts one JSON value to the page; `web_message` takes the next message the
 //                page posted, as JSON text; `unmount` removes the view. Browser views (U12) also
 //                take `navigate`, `go`, `info` and `eval` (its value comes back as a message).
+//                `player` makes the reader's video player from a page `player_page` builds; it then
+//                takes `seek_message` through `send`.
 //   Protocol     the port of `src/shared/diagramProtocol.ts`: `sandbox_message` and
 //                `runner_message` validate what a page posts (anything else is dropped);
 //                `load_message`, `param_message`, `highlight_message`, `resize_message` and
@@ -23,6 +25,7 @@ namespace mint.platform
 pub const WEB_SANDBOX: u32 = 0
 pub const WEB_RUNNER: u32 = 1
 pub const WEB_BROWSER: u32 = 2
+pub const WEB_PLAYER: u32 = 3
 
 /// `WebHost.go` actions.
 pub const WEB_BACK: u32 = 0
@@ -70,6 +73,7 @@ pub extern service WebHost {
     fn denied(handle: u64, slot: u32) -> i32 = "mint_web_denied"
     fn spin(ms: u32) -> i32 = "mint_web_spin"
     fn resolve(root: [u8], url: [u8], mut out: [u8], mut len: u64) -> i32 = "mint_web_resolve"
+    fn player(handle: u64, slot: u32, html: [u8], base: [u8]) -> i32 = "mint_web_player_mount"
 }
 
 /// The next message the page in (handle, slot) posted, as JSON text; `None` when none is waiting
@@ -327,4 +331,62 @@ pub fn run_message(id: str, language: mint.model.CodeLanguage, code: str, tests:
 /// A finite number as JSON text.
 priv fn number_text(value: f64) -> str {
     if std.f64.is_finite(value) { std.json.encode(value) } else { "0" }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The video player
+// ---------------------------------------------------------------------------------------------
+
+/// The address the player page loads at. The embed is asked for with it as the referrer, as the
+/// Electron app sends it (`src/main/index.ts`): YouTube's embedded player refuses to play without one.
+pub const PLAYER_BASE: str = "https://mint.local/"
+
+/// The no-cookie embed of `video_id`, with the parameters of Reader.tsx: the API on, related videos
+/// from the same channel only, the smaller logo.
+pub fn video_embed_url(video_id: str) -> str {
+    let url = "https://www.youtube-nocookie.com/embed/"
+    std.url.encode_component(mut url, video_id)
+    url.push("?enablejsapi=1&rel=0&modestbranding=1")
+    url
+}
+
+/// The player page: the iframe of Reader.tsx (`allow`, `sandbox` and `referrerpolicy` as there) on
+/// black, filling the view, and a script that plays from a moment when the host sends
+/// `seek_message`. Commands go to the embed as Reader.tsx posts them; one sent before the embed
+/// has loaded is posted again when it loads. `window.mintSent` keeps the last two.
+pub fn player_page(embed_url: str, title: str) -> str {
+    let out = "<!doctype html><html><head><meta charset=\"utf-8\">"
+    out.push("<style>html,body{margin:0;height:100%;background:#000;overflow:hidden}iframe{display:block;border:0;width:100%;height:100%}</style></head><body>")
+    out.push("<iframe id=\"player\" title=\"${player_attr(title)}\" src=\"${player_attr(embed_url)}\"")
+    out.push(" allow=\"encrypted-media; picture-in-picture; fullscreen\" referrerpolicy=\"strict-origin-when-cross-origin\"")
+    out.push(" sandbox=\"allow-scripts allow-same-origin allow-presentation\" allowfullscreen></iframe>")
+    out.push(PLAYER_SCRIPT)
+    out.push("</body></html>")
+    out
+}
+
+priv const PLAYER_SCRIPT: str = "<script>(function () {\n  var frame = document.getElementById('player');\n  var loaded = false;\n  var waiting = [];\n  window.mintSent = [];\n  function post(func, args) {\n    var m = { event: 'command', func: func, args: args };\n    window.mintSent.push(m);\n    if (window.mintSent.length > 2) window.mintSent.shift();\n    if (!loaded) waiting.push(m);\n    if (frame.contentWindow) frame.contentWindow.postMessage(JSON.stringify(m), '*');\n  }\n  frame.addEventListener('load', function () {\n    loaded = true;\n    var again = waiting;\n    waiting = [];\n    for (var i = 0; i < again.length; i++) frame.contentWindow.postMessage(JSON.stringify(again[i]), '*');\n  });\n  window.addEventListener('message', function (e) {\n    if (e.source !== window) return;\n    var d = e.data;\n    if (!d || d.type !== 'seek' || typeof d.t !== 'number' || !isFinite(d.t)) return;\n    post('seekTo', [Math.max(0, d.t), true]);\n    post('playVideo', []);\n  }, false);\n})();</script>"
+
+/// `text` for an HTML attribute value in double quotes.
+priv fn player_attr(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c == '&' {
+            out.push("&amp;")
+        } else if c == '"' {
+            out.push("&quot;")
+        } else if c == '<' {
+            out.push("&lt;")
+        } else if c == '>' {
+            out.push("&gt;")
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+/// Plays the video from `t` seconds (`seekTo(t, true)`, then `playVideo`, as Reader.tsx does).
+pub fn seek_message(t: f64) -> str {
+    "{\"type\":\"seek\",\"t\":${number_text(std.num.max(0.0, t))}}"
 }
