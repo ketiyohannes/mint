@@ -1,0 +1,88 @@
+namespace mint.scripts
+
+// `scripts/feed.sh` against the updater: the feed it writes for a release zip parses with
+// `mint.platform.parse_feed`, names the zip for this Mac, and the updater's own check and download
+// of that zip pass the checksum. Runs the real script, so it needs `/bin/sh` and `openssl`.
+
+priv const FEED_TEST_DIR: str = "out/feed-test"
+priv const FEED_TEST_URL: str = "https://updates.example/native/latest-native-mac.yml"
+priv const FEED_TEST_ZIP_NAME: str = "mint-native-9.9.9-mac-arm64.zip"
+
+/// What `scripts/feed.sh` printed for these arguments, or `None` when it failed.
+priv fn feed_sh(args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "scripts/feed.sh")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = (try std.sys.Process.run_status(cmd)).ok()
+    if out is .Some(o) && o.status is .Code { code: 0 } { .Some(o.stdout.clone()) } else { .None }
+}
+
+/// Bytes that stand in for a release zip: long enough to span many hash blocks, and not ASCII.
+priv fn feed_test_bytes() -> Vec<u8> {
+    std.bytes.of_str(std.text.repeat("PK mint ünïcode release payload ", 4096))
+}
+
+test "the feed the release script writes is read, picked and trusted by the updater" {
+    provide { std.sys.Host } {
+        let _ = try std.sys.Fs.remove_tree(FEED_TEST_DIR)
+        std.sys.Fs.make_dir_all(FEED_TEST_DIR)?
+        let zip = "$FEED_TEST_DIR/$FEED_TEST_ZIP_NAME"
+        let notes = "$FEED_TEST_DIR/notes.html"
+        let bytes = feed_test_bytes()
+        std.sys.Fs.write(zip, bytes)?
+        // No final newline, as a notes file written by hand often has none.
+        std.sys.write_text(notes, "<h2>What's new</h2>\n<ul><li>A native app</li></ul>\n\n<p>Thanks</p>")?
+        let text = feed_sh([zip.clone(), "9.9.9", notes.clone()]) ?? ""
+        assert text.starts_with("version: 9.9.9\n")
+
+        let release = mint.platform.parse_feed(text) ?? mint.platform.FeedRelease { version: "" }
+        assert release.version == "9.9.9"
+        assert release.files.len() == 1
+        let picked = mint.platform.pick_zip(release.files, "arm64") ?? mint.platform.FeedFile { url: "", sha512: "" }
+        assert picked.url == FEED_TEST_ZIP_NAME
+        assert picked.size == bytes.len()
+        assert mint.platform.checksum_matches(bytes.view_of(), picked.sha512)
+        assert !mint.platform.checksum_matches(std.bytes.of_str("other").view_of(), picked.sha512)
+        assert mint.platform.pick_zip(release.files, "x64") is .None
+        let shown = release.notes ?? ""
+        assert shown.starts_with("What's new\n") && shown.contains("• A native app") && shown.ends_with("Thanks")
+
+        // The updater's own path: the feed at a chosen address, the zip fetched from beside it.
+        let zip_url = "https://updates.example/native/$FEED_TEST_ZIP_NAME"
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.add_route(http.StubRoute.any(http.StubMatch.Url { url: FEED_TEST_URL }, http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str(text) }))
+            http.ClientStubCtrl.add_route(http.StubRoute.any(http.StubMatch.Url { url: zip_url.clone() }, http.StubReply.Ok { status: 200, headers: http.ClientHeaders.new(), body: bytes.clone() }))
+            let found = mint.platform.check_feed(FEED_TEST_URL, mint.platform.NATIVE_VERSION, "arm64")?
+            assert found is .Available { version, notes: _, url, sha512, size } && version == "9.9.9" && url == zip_url && size == bytes.len()
+            if found is .Available { version: _, notes: _, url, sha512, size } {
+                let cancel = std.tasks.CancelSource.new()
+                defer std.tasks.CancelSource.close(move cancel)
+                let downloaded = mint.platform.download_update(url, sha512, size, cancel) { _ => () }?
+                assert downloaded == bytes
+            }
+        }
+        std.sys.Fs.remove_tree(FEED_TEST_DIR)?
+    }
+}
+
+test "a feed without notes has none, and the script refuses what is not a zip" {
+    provide { std.sys.Host } {
+        let dir = "$FEED_TEST_DIR-plain"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        std.sys.Fs.make_dir_all(dir)?
+        let zip = "$dir/mint-native-1.2.3-mac-arm64.zip"
+        std.sys.Fs.write(zip, feed_test_bytes())?
+        let text = feed_sh([zip.clone(), "1.2.3"]) ?? ""
+        assert !text.contains("releaseNotes")
+        let release = mint.platform.parse_feed(text) ?? mint.platform.FeedRelease { version: "" }
+        assert release.version == "1.2.3" && release.notes is .None && release.files.len() == 1
+        let dmg = "$dir/mint-native-1.2.3.dmg"
+        std.sys.write_text(dmg, "disk")?
+        assert feed_sh([dmg.clone(), "1.2.3"]) is .None
+        assert feed_sh(["$dir/missing.zip", "1.2.3"]) is .None
+        assert feed_sh([zip.clone()]) is .None
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

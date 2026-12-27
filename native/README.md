@@ -17,6 +17,7 @@ Run these in `native/` with `~/.blood/bin` on `PATH`.
 | `out/mint --smoke [folder]`         | Runs a whole course headless on the Demo runtime. Never opens a window.     |
 | `out/mint --probe-api`              | Checks `ANTHROPIC_API_KEY` against the Anthropic API and prints the result; exits 1 unless it is ready. |
 | `out/mint`                          | Opens the app window.                                                       |
+| `scripts/bundle.sh [--release]`     | Builds `out/mint.app`, signs it ad hoc and smoke-tests it; `--release` also writes the release zip and feed. See [Packaging](#packaging). |
 
 Do not run `blood run` or `out/mint` without a flag to check a change: both open a window on your screen.
 
@@ -24,7 +25,9 @@ Do not run `blood run` or `out/mint` without a flag to check a change: both open
 
 `--smoke` makes a fresh folder under `$TMPDIR` with its own data folder (or uses `MINT_NATIVE_DATA_DIR` as the data
 folder when it is set) and, unless a folder is given, a Markdown fixture to study. It uses the real file system and workers, the Demo provider and an in-memory key store, so it never
-reads or writes the Keychain. It creates a course from the folder, answers the intake, gets a plan, a chat reply and a
+reads or writes the Keychain. It first prints where it found the font files and the diagram sandbox, the way the
+window finds them (see [Packaging](#packaging)), and fails at `resources` when there are no fonts or the sandbox lacks
+`index.html` or `runner.html`. It then creates a course from the folder, answers the intake, gets a plan, a chat reply and a
 `/quiz`, then takes the first lesson through every phase to its wrap and closes it. The chat reply must arrive in
 streamed pieces, and the run says how many. Each step prints one line and waits at most 60 seconds for the workers; a
 failure toast (a file that would not import, say) ends the step at once. A passing run prints `smoke: ok`, removes its temp folder and exits 0. A failing run
@@ -104,6 +107,80 @@ window.
 A new class's folder is made before anything else is written for it: the class opens and its folder imports only once
 the IO worker answers that the folder was created. A folder already there (an id the generator repeated) is never
 written to; the class tries a fresh id, up to three, then reports that it could not be created.
+
+## Packaging
+
+`scripts/bundle.sh` (or `npm run bundle:native` from the repository root; options go after `--`) turns a checkout into
+a self-contained `out/mint.app`. It does not touch the Electron app's `npm run release`.
+
+1. In the repository root, run `npm install` and `npm run prepare-runtimes` once. They write the diagram sandbox's
+   `resources/diagram-sandbox/vendor` (p5, three) and `pyodide` folders, which git ignores; the script stops and says so
+   when a file is missing.
+2. In `native/`, run `scripts/bundle.sh`. It builds `blood build mint.main --release`, assembles the bundle, signs it
+   ad hoc, checks it with `plutil -lint` and `codesign --verify --deep --strict`, and runs
+   `mint.app/Contents/MacOS/mint --smoke` from `$TMPDIR`, failing unless the smoke run found the fonts and the sandbox
+   inside the bundle and ended with `smoke: ok`. `--skip-smoke` leaves the smoke run out.
+3. Run the result with `open out/mint.app`, or copy it to `/Applications`. It uses the same data folder as a
+   development build.
+
+The bundle:
+
+```
+mint.app/Contents/
+  Info.plist           from scripts/Info.plist.in
+  PkgInfo
+  MacOS/mint           the release build
+  Resources/
+    mint.icns          build/icon.icns, the Electron app's icon
+    LICENSE
+    fonts/             assets/fonts/*.ttf and their licences
+    diagram-sandbox/   resources/diagram-sandbox, vendor/ and pyodide/ included
+```
+
+The binary finds its resources from its own path, not the working directory: `mint.ui.fonts_dir_for` and
+`mint.platform.sandbox_dir_for` answer `Contents/Resources/…` for a binary in `Contents/MacOS`, and
+`native/assets/fonts` and `resources/diagram-sandbox` of the checkout for a development build in `native/out`.
+
+`Info.plist` names the app `mint` with the bundle id `com.ketiyohannes.mint.native`, distinct from the Electron app's
+`com.ketiyohannes.mint`, so the two keep their preferences and notifications apart.
+`CFBundleShortVersionString` is `NATIVE_VERSION` (`platform/updater.blood`; a unit test keeps `package.blood` the same),
+`LSMinimumSystemVersion` is the deployment target the toolchain linked the binary for (macOS 15.0 with 0.0.22), and
+`NSRequiresAquaSystemAppearance` is false, so the app follows the system's light or dark mode. Web content may load
+plain `http` pages (`NSAllowsArbitraryLoadsInWebContent`), as the Electron app's browser pane does.
+
+The bundle file stays `mint.app` because the updater installs into `…/mint.app`. The Electron app's bundle has the same
+name, so the two cannot both sit in the same `Applications` folder; keep one of them in `~/Applications`.
+
+### Releasing
+
+`scripts/bundle.sh --release [--notes notes.html]` also writes into `out/release/`:
+
+- `mint-native-<version>-mac-<arch>.zip`: `mint.app` at the top of the zip, made with `ditto`, as the updater unpacks it.
+- `latest-native-mac.yml`: the feed, written by `scripts/feed.sh` in electron-builder's shape: `version`, `files`
+  (`url`, base64 `sha512`, `size`), `path`, `sha512`, `releaseDate`, and the notes as a `releaseNotes: |` block.
+
+Before it finishes, the script unpacks the zip again and checks it as `mint.platform.stage_update` will after a
+download: the version in its `Info.plist` and its signature. `scripts/feed_tests.blood` runs `feed.sh` on a stand-in
+zip and checks the feed against the updater itself: `parse_feed`, `pick_zip`, `checksum_matches`, and `check_feed` and
+`download_update` against a stubbed server.
+
+To publish, bump `NATIVE_VERSION` and `package.blood`'s version together, bundle with `--release`, and attach both files
+to the GitHub release `v<version>` of `ketiyohannes/mint`. The app reads
+`https://github.com/ketiyohannes/mint/releases/latest/download/latest-native-mac.yml`, so the release must be the latest
+one; the Electron app's `latest-mac.yml` and zips can sit beside them, since every name differs. To try an update
+before publishing, serve `out/release/` over HTTPS and start the installed app with `MINT_UPDATE_FEED` set to the feed's
+address: the zip is fetched from beside it.
+
+### Not done
+
+- Notarisation. The bundle is signed ad hoc (`codesign --sign -`), with no Developer ID and no hardened runtime, so
+  Gatekeeper asks before the first launch of a downloaded copy (Control-click, then Open, or allow it in System
+  Settings, Privacy & Security). Notarising needs an Apple Developer ID certificate, `codesign --options runtime
+  --timestamp --sign "Developer ID Application: …"`, `xcrun notarytool submit --wait` and `xcrun stapler staple`.
+- A new ad-hoc signature each build means macOS asks again before an updated copy reads the saved API key from the
+  Keychain.
+- Only the build machine's architecture: there is no universal or `x64` build, and no disk image (the updater reads
+  only the zip).
 
 ## Modules
 
