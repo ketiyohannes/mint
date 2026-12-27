@@ -1,241 +1,590 @@
 namespace mint.ui
 
-// The study dock over the chat: where the lesson is, the brief, each check with its verdicts, and
-// the wrap-up. Closing it keeps the lesson; the Lessons tab resumes it.
+// The open lesson docked over the chat (`LessonDock.tsx`): centred under the pane head, as tall
+// as Settings and the window allow, with the chat scrolling behind it. It folds to its bar, its
+// bottom grip sets its height and its sides its width. Dragged by its bar it floats anywhere over
+// the chat; dropped back near the top, it docks again. Its geometry is kept in `prefs.lesson_dock`
+// (`mint.app.LessonMsg`); the drag in progress and the answer being written live here, in
+// `Screen.lesson`, and are handled by `update_lesson_view`.
+//
+// Coordinates are points from the chat pane's top left, as the Electron app keeps them. The dock
+// is drawn by `dock` into the chat's body, which starts under the pane head (`HEAD_HEIGHT`).
 
 pub const END_EARLY_QUESTION: str = "End this session now? Checks you passed are kept."
-priv const ANSWER_PLACEHOLDER: str = "Your answer…"
-priv const RETRY_PLACEHOLDER: str = "Try again, after re-reading the passage it pointed you to. Your earlier tries count…"
 
-/// The one-line help under a check's name.
-pub fn check_help(kind: mint.model.CheckKind) -> str {
-    match kind {
-        .Explain => "From memory, in your own words. No peeking.",
-        .Apply => "Use the idea on a new case.",
-        .Distinguish => "How it differs from nearby ideas.",
+/// The docked lesson's top, under the 52-point pane head.
+pub const DOCK_TOP: f32 = 60.0
+/// A floating lesson keeps this far inside the chat pane.
+pub const DOCK_EDGE: f32 = 8.0
+pub const DOCK_FLOAT_WIDTH: f32 = 480.0
+pub const DOCK_WIDTH: f32 = 748.0
+/// Kept clear on each side of the docked lesson.
+pub const DOCK_MARGIN: f32 = 16.0
+pub const DOCK_HEIGHT: f32 = 380.0
+/// Kept clear under the docked lesson for the composer and a few lines of chat.
+pub const DOCK_ROOM_BELOW: f32 = 190.0
+/// Dragging the grip this far above the least height folds the lesson.
+pub const DOCK_FOLD_PULL: f32 = 60.0
+/// Dropping the lesson this close to the top docks it again.
+pub const DOCK_SNAP: f32 = 28.0
+/// The pointer moves this far before a press on the bar becomes a drag.
+pub const DOCK_DRAG_SLOP: f32 = 4.0
+pub const DOCK_BAR: f32 = 42.0
+pub const DOCK_GRIP: f32 = 12.0
+/// The strip down each side that drags the width.
+pub const DOCK_SIDE: f32 = 7.0
+/// The chat's messages keep this much room under a docked lesson.
+pub const DOCK_CLEARANCE_GAP: f32 = 20.0
+
+/// Where the lesson sits in the chat pane, and how big it is.
+@derive(std.Eq, Copy, Show)
+pub struct DockBox {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub floating: bool,
+    pub folded: bool,
+}
+
+/// The chat pane's size.
+@derive(std.Eq, Copy, Show)
+pub struct Pane {
+    pub w: f32,
+    pub h: f32,
+}
+
+/// A floating lesson kept whole inside the pane and below its head (`fit`).
+pub fn fit_float(x: f32, y: f32, w: f32, pane: Pane, dock_h: f32) -> (f32, f32, f32) {
+    let room = pane.w - 2.0 * DOCK_EDGE
+    let fw = std.num.max(std.num.min(mint.app.DOCK_MIN_WIDTH.to_f32(), room), std.num.min(w, room)).round()
+    let fx = std.num.max(DOCK_EDGE, std.num.min(x, pane.w - fw - DOCK_EDGE)).round()
+    let fy = std.num.max(HEAD_HEIGHT + DOCK_EDGE, std.num.min(y, pane.h - dock_h - DOCK_EDGE)).round()
+    (fx, fy, fw)
+}
+
+/// The tallest the lesson may be: docked, it leaves the composer and a few lines in view.
+pub fn dock_max_height(pane: Pane, floating: bool) -> f32 {
+    if floating { pane.h - HEAD_HEIGHT - 2.0 * DOCK_EDGE } else { pane.h - HEAD_HEIGHT - DOCK_EDGE - DOCK_ROOM_BELOW }
+}
+
+/// The lesson's box in a pane of `pane` size, from the kept geometry.
+pub fn dock_box(prefs: mint.model.DockPrefs, pane: Pane) -> DockBox {
+    let floating = prefs.place.is_some()
+    let wanted = prefs.height.map({ move x => x.to_f32() }) ?? DOCK_HEIGHT
+    let tall = std.num.max(std.num.min(wanted, dock_max_height(pane, floating)), DOCK_BAR + DOCK_GRIP + 40.0)
+    let h = if prefs.folded { DOCK_BAR + 2.0 } else { tall }
+    if prefs.place is .Some(p) {
+        let w = prefs.width.map({ move x => x.to_f32() }) ?? DOCK_FLOAT_WIDTH
+        let (x, y, fw) = fit_float(p.x.to_f32(), p.y.to_f32(), w, pane, h)
+        return DockBox { x, y, w: fw, h, floating: true, folded: prefs.folded }
+    }
+    let wanted_w = prefs.docked_width.map({ move x => x.to_f32() }) ?? DOCK_WIDTH
+    let w = std.num.max(0.0, std.num.min(pane.w - 2.0 * DOCK_MARGIN, wanted_w))
+    DockBox { x: ((pane.w - w) / 2.0).round(), y: DOCK_TOP, w, h, floating: false, folded: prefs.folded }
+}
+
+/// The chat pane's width in a window `vp_w` wide: the workspace less the panel and its splitter.
+pub fn chat_pane_width(s: Screen, vp_w: f32) -> f32 {
+    let ws = vp_w - workspace_left(s)
+    if !panel_shown(s) {
+        return ws
+    }
+    ws - panel_width(s, vp_w) - (SPLITTER_HIT + 1.0) / 2.0
+}
+
+/// The pane the dock is drawn in, for a window of `vp` size.
+pub fn chat_pane(s: Screen, vp: ui.Size) -> Pane {
+    Pane { w: chat_pane_width(s, vp.w), h: vp.h }
+}
+
+/// Whether the open lesson shows docked over the chat in the main window.
+pub fn dock_here(s: Screen) -> bool {
+    s.app.view.dock_open && s.app.open_lesson().is_some() && s.app.settings.lesson_view == .Dock && !s.app.windows.lesson_detached
+}
+
+/// The room the chat's messages keep at their top so the first one can scroll out from under a
+/// docked lesson: its height and a gap, or nothing while it floats or is elsewhere.
+pub fn dock_clearance(s: Screen, vp: ui.Size) -> f32 {
+    if !dock_here(s) {
+        return 0.0
+    }
+    let b = dock_box(s.app.prefs.lesson_dock, chat_pane(s, vp))
+    if b.floating { 0.0 } else { b.y - HEAD_HEIGHT + b.h + DOCK_CLEARANCE_GAP }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the screen keeps
+// ---------------------------------------------------------------------------------------------
+
+/// The handle being dragged.
+@derive(std.Eq, Copy, Show)
+pub enum DockHandle {
+    Bar,
+    Grip,
+    Left,
+    Right,
+}
+
+@derive(std.Eq, Copy, Show)
+pub enum DragPhase {
+    Start,
+    Move,
+    End,
+}
+
+/// A drag on one of the dock's handles: where it started, and what it has done so far.
+@derive(std.Eq, Show)
+pub struct DockDrag {
+    pub handle: DockHandle,
+    /// The dock and the pane when the drag started.
+    pub start: DockBox,
+    pub pane: Pane,
+    /// Where the pointer took hold, from the dock's top left.
+    pub grab_x: f32,
+    pub grab_y: f32,
+    /// The press moved far enough to be a drag (the bar only).
+    pub lifted: bool,
+    /// The width the lifted lesson floats at.
+    pub width: f32,
+    /// Dropping now docks it.
+    pub snapping: bool,
+    /// Releasing the grip now folds it.
+    pub fold: bool,
+}
+
+/// A code block of an answer opened in the larger editor.
+@derive(std.Eq, Show)
+pub struct ExpandedAnswer {
+    pub session_id: str,
+    pub kind: mint.model.CheckKind,
+    pub key: str,
+}
+
+/// The lesson's choices in progress on screen.
+@derive(std.Eq)
+pub struct LessonLocal {
+    pub drag: Option<DockDrag> = .None,
+    /// The answers being written, by `answer_base`.
+    pub answers: Map<str, AnswerShape> = Map.new(),
+    pub expanded: Option<ExpandedAnswer> = .None,
+    /// The code block whose language list is open, by part key.
+    pub picking: Option<str> = .None,
+}
+
+@derive(std.Eq)
+pub enum LessonViewMsg {
+    /// The pointer on a handle. `x` and `y` are the pointer from the handle's top left at the
+    /// start, `dx` and `dy` how far it has moved since; `dock` and `pane` are as drawn then.
+    Drag { handle: DockHandle, phase: DragPhase, x: f32, y: f32, dx: f32, dy: f32, dock: DockBox, pane: Pane },
+    /// A double-click: the grip folds the lesson, a side puts the docked width back.
+    Double(DockHandle),
+    /// A part of an answer changed its text.
+    Edited { session_id: str, kind: mint.model.CheckKind },
+    AddCode { session_id: str, kind: mint.model.CheckKind },
+    AddText { session_id: str, kind: mint.model.CheckKind },
+    RemovePart { session_id: str, kind: mint.model.CheckKind, key: str },
+    /// Opens or closes the language list of a code block.
+    PickLanguage(Option<str>),
+    SetLanguage { session_id: str, kind: mint.model.CheckKind, key: str, language: mint.model.LanguageId },
+    Expand { session_id: str, kind: mint.model.CheckKind, key: str },
+    Collapse,
+    /// Checks the answer as it is now (the button, or Cmd+Enter in any part).
+    Submit { session_id: str, kind: mint.model.CheckKind },
+}
+
+pub fn update_lesson_view(mut s: Screen, move m: LessonViewMsg, mut cmds: ui.Cmds<Msg>) {
+    match move m {
+        .Drag { handle, phase, x, y, dx, dy, dock, pane } => drag_dock(mut s, handle, phase, x, y, dx, dy, dock, pane, mut cmds),
+        .Double(handle) => {
+            match handle {
+                .Grip => lesson_app(mut s, .Fold(true), mut cmds),
+                .Left | .Right => {
+                    if s.app.prefs.lesson_dock.place.is_none() {
+                        lesson_app(mut s, .SetDockedWidth(.None), mut cmds)
+                    }
+                },
+                .Bar => {},
+            }
+        },
+        .Edited { session_id, kind } => answer_edited(mut s, session_id, kind, mut cmds),
+        .AddCode { session_id, kind } => {
+            let language = new_block_language(start_code_of(s, session_id, kind), s.app.prefs.answer_language)
+            reshape(mut s, session_id, kind, { t, base, shape => add_code_part(t, base, shape, language) }, mut cmds)
+        },
+        .AddText { session_id, kind } => reshape(mut s, session_id, kind, { t, base, shape => add_text_part(t, base, shape) }, mut cmds),
+        .RemovePart { session_id, kind, key } => {
+            if s.lesson.expanded is .Some(x) && x.key == key {
+                s.lesson.expanded = .None
+            }
+            reshape(mut s, session_id, kind, { t, base, shape => remove_part(t, base, shape, key) }, mut cmds)
+        },
+        .PickLanguage(key) => s.lesson.picking = if s.lesson.picking == key { .None } else { key },
+        .SetLanguage { session_id, kind, key, language } => {
+            s.lesson.picking = .None
+            lesson_app(mut s, .SetAnswerLanguage(language), mut cmds)
+            reshape(mut s, session_id, kind, { _t, _base, shape => edit_of(set_part_language(shape, key, language)) }, mut cmds)
+        },
+        .Expand { session_id, kind, key } => {
+            s.lesson.expanded = .Some(ExpandedAnswer { session_id, kind, key: key.clone() })
+            focus_box(mut s.text, key)
+        },
+        .Collapse => {
+            if std.mem.replace(mut s.lesson.expanded, .None) is .Some(x) {
+                focus_box(mut s.text, x.key)
+            }
+            s.lesson.picking = .None
+        },
+        .Submit { session_id, kind } => {
+            let at = answer_at(s, session_id, kind)
+            let answer = shape_answer(s.text, current_shape(s, at))
+            if answer.trim().is_empty() || s.app.lesson_loading(session_id).is_some() {
+                return
+            }
+            // The verdict arrives in the lesson, which the larger editor covers.
+            s.lesson.expanded = .None
+            update(mut s, Msg.App(.SubmitCheck { kind, answer }), mut cmds)
+        },
     }
 }
 
-/// A verdict as the dock names it.
-pub fn verdict_label(result: mint.model.VerdictResult) -> str {
-    match result {
-        .Pass => "Pass",
-        .Partial => "Almost",
-        .Fail => "Not yet",
+priv fn lesson_app(mut s: Screen, move m: mint.app.LessonMsg, mut cmds: ui.Cmds<Msg>) {
+    update(mut s, Msg.App(.Lesson(m)), mut cmds)
+}
+
+/// The language a check asks code in, if it does.
+pub fn start_code_of(s: Screen, session_id: str, kind: mint.model.CheckKind) -> Option<mint.model.LanguageId> {
+    let .Some(session) = s.app.open_lesson() else {
+        return .None
+    }
+    if session.id != session_id {
+        return .None
+    }
+    let .Some(texts) = session.code_checks else {
+        return .None
+    }
+    let name = mint.learning.check_prompt(texts, kind) ?? ""
+    mint.model.language_from_name(name)
+}
+
+priv fn answer_at(s: Screen, session_id: str, kind: mint.model.CheckKind) -> AnswerAt {
+    AnswerAt { session_id: session_id.clone(), kind, question: "", start_code: start_code_of(s, session_id, kind), placeholder: "", width: 0.0, busy: false }
+}
+
+/// Applies `edit` to the answer, puts the text it moved into the views, gives the caret where it
+/// says, and keeps the draft.
+priv fn reshape(mut s: Screen, session_id: str, kind: mint.model.CheckKind, edit: |TextLocal, str, AnswerShape| -> ShapeEdit, mut cmds: ui.Cmds<Msg>) {
+    let at = answer_at(s, session_id, kind)
+    let base = answer_base(session_id, kind)
+    let e = edit(s.text, base, current_shape(s, at))
+    apply_edit(mut s, base, e)
+    keep_draft(mut s, session_id, kind, mut cmds)
+}
+
+priv fn apply_edit(mut s: Screen, base: str, move e: ShapeEdit) {
+    for (key, text) in e.sets {
+        set_text(mut s.text, key, text)
+    }
+    if e.focus is .Some(key) {
+        focus_box(mut s.text, key)
+    }
+    s.lesson.answers.insert(base.clone(), e.shape)
+}
+
+/// A part changed: a fence finished on a line of its own becomes a block, and the draft follows.
+priv fn answer_edited(mut s: Screen, session_id: str, kind: mint.model.CheckKind, mut cmds: ui.Cmds<Msg>) {
+    let at = answer_at(s, session_id, kind)
+    let base = answer_base(session_id, kind)
+    let shape = current_shape(s, at)
+    let fallback = new_block_language(at.start_code, s.app.prefs.answer_language)
+    if split_fence(s.text, base, shape, fallback) is .Some(e) {
+        apply_edit(mut s, base, e)
+    } else if !s.lesson.answers.contains(base) {
+        s.lesson.answers.insert(base, shape)
+    }
+    keep_draft(mut s, session_id, kind, mut cmds)
+}
+
+priv fn keep_draft(mut s: Screen, session_id: str, kind: mint.model.CheckKind, mut cmds: ui.Cmds<Msg>) {
+    let .Some(open) = s.app.open_lesson() else {
+        return
+    }
+    if open.id != session_id {
+        return
+    }
+    let at = answer_at(s, session_id, kind)
+    let text = shape_draft(s.text, current_shape(s, at))
+    update(mut s, Msg.App(.SetCheckDraft { kind, text }), mut cmds)
+}
+
+/// One step of a drag on a handle (`startMove`, `startResize`, `startWiden`).
+priv fn drag_dock(mut s: Screen, handle: DockHandle, phase: DragPhase, x: f32, y: f32, dx: f32, dy: f32, dock: DockBox, pane: Pane, mut cmds: ui.Cmds<Msg>) {
+    if phase == .Start {
+        let width = s.app.prefs.lesson_dock.width.map({ move w => w.to_f32() }) ?? DOCK_FLOAT_WIDTH
+        // A handle's x and y are from its own corner; the bar's corner is the dock's.
+        let (gx, gy) = match handle {
+            .Bar => (x, y),
+            .Grip => (x, dock.h - DOCK_GRIP + y),
+            .Left => (x, DOCK_BAR + y),
+            .Right => (dock.w - DOCK_SIDE + x, DOCK_BAR + y),
+        }
+        s.lesson.drag = .Some(DockDrag { handle, start: dock, pane, grab_x: gx, grab_y: gy, lifted: false, width, snapping: false, fold: false })
+        return
+    }
+    let .Some(d) = s.lesson.drag.clone() else {
+        return
+    }
+    let b = d.start
+    // The pointer, in the pane.
+    let px = b.x + d.grab_x + dx
+    let py = b.y + d.grab_y + dy
+    match handle {
+        .Bar => {
+            if phase == .End {
+                s.lesson.drag = .None
+                if d.lifted && d.snapping {
+                    lesson_app(mut s, .SetFloat { place: .None, width: d.width.to_f64() }, mut cmds)
+                } else if !d.lifted && b.folded {
+                    // A press that did not move is a click: it unfolds a folded lesson.
+                    lesson_app(mut s, .Fold(false), mut cmds)
+                }
+                return
+            }
+            let next = d.clone()
+            if !d.lifted {
+                if std.f32.sqrt(dx * dx + dy * dy) < DOCK_DRAG_SLOP {
+                    return
+                }
+                next.lifted = true
+                if b.floating {
+                    next.width = b.w
+                } else {
+                    // Lifted off the top, it narrows to its floating width around the pointer.
+                    next.width = std.num.min(b.w, d.width)
+                    next.grab_x = if b.w > 0.0 { d.grab_x * next.width / b.w } else { 0.0 }
+                }
+            }
+            let (fx, fy, fw) = fit_float(px - next.grab_x, py - next.grab_y, next.width, d.pane, b.h)
+            next.snapping = fy < DOCK_TOP + DOCK_SNAP
+            next.width = fw
+            s.lesson.drag = .Some(next)
+            lesson_app(mut s, .SetFloat { place: .Some(mint.model.DockPlace { x: fx.to_f64(), y: fy.to_f64() }), width: fw.to_f64() }, mut cmds)
+        },
+        .Grip => {
+            let limit = std.num.max(mint.app.DOCK_MIN_HEIGHT.to_f32(), d.pane.h - b.y - (if b.floating { DOCK_EDGE } else { DOCK_ROOM_BELOW }))
+            let want = py - b.y
+            if phase == .End {
+                s.lesson.drag = .None
+                if d.fold {
+                    // Pulled well above the least height: it folds, keeping the height it had.
+                    lesson_app(mut s, .SetHeight(b.h.to_f64()), mut cmds)
+                    lesson_app(mut s, .Fold(true), mut cmds)
+                }
+                return
+            }
+            let next = d.clone()
+            next.fold = want < mint.app.DOCK_MIN_HEIGHT.to_f32() - DOCK_FOLD_PULL
+            s.lesson.drag = .Some(next)
+            let h = std.num.clamp(want, mint.app.DOCK_MIN_HEIGHT.to_f32(), limit)
+            lesson_app(mut s, .SetHeight(h.to_f64()), mut cmds)
+        },
+        .Left | .Right => {
+            if phase == .End {
+                s.lesson.drag = .None
+                return
+            }
+            let least = mint.app.DOCK_MIN_WIDTH.to_f32()
+            if !b.floating {
+                let room = d.pane.w - 2.0 * DOCK_MARGIN
+                let reach = std.f32.abs(px - d.pane.w / 2.0)
+                let w = std.num.max(std.num.min(least, room), std.num.min(room, 2.0 * reach)).round()
+                lesson_app(mut s, .SetDockedWidth(.Some(w.to_f64())), mut cmds)
+            } else if handle == .Right {
+                let w = std.num.max(least, std.num.min(d.pane.w - b.x - DOCK_EDGE, px - b.x)).round()
+                lesson_app(mut s, .SetFloat { place: .Some(mint.model.DockPlace { x: b.x.to_f64(), y: b.y.to_f64() }), width: w.to_f64() }, mut cmds)
+            } else {
+                let right = b.x + b.w
+                let nx = std.num.max(DOCK_EDGE, std.num.min(right - least, px)).round()
+                lesson_app(mut s, .SetFloat { place: .Some(mint.model.DockPlace { x: nx.to_f64(), y: b.y.to_f64() }), width: (right - nx).to_f64() }, mut cmds)
+            }
+        },
     }
 }
 
-/// The step after `session`'s current one at `depth`.
-pub fn next_phase(session: mint.model.Session, depth: mint.model.StudyDepth) -> Option<mint.model.Phase> {
-    let phases = mint.learning.session_phases(session, depth)
-    let at = phases.find_index({ p => p == session.phase }) ?? 0
-    phases.get_cloned(at + 1)
-}
+// ---------------------------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------------------------
 
-/// The label of the button that moves to `next`.
-pub fn next_label(current: mint.model.Phase, next: mint.model.Phase) -> str {
-    if current == .Brief {
-        return "Start reading"
-    }
-    if current == .Read {
-        return "I'm ready to explain"
-    }
-    if next == .Wrap {
-        return "Wrap up"
-    }
-    "Next: ${mint.learning.phase_label(next)}"
-}
-
+/// The study dock over the chat, drawn last in the chat's body stack. Draws nothing unless the
+/// lesson shows docked in this window. Keyed `dock`; the lesson itself is `dock/frame`.
 pub fn dock(s: Screen, f: Frame, d: mint.app.ClassData, session: mint.model.Session, mut v: ui.View<Msg>) {
-    let l = f.look
-    let depth = s.app.settings.study_depth
-    let panel = v.style(ui.Style { bg: .Some(l.surface), border_w: 1.0, border: .Some(l.border), radius: 12.0, pad: ui.Insets.all(16.0) })
-    v.col("dock", ui.Box { h: .Fill, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
-        v.col("panel", ui.Box { h: .Fill, gap: 12.0, style: panel }) { mut v =>
-            let topic = mint.learning.find_topic(d.state.curriculum, session.topic_id)
-            v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                v.col("title", ui.Box { gap: 2.0 }) { mut v =>
-                    v.text("kind", if session.kind == .Review { "Review session" } else { "Study session" }, v.style(l.small()))
-                    v.text("topic", if topic is .Some(t) { t.title.clone() } else { "Topic" }, v.style(ink(l.text, 15.0, ui.FACE_SEMIBOLD)))
-                }
-                v.text("where", mint.app.lesson_where(session, depth), v.style(ink(l.accent, 12.5, ui.FACE_MEDIUM)))
-                ui.kit.button(mut v, "close", "Close", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, l.kit(), Msg.App(.CloseLesson))
-            }
-            v.scroll("body", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
-                if session.ended_at.is_some() {
-                    v.text("complete", "Session complete", v.style(ink(l.good, 14.0, ui.FACE_SEMIBOLD)))
-                    if session.wrap is .Some(w) {
-                        rich_text(mut v, "summary", w.summary, f)
-                    }
-                    ui.kit.button(mut v, "close-finished", "Close", button(.Secondary, .Ready), l.kit(), Msg.App(.CloseLesson))
-                } else if session.phase == .Brief || session.phase == .Read {
-                    brief(s, f, session, mut v)
-                } else if session.phase == .Wrap {
-                    wrap(s, f, session, mut v)
-                } else if mint.learning.phase_check(session.phase) is .Some(kind) {
-                    check(s, f, session, kind, mut v)
-                }
-            }
-            if session.ended_at.is_none() && session.phase != .Wrap {
-                if next_phase(session, depth) is .Some(next) {
-                    let busy = s.app.lesson_loading(session.id).is_some() || s.app.brief_loading()
-                    let blocked = next == .Wrap && session.attempts.is_empty()
-                    v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                        ui.kit.button(mut v, "next", next_label(session.phase, next), button(.Primary, press_if_not(busy || blocked)), l.kit(), Msg.App(.LessonNext))
-                        v.space()
-                        ui.kit.button(mut v, "end-early", "End early", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, l.kit(), Msg.Ask(Confirm {
-                            text: END_EARLY_QUESTION,
-                            yes: "End session",
-                            action: .EndLessonEarly,
-                        }))
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// A reading: the source title and section, as a button that opens it.
-priv fn reading_label(f: Frame, r: mint.model.SourceRef) -> str {
-    let title = f.titles.get_cloned(r.source_id) ?? "Source"
-    if r.section.is_empty() { title } else { "$title · ${r.section}" }
-}
-
-priv fn brief(s: Screen, f: Frame, session: mint.model.Session, mut v: ui.View<Msg>) {
-    let l = f.look
-    let .Some(b) = session.brief.clone() else {
-        v.text("loading", "Preparing your brief…", v.style(l.small()))
+    if !dock_here(s) {
         return
     }
-    v.col("brief", ui.Box { gap: 8.0 }) { mut v =>
-        v.text("win-label", "Today's win", v.style(l.small()))
-        rich_text(mut v, "win", b.win, f)
-        rich_text(mut v, "why", b.why_it_matters, f)
-        if !b.readings.is_empty() {
-            v.text("readings-label", "Readings", v.style(l.small()))
-            v.col("readings", ui.Box { gap: 4.0 }) { mut v =>
-                for i in 0..b.readings.len() {
-                    let r = b.readings[i].clone()
-                    let section: Option<str> = if r.section.is_empty() { .None } else { .Some(r.section.clone()) }
-                    v.button_styled("r$i", "↗ ${reading_label(f, r)}", v.style(l.chip()), Msg.App(.OpenSource { source_id: r.source_id.clone(), section }))
-                }
+    let l = f.look
+    let pane = chat_pane(s, v.vp())
+    let b = dock_box(s.app.prefs.lesson_dock, pane)
+    let snapping = s.lesson.drag is .Some(dr) && dr.handle == .Bar && dr.lifted && dr.snapping
+    v.stack("dock", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        bind(mut v, .FoldLesson, Msg.App(.Lesson(.ToggleFold)))
+        if snapping {
+            let slot = dock_box(mint.model.DockPrefs { place: .None, folded: true, ..s.app.prefs.lesson_dock.clone() }, pane)
+            v.col("slot-at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: slot.x, top: slot.y - HEAD_HEIGHT } }) { mut v =>
+                dashed_box(mut v, "slot", slot.w, DOCK_BAR, l)
             }
         }
-        if !b.questions.is_empty() {
-            v.text("questions-label", "Read with these questions in mind", v.style(l.small()))
-            v.col("questions", ui.Box { gap: 4.0 }) { mut v =>
-                for i in 0..b.questions.len() {
-                    rich_text(mut v, "q$i", "${i + 1}. ${b.questions[i]}", f)
-                }
-            }
-        }
-        if session.phase == .Read {
-            v.text("hint", "Stuck? Ask in the chat. You can always ask for more help, one step at a time.", v.style(l.small()))
+        v.col("at", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: b.x, top: b.y - HEAD_HEIGHT } }) { mut v =>
+            dock_frame(s, f, d, session, b, pane, mut v)
         }
     }
 }
 
-priv fn check(s: Screen, f: Frame, session: mint.model.Session, kind: mint.model.CheckKind, mut v: ui.View<Msg>) {
+/// A box with a dashed outline: where a dragged lesson will dock.
+priv fn dashed_box(mut v: ui.View<Msg>, key: str, w: f32, h: f32, l: Look) {
+    let fill = v.style(ui.Style { bg: .Some(l.fg.with_alpha(0.05)), radius: 12.0 })
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: fill }) { mut v =>
+        let dash: f32 = 6.0
+        let step: f32 = 10.0
+        let n = (w / step).floor().to_u64()
+        for i in 0..n {
+            let x = i.to_f32() * step + 4.0
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 0.0, dash, 1.5), fill: l.muted })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, h - 1.5, dash, 1.5), fill: l.muted })
+        }
+        let rows = (h / step).floor().to_u64()
+        for i in 0..rows {
+            let y = i.to_f32() * step + 4.0
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, 1.5, dash), fill: l.muted })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(w - 1.5, y, 1.5, dash), fill: l.muted })
+        }
+    }
+}
+
+/// The ways a drag event becomes a message for `handle`.
+priv fn on_handle(mut v: ui.View<Msg>, handle: DockHandle, b: DockBox, pane: Pane) {
+    v.on_drag({ e =>
+        let phase: DragPhase = match e.kind {
+            .Start => .Start,
+            .Move => .Move,
+            _ => .End,
+        }
+        .Some(Msg.Lesson(.Drag { handle, phase, x: e.start_x - e.rect.x, y: e.start_y - e.rect.y, dx: e.x - e.start_x, dy: e.y - e.start_y, dock: b, pane }))
+    })
+}
+
+/// A double-click on the node just closed.
+priv fn on_double(mut v: ui.View<Msg>, handle: DockHandle) {
+    v.on_input { move e =>
+        match e.kind {
+            .Down { clicks, .. } if clicks == 2 => .Send(Msg.Lesson(.Double(handle))),
+            _ => .Pass,
+        }
+    }
+}
+
+priv fn dock_frame(s: Screen, f: Frame, d: mint.app.ClassData, session: mint.model.Session, b: DockBox, pane: Pane, mut v: ui.View<Msg>) {
     let l = f.look
-    let prompt = match kind {
-        .Explain => session.prompts.explain.clone(),
-        .Apply => session.prompts.apply.clone(),
-        .Distinguish => session.prompts.distinguish.clone(),
+    let shadow = if b.floating {
+        ui.Style { shadow_blur: 40.0, shadow_dy: 16.0, shadow_alpha: if l.dark { 0.6 } else { 0.14 } }
+    } else {
+        ui.Style { shadow_blur: 28.0, shadow_dy: 10.0, shadow_alpha: if l.dark { 0.5 } else { 0.09 } }
     }
-    let loading = s.app.lesson_loading(session.id)
-    let .Some(text) = prompt else {
-        v.text("loading", loading ?? "Preparing the check…", v.style(l.small()))
-        return
-    }
-    let attempts = session.attempts.filter({ a => a.kind == kind })
-    let passed = attempts.any({ a => a.verdict.clone().map({ move x => x.result }) == .Some(.Pass) })
-    v.col("check", ui.Box { gap: 10.0 }) { mut v =>
-        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text("kind", mint.learning.phase_label(session.phase), v.style(ink(l.accent, 12.0, ui.FACE_SEMIBOLD)))
-            v.text("help", check_help(kind), v.style(l.small()))
-            if passed {
-                v.text("passed", "passed", v.style(ink(l.good, 12.0, ui.FACE_SEMIBOLD)))
-            }
-        }
-        rich_text(mut v, "prompt", text, f)
-        let readings = if kind != .Explain || !attempts.is_empty() { session.brief.clone().map({ move b => b.readings }) ?? [] } else { [] }
-        if !readings.is_empty() {
-            v.row("readings", ui.Box { gap: 6.0 }) { mut v =>
-                for i in 0..readings.len() {
-                    let r = readings[i].clone()
-                    let section: Option<str> = if r.section.is_empty() { .None } else { .Some(r.section.clone()) }
-                    let label = if r.section.is_empty() { f.titles.get_cloned(r.source_id) ?? "source" } else { r.section.clone() }
-                    v.button_styled("r$i", "↗ $label", v.style(l.chip()), Msg.App(.OpenSource { source_id: r.source_id.clone(), section }))
-                }
-            }
-        }
-        for i in 0..attempts.len() {
-            let a = attempts[i].clone()
-            v.col_ix(i, ui.Box { gap: 4.0 }) { mut v =>
-                v.text("answer", a.answer, v.style(l.small()))
-                if a.verdict is .Some(verdict) {
-                    let tone = match verdict.result {
-                        .Pass => l.good,
-                        .Partial => l.warn,
-                        .Fail => l.bad,
-                    }
-                    v.text("verdict", verdict_label(verdict.result), v.style(ink(tone, 13.0, ui.FACE_SEMIBOLD)))
-                    rich_text(mut v, "feedback", verdict.feedback, f)
-                    if !verdict.misconceptions.is_empty() {
-                        v.text("watch", "Watch out: ${std.text.join(verdict.misconceptions, "; ")}", v.style(l.small()))
+    let frame = v.style(ui.Style {
+        bg: .Some(l.surface.with_alpha(0.88)),
+        frost: 14.0,
+        border_w: 1.0,
+        border: .Some(l.border_strong),
+        radius: 12.0,
+        clip_children: true,
+        ..shadow
+    })
+    v.stack("frame", ui.Box { w: .Fixed(b.w), h: .Fixed(b.h), style: frame }) { mut v =>
+        v.col("content", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            dock_bar(s, f, d, session, b, pane, mut v)
+            if !b.folded {
+                v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.border) }) })
+                // The body keeps clear of the sides, which drag the width.
+                let body_w = b.w - 2.0 - 2.0 * DOCK_SIDE
+                v.row("body-row", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: DOCK_SIDE, right: DOCK_SIDE } }) { mut v =>
+                    v.scroll("body", ui.Box { w: .Fixed(body_w), h: .Fill, pad: ui.Insets { left: 14.0 - DOCK_SIDE, top: 12.0, right: 14.0 - DOCK_SIDE, bottom: 12.0 } }) { mut v =>
+                        lesson_body(s, f, d, session, body_w - 2.0 * (14.0 - DOCK_SIDE) - 6.0, true, mut v)
                     }
                 }
+                v.row("grip", ui.Box { w: .Fill, h: .Fixed(DOCK_GRIP), align: .Center, justify: .Center }) { mut v =>
+                    // Before the pill: a drag binds to the last node, and the whole strip is the handle.
+                    on_handle(mut v, .Grip, b, pane)
+                    let hot = v.hover_within(v.scope_id())
+                    v.rect("bar", ui.Box { w: .Fixed(34.0), h: .Fixed(4.0), style: v.style(ui.Style { bg: .Some(if hot { l.muted } else { l.border_strong }), radius: 99.0 }) })
+                }
+                on_double(mut v, .Grip)
             }
         }
-        let last_passed = if attempts.len() > 0 { attempts[attempts.len() - 1].verdict.clone().map({ move x => x.result }) == .Some(.Pass) } else { false }
-        if loading is .Some(label) {
-            v.text("judging", label, v.style(l.small()))
-        } else if !last_passed {
-            let draft = s.app.check_draft(kind)
-            let placeholder = if attempts.is_empty() { ANSWER_PLACEHOLDER } else { RETRY_PLACEHOLDER }
-            v.field("answer", placeholder, draft, ui.FieldSpec { h: .Fixed(38.0) }) { move t => Msg.App(.SetCheckDraft { kind, text: t }) }
-            let ready = !draft.trim().is_empty()
-            if ready {
-                v.on_key(.Enter, ui.Mods { cmd: true }, Msg.App(.SubmitCheck { kind, answer: draft.clone() }))
-            }
-            v.row("submit", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                ui.kit.button(mut v, "check", "Check my answer", button(.Primary, press_if_not(!ready)), l.kit(), Msg.App(.SubmitCheck { kind, answer: draft.clone() }))
-                v.text("hint", "⌘Enter to check. \"I don't know\" is a fine answer.", v.style(l.small()))
+        if !b.folded {
+            v.row("sides", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { top: DOCK_BAR, bottom: DOCK_GRIP } }) { mut v =>
+                v.col("left", ui.Box { w: .Fixed(DOCK_SIDE), h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) }) { mut v =>
+                    on_handle(mut v, .Left, b, pane)
+                }
+                on_double(mut v, .Left)
+                v.space()
+                v.col("side", ui.Box { w: .Fixed(DOCK_SIDE), h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) }) { mut v =>
+                    on_handle(mut v, .Right, b, pane)
+                }
+                on_double(mut v, .Right)
             }
         }
     }
 }
 
-priv fn wrap(s: Screen, f: Frame, session: mint.model.Session, mut v: ui.View<Msg>) {
-    let l = f.look
-    let .Some(w) = session.wrap.clone() else {
-        v.text("loading", s.app.lesson_loading(session.id) ?? "Wrapping up…", v.style(l.small()))
-        return
+/// Whether the lesson has an unsent answer for the check it shows.
+priv fn has_draft(s: Screen, session: mint.model.Session) -> bool {
+    let .Some(kind) = mint.learning.phase_check(session.phase) else {
+        return false
     }
-    v.col("wrap", ui.Box { gap: 10.0 }) { mut v =>
-        rich_text(mut v, "summary", w.summary, f)
-        if !w.records.is_empty() {
-            v.text("records-label", "Learning records", v.style(ink(l.text, 13.5, ui.FACE_SEMIBOLD)))
-            v.col("records", ui.Box { gap: 6.0 }) { mut v =>
-                for i in 0..w.records.len() {
-                    let key = wrap_key(session.id, "r", i)
-                    let state = if s.local.wrap_skip.contains(key) { ui.kit.CheckState.Unchecked } else { ui.kit.CheckState.Checked }
-                    ui.kit.checkbox(mut v, "r$i", w.records[i].title, state, Msg.ToggleWrap(key), l.kit())
-                }
-            }
+    !(s.app.check_draft_of(session.id, kind) ?? "").trim().is_empty()
+}
+
+/// The bar: what the lesson is and where, and its buttons. Dragging it moves the lesson; a click
+/// on a folded bar unfolds it.
+priv fn dock_bar(s: Screen, f: Frame, d: mint.app.ClassData, session: mint.model.Session, b: DockBox, pane: Pane, mut v: ui.View<Msg>) {
+    let l = f.look
+    let topic = mint.learning.find_topic(d.state.curriculum, session.topic_id)
+    let title = if topic is .Some(t) { t.title.clone() } else { "Lesson" }
+    let where_text = mint.app.lesson_where(session, s.app.settings.study_depth)
+    let ended = session.ended_at is .Some(at) && !at.is_empty()
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed(DOCK_BAR), align: .Center, gap: 8.0, pad: ui.Insets { left: 12.0, right: 6.0 } }) { mut v =>
+        on_handle(mut v, .Bar, b, pane)
+        icon(mut v, "icon", .Study, 15.0, l.muted)
+        let narrow = b.w <= 460.0
+        if !narrow {
+            v.text("kind", if session.kind == .Review { "Review" } else { "Lesson" }, v.style(type_of(l.muted, 11.5, .Regular)))
         }
-        if !w.terms.is_empty() {
-            v.text("terms-label", "Earned glossary terms", v.style(ink(l.text, 13.5, ui.FACE_SEMIBOLD)))
-            v.col("terms", ui.Box { gap: 6.0 }) { mut v =>
-                for i in 0..w.terms.len() {
-                    let key = wrap_key(session.id, "t", i)
-                    let state = if s.local.wrap_skip.contains(key) { ui.kit.CheckState.Unchecked } else { ui.kit.CheckState.Checked }
-                    ui.kit.checkbox(mut v, "t$i", "${w.terms[i].term}: ${w.terms[i].definition}", state, Msg.ToggleWrap(key), l.kit())
-                }
-            }
+        let draft = b.folded && has_draft(s, session)
+        let buttons: f32 = (if b.floating { 5.0 } else { 4.0 }) * 34.0
+        let where_w = v.measure_text(where_text, ui.Font.sized(11.5, FACE_SANS)) + 18.0
+        let used = 12.0 + 6.0 + 15.0 + 8.0 + (if narrow { 0.0 } else { 46.0 }) + where_w + buttons + (if draft { 64.0 } else { 0.0 })
+        v.row("title-box", ui.Box { w: .Fill, align: .Center }) { mut v =>
+            line_text(mut v, "title", title, type_of(l.fg, 13.0, .Semibold), std.num.max(40.0, b.w - used))
         }
-        let records = wrap_kept(s.local, session.id, "r", w.records.len())
-        let terms = wrap_kept(s.local, session.id, "t", w.terms.len())
-        ui.kit.button(mut v, "finish", "Finish session", button(.Primary, .Ready), l.kit(), Msg.App(.FinishLesson { records, terms }))
+        if draft {
+            v.text("draft", "draft kept", v.style(type_of(l.muted, 11.0, .Regular)))
+        }
+        let pill = v.style(ui.Style { bg: .Some(l.surface), border_w: 1.0, border: .Some(l.border), radius: 99.0, pad: ui.Insets.xy(8.0, 2.0) })
+        v.row("where", ui.Box { w: .Hug, align: .Center, style: pill }) { mut v =>
+            v.text("text", where_text, v.style(type_of(l.fg_2, 11.5, .Regular)))
+        }
+        if b.floating {
+            icon_btn(mut v, "pin", .Pin, 14.0, l, .Ready, Msg.App(.Lesson(.SetFloat { place: .None, width: b.w.to_f64() })))
+        }
+        icon_btn(mut v, "to-tab", .Sidebar, 14.0, l, .Ready, Msg.App(.Lesson(.ShowIn(.Tab))))
+        icon_btn(mut v, "popout", .PopOut, 14.0, l, .Ready, Msg.App(.Windows(.Detach(.Lesson))))
+        icon_btn(mut v, "fold", .Caret, 14.0, l, .Ready, Msg.App(.Lesson(.Fold(!b.folded))))
+        icon_btn(mut v, "close", .X, 13.0, l, .Ready, if ended { Msg.App(.Lesson(.BackToPlan)) } else { Msg.App(.CloseLesson) })
+        if b.folded {
+            let phases = mint.learning.session_phases(session, s.app.settings.study_depth)
+            let at = phases.find_index({ p => p == session.phase }) ?? 0
+            let done = if ended { 1.0 } else if phases.is_empty() { 0.0 } else { at.to_f32() / phases.len().to_f32() }
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-12.0, 0.0, b.w, 2.0), fill: l.border, pin_y: .End })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-12.0, 0.0, (b.w * done).round(), 2.0), fill: l.fg, pin_y: .End })
+        }
     }
 }

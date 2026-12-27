@@ -1,3 +1,563 @@
 namespace mint.ui
 
-// A lesson answer with its parts. Owned by U3.
+// The box a check is answered in (`Answer.tsx`): text, and code in any of the languages, in the
+// order the learner wants them. "Code" adds a block; so does a fence (```rust) typed on a line of
+// its own, then Enter. Each part is a hosted view (`text_box.blood`) whose text lives in
+// `s.text` by key; the parts' order and languages live in `Screen.lesson.answers`. The whole
+// answer is the lesson's check draft (Markdown with fenced code), kept in `ui.json`, so it
+// survives a closed dock, another step and a restart, and is rebuilt from there when needed.
+
+/// The first hosted-view slot of answer parts. A part keeps its slot for as long as it exists, so
+/// its text, caret and undo history stay with it.
+pub const SLOT_ANSWER_FIRST: u32 = 240
+pub const ANSWER_SLOTS: u64 = 40
+
+/// Shown in the hint and the expanded editor's foot.
+priv const CHECK_HINT: str = "to check. \"I don't know\" is a fine answer."
+priv const TEXT_PLACEHOLDER: str = "Text…"
+priv const CODE_PLACEHOLDER: str = "Your code…"
+
+/// One part of an answer being written: its view's key and number, its language when it is
+/// code, and its text when it was made (from a saved draft, or a split) until its view reports.
+@derive(std.Eq, Show)
+pub struct AnswerSlot {
+    pub key: str,
+    pub n: u64,
+    pub code: Option<mint.model.LanguageId>,
+    pub initial: str,
+}
+
+/// An answer being written: its parts in order, and the number the next part takes.
+@derive(std.Eq, Show)
+pub struct AnswerShape {
+    pub parts: Vec<AnswerSlot>,
+    pub next: u64,
+}
+
+/// A check's name as the Electron app spells it.
+pub fn check_word(kind: mint.model.CheckKind) -> str {
+    match kind {
+        .Explain => "explain",
+        .Apply => "apply",
+        .Distinguish => "distinguish",
+    }
+}
+
+/// The editor of one lesson's check.
+pub fn answer_base(session_id: str, kind: mint.model.CheckKind) -> str {
+    "answer.$session_id.${check_word(kind)}"
+}
+
+priv fn answer_slot(base: str, n: u64, code: Option<mint.model.LanguageId>, initial: str) -> AnswerSlot {
+    AnswerSlot { key: "$base.$n", n, code, initial: initial.clone() }
+}
+
+/// The hosted-view slot of part `n`.
+pub fn answer_part_slot(n: u64) -> u32 {
+    SLOT_ANSWER_FIRST + (n % ANSWER_SLOTS).to_u32()
+}
+
+/// The parts a saved draft holds; an empty draft is one part to write in, code when the check
+/// asks for code.
+pub fn shape_from_draft(base: str, draft: str, start_code: Option<mint.model.LanguageId>) -> AnswerShape {
+    let parts: Vec<AnswerSlot> = []
+    for p in mint.learning.parse_answer(draft) {
+        let n = parts.len()
+        match p {
+            .Text(t) => parts.push(answer_slot(base, n, .None, t)),
+            .Code { language, code } => parts.push(answer_slot(base, n, .Some(language), code)),
+        }
+    }
+    if parts.is_empty() {
+        parts.push(answer_slot(base, 0, start_code, ""))
+    }
+    let next = parts.len()
+    AnswerShape { parts, next }
+}
+
+/// What part `p` holds: what its view last reported, else what was put there, else its start.
+pub fn part_text(t: TextLocal, p: AnswerSlot) -> str {
+    if t.values.get_cloned(p.key) is .Some(v) {
+        return v
+    }
+    if t.sets.get_cloned(p.key) is .Some(set) {
+        return set.text
+    }
+    p.initial.clone()
+}
+
+/// The parts as `mint.learning` formats them.
+pub fn shape_parts(t: TextLocal, shape: AnswerShape) -> Vec<mint.learning.AnswerPart> {
+    let out: Vec<mint.learning.AnswerPart> = []
+    for p in shape.parts {
+        let text = part_text(t, p)
+        match p.code {
+            .Some(language) => out.push(.Code { language, code: text }),
+            .None => out.push(.Text(text)),
+        }
+    }
+    out
+}
+
+/// The answer to send: empty when nothing is written.
+pub fn shape_answer(t: TextLocal, shape: AnswerShape) -> str {
+    mint.learning.format_answer(shape_parts(t, shape), false)
+}
+
+/// The answer to keep while unsent: with any code block that is still empty, unless nothing at
+/// all is written.
+pub fn shape_draft(t: TextLocal, shape: AnswerShape) -> str {
+    let parts = shape_parts(t, shape)
+    if mint.learning.format_answer(parts, false).is_empty() {
+        return ""
+    }
+    mint.learning.format_answer(parts, true)
+}
+
+/// The language a new block starts in: the check's, else the one picked last, else Python.
+pub fn new_block_language(start_code: Option<mint.model.LanguageId>, last: Option<mint.model.LanguageId>) -> mint.model.LanguageId {
+    start_code ?? last ?? .Python
+}
+
+/// What an edit to the parts does besides changing them: text to put into views, and a part to
+/// give the caret.
+@derive(std.Eq, Show)
+pub struct ShapeEdit {
+    pub shape: AnswerShape,
+    pub sets: Vec<(str, str)>,
+    pub focus: Option<str>,
+}
+
+priv fn edit_of(move shape: AnswerShape) -> ShapeEdit {
+    ShapeEdit { shape, sets: [], focus: .None }
+}
+
+/// Text parts that end up next to each other become one, and the answer is never without a
+/// part to write in.
+pub fn tidy_shape(t: TextLocal, base: str, shape: AnswerShape) -> ShapeEdit {
+    let out: Vec<AnswerSlot> = []
+    let sets: Vec<(str, str)> = []
+    for p in shape.parts {
+        let last = out.len()
+        if p.code.is_none() && last > 0 && out[last - 1].code.is_none() {
+            let before = out[last - 1].clone()
+            let joined: Vec<str> = []
+            let a = std.text.trim_end(part_text(t, before))
+            let b = std.text.trim_start(part_text(t, p))
+            if !a.is_empty() {
+                joined.push(a)
+            }
+            if !b.is_empty() {
+                joined.push(b)
+            }
+            let text = std.text.join(joined, "\n\n")
+            out[last - 1].initial = text.clone()
+            sets.retain { x => x.0 != before.key }
+            sets.push((before.key.clone(), text))
+        } else {
+            out.push(p.clone())
+        }
+    }
+    let next = shape.next
+    if out.is_empty() {
+        out.push(answer_slot(base, next, .None, ""))
+        next += 1
+    }
+    ShapeEdit { shape: AnswerShape { parts: out, next }, sets, focus: .None }
+}
+
+/// Adds a code block at the end; a text part left empty would only be in the way ("Text" adds
+/// one back).
+pub fn add_code_part(t: TextLocal, base: str, shape: AnswerShape, language: mint.model.LanguageId) -> ShapeEdit {
+    let parts: Vec<AnswerSlot> = []
+    for p in shape.parts {
+        if p.code.is_some() || !part_text(t, p).trim().is_empty() {
+            parts.push(p.clone())
+        }
+    }
+    let block = answer_slot(base, shape.next, .Some(language), "")
+    let key = block.key.clone()
+    parts.push(block)
+    ShapeEdit { shape: AnswerShape { parts, next: shape.next + 1 }, sets: [], focus: .Some(key) }
+}
+
+/// Adds text below the last part.
+pub fn add_text_part(t: TextLocal, base: str, shape: AnswerShape) -> ShapeEdit {
+    let parts = shape.parts.clone()
+    let text = answer_slot(base, shape.next, .None, "")
+    let key = text.key.clone()
+    parts.push(text)
+    let e = tidy_shape(t, base, AnswerShape { parts, next: shape.next + 1 })
+    let focus: Option<str> = if e.shape.parts.any({ p => p.key == key }) { .Some(key) } else { .None }
+    ShapeEdit { focus, ..e }
+}
+
+/// Takes part `key` out.
+pub fn remove_part(t: TextLocal, base: str, shape: AnswerShape, key: str) -> ShapeEdit {
+    let parts = shape.parts.filter({ p => p.key != key })
+    tidy_shape(t, base, AnswerShape { parts, next: shape.next })
+}
+
+/// Part `key` in another language.
+pub fn set_part_language(shape: AnswerShape, key: str, language: mint.model.LanguageId) -> AnswerShape {
+    let parts: Vec<AnswerSlot> = []
+    for p in shape.parts {
+        if p.key == key && p.code.is_some() {
+            parts.push(AnswerSlot { code: .Some(language), ..p.clone() })
+        } else {
+            parts.push(p.clone())
+        }
+    }
+    AnswerShape { parts, next: shape.next }
+}
+
+/// A fence typed on a line of its own in a text part, then Enter: that line becomes a code block
+/// in the fence's language, and the text around it stays before and after it. The last line is
+/// the one being typed, so a fence there is not finished yet.
+pub fn split_fence(t: TextLocal, base: str, shape: AnswerShape, fallback: mint.model.LanguageId) -> Option<ShapeEdit> {
+    for i in 0..shape.parts.len() {
+        let p = shape.parts[i].clone()
+        if p.code.is_some() {
+            continue
+        }
+        let lines = part_text(t, p).split("\n")
+        for j in 0..lines.len() {
+            if j + 1 >= lines.len() {
+                break
+            }
+            let .Some(named) = mint.learning.fence_line(lines[j]) else {
+                continue
+            }
+            let before = std.text.trim_end(join_range(lines, 0, j))
+            let after = std.text.trim_start(join_range(lines, j + 1, lines.len()))
+            let next = shape.next
+            let block = answer_slot(base, next, .Some(named ?? fallback), "")
+            let focus = block.key.clone()
+            next += 1
+            let parts: Vec<AnswerSlot> = []
+            let sets: Vec<(str, str)> = []
+            for k in 0..shape.parts.len() {
+                if k != i {
+                    parts.push(shape.parts[k].clone())
+                    continue
+                }
+                if !before.is_empty() {
+                    parts.push(AnswerSlot { initial: before.clone(), ..p.clone() })
+                    sets.push((p.key.clone(), before.clone()))
+                }
+                parts.push(block.clone())
+                if !after.is_empty() {
+                    parts.push(answer_slot(base, next, .None, after))
+                    next += 1
+                }
+            }
+            return .Some(ShapeEdit { shape: AnswerShape { parts, next }, sets, focus: .Some(focus) })
+        }
+    }
+    .None
+}
+
+/// Lines `from..to` of `lines`, joined again.
+priv fn join_range(lines: [str], from: u64, to: u64) -> str {
+    let out: Vec<str> = []
+    for i in from..to {
+        out.push(lines[i].clone())
+    }
+    std.text.join(out, "\n")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------------------------
+
+/// What the editor answers: the lesson, the check, its question, and where the box sits.
+pub struct AnswerAt {
+    pub session_id: str,
+    pub kind: mint.model.CheckKind,
+    pub question: str,
+    /// The check asks for code in this language: the box starts as a code editor.
+    pub start_code: Option<mint.model.LanguageId>,
+    pub placeholder: str,
+    pub width: f32,
+    /// A check is being judged: the answer stays, its button waits.
+    pub busy: bool,
+}
+
+/// The answer being written for `at`, as the screen holds it or as its saved draft rebuilds it.
+pub fn current_shape(s: Screen, at: AnswerAt) -> AnswerShape {
+    let base = answer_base(at.session_id, at.kind)
+    if s.lesson.answers.get_cloned(base) is .Some(shape) {
+        return shape
+    }
+    let draft = s.app.check_draft_of(at.session_id, at.kind) ?? ""
+    shape_from_draft(base, draft, at.start_code)
+}
+
+/// The height of a text box alone in the answer: a fixed share of the window, using the width
+/// for the text (`clamp(56px, 10vh, 96px)`).
+pub fn answer_box_height(window_h: f32) -> f32 {
+    std.num.clamp(window_h * 0.1, 56.0, 96.0)
+}
+
+/// The answer editor with its buttons. Keyed `answer`.
+pub fn answer_editor(s: Screen, f: Frame, at: AnswerAt, mut v: ui.View<Msg>) {
+    let l = f.look
+    let base = answer_base(at.session_id, at.kind)
+    let shape = current_shape(s, at)
+    let alone = shape.parts.len() == 1
+    let vh = v.vp().h
+    let scale = s.app.settings.font_size.scale()
+    let submit = Msg.Lesson(.Submit { session_id: at.session_id.clone(), kind: at.kind })
+    let edited = Msg.Lesson(.Edited { session_id: at.session_id.clone(), kind: at.kind })
+    let empty = shape_answer(s.text, shape).is_empty()
+    v.col("answer", ui.Box { w: .Fixed(at.width), gap: 8.0 }) { mut v =>
+        for i in 0..shape.parts.len() {
+            let p = shape.parts[i].clone()
+            match p.code {
+                .None => {
+                    let spec = TextSpec {
+                        key: p.key.clone(),
+                        slot: answer_part_slot(p.n),
+                        placeholder: if alone { at.placeholder.clone() } else { TEXT_PLACEHOLDER },
+                        font_size: 13.0 * scale,
+                        on_run: [submit.clone()],
+                        on_change: [edited.clone()],
+                        initial: p.initial.clone(),
+                    }
+                    v.col_ix(i, ui.Box { w: .Fixed(at.width) }) { mut v =>
+                        if alone {
+                            let h = answer_box_height(vh)
+                            let _ = text_box(mut v, s.text, f, spec, .Fixed(at.width), h, h)
+                        } else {
+                            let _ = text_box(mut v, s.text, f, spec, .Fixed(at.width), 36.0, std.num.max(36.0, vh * 0.3))
+                        }
+                    }
+                },
+                .Some(language) => {
+                    v.col_ix(i, ui.Box { w: .Fixed(at.width) }) { mut v =>
+                        answer_code(s, f, at, p, language, submit.clone(), edited.clone(), mut v)
+                    }
+                },
+            }
+        }
+        v.row("actions", ui.Box { w: .Fixed(at.width), align: .Center, gap: 8.0 }) { mut v =>
+            btn_icon(mut v, "check", .Check, "Check my answer", l, .Primary, .Md, !at.busy && !empty, submit.clone())
+            let combo = mint.app.ShortcutId.CheckAnswer.label()
+            let last_is_code = shape.parts[shape.parts.len() - 1].code.is_some()
+            let room = at.width - 170.0 - 82.0 - (if last_is_code { 78.0 } else { 0.0 })
+            let hint = if at.busy { s.app.lesson_loading(at.session_id) ?? "Checking your answer…" } else { "$combo $CHECK_HINT" }
+            v.row("hint", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                line_text(mut v, "text", hint, type_of(l.muted, 12.5, .Regular), std.num.max(0.0, room))
+            }
+            if last_is_code {
+                btn_icon(mut v, "add-text", .Term, "Text", l, .Ghost, .Sm, true, Msg.Lesson(.AddText { session_id: at.session_id.clone(), kind: at.kind }))
+            }
+            btn_icon(mut v, "add-code", .Code, "Code", l, .Ghost, .Sm, true, Msg.Lesson(.AddCode { session_id: at.session_id.clone(), kind: at.kind }))
+        }
+    }
+}
+
+/// The editor's height for the code in an answer: between three lines and a share of the window.
+priv fn answer_code_lines(window_h: f32) -> u32 {
+    let most = std.num.clamp(window_h * 0.32, 96.0, 340.0)
+    std.num.max(3.0, ((most - 20.0) / CODE_EDITOR_LINE).floor()).to_u32()
+}
+
+/// A code block in an answer: its language and its editor, which opens into a window over the
+/// app for more room.
+priv fn answer_code(s: Screen, f: Frame, at: AnswerAt, p: AnswerSlot, language: mint.model.LanguageId, move submit: Msg, move edited: Msg, mut v: ui.View<Msg>) {
+    let l = f.look
+    let focused = s.text.focused is .Some(k) && k == p.key
+    let frame = v.style(ui.Style {
+        bg: .Some(l.surface_2),
+        border_w: 1.0,
+        border: .Some(if focused { ui.Color.mix_srgb(l.border_strong, l.fg, 0.3) } else { l.border_strong }),
+        radius: 9.0,
+        clip_children: true,
+    })
+    let expanded = s.lesson.expanded is .Some(x) && x.key == p.key
+    let picking = s.lesson.picking is .Some(k) && k == p.key
+    v.col("code", ui.Box { w: .Fixed(at.width), style: frame }) { mut v =>
+        code_head(s, f, at, p, language, false, mut v)
+        if picking {
+            language_grid(f, at, p, language, at.width - 2.0, mut v)
+        }
+        if expanded {
+            v.row("away", ui.Box { h: .Fixed(66.0), align: .Center, justify: .Center }) { mut v =>
+                v.text("label", "Open in the larger editor", v.style(type_of(l.muted, 12.0, .Regular)))
+            }
+        } else {
+            let lines = answer_code_lines(v.vp().h)
+            let _ = code_editor(mut v, s.text, f, CodeEditorSpec {
+                key: p.key.clone(),
+                slot: answer_part_slot(p.n),
+                language: language.id(),
+                placeholder: CODE_PLACEHOLDER,
+                on_run: [submit],
+                on_change: [edited],
+                min_lines: 3,
+                max_lines: lines,
+                initial: p.initial.clone(),
+            }, .Fixed(at.width - 2.0))
+        }
+    }
+}
+
+/// The head of a code block: the language, and the buttons that expand and remove it.
+priv fn code_head(s: Screen, f: Frame, at: AnswerAt, p: AnswerSlot, language: mint.model.LanguageId, large: bool, mut v: ui.View<Msg>) {
+    let l = f.look
+    let h: f32 = if large { 40.0 } else { 28.0 }
+    let pad = if large { ui.Insets { left: 14.0, right: 8.0 } } else { ui.Insets { left: 10.0, right: 2.0 } }
+    v.row("head", ui.Box { h: .Fixed(h), align: .Center, gap: 6.0, pad }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 100000.0, 1.0), fill: l.border, pin_y: .End })
+        icon(mut v, "icon", .Code, 13.0, l.muted)
+        let lang = v.style(ui.Style {
+            bg: .Some(ui.Color.clear()),
+            hover_bg: .Some(l.surface_3),
+            pressed_bg: .Some(l.surface_3),
+            radius: 5.0,
+            pad: ui.Insets.xy(4.0, 2.0),
+        })
+        v.row("lang", ui.Box { w: .Hug, align: .Center, gap: 4.0, style: lang }) { mut v =>
+            v.on_click(Msg.Lesson(.PickLanguage(.Some(p.key.clone()))))
+            v.text("label", language.label(), v.style(type_of(l.fg_2, 12.0, .Medium)))
+            icon(mut v, "caret", .Caret, 11.0, l.muted)
+        }
+        v.space()
+        let expand_msg = if large { Msg.Lesson(.Collapse) } else { Msg.Lesson(.Expand { session_id: at.session_id.clone(), kind: at.kind, key: p.key.clone() }) }
+        icon_btn(mut v, "expand", if large { .Collapse } else { .Expand }, 12.0, l, .Ready, expand_msg)
+        if !large {
+            icon_btn(mut v, "remove", .X, 12.0, l, .Ready, Msg.Lesson(.RemovePart { session_id: at.session_id.clone(), kind: at.kind, key: p.key.clone() }))
+        }
+    }
+}
+
+/// The languages to pick from, in rows under the block's head.
+priv fn language_grid(f: Frame, at: AnswerAt, p: AnswerSlot, chosen: mint.model.LanguageId, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let all = mint.model.LanguageId.all()
+    let per_row: u64 = std.num.max(1.0, ((width - 16.0) / 96.0).floor()).to_u64()
+    let rows = (all.len() + per_row - 1) / per_row
+    v.col("languages", ui.Box { w: .Fixed(width), gap: 2.0, pad: ui.Insets.xy(8.0, 6.0) }) { mut v =>
+        for r in 0..rows {
+            v.row_ix(r, ui.Box { gap: 2.0 }) { mut v =>
+                for c in 0..per_row {
+                    let i = r * per_row + c
+                    if i >= all.len() {
+                        break
+                    }
+                    let language = all[i]
+                    let on = language == chosen
+                    let st = v.style(ui.Style {
+                        bg: .Some(if on { l.surface_3 } else { ui.Color.clear() }),
+                        hover_bg: .Some(l.surface_3),
+                        pressed_bg: .Some(l.surface_3),
+                        radius: 5.0,
+                        pad: ui.Insets.xy(6.0, 0.0),
+                        color: .Some(if on { l.fg } else { l.fg_2 }),
+                        font: ui.Font.sized(12.0, FACE_SANS_MEDIUM),
+                    })
+                    v.button_box(language.id(), language.label(), .Fixed(92.0), .Fixed(24.0), st, Msg.Lesson(.SetLanguage { session_id: at.session_id.clone(), kind: at.kind, key: p.key.clone(), language }))
+                }
+            }
+        }
+    }
+}
+
+/// An answer as it was sent: the text as written, and each code block coloured, with its
+/// language. Keyed `key`.
+pub fn answer_shown(mut v: ui.View<Msg>, key: str, answer: str, width: f32, f: Frame) {
+    let l = f.look
+    let parts = mint.learning.parse_answer(answer)
+    let bubble = v.style(ui.Style { bg: .Some(l.surface_3), radius: 12.0, pad: ui.Insets.xy(12.0, 8.0) })
+    let inner = width - 24.0
+    v.col(key, ui.Box { w: .Fixed(width), gap: 8.0, style: bubble }) { mut v =>
+        if parts.is_empty() {
+            v.text("text", answer, v.style(type_of(l.fg, 13.5, .Regular)))
+        }
+        for i in 0..parts.len() {
+            match parts[i] {
+                .Text(t) => {
+                    v.col_ix(i, ui.Box { w: .Fixed(inner) }) { mut v =>
+                        v.text("text", t, v.style(type_of(l.fg, 13.5, .Regular)))
+                    }
+                },
+                .Code { language, code } => {
+                    v.col_ix(i, ui.Box { w: .Fixed(inner) }) { mut v =>
+                        let _ = code_shown(mut v, "code", code, language.id(), inner, CODE_EDITOR_SIZE, f)
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// The code block opened large: over the whole window, the question above the code, the way back
+/// below it. Escape and a click beside it put it back. Keyed `answer-window`.
+pub fn answer_window(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    let l = f.look
+    let .Some(x) = s.lesson.expanded.clone() else {
+        return
+    }
+    let .Some(session) = s.app.open_lesson() else {
+        return
+    }
+    if session.id != x.session_id {
+        return
+    }
+    let question = mint.learning.check_prompt(session.prompts, x.kind) ?? ""
+    let at = AnswerAt { session_id: session.id.clone(), kind: x.kind, question: question.clone(), start_code: .None, placeholder: "", width: 0.0, busy: false }
+    let shape = current_shape(s, at)
+    let .Some(p) = shape.parts.find({ q => q.key == x.key }) else {
+        return
+    }
+    let .Some(language) = p.code else {
+        return
+    }
+    let vp = v.vp()
+    let w = std.num.min(1240.0, vp.w - 56.0)
+    let h = vp.h - 66.0
+    let close = Msg.Lesson(.Collapse)
+    let layer = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.36)) })
+    v.stack("answer-window", ui.Box { w: .Fill, h: .Fill, style: layer }) { mut v =>
+        v.key(.Escape, ui.Mods {}, close.clone())
+        bind(mut v, .ExpandCode, close.clone())
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(close.clone())
+        v.col("frame", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top: 38.0, left: 28.0, right: 28.0, bottom: 28.0 } }) { mut v =>
+            let panel = v.style(l.large_shadow(ui.Style { overlay: true, blocks_input: true, bg: .Some(l.surface_2), border_w: 1.0, border: .Some(l.border_strong), radius: 12.0, clip_children: true }))
+            v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(h), style: panel }) { mut v =>
+                code_head(s, f, at, p, language, true, mut v)
+                if s.lesson.picking is .Some(k) && k == p.key {
+                    language_grid(f, at, p, language, w, mut v)
+                }
+                let qh = std.num.min(h * 0.3, 200.0)
+                let qs = v.style(ui.Style { bg: .Some(l.surface) })
+                v.scroll("question", ui.Box { w: .Fixed(w), h: .Fixed(qh), max_h: qh, style: qs, pad: ui.Insets.xy(16.0, 12.0) }) { mut v =>
+                    let _ = rich_text_in(mut v, "text", question, f, RichOpts { width: w - 32.0, size: 13.5 })
+                }
+                v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(l.border) }) })
+                let foot_h: f32 = 49.0
+                let code_h = h - 40.0 - qh - 1.0 - foot_h
+                let submit = Msg.Lesson(.Submit { session_id: session.id.clone(), kind: x.kind })
+                let _ = code_editor(mut v, s.text, f, CodeEditorSpec {
+                    key: p.key.clone(),
+                    slot: answer_part_slot(p.n),
+                    language: language.id(),
+                    placeholder: CODE_PLACEHOLDER,
+                    on_run: [submit],
+                    on_change: [Msg.Lesson(.Edited { session_id: session.id.clone(), kind: x.kind })],
+                    expanded: true,
+                    max_h: code_h,
+                    initial: p.initial.clone(),
+                }, .Fixed(w))
+                let foot = v.style(ui.Style { bg: .Some(l.surface) })
+                v.row("foot", ui.Box { h: .Fixed(foot_h), align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 10.0), style: foot }) { mut v =>
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 100000.0, 1.0), fill: l.border })
+                    btn(mut v, "done", "Done", l, .Primary, .Sm, true, close.clone())
+                    v.text("hint", "Esc goes back to the lesson. ${mint.app.ShortcutId.CheckAnswer.label()} checks your answer.", v.style(type_of(l.muted, 12.5, .Regular)))
+                }
+            }
+        }
+    }
+}
