@@ -1,0 +1,166 @@
+namespace mint.learning
+
+// `quoteToRanges` cases are ported from `tests/unit/pdf-anchors.test.ts`; the rest follow
+// `lib/anchors.ts`, `services/anchors.ts` and Reader.tsx's section matching.
+
+priv fn anchors_block(id: str, text: str) -> mint.model.SourceBlock {
+    mint.model.SourceBlock { id: id.clone(), kind: .Paragraph, text: text.clone(), level: .None, t: .None }
+}
+
+priv fn anchors_blocks() -> Vec<mint.model.SourceBlock> {
+    [
+        anchors_block("a", "Most vectors change direction when a matrix multiplies them."),
+        anchors_block("b", "A few special vectors are different: they stay on the same line."),
+    ]
+}
+
+priv fn anchors_doc() -> mint.model.SourceDoc {
+    let meta = mint.model.SourceMeta {
+        id: "src1", class_id: "c1", kind: .Pdf, title: "Primer", origin: .User, url: .None, domain: .None, author: .None,
+        why: .None, added_at: "2026-12-26T09:00:00.000Z", word_count: 40, section_count: 2, original_file: .None,
+    }
+    mint.model.SourceDoc {
+        meta,
+        sections: [
+            mint.model.SourceSection { id: "s0", label: "p. 1", title: .None, t: .None, blocks: [anchors_block("s0b0", "Vectors that keep their direction."), anchors_block("s0b1", "A matrix can rotate or stretch space.")] },
+            mint.model.SourceSection { id: "s1", label: "p. 2", title: .None, t: .None, blocks: [anchors_block("s1b0", "The defining equation is A x equals lambda x."), anchors_block("s1b1", "Its roots are the eigenvalues.")] },
+        ],
+    }
+}
+
+test "finds a quote inside one block, tolerant of case and punctuation" {
+    let blocks = anchors_blocks()
+    let r = quote_to_ranges(blocks, "MATRIX multiplies them")
+    assert r.len() == 1
+    assert r[0].block_id == "a"
+    assert slice16(blocks[0].text, r[0].start, r[0].end) == "matrix multiplies them"
+}
+
+test "spans blocks when the selection crosses a paragraph" {
+    let blocks = anchors_blocks()
+    let r = quote_to_ranges(blocks, "multiplies them. A few special")
+    assert r.len() == 2
+    assert r[0].block_id == "a"
+    assert r[1].block_id == "b"
+    assert slice16(blocks[0].text, r[0].start, r[0].end) == "multiplies them"
+    assert slice16(blocks[1].text, r[1].start, r[1].end) == "A few special"
+}
+
+test "falls back to the longest matching prefix, and to nothing for unrelated text" {
+    let blocks = anchors_blocks()
+    let r = quote_to_ranges(blocks, "they stay on the same line and then something extracted differently")
+    assert r.len() == 1
+    assert slice16(blocks[1].text, r[0].start, r[0].end) == "they stay on the same line"
+    assert quote_to_ranges(blocks, "completely unrelated words here").is_empty()
+    assert quote_to_ranges(blocks, "  ").is_empty()
+}
+
+test "matches letters outside the basic plane (the math italics of many PDFs)" {
+    let math = [anchors_block("m", "Let 𝑥 be an eigenvector of 𝐴 and λ its eigenvalue.")]
+    let whole = quote_to_ranges(math, "eigenvector of 𝐴 and")
+    assert whole.len() == 1
+    assert slice16(math[0].text, whole[0].start, whole[0].end) == "eigenvector of 𝐴 and"
+    let ending = quote_to_ranges(math, "Let 𝑥")
+    assert ending.len() == 1
+    assert slice16(math[0].text, ending[0].start, ending[0].end) == "Let 𝑥"
+    // Offsets count UTF-16 units, as the Electron app stores them: 𝑥 is two.
+    assert ending[0].start == 0
+    assert ending[0].end == 6
+}
+
+test "find_quote returns the first block with the quote, then the longest prefix" {
+    let blocks = anchors_blocks()
+    let .Some(h) = find_quote(blocks, "“they stay on the SAME line”") else {
+        assert false
+        return
+    }
+    assert h.block_id == "b"
+    assert slice16(blocks[1].text, h.start, h.end) == "they stay on the same line"
+    let .Some(p) = find_quote(blocks, "a matrix multiplies them twice over in another way") else {
+        assert false
+        return
+    }
+    assert p.block_id == "a"
+    assert slice16(blocks[0].text, p.start, p.end) == "a matrix multiplies them"
+    assert find_quote(blocks, "two words").is_none()
+}
+
+test "find_in_text locates a quote in a page's text across its line breaks" {
+    let page = "The defining equation\nThe whole idea fits in one equation: A x\nequals lambda x."
+    let .Some((a, b)) = find_in_text(page, "fits in one equation: A x equals lambda") else {
+        assert false
+        return
+    }
+    assert slice16(page, a, b) == "fits in one equation: A x\nequals lambda"
+    assert find_in_text(page, "nothing like this at all").is_none()
+}
+
+test "section labels match exactly, normalized, then by containment" {
+    let doc = anchors_doc()
+    assert find_section(doc.sections, "p. 2") == .Some(1)
+    assert find_section(doc.sections, "page 2") == .Some(1)
+    assert find_section(doc.sections, "pp. 1") == .Some(0)
+    assert find_section(doc.sections, "Chapter 9") == .None
+    assert norm_label("Page 12") == "p 12"
+    assert page_of_label("p. 12") == .Some(12)
+    assert page_of_label("Introduction").is_none()
+}
+
+test "a citation lands on its quote's block, searching the whole source when the section misses it" {
+    let doc = anchors_doc()
+    let .Some(in_section) = citation_target(doc, .Some("p. 2"), .Some("roots are the eigenvalues")) else {
+        assert false
+        return
+    }
+    assert in_section.block_id == "s1b1"
+    let .Some(elsewhere) = citation_target(doc, .Some("p. 2"), .Some("rotate or stretch space")) else {
+        assert false
+        return
+    }
+    assert elsewhere.block_id == "s0b1"
+    let .Some(first) = citation_target(doc, .Some("p. 2"), .Some("words that are not there")) else {
+        assert false
+        return
+    }
+    assert first == QuoteHit { block_id: "s1b0", start: 0, end: 0 }
+    assert citation_target(doc, .Some("p. 9"), .None).is_none()
+}
+
+test "a source anchor keeps only ranges on real blocks within their text" {
+    let doc = anchors_doc()
+    let a = mint.model.Anchor.Source {
+        source_id: "src1",
+        section_label: "p. 2",
+        ranges: [
+            mint.model.TextRange { block_id: "s1b0", start: 4, end: 12 },
+            mint.model.TextRange { block_id: "gone", start: 0, end: 3 },
+            mint.model.TextRange { block_id: "s1b1", start: 0, end: 999 },
+            mint.model.TextRange { block_id: "s1b1", start: 5, end: 5 },
+        ],
+        quote: "defining",
+    }
+    let .Some(.Source { ranges, .. }) = validate_source_anchor(doc, a) else {
+        assert false
+        return
+    }
+    assert ranges == [mint.model.TextRange { block_id: "s1b0", start: 4, end: 12 }]
+    let lost = mint.model.Anchor.Source { source_id: "src1", section_label: "p. 2", ranges: [mint.model.TextRange { block_id: "gone", start: 0, end: 3 }], quote: "x" }
+    assert validate_source_anchor(doc, lost).is_none()
+}
+
+test "a cleaned anchor holds at most 50 ranges and a 2000-unit quote" {
+    let many: Vec<mint.model.TextRange> = []
+    for i in 0..60 {
+        many.push(mint.model.TextRange { block_id: "b$i", start: 0, end: 1 })
+    }
+    let long = ""
+    for _ in 0..2100 {
+        long.push("x")
+    }
+    let .Source { ranges, quote, .. } = clean_anchor(.Source { source_id: "s", section_label: "p. 1", ranges: many, quote: long }) else {
+        assert false
+        return
+    }
+    assert ranges.len() == 50
+    assert quote.len() == 2000
+}
