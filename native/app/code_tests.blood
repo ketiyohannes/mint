@@ -1,0 +1,185 @@
+namespace mint.app
+
+// Code exercises through `Driver` on the Demo runtime: the exercise card, a submitted solution and
+// its streamed review, and the learner's unsent draft.
+
+/// Writes a Demo exercise in the open chat, as `/code <arg>` does, and returns its message.
+priv fn code_test_exercise(mut d: Driver, arg: str) -> mint.model.ThreadMessage needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let thread_id = d.state.open_thread_id.clone() ?? ""
+    if take_open_class(mut d.state) is .Some(c) {
+        start_exercise(mut d.state, c, thread_id, "eigenvectors", arg)
+        put_class(mut d.state, move c)
+    }
+    // Runs the queued job and what follows from it.
+    d.release()
+    last_message(d)
+}
+
+priv fn code_test_run(passed: u64, total: u64) -> mint.model.CodeRunResult {
+    let tests: Vec<mint.model.CodeTestResult> = []
+    for i in 0..total {
+        let message: Option<str> = if i < passed { .None } else { .Some("Expected [3, 6], got null") }
+        tests.push(mint.model.CodeTestResult { name: "test $i", pass: i < passed, message })
+    }
+    mint.model.CodeRunResult { ok: passed == total, output: ["scaling"], tests, error: .None }
+}
+
+priv fn code_test_widget(d: Driver, message_id: str) -> Option<mint.model.Widget> {
+    let thread = d.state.open_thread()?
+    let m = thread.messages.find { m => m.id == message_id }?
+    m.widget.clone()
+}
+
+test "a code exercise arrives as a card in the language asked for" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let card = code_test_exercise(mut d, "py")
+        let .Some(mint.model.Widget.Code { exercise, submission }) = card.widget else {
+            assert false
+            return
+        }
+        assert card.role == .Tutor
+        assert exercise.language == .Python
+        assert exercise.title == "Scale a vector"
+        assert exercise.starter.starts_with("def scale(v, k):")
+        assert exercise.hint == .Some("Build a new list with one multiplication per entry.")
+        assert submission.is_none()
+        assert d.state.jobs.is_empty()
+        let js = code_test_exercise(mut d, "")
+        let .Some(mint.model.Widget.Code { exercise: other, .. }) = js.widget else {
+            assert false
+            return
+        }
+        assert other.language == .Javascript
+    }
+}
+
+test "the language of a code exercise is read from whole words only" {
+    assert mint.jobs.exercise_language("in python please") == .Some(.Python)
+    assert mint.jobs.exercise_language("js arrays") == .Some(.Javascript)
+    assert mint.jobs.exercise_language("Node streams") == .Some(.Javascript)
+    assert mint.jobs.exercise_language("jsonpath") == .None
+    assert mint.jobs.exercise_language("") == .None
+}
+
+test "submitting a solution keeps it on the card, says so and streams a review" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let card = code_test_exercise(mut d, "js")
+        let thread_id = d.state.open_thread_id.clone() ?? ""
+        let code = "function scale(v, k) {\n  return v.map(x => x * k)\n}\n"
+        d.send(.Code(.SetDraft { message_id: card.id.clone(), code: code.clone() }))
+        d.hold_model = true
+        d.send(.AnswerWidget { thread_id: thread_id.clone(), message_id: card.id.clone(), answer: .Code { code: code.clone(), result: code_test_run(2, 3), stream_id: "s1" } })
+        assert d.state.jobs.len() == 1
+        let job = d.state.jobs[0].clone()
+        assert job.purpose == .Code(.Review { thread_id: thread_id.clone() })
+        assert job.request.purpose == "code-review"
+        assert job.request.stream
+        assert job.request.prompt.contains("Test results: 2/3 passed.")
+        assert job.request.prompt.contains(code.trim_end())
+        assert d.state.open_chat_busy()
+        assert last_message(d).role == .User
+        assert last_message(d).text == "Submitted my solution (2/3 tests passing)."
+        assert code_test_widget(d, card.id) is .Some(.Code { submission: .Some(sub), .. }) && sub.code == code && sub.passed == 2 && sub.total == 3
+        // The submitted code is what the editor shows now, so no draft is kept.
+        assert d.state.prefs.code_drafts.get_cloned(card.id).is_none()
+        d.release()
+        assert d.state.jobs.is_empty()
+        assert last_message(d).role == .Tutor
+        assert last_message(d).text.starts_with("2 of 3 tests pass.")
+    }
+}
+
+test "an empty solution is refused and nothing is sent" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let card = code_test_exercise(mut d, "js")
+        let thread_id = d.state.open_thread_id.clone() ?? ""
+        let count = (d.state.open_thread() ?? stopped_thread()).messages.len()
+        d.send(.AnswerWidget { thread_id, message_id: card.id.clone(), answer: .Code { code: "  \n ", result: code_test_run(0, 3), stream_id: "s1" } })
+        assert d.state.jobs.is_empty()
+        assert (d.state.open_thread() ?? stopped_thread()).messages.len() == count
+        assert d.state.toasts.any { t => t.text == EMPTY_CODE_MESSAGE }
+        assert code_test_widget(d, card.id) is .Some(.Code { submission: .None, .. })
+    }
+}
+
+test "a stopped review keeps what it wrote" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let card = code_test_exercise(mut d, "js")
+        let thread_id = d.state.open_thread_id.clone() ?? ""
+        d.hold_model = true
+        d.send(.AnswerWidget { thread_id, message_id: card.id.clone(), answer: .Code { code: "return 1", result: code_test_run(0, 1), stream_id: "s1" } })
+        let job_id = d.state.jobs[0].id.clone()
+        d.send(.StreamDelta { job_id, text: "Close: map" })
+        d.send(.Stop)
+        assert d.state.jobs.is_empty()
+        assert last_message(d).text == "Close: map\n\n_Stopped._"
+        d.release()
+        assert last_message(d).text == "Close: map\n\n_Stopped._"
+    }
+}
+
+test "the unsent draft is kept across a restart and forgotten when it matches nothing new" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        planned_class(mut first)
+        let card = code_test_exercise(mut first, "js")
+        let .Some(mint.model.Widget.Code { exercise, .. }) = card.widget else {
+            assert false
+            return
+        }
+        assert code_start(first.state, card.id, exercise, .None) == exercise.starter
+        first.send(.Code(.SetDraft { message_id: card.id.clone(), code: "let half = 1" }))
+        assert code_start(first.state, card.id, exercise, .None) == "let half = 1"
+        first.send(.FlushPrefs)
+
+        let d = Driver.open(data(), at(NOW))
+        assert d.state.prefs.code_drafts.get_cloned(card.id) == .Some("let half = 1")
+        assert code_start(d.state, card.id, exercise, .None) == "let half = 1"
+        let submitted = mint.model.CodeSubmission { code: "return v", passed: 1, total: 3 }
+        assert code_saved(exercise, .Some(submitted.clone())) == "return v"
+        d.send(.Code(.SetDraft { message_id: card.id.clone(), code: "" }))
+        assert d.state.prefs.code_drafts.get_cloned(card.id).is_none()
+        assert code_start(d.state, card.id, exercise, .Some(submitted)) == "return v"
+    }
+}
+
+test "a run is clipped before it is kept or sent" {
+    let long_line = "x".repeat(900)
+    let output: Vec<str> = []
+    for _ in 0..80 {
+        output.push(long_line.clone())
+    }
+    let tests: Vec<mint.model.CodeTestResult> = []
+    for i in 0..40 {
+        tests.push(mint.model.CodeTestResult { name: "  test\n   $i  ", pass: i % 2 == 0, message: .Some("m ".repeat(400)) })
+    }
+    let run = clip_run(mint.model.CodeRunResult { ok: false, output, tests, error: .Some("e".repeat(3000)) })
+    assert run.output.len() == 60
+    assert run.output[0].len() == 500
+    assert run.tests.len() == 30
+    assert run.tests[3].name == "test 3"
+    assert (run.tests[3].message ?? "").len() == 500
+    assert (run.error ?? "").len() == 2000
+    assert passed_tests(run) == 15
+    let empty = clip_run(mint.model.CodeRunResult { ok: true, output: [], tests: [mint.model.CodeTestResult { name: "a", pass: true, message: .Some("") }], error: .Some("") })
+    assert empty.tests[0].message.is_none()
+    assert empty.error.is_none()
+}

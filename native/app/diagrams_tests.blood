@@ -1,0 +1,146 @@
+namespace mint.app
+
+// Interactive diagrams through `Driver` on the Demo runtime: building one for a chat, repairing it
+// at most twice, keeping and removing it.
+
+/// Builds a Demo diagram in the open chat, as `/diagram <request>` does, and returns the new diagram.
+priv fn diagram_test_create(mut d: Driver, request: str) -> Option<mint.model.Explorable> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let thread_id = d.state.open_thread_id.clone() ?? ""
+    if take_open_class(mut d.state) is .Some(c) {
+        start_diagram(mut d.state, c, thread_id, request, .None)
+        put_class(mut d.state, move c)
+    }
+    // Runs the queued job and what follows from it.
+    d.release()
+    let .Some(mint.model.Widget.Diagram { explorable_id }) = last_message(d).widget else {
+        return .None
+    }
+    diagram_test_find(d, explorable_id)
+}
+
+priv fn diagram_test_find(d: Driver, explorable_id: str) -> Option<mint.model.Explorable> {
+    class_of(d).state.explorables.find { e => e.id == explorable_id }
+}
+
+priv fn diagram_test_repairs(d: Driver) -> u64 {
+    let n: u64 = 0
+    for j in d.state.jobs {
+        if j.purpose is .Diagrams(.Repair { .. }) {
+            n += 1
+        }
+    }
+    n
+}
+
+test "a diagram arrives under a tutor message and is kept with the class" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let .Some(e) = diagram_test_create(mut d, "  how a vector projects onto an axis ") else {
+            assert false
+            return
+        }
+        assert last_message(d).role == .Tutor
+        assert e.prompt == "how a vector projects onto an axis"
+        assert e.repairs == 0
+        assert !e.kept
+        assert e.spec.engine == .P5
+        assert e.spec.params.len() == 1
+        assert e.spec.elements.map({ x => x.id.clone() }) == ["vector", "projection", "origin"]
+        assert d.state.jobs.is_empty()
+
+        // It is still there after a restart.
+        let again = Driver.open(data(), at(NOW))
+        again.send(.OpenClass(d.state.open_class_id.clone() ?? ""))
+        assert diagram_test_find(again, e.id).is_some()
+    }
+}
+
+test "an empty diagram request is refused" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        assert diagram_test_create(mut d, "   ").is_none()
+        assert d.state.toasts.any { t => t.text == EMPTY_DIAGRAM_REQUEST_MESSAGE }
+        assert class_of(d).state.explorables.is_empty()
+    }
+}
+
+test "a failing diagram is repaired twice at most" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let .Some(e) = diagram_test_create(mut d, "projection") else {
+            assert false
+            return
+        }
+        d.hold_model = true
+        d.send(.Diagrams(.Repair { explorable_id: e.id.clone(), error: "ReferenceError: foo is not defined" }))
+        assert diagram_test_repairs(d) == 1
+        assert repairing(d.state, e.id)
+        let job = d.state.jobs[0].clone()
+        assert job.request.purpose == "diagram-repair"
+        assert job.request.prompt.contains("ReferenceError: foo is not defined")
+        // The same error reported again while the repair runs asks for nothing more.
+        d.send(.Diagrams(.Repair { explorable_id: e.id.clone(), error: "ReferenceError: foo is not defined" }))
+        assert diagram_test_repairs(d) == 1
+        d.release()
+        assert (diagram_test_find(d, e.id) ?? e).repairs == 1
+        assert !repairing(d.state, e.id)
+
+        d.send(.Diagrams(.Repair { explorable_id: e.id.clone(), error: "TypeError: x is undefined" }))
+        assert (diagram_test_find(d, e.id) ?? e).repairs == 2
+
+        d.hold_model = true
+        d.send(.Diagrams(.Repair { explorable_id: e.id.clone(), error: "TypeError: x is undefined" }))
+        assert diagram_test_repairs(d) == 0
+        assert d.state.toasts.any { t => t.text == REPAIRS_SPENT_MESSAGE }
+        assert (diagram_test_find(d, e.id) ?? e).repairs == 2
+    }
+}
+
+test "a diagram can be kept, and once removed it cannot be repaired" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let .Some(e) = diagram_test_create(mut d, "projection") else {
+            assert false
+            return
+        }
+        d.send(.Diagrams(.SetKept { explorable_id: e.id.clone(), kept: true }))
+        assert (diagram_test_find(d, e.id) ?? e).kept
+        d.send(.Diagrams(.Remove { explorable_id: e.id.clone() }))
+        assert diagram_test_find(d, e.id).is_none()
+        d.send(.Diagrams(.Repair { explorable_id: e.id.clone(), error: "boom" }))
+        assert diagram_test_repairs(d) == 0
+        assert d.state.toasts.any { t => t.text == DIAGRAM_GONE_MESSAGE }
+    }
+}
+
+test "a repair that comes back after its diagram was removed changes nothing" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let .Some(e) = diagram_test_create(mut d, "projection") else {
+            assert false
+            return
+        }
+        d.hold_model = true
+        d.send(.Diagrams(.Repair { explorable_id: e.id.clone(), error: "boom" }))
+        d.send(.Diagrams(.Remove { explorable_id: e.id.clone() }))
+        d.release()
+        assert diagram_test_find(d, e.id).is_none()
+        assert class_of(d).state.explorables.is_empty()
+        assert d.state.jobs.is_empty()
+    }
+}

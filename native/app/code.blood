@@ -1,66 +1,206 @@
 namespace mint.app
 
-// Code exercises: drafts, runs and reviews. Owned by U9.
+// Code exercises: the exercise a chat asks for, the learner's unsent code, and the submitted solution
+// with its tutor review (`ChatService` in src/main/services/chat.ts). Runs themselves happen in the
+// sandbox's code runner, driven by the window (`ui/expand.blood`); what a run returns is clipped and
+// checked here before it is kept or sent to the tutor. Owned by U9.
 
 @derive(std.Eq)
 pub enum CodeMsg {
-    /// The unsent code of an exercise, kept across restarts.
+    /// The unsent code of an exercise, kept across restarts. Blank forgets it: the editor then
+    /// shows the submitted code, else the starter.
     SetDraft { message_id: str, code: str },
 }
 
 @derive(std.Eq, Show, Copy)
 pub struct CodeState {}
 
+/// What the learner sees when they submit an empty editor.
+pub const EMPTY_CODE_MESSAGE: str = "Write some code first."
+
+/// The most code kept in a submission, in characters.
+pub const MAX_SUBMITTED_CODE: u64 = 20000
+
 priv fn update_code(mut s: State, move m: CodeMsg) {
     match move m {
         .SetDraft { message_id, code } => {
-            s.prefs.code_drafts.insert(message_id, code)
+            let before = s.prefs.code_drafts.get_cloned(message_id) ?? ""
+            if before == code {
+                return
+            }
+            if code.is_empty() {
+                if s.prefs.code_drafts.remove(message_id) is .Some(_) {}
+            } else {
+                s.prefs.code_drafts.insert(message_id, code)
+            }
             s.prefs_changed()
         },
     }
 }
 
-/// Keeps the learner's submitted code and its test results on the exercise.
+/// What the code editor of an exercise starts with: the unsent draft, else the submitted code, else
+/// the starter.
+pub fn code_start(s: State, message_id: str, exercise: mint.model.CodeExercise, submission: Option<mint.model.CodeSubmission>) -> str {
+    let draft = s.prefs.code_drafts.get_cloned(message_id) ?? ""
+    if !draft.is_empty() {
+        return draft
+    }
+    if submission is .Some(sub) {
+        return sub.code.clone()
+    }
+    exercise.starter.clone()
+}
+
+/// The code the editor need not keep a copy of: what was submitted, else the starter.
+pub fn code_saved(exercise: mint.model.CodeExercise, submission: Option<mint.model.CodeSubmission>) -> str {
+    if submission is .Some(sub) { sub.code.clone() } else { exercise.starter.clone() }
+}
+
+/// A run as the app keeps and sends it: at most 60 output lines of 500 characters, 30 tests with
+/// names of 200 and messages of 500, and an error of 2000 (`sanitizeRun`).
+pub fn clip_run(r: mint.model.CodeRunResult) -> mint.model.CodeRunResult {
+    let output: Vec<str> = []
+    for line in r.output {
+        if output.len() == 60 {
+            break
+        }
+        output.push(mint.learning.clip(line, 500))
+    }
+    let tests: Vec<mint.model.CodeTestResult> = []
+    for t in r.tests {
+        if tests.len() == 30 {
+            break
+        }
+        let message: Option<str> = if t.message is .Some(m) && !m.is_empty() { .Some(code_clip_words(m, 500)) } else { .None }
+        tests.push(mint.model.CodeTestResult { name: code_clip_words(t.name, 200), pass: t.pass, message })
+    }
+    let error: Option<str> = if r.error is .Some(e) && !e.is_empty() { .Some(mint.learning.clip(e, 2000)) } else { .None }
+    mint.model.CodeRunResult { ok: r.ok, output, tests, error }
+}
+
+/// `s` with its runs of white space made one space, trimmed, then cut to `max` UTF-16 units (`clip`
+/// in src/main/services/chat.ts).
+priv fn code_clip_words(s: str, max: u64) -> str {
+    mint.learning.clip(std.text.join(std.text.split_whitespace(s), " "), max)
+}
+
+/// How many tests of a run passed.
+pub fn passed_tests(r: mint.model.CodeRunResult) -> u64 {
+    let n: u64 = 0
+    for t in r.tests {
+        if t.pass {
+            n += 1
+        }
+    }
+    n
+}
+
+/// `/code`: writes an exercise on `focus` in the chat. A language named in `arg` ("js", "py") is the
+/// one asked for.
+priv fn start_exercise(mut s: State, d: ClassData, thread_id: str, focus: str, arg: str) {
+    let language = mint.jobs.exercise_language(arg)
+    let request = mint.jobs.build_exercise(context(d), focus, language)
+    start_job(mut s, d, "Writing a code exercise", .Code(.Exercise { thread_id: thread_id.clone(), focus: focus.clone(), language }), move request)
+}
+
+/// Keeps the learner's submitted code and its test results on the exercise, says so in the chat, and
+/// streams the tutor's review there.
 priv fn answer_code(mut s: State, mut d: ClassData, ti: u64, mi: u64, code: str, result: mint.model.CodeRunResult, stream_id: str) {
     let _ = stream_id
     let .Some(mint.model.Widget.Code { exercise, .. }) = d.state.threads[ti].messages[mi].widget.clone() else {
         error(mut s, "That answer does not fit this item.")
         return
     }
-    let passed: u64 = 0
-    for t in result.tests {
-        if t.pass {
-            passed += 1
-        }
+    let kept = mint.learning.clip(code, MAX_SUBMITTED_CODE)
+    if kept.trim().is_empty() {
+        error(mut s, EMPTY_CODE_MESSAGE)
+        return
     }
-    let submission = mint.model.CodeSubmission { code: code.clone(), passed, total: result.tests.len() }
-    d.state.threads[ti].messages[mi].widget = .Some(mint.model.Widget.Code { exercise, submission: .Some(submission) })
-    d.state.threads[ti].updated_at = mint.model.iso(s.now)
-    save_state(mut s, d, .Threads)
+    let run = clip_run(result)
+    let passed = passed_tests(run)
+    let total = run.tests.len()
+    let thread_id = d.state.threads[ti].id.clone()
+    let message_id = d.state.threads[ti].messages[mi].id.clone()
+    d.state.threads[ti].messages[mi].widget = .Some(mint.model.Widget.Code { exercise: exercise.clone(), submission: .Some(mint.model.CodeSubmission { code: kept.clone(), passed, total }) })
+    card_append(mut s, mut d, thread_id, [card_message(mut s, .User, "Submitted my solution ($passed/$total tests passing).", .None)])
+    // What was submitted is what the editor shows now; no copy is needed.
+    update_code(mut s, .SetDraft { message_id, code: "" })
+    let request = mint.jobs.build_code_review(context(d), exercise, kept, run)
+    start_job(mut s, d, "Reviewing your code", .Code(.Review { thread_id }), move request)
 }
 
 /// Code jobs, nested in `JobPurpose.Code`.
 @derive(std.Eq, Show)
 pub enum CodeJob {
     /// Writes the exercise a chat asked for.
-    Exercise { thread_id: str },
+    Exercise { thread_id: str, focus: str, language: Option<mint.model.CodeLanguage> },
+    /// The tutor's review of a submitted solution, streamed into the chat.
+    Review { thread_id: str },
 }
 
 /// The chat whose stop button stops the job, if any.
 priv fn code_job_thread(purpose: CodeJob) -> Option<str> {
     match purpose {
-        .Exercise { thread_id } => .Some(thread_id.clone()),
+        .Exercise { thread_id, .. } => .Some(thread_id.clone()),
+        .Review { thread_id } => .Some(thread_id.clone()),
     }
 }
 
-/// Uses a decoded, checked answer. Nothing starts these jobs yet, so an answer is refused.
+/// Uses a decoded, checked answer: the exercise card, or the review.
 priv fn code_job_answered(mut s: State, mut d: ClassData, job: PendingJob, purpose: CodeJob, text: str) fails { mint.jobs.JobError } {
-    fail unusable(UNUSED_ANSWER_MESSAGE)
+    let _ = job
+    match purpose {
+        .Exercise { thread_id, .. } => {
+            let exercise = mint.jobs.decode_exercise(text)?
+            card_append(mut s, mut d, thread_id, [card_message(mut s, .Tutor, "", .Some(mint.model.Widget.Code { exercise, submission: .None }))])
+        },
+        .Review { thread_id } => {
+            let review = mint.jobs.decode_text(text)?
+            card_append(mut s, mut d, thread_id, [card_message(mut s, .Tutor, review, .None)])
+        },
+    }
 }
 
-/// Reports a job that failed or was stopped.
+/// Reports a job that failed or was stopped in the chat that waited for it. A stopped review keeps
+/// what it had written.
 priv fn code_job_failed(mut s: State, mut d: ClassData, job: PendingJob, purpose: CodeJob, streamed: str, message: str, stopped: bool) {
-    if !stopped {
-        error(mut s, message)
+    let _ = job
+    match purpose {
+        .Exercise { thread_id, .. } => {
+            let text = if stopped { STOPPED_NOTE } else { "Sorry, that did not work: $message" }
+            card_note(mut s, mut d, thread_id, text, !stopped)
+        },
+        .Review { thread_id } => {
+            let kept = streamed.trim_end()
+            let text = if !stopped { "Sorry, I could not answer: $message" } else if kept.trim().is_empty() { STOPPED_NOTE } else { "$kept\n\n$STOPPED_NOTE" }
+            card_note(mut s, mut d, thread_id, text, !stopped)
+        },
     }
+}
+
+// The few chat edits the cards make, kept here so they do not lean on the chat's own helpers.
+
+priv fn card_message(mut s: State, role: mint.model.Role, text: str, move widget: Option<mint.model.Widget>) -> mint.model.ThreadMessage {
+    mint.model.ThreadMessage { id: s.ids.next_id("msg"), role, text: text.clone(), at: mint.model.iso(s.now), rung: .None, error: .None, widget }
+}
+
+/// Appends messages to a chat. A chat deleted meanwhile takes none.
+priv fn card_append(mut s: State, mut d: ClassData, thread_id: str, move messages: Vec<mint.model.ThreadMessage>) {
+    let .Some(i) = d.state.threads.find_index({ t => t.id == thread_id }) else {
+        return
+    }
+    for m in move messages {
+        d.state.threads[i].messages.push(m)
+    }
+    d.state.threads[i].updated_at = mint.model.iso(s.now)
+    save_state(mut s, d, .Threads)
+}
+
+/// A tutor message without a widget; `failed` marks it as an error.
+priv fn card_note(mut s: State, mut d: ClassData, thread_id: str, text: str, failed: bool) {
+    let m = card_message(mut s, .Tutor, text, .None)
+    if failed {
+        m.error = .Some(true)
+    }
+    card_append(mut s, mut d, thread_id, [m])
 }

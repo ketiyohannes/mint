@@ -1,3 +1,330 @@
 namespace mint.platform
 
-// The sandboxed web view of diagrams, code runs and the browser. Owned by U9.
+// Web views: the diagram sandbox, the code runner, and the browser (`platform/darwin/webview_darwin.m`).
+//
+// Public API:
+//   WebHost      the AppKit side. `mount(handle, slot, kind, root, page)` makes the view of a window
+//                slot (handle 0: a view of no window, as the code runner is) and loads `page`;
+//                `send` posts one JSON value to the page; `web_message` takes the next message the
+//                page posted, as JSON text; `unmount` removes the view. Browser views (U12) also
+//                take `navigate`, `go`, `info` and `eval` (its value comes back as a message).
+//   Protocol     the port of `src/shared/diagramProtocol.ts`: `sandbox_message` and
+//                `runner_message` validate what a page posts (anything else is dropped);
+//                `load_message`, `param_message`, `highlight_message`, `resize_message` and
+//                `run_message` are what the host posts. The content policies are served by the
+//                scheme handler and declared by the pages themselves.
+//   Files        `sandbox_dir_for(exe)` finds `diagram-sandbox`: in the app bundle's `Resources`,
+//                else `resources/diagram-sandbox` of the repository the binary was built in.
+//
+// Untrusted model code runs in these pages, so every message out of them is hostile input: sizes are
+// bounded, numbers must be finite, and ids must be short non-empty strings.
+
+/// Kinds of web view. Keep in step with `KIND_*` in `webview_darwin.m`.
+pub const WEB_SANDBOX: u32 = 0
+pub const WEB_RUNNER: u32 = 1
+pub const WEB_BROWSER: u32 = 2
+
+/// `WebHost.go` actions.
+pub const WEB_BACK: u32 = 0
+pub const WEB_FORWARD: u32 = 1
+pub const WEB_RELOAD: u32 = 2
+pub const WEB_STOP: u32 = 3
+
+/// The code runner is a view of no window.
+pub const RUNNER_HANDLE: u64 = 0
+pub const RUNNER_SLOT: u32 = 0
+
+pub const SANDBOX_SCHEME: str = "mint-sandbox"
+pub const SANDBOX_HOST: str = "app"
+pub const SANDBOX_PAGE: str = "index.html"
+pub const RUNNER_PAGE: str = "runner.html"
+
+/// The diagram page's content policy: no network, fonts, frames or workers.
+pub const DIAGRAM_SANDBOX_CSP: str = "default-src 'none'; script-src 'self' 'unsafe-eval' 'unsafe-inline' mint-sandbox:; style-src 'self' 'unsafe-inline'; img-src data: blob:; connect-src 'none'; base-uri 'none'; form-action 'none'"
+
+/// The code runner's content policy: eval and WebAssembly for learner code and Python, its own
+/// runtime files from the sandbox scheme, blob workers, and still no network.
+pub const CODE_RUNNER_CSP: str = "default-src 'none'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval' mint-sandbox: blob:; worker-src blob:; connect-src mint-sandbox:; base-uri 'none'; form-action 'none'"
+
+/// Upper bounds on what a sandbox message may carry, in UTF-16 units as JavaScript counts.
+pub const LIMIT_ID: u64 = 200
+pub const LIMIT_LABEL: u64 = 500
+pub const LIMIT_MESSAGE: u64 = 4000
+pub const LIMIT_STACK: u64 = 16000
+pub const LIMIT_REGISTERED: u64 = 500
+
+/// The web views of `platform/darwin/webview_darwin.m`. AppKit views belong to the main thread, so
+/// like `NativeHost` only the window loop calls this. `spin`, `loads`, `denied` and `resolve` are
+/// for the tests, which have no window loop to turn the run loop.
+@target(os: "macos")
+pub extern service WebHost {
+    fn mount(handle: u64, slot: u32, kind: u32, root: [u8], page: [u8]) -> i32 = "mint_web_mount"
+    fn unmount(handle: u64, slot: u32) -> i32 = "mint_web_unmount"
+    fn send(handle: u64, slot: u32, json: [u8]) -> i32 = "mint_web_send"
+    fn poll(handle: u64, slot: u32, mut out: [u8], mut len: u64) -> i32 = "mint_web_poll"
+    fn eval(handle: u64, slot: u32, id: u64, js: [u8]) -> i32 = "mint_web_eval"
+    fn navigate(handle: u64, slot: u32, url: [u8]) -> i32 = "mint_web_navigate"
+    fn go(handle: u64, slot: u32, action: u32) -> i32 = "mint_web_go"
+    fn info(handle: u64, slot: u32, mut out: [u8], mut len: u64) -> i32 = "mint_web_info"
+    fn loads(handle: u64, slot: u32) -> i32 = "mint_web_loads"
+    fn denied(handle: u64, slot: u32) -> i32 = "mint_web_denied"
+    fn spin(ms: u32) -> i32 = "mint_web_spin"
+    fn resolve(root: [u8], url: [u8], mut out: [u8], mut len: u64) -> i32 = "mint_web_resolve"
+}
+
+/// The next message the page in (handle, slot) posted, as JSON text; `None` when none is waiting
+/// or there is no view.
+pub fn web_message(handle: u64, slot: u32) -> Option<str> needs { WebHost } {
+    provide { std.mem.Arena } {
+        let cap: u64 = 4096
+        loop {
+            let buf: [u8] = std.slice.new<u8>(cap, 0u8)
+            let len: u64 = 0
+            let rc = WebHost.poll(handle, slot, mut buf, mut len)
+            if rc == 1 {
+                return .Some(std.text.from_utf8_lossy(buf[0u64..len]))
+            }
+            if rc != 2 {
+                return .None
+            }
+            cap = len
+        }
+    }
+}
+
+/// Where a browser view is, from `WebHost.info`.
+@derive(std.Json, std.Eq, Show)
+pub struct WebInfo {
+    pub url: str,
+    pub title: str,
+    pub loading: bool,
+    pub back: bool,
+    pub forward: bool,
+    pub progress: f64,
+}
+
+/// Where the view in (handle, slot) is; `None` when there is no view.
+pub fn web_info(handle: u64, slot: u32) -> Option<WebInfo> needs { WebHost } {
+    provide { std.mem.Arena } {
+        let cap: u64 = 1024
+        loop {
+            let buf: [u8] = std.slice.new<u8>(cap, 0u8)
+            let len: u64 = 0
+            let rc = WebHost.info(handle, slot, mut buf, mut len)
+            if rc == 1 {
+                return (try std.json.decode<WebInfo>(std.text.from_utf8_lossy(buf[0u64..len]))).ok()
+            }
+            if rc != 2 {
+                return .None
+            }
+            cap = len
+        }
+    }
+}
+
+/// The diagram-sandbox folder for the running binary at `exe`: beside it in an app bundle's
+/// `Resources`, else `resources/diagram-sandbox` at the root of the repository whose `native/out`
+/// it was built into.
+pub fn sandbox_dir_for(exe: str) -> str {
+    let dir = std.path.parent(exe) ?? "."
+    if dir.ends_with("/Contents/MacOS") {
+        let contents = std.path.parent(dir) ?? dir
+        return "$contents/Resources/diagram-sandbox"
+    }
+    let package = std.path.parent(dir) ?? dir
+    let repo = std.path.parent(package) ?? package
+    "$repo/resources/diagram-sandbox"
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sandbox -> host
+// ---------------------------------------------------------------------------------------------
+
+/// A message from the diagram page.
+@derive(std.Eq, Show)
+pub enum SandboxMsg {
+    /// The runtime booted and listens: the host (re)sends `load`.
+    Ready,
+    /// The sketch started; the element ids it registered so far.
+    Loaded { registered: Vec<str> },
+    ElementClick { id: str, label: str },
+    Hover { id: Option<str> },
+    Error { message: str, stack: Option<str> },
+    /// The sketch moved a slider itself (`mint.setParam`).
+    ParamChanged { id: str, value: f64 },
+}
+
+/// A message from the code runner page.
+@derive(std.Eq, Show)
+pub enum RunnerMsg {
+    Ready,
+    Result { id: str, result: mint.model.CodeRunResult },
+}
+
+/// The length of `s` as JavaScript counts it, in UTF-16 units.
+pub fn js_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        let code: u32 = c
+        n += if code >= 0x10000 { 2 } else { 1 }
+    }
+    n
+}
+
+priv fn short_str(v: Option<view std.json.Value>, max: u64) -> Option<str> {
+    let .Some(x) = v else {
+        return .None
+    }
+    let .Some(s) = x.as_str() else {
+        return .None
+    }
+    if js_len(s) <= max { .Some(s) } else { .None }
+}
+
+priv fn element_id(v: Option<view std.json.Value>) -> Option<str> {
+    let .Some(s) = short_str(v, LIMIT_ID) else {
+        return .None
+    }
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// A finite number, as `Number.isFinite` takes it.
+priv fn finite(v: Option<view std.json.Value>) -> Option<f64> {
+    let .Some(x) = v else {
+        return .None
+    }
+    if !x.is_number() {
+        return .None
+    }
+    let .Some(n) = x.as_f64() else {
+        return .None
+    }
+    if std.f64.is_finite(n) { .Some(n) } else { .None }
+}
+
+priv fn object_of(text: str) -> Option<std.json.Value> {
+    let v = (try std.json.Value.parse(text)).ok()?
+    if v.is_object() { .Some(v) } else { .None }
+}
+
+/// The message `text` carries, when it is a well-formed sandbox message (`isSandboxMessage`):
+/// unknown types, wrong field types, numbers that are not finite and oversized payloads give `None`.
+pub fn sandbox_message(text: str) -> Option<SandboxMsg> {
+    let m = object_of(text)?
+    let kind = short_str(m.get_view("type"), 32)?
+    if kind == "ready" {
+        return .Some(.Ready)
+    }
+    if kind == "loaded" {
+        let list = m.get_view("registered")?
+        if !list.is_array() || list.len() > LIMIT_REGISTERED {
+            return .None
+        }
+        let ids: Vec<str> = []
+        for i in 0..list.len() {
+            ids.push(element_id(list.at_view(i))?)
+        }
+        return .Some(.Loaded { registered: ids })
+    }
+    if kind == "element-click" {
+        let id = element_id(m.get_view("id"))?
+        let label = short_str(m.get_view("label"), LIMIT_LABEL)?
+        return .Some(.ElementClick { id, label })
+    }
+    if kind == "hover" {
+        let raw = m.get_view("id")?
+        if raw.is_null() {
+            return .Some(.Hover { id: .None })
+        }
+        return .Some(.Hover { id: .Some(element_id(.Some(raw))?) })
+    }
+    if kind == "error" {
+        let message = short_str(m.get_view("message"), LIMIT_MESSAGE)?
+        let stack: Option<str> = if m.get_view("stack") is .Some(s) { .Some(short_str(.Some(s), LIMIT_STACK)?) } else { .None }
+        return .Some(.Error { message, stack })
+    }
+    if kind == "param-changed" {
+        let id = element_id(m.get_view("id"))?
+        let value = finite(m.get_view("value"))?
+        return .Some(.ParamChanged { id, value })
+    }
+    .None
+}
+
+/// The message `text` carries, when it is a well-formed runner message (`isRunnerMessage`). A test
+/// message the runner left out stays out.
+pub fn runner_message(text: str) -> Option<RunnerMsg> {
+    let m = object_of(text)?
+    let kind = short_str(m.get_view("type"), 32)?
+    if kind == "runner-ready" {
+        return .Some(.Ready)
+    }
+    if kind != "result" {
+        return .None
+    }
+    let id = short_str(m.get_view("id"), 100)?
+    let ok_value = m.get_view("ok")?
+    let ok = ok_value.as_bool()?
+    let output_list = m.get_view("output")?
+    if !output_list.is_array() || output_list.len() > 1000 {
+        return .None
+    }
+    let output: Vec<str> = []
+    for i in 0..output_list.len() {
+        output.push(short_str(output_list.at_view(i), 10000)?)
+    }
+    let test_list = m.get_view("tests")?
+    if !test_list.is_array() || test_list.len() > 100 {
+        return .None
+    }
+    let tests: Vec<mint.model.CodeTestResult> = []
+    for i in 0..test_list.len() {
+        let t = test_list.at_view(i)?
+        if !t.is_object() {
+            return .None
+        }
+        let name = short_str(t.get_view("name"), 500)?
+        let pass = t.get_view("pass")?.as_bool()?
+        let message: Option<str> = if t.get_view("message") is .Some(raw) && !raw.is_null() { short_str(.Some(raw), 10000) } else { .None }
+        tests.push(mint.model.CodeTestResult { name, pass, message })
+    }
+    let error: Option<str> = if m.get_view("error") is .Some(raw) { .Some(short_str(.Some(raw), 20000)?) } else { .None }
+    .Some(.Result { id, result: mint.model.CodeRunResult { ok, output, tests, error } })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Host -> pages
+// ---------------------------------------------------------------------------------------------
+
+/// Starts (or restarts) the sketch of `spec`.
+pub fn load_message(spec: mint.model.DiagramSpec) -> str {
+    "{\"type\":\"load\",\"spec\":${std.json.encode(spec)}}"
+}
+
+/// Moves a slider. `value` must be finite.
+pub fn param_message(id: str, value: f64) -> str {
+    "{\"type\":\"param\",\"id\":${std.json.encode(id)},\"value\":${number_text(value)}}"
+}
+
+/// Emphasises `ids`; none clears it.
+pub fn highlight_message(ids: [str]) -> str {
+    let quoted: Vec<str> = []
+    for id in ids {
+        quoted.push(std.json.encode(id))
+    }
+    "{\"type\":\"highlight\",\"ids\":[${std.text.join(quoted, ",")}]}"
+}
+
+pub fn resize_message() -> str {
+    "{\"type\":\"resize\"}"
+}
+
+/// Runs learner code with its tests in the runner.
+pub fn run_message(id: str, language: mint.model.CodeLanguage, code: str, tests: str, timeout_ms: u64) -> str {
+    "{\"type\":\"run\",\"id\":${std.json.encode(id)},\"language\":${std.json.encode(language)},\"code\":${std.json.encode(code)},\"tests\":${std.json.encode(tests)},\"timeoutMs\":$timeout_ms}"
+}
+
+/// A finite number as JSON text.
+priv fn number_text(value: f64) -> str {
+    if std.f64.is_finite(value) { std.json.encode(value) } else { "0" }
+}
