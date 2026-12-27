@@ -3,7 +3,7 @@
 // AppKit gives the typing itself: IME, undo, selection, spell check, services. Blood stays in
 // charge of what the text means. `ui/text_box.blood` mounts a view per slot, reads its text, puts
 // an owner's text in, colours code, and polls the keys an owner listens for (Enter, Cmd+Enter,
-// Escape, Up at the start). Everything here runs on the main thread, from the window loop.
+// Escape, Up at the start; Up, Down and Tab while a list is open). Everything here runs on the main thread, from the window loop.
 #import "host_darwin.h"
 
 // Event bits `mint_text_poll` returns. Keep in step with `TEXT_EV_*` in ui/text_box.blood.
@@ -15,6 +15,8 @@ enum {
     EV_UP = 16,
     EV_FOCUS = 32,
     EV_BLUR = 64,
+    EV_DOWN = 128,
+    EV_TAB = 256,
 };
 
 // Mount flags.
@@ -22,6 +24,8 @@ enum {
     FLAG_CODE = 1,
     FLAG_SUBMIT_ON_ENTER = 2,
     FLAG_READ_ONLY = 4,
+    // The owner shows a list under the box: Up, Down and Tab move through it, not the caret.
+    FLAG_LIST_KEYS = 8,
 };
 
 // Key codes of the keys handled before AppKit's own key bindings.
@@ -30,6 +34,7 @@ enum {
     KEY_TAB = 48,
     KEY_ESCAPE = 53,
     KEY_ENTER = 76,
+    KEY_DOWN = 125,
     KEY_UP = 126,
 };
 
@@ -139,6 +144,21 @@ static NSString *line_indent(NSString *s, NSUInteger at) {
     NSEventModifierFlags mods = event.modifierFlags;
     BOOL shift = (mods & NSEventModifierFlagShift) != 0;
     BOOL cmd = (mods & NSEventModifierFlagCommand) != 0;
+    if ((self.flags & FLAG_LIST_KEYS) && !cmd) {
+        switch (event.keyCode) {
+        case KEY_UP:
+            self.events |= EV_UP;
+            return;
+        case KEY_DOWN:
+            self.events |= EV_DOWN;
+            return;
+        case KEY_TAB:
+            self.events |= EV_TAB;
+            return;
+        default:
+            break;
+        }
+    }
     switch (event.keyCode) {
     case KEY_RETURN:
     case KEY_ENTER:
@@ -492,6 +512,7 @@ int32_t mint_text_key(uint64_t handle, uint32_t slot, uint32_t key, uint32_t mod
         if (mods & 2) flags |= NSEventModifierFlagCommand;
         NSString *chars = key == KEY_RETURN || key == KEY_ENTER ? @"\r" : key == KEY_TAB ? @"\t" : key == KEY_ESCAPE ? @"\x1b" : @"";
         if (key == KEY_UP) chars = [NSString stringWithFormat:@"%C", (unichar)NSUpArrowFunctionKey];
+        if (key == KEY_DOWN) chars = [NSString stringWithFormat:@"%C", (unichar)NSDownArrowFunctionKey];
         NSEvent *ev = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags timestamp:0 windowNumber:tv.window.windowNumber context:nil characters:chars charactersIgnoringModifiers:chars isARepeat:NO keyCode:(unsigned short)key];
         [tv keyDown:ev];
         [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
