@@ -170,6 +170,16 @@ pub struct LessonLocal {
     pub expanded: Option<ExpandedAnswer> = .None,
     /// The code block whose language list is open, by part key.
     pub picking: Option<str> = .None,
+    /// A checked answer whose verdict the lesson scrolls to once it arrives.
+    pub reveal: Option<VerdictReveal> = .None,
+}
+
+/// A check answered: its verdict will be the try after the first `after` of `kind`.
+@derive(std.Eq, Show)
+pub struct VerdictReveal {
+    pub session_id: str,
+    pub kind: mint.model.CheckKind,
+    pub after: u64,
 }
 
 @derive(std.Eq)
@@ -243,9 +253,77 @@ pub fn update_lesson_view(mut s: Screen, move m: LessonViewMsg, mut cmds: ui.Cmd
             }
             // The verdict arrives in the lesson, which the larger editor covers.
             s.lesson.expanded = .None
+            let after = lesson_tries(s, session_id, kind)
+            s.lesson.reveal = .Some(VerdictReveal { session_id, kind, after })
             update(mut s, Msg.App(.SubmitCheck { kind, answer }), mut cmds)
         },
     }
+}
+
+/// How many tries of `kind` the open lesson `session_id` has.
+priv fn lesson_tries(s: Screen, session_id: str, kind: mint.model.CheckKind) -> u64 {
+    let .Some(session) = s.app.open_lesson() else {
+        return 0
+    }
+    if session.id != session_id { 0 } else { session.attempts.filter({ a => a.kind == kind }).len() }
+}
+
+/// Where a window can draw the open lesson: its scroller, and the `session` column in it. The dock
+/// over the chat, the lesson's own window, and the Study tab in the panel or the panel's window.
+priv fn verdict_places() -> Vec<(ui.Id, ui.Id)> {
+    let dock_body = ui.key("root").child("main").child("workspace").child("chat").child("body").child("dock").child("at").child("frame").child("content").child("body-row").child("body")
+    let window_body = ui.key("root").child("lesson-window").child("body")
+    let study = ui.key("root").child("main").child("workspace").child("panel").child("study")
+    let study_window = panel_window_id().child("study")
+    [
+        (dock_body, dock_body.child("session")),
+        (window_body, window_body.child("center").child("session")),
+        (study, study.child("open").child("session")),
+        (study_window, study_window.child("open").child("session")),
+    ]
+}
+
+/// Kept between a verdict and the scroller's edges, as the lesson's own padding.
+priv const VERDICT_MARGIN: f32 = 12.0
+
+/// Once a turn, for every window: when the verdict of an answer just checked arrives, the lesson
+/// scrolls until it is in view. The Electron app gets this from the browser, which keeps the
+/// answer box being typed in on screen as the verdict grows above it. `true` when it scrolled.
+pub fn verdict_scroll_turn(mut scene: ui.Scene<Msg>, mut s: Screen) -> bool {
+    let .Some(want) = s.lesson.reveal.clone() else {
+        return false
+    }
+    let .Some(session) = s.app.open_lesson() else {
+        s.lesson.reveal = .None
+        return false
+    }
+    if session.id != want.session_id || mint.learning.phase_check(session.phase) != .Some(want.kind) {
+        s.lesson.reveal = .None
+        return false
+    }
+    let tries = session.attempts.filter({ a => a.kind == want.kind })
+    let n = tries.len()
+    if n <= want.after || tries[n - 1].verdict.is_none() {
+        return false
+    }
+    for (scroller, column) in verdict_places() {
+        let .Some(verdict) = scene.rect_of(column.child("check").index(n - 1).child("verdict")) else {
+            continue
+        }
+        let .Some(r) = scene.rect_of(scroller) else {
+            continue
+        }
+        s.lesson.reveal = .None
+        let most = if scene.scroll_range(r.x + r.w / 2.0, r.y + r.h / 2.0) is .Some(range) { range.most } else { 0.0 }
+        let below = verdict.y + verdict.h - (r.y + r.h - VERDICT_MARGIN)
+        let above = verdict.y - (r.y + VERDICT_MARGIN)
+        // Its bottom comes into view, unless that would put its top out of it.
+        let shift = if below > 0.0 { std.num.min(below, above) } else if above < 0.0 { above } else { 0.0 }
+        let at = scene.scroll_of(scroller)
+        let target = std.num.clamp(at + shift, 0.0, std.num.max(most, 0.0))
+        return std.f32.abs(target - at) > 0.5 && scene.eph.scroll_by(scroller, target - at, most, scene.now_ns)
+    }
+    false
 }
 
 priv fn lesson_app(mut s: Screen, move m: mint.app.LessonMsg, mut cmds: ui.Cmds<Msg>) {
