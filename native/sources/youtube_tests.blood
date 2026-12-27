@@ -1,0 +1,384 @@
+namespace mint.sources
+
+// Ported from tests/unit/sources-youtube.test.ts and tests/unit/youtube-captions.test.ts. The
+// Electron tests fake youtubei.js; these answer the InnerTube calls it makes from
+// `http.Client.Stub`.
+
+priv const VIDEO: str = "dQw4w9WgXcQ"
+priv const WEB_PLAYER: str = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false"
+priv const WEB_NEXT: str = "https://www.youtube.com/youtubei/v1/next?prettyPrint=false"
+priv const WEB_TRANSCRIPT: str = "https://www.youtube.com/youtubei/v1/get_transcript?prettyPrint=false"
+priv const WEB_BROWSE: str = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
+priv const MOBILE_PLAYER: str = "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false"
+
+priv fn serve_json(url: str, body: str) needs { http.ClientStubCtrl } {
+    serve_url(url, 200, [("content-type", "application/json")], body)
+}
+
+priv fn player_json(title: str, author: str) -> str {
+    "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"x\",\"title\":${std.json.encode(title)},\"author\":${std.json.encode(author)}}}"
+}
+
+/// The watch page's panels, with the transcript panel's continuation.
+priv const NEXT_JSON: str = "{\"engagementPanels\":[{\"engagementPanelSectionListRenderer\":{\"content\":{\"continuationItemRenderer\":{\"continuationEndpoint\":{\"getTranscriptEndpoint\":{\"params\":\"CgtkUXc0dzlXZ1hjUQ\"}}}}}}]}"
+
+priv fn segment_json(ms: u64, text: str) -> str {
+    "{\"transcriptSegmentRenderer\":{\"startMs\":\"$ms\",\"endMs\":\"${ms + 1000}\",\"snippet\":{\"runs\":[{\"text\":${std.json.encode(text)}}]}}}"
+}
+
+priv fn transcript_json(segments: [str]) -> str {
+    let list = ""
+    for s in segments {
+        if !list.is_empty() { list.push(",") }
+        list.push(s)
+    }
+    "{\"actions\":[{\"updateEngagementPanelAction\":{\"content\":{\"transcriptRenderer\":{\"content\":{\"transcriptSearchPanelRenderer\":{\"body\":{\"transcriptSegmentListRenderer\":{\"initialSegments\":[$list]}}}}}}}}]}"
+}
+
+priv fn tracks_json(tracks: [(str, str)]) -> str {
+    let list = ""
+    for (url, lang) in tracks {
+        if !list.is_empty() { list.push(",") }
+        list.push("{\"baseUrl\":${std.json.encode(url)},\"languageCode\":${std.json.encode(lang)}}")
+    }
+    "{\"playabilityStatus\":{\"status\":\"OK\"},\"captions\":{\"playerCaptionsTracklistRenderer\":{\"captionTracks\":[$list]}}}"
+}
+
+priv fn youtube_error(url: str, timeout_ms: u64) -> str needs { http.Client } {
+    try {
+        import_youtube(url, timeout_ms)?
+        "no error"
+    } catch {
+        ImportError { message } => message,
+    }
+}
+
+priv fn playlist_error(url: str) -> str needs { http.Client } {
+    try {
+        list_playlist(url, YOUTUBE_TIMEOUT_MS)?
+        "no error"
+    } catch {
+        ImportError { message } => message,
+    }
+}
+
+priv fn block_texts_of(p: Parsed) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in p.sections {
+        for b in s.blocks { out.push(b.text.clone()) }
+    }
+    out
+}
+
+test "YouTube video ids are read from every common link form" {
+    let accepted: Vec<str> = [
+        "https://www.youtube.com/watch?v=$VIDEO",
+        "https://youtube.com/watch?feature=share&v=$VIDEO&t=42s",
+        "https://m.youtube.com/watch?v=$VIDEO",
+        "https://music.youtube.com/watch?v=$VIDEO&list=RD",
+        "https://youtu.be/$VIDEO",
+        "https://youtu.be/$VIDEO?si=abc&t=10",
+        "https://www.youtube.com/embed/$VIDEO?start=5",
+        "https://www.youtube-nocookie.com/embed/$VIDEO",
+        "https://www.youtube.com/shorts/$VIDEO",
+        "https://www.youtube.com/live/$VIDEO?feature=share",
+        "youtube.com/watch?v=$VIDEO",
+        "  https://youtu.be/$VIDEO  ",
+    ]
+    for url in accepted {
+        assert parse_youtube_id(url) == .Some(VIDEO)
+    }
+    let rejected: Vec<str> = [
+        "https://www.youtube.com/",
+        "https://www.youtube.com/watch?v=short",
+        "https://www.youtube.com/@channel",
+        "https://example.com/watch?v=$VIDEO",
+        "https://youtu.be.evil.com/$VIDEO",
+        "not a url at all",
+    ]
+    for url in rejected {
+        assert parse_youtube_id(url) == .None
+    }
+}
+
+test "playlist ids are read only from playlist pages" {
+    assert parse_youtube_playlist_id("https://www.youtube.com/playlist?list=PLZHQObOWTQDPD3MizzM2xVFitgF8hE_ab") == .Some("PLZHQObOWTQDPD3MizzM2xVFitgF8hE_ab")
+    assert parse_youtube_playlist_id("https://youtube.com/playlist/?list=PLZHQObOWTQDPD3MizzM2xVFitgF8hE_ab") == .Some("PLZHQObOWTQDPD3MizzM2xVFitgF8hE_ab")
+    assert parse_youtube_playlist_id("https://www.youtube.com/watch?v=$VIDEO&list=PLZHQObOWTQDPD3MizzM2xVFitgF8hE_ab") == .None
+    assert parse_youtube_playlist_id("https://www.youtube.com/playlist?list=short") == .None
+    assert parse_youtube_playlist_id("https://example.com/playlist?list=PLZHQObOWTQDPD3MizzM2xVFitgF8hE_ab") == .None
+}
+
+test "pasted timestamps in several formats group into sections of 60 to 90 seconds" {
+    let lines: Vec<str> = [
+        "0:00 Welcome to the lecture.",
+        "[0:30] Today we cover eigenvalues",
+        "and eigenvectors.",
+        "(0:55) - First, a definition.",
+        "01:05 \u{2013} The next idea starts here.",
+        "1:40 | More content without a full stop",
+        "2:20 Still going",
+        "00:03:10 A new sentence.",
+        "1:02:03 Much later.",
+    ]
+    let text = std.text.join(lines, "\n")
+    let sections = transcript_from_text(text)
+    let heads: Vec<(str, f64)> = []
+    for s in sections { heads.push((s.label.clone(), s.t ?? -1.0)) }
+    assert heads == [("00:00", 0.0), ("01:05", 65.0), ("03:10", 190.0), ("1:02:03", 3723.0)]
+    assert sections[0].blocks == [
+        RawBlock { kind: .Cue, text: "Welcome to the lecture.", t: .Some(0.0) },
+        RawBlock { kind: .Cue, text: "Today we cover eigenvalues and eigenvectors.", t: .Some(30.0) },
+        RawBlock { kind: .Cue, text: "First, a definition.", t: .Some(55.0) },
+    ]
+    // 1:40 does not end a sentence and is under 90 s into the section, so 2:20 stays too.
+    let times: Vec<f64> = []
+    for b in sections[1].blocks { times.push(b.t ?? -1.0) }
+    assert times == [65.0, 100.0, 140.0]
+}
+
+test "YouTube's own copy and SRT captions are read as cues" {
+    let copied = transcript_from_text("0:00\nhello there\n0:04\ngeneral idea\n")
+    assert copied[0].blocks == [
+        RawBlock { kind: .Cue, text: "hello there", t: .Some(0.0) },
+        RawBlock { kind: .Cue, text: "general idea", t: .Some(4.0) },
+    ]
+    let srt = transcript_from_text("1\n00:00:01,000 --> 00:00:04,000\nFirst caption\n\n2\n00:00:05,500 --> 00:00:08,000\nSecond caption\n")
+    assert srt[0].blocks == [
+        RawBlock { kind: .Cue, text: "First caption", t: .Some(1.0) },
+        RawBlock { kind: .Cue, text: "Second caption", t: .Some(5.0) },
+    ]
+}
+
+test "untimed text is chunked into cues of about 120 words in one section" {
+    let text = ""
+    for _ in 0..30 { text.push("This is a sentence with exactly ten words in it. ") }
+    let sections = transcript_from_text(text)
+    assert sections.len() == 1
+    assert sections[0].label == "Transcript"
+    let counts: Vec<u64> = []
+    for b in sections[0].blocks {
+        counts.push(b.text.split(" ").len())
+        assert b.kind == .Cue
+        assert b.t == .None
+    }
+    assert counts == [120, 120, 60]
+}
+
+test "empty pasted text gives no sections and cues normalize cleanly" {
+    assert transcript_from_text("  \n ").is_empty()
+    let normalized = normalize_sections(transcript_from_text("0:00 a.\n0:10 b."))
+    let ids: Vec<str> = []
+    for b in normalized[0].blocks { ids.push(b.id.clone()) }
+    assert ids == ["s0b0", "s0b1"]
+}
+
+test "a video's transcript cues are grouped into timed sections" {
+    let segments: Vec<str> = ["{\"transcriptSectionHeaderRenderer\":{\"startMs\":\"0\",\"snippet\":{\"simpleText\":\"Intro\"}}}"]
+    let s: u64 = 0
+    while s < 200 {
+        segments.push(segment_json(s * 1000 + 500, "Sentence at $s."))
+        s += 10
+    }
+    let parsed = provide { http.Client.Stub(.empty()) } {
+        serve_json(WEB_PLAYER, player_json("Essence of Linear Algebra", "3Blue1Brown"))
+        serve_json(WEB_NEXT, NEXT_JSON)
+        serve_json(WEB_TRANSCRIPT, transcript_json(segments))
+        let p = import_youtube("https://youtu.be/$VIDEO?t=3", YOUTUBE_TIMEOUT_MS)?
+        assert asked_urls() == [WEB_PLAYER, WEB_NEXT, WEB_TRANSCRIPT]
+        p
+    }
+    assert parsed.kind == .Youtube
+    assert parsed.title == "Essence of Linear Algebra"
+    assert parsed.author == .Some("3Blue1Brown")
+    assert parsed.video_id == .Some(VIDEO)
+    assert parsed.url == .Some("https://www.youtube.com/watch?v=$VIDEO")
+    assert parsed.domain == .Some("youtube.com")
+    assert !parsed.needs_transcript
+    let heads: Vec<(str, str, f64)> = []
+    for section in parsed.sections { heads.push((section.id.clone(), section.label.clone(), section.t ?? -1.0)) }
+    assert heads == [("s0", "00:00", 0.5), ("s1", "01:00", 60.5), ("s2", "02:00", 120.5), ("s3", "03:00", 180.5)]
+    let first = parsed.sections[0].blocks[0].clone()
+    assert first.id == "s0b0"
+    assert first.kind == .Cue
+    assert first.text == "Sentence at 0."
+    assert first.t == .Some(0.5)
+    assert !block_texts_of(parsed).contains("Intro")
+}
+
+test "a missing transcript gives a placeholder to paste one into" {
+    let parsed = provide { http.Client.Stub(.empty()) } {
+        serve_json(WEB_PLAYER, player_json("No captions", "Some Channel"))
+        serve_url(WEB_NEXT, 400, [("content-type", "application/json")], "{}")
+        serve_json(MOBILE_PLAYER, "{\"playabilityStatus\":{\"status\":\"OK\"}}")
+        import_youtube("https://www.youtube.com/watch?v=$VIDEO", YOUTUBE_TIMEOUT_MS)?
+    }
+    assert parsed.needs_transcript
+    assert parsed.author == .Some("Some Channel")
+    assert parsed.sections.len() == 1
+    let section = parsed.sections[0].clone()
+    assert section.id == "s0"
+    assert section.label == "00:00"
+    assert section.t == .Some(0.0)
+    assert section.blocks.len() == 1
+    assert section.blocks[0].id == "s0b0"
+    assert section.blocks[0].kind == .Paragraph
+    assert section.blocks[0].text == NO_TRANSCRIPT_MESSAGE
+}
+
+test "an empty transcript counts as missing" {
+    let parsed = provide { http.Client.Stub(.empty()) } {
+        serve_json(WEB_PLAYER, player_json("Lecture", "Chan"))
+        serve_json(WEB_NEXT, NEXT_JSON)
+        serve_json(WEB_TRANSCRIPT, transcript_json([]))
+        serve_json(MOBILE_PLAYER, "{\"captions\":null}")
+        import_youtube("https://youtu.be/$VIDEO", YOUTUBE_TIMEOUT_MS)?
+    }
+    assert parsed.needs_transcript
+}
+
+test "a video that cannot be loaded is an error" {
+    provide { http.Client.Stub(.empty()) } {
+        serve_json(WEB_PLAYER, "{\"playabilityStatus\":{\"status\":\"ERROR\",\"reason\":\"Video unavailable\"}}")
+        assert youtube_error("https://youtu.be/$VIDEO", YOUTUBE_TIMEOUT_MS) == "Could not load this YouTube video (This video is unavailable)."
+        http.ClientStubCtrl.clear_routes()
+        serve_url(WEB_PLAYER, 500, [], "")
+        assert youtube_error("https://youtu.be/$VIDEO", YOUTUBE_TIMEOUT_MS) == "Could not load this YouTube video (www.youtube.com answered HTTP 500 Internal Server Error)."
+    }
+}
+
+test "links that are not videos are refused before any request" {
+    provide { http.Client.Stub(.empty()) } {
+        assert youtube_error("https://www.youtube.com/@channel", YOUTUBE_TIMEOUT_MS) == "This does not look like a YouTube video link."
+        assert http.ClientStubCtrl.request_count() == 0
+    }
+}
+
+test "timed-text captions in format 3 are read with nested spans and entities" {
+    let xml = "<timedtext format=\"3\"><body><p t=\"0\" d=\"1000\">Hello &amp;amp; <s>welcome</s></p><p t=\"2500\" d=\"900\"></p><p t=\"3200\" d=\"900\">It&#39;s &quot;eigen&quot;</p></body></timedtext>"
+    assert parse_timed_text(xml) == [Cue { t: 0.0, text: "Hello & welcome" }, Cue { t: 3.2, text: "It's \"eigen\"" }]
+}
+
+test "legacy transcript captions are read in seconds" {
+    let xml = "<transcript><text start=\"0\" dur=\"1.5\">First</text><text start=\"19.92\" dur=\"3\">Second line</text></transcript>"
+    assert parse_timed_text(xml) == [Cue { t: 0.0, text: "First" }, Cue { t: 19.92, text: "Second line" }]
+}
+
+test "the mobile caption track is read when the transcript panel fails" {
+    let en = "https://www.youtube.com/api/timedtext?v=x&lang=en"
+    let parsed = provide { http.Client.Stub(.empty()) } {
+        serve_json(WEB_PLAYER, player_json("Lecture", "Chan"))
+        serve_url(WEB_NEXT, 400, [], "")
+        serve_json(MOBILE_PLAYER, tracks_json([("https://www.youtube.com/api/timedtext?v=x&lang=fr", "fr"), (en.clone(), "en")]))
+        serve_url(en, 200, [("content-type", "text/xml")], "<timedtext format=\"3\"><body><p t=\"0\" d=\"1\">Eigenvectors are special.</p><p t=\"61000\" d=\"1\">Later part.</p></body></timedtext>")
+        let p = import_youtube("https://youtu.be/PFDu9oVAE-g", YOUTUBE_TIMEOUT_MS)?
+        let captions: Vec<str> = []
+        for u in asked_urls() {
+            if u.contains("timedtext") { captions.push(u.clone()) }
+        }
+        assert captions == [en]
+        p
+    }
+    assert !parsed.needs_transcript
+    assert block_texts_of(parsed) == ["Eigenvectors are special.", "Later part."]
+}
+
+test "caption addresses outside youtube.com are never fetched" {
+    let parsed = provide { http.Client.Stub(.empty()) } {
+        serve_json(WEB_PLAYER, player_json("T", ""))
+        serve_json(WEB_NEXT, "{}")
+        serve_json(MOBILE_PLAYER, tracks_json([("https://evil.example/x", "en")]))
+        let p = import_youtube("https://youtu.be/PFDu9oVAE-g", YOUTUBE_TIMEOUT_MS)?
+        for u in asked_urls() {
+            assert !u.contains("evil.example")
+        }
+        p
+    }
+    assert parsed.needs_transcript
+    assert parsed.author == .None
+}
+
+test "a video that never loads gives up instead of importing forever" {
+    provide { http.Client.Stub(.empty()) } {
+        fail_url(WEB_PLAYER, .Timeout { phase: .Header })
+        assert youtube_error("https://youtu.be/PFDu9oVAE-g", 20) == "Could not load this YouTube video (Loading the video took longer than 0 s)."
+        assert youtube_error("https://youtu.be/PFDu9oVAE-g", YOUTUBE_TIMEOUT_MS) == "Could not load this YouTube video (Loading the video took longer than 30 s)."
+    }
+}
+
+test "a transcript that never arrives counts as missing" {
+    let parsed = provide { http.Client.Stub(.empty()) } {
+        serve_json(WEB_PLAYER, player_json("Lecture", ""))
+        fail_url(WEB_NEXT, .Timeout { phase: .Header })
+        fail_url(MOBILE_PLAYER, .Timeout { phase: .Header })
+        import_youtube("https://youtu.be/PFDu9oVAE-g", 20)?
+    }
+    assert parsed.title == "Lecture"
+    assert parsed.needs_transcript
+}
+
+priv fn browse_json(title: str, ids: [str], more: bool) -> str {
+    let list = ""
+    for id in ids {
+        if !list.is_empty() { list.push(",") }
+        list.push("{\"playlistVideoRenderer\":{\"videoId\":${std.json.encode(id)},\"title\":{\"runs\":[{\"text\":\"Video\"}]}}}")
+    }
+    if more {
+        if !list.is_empty() { list.push(",") }
+        list.push("{\"continuationItemRenderer\":{\"continuationEndpoint\":{}}}")
+    }
+    "{\"metadata\":{\"playlistMetadataRenderer\":{\"title\":${std.json.encode(title)}}},\"contents\":{\"playlistVideoListRenderer\":{\"contents\":[$list]}}}"
+}
+
+priv fn video_id_of(n: u64) -> str {
+    let digits = "$n"
+    let id = "vid"
+    while id.len() + digits.len() < 11 { id.push("_") }
+    id.push(digits)
+    id
+}
+
+test "a playlist lists its videos in order, without repeats" {
+    let ids: Vec<str> = [video_id_of(1), video_id_of(2), video_id_of(1), video_id_of(3)]
+    let listing = provide { http.Client.Stub(.empty()) } {
+        serve_json(WEB_BROWSE, browse_json(" Linear algebra ", ids, false))
+        list_playlist("https://www.youtube.com/playlist?list=PLZHQObOWTQDPD3MizzM2xVFitgF8hE_ab", YOUTUBE_TIMEOUT_MS)?
+    }
+    assert listing == PlaylistListing { title: "Linear algebra", video_ids: [video_id_of(1), video_id_of(2), video_id_of(3)], truncated: false }
+}
+
+test "long playlists are cut at the limit and marked truncated" {
+    let ids: Vec<str> = []
+    for n in 0..(MAX_PLAYLIST_VIDEOS + 5) { ids.push(video_id_of(n)) }
+    let listing = provide { http.Client.Stub(.empty()) } {
+        serve_json(WEB_BROWSE, browse_json("", ids, false))
+        list_playlist("https://www.youtube.com/playlist?list=PLZHQObOWTQDPD3MizzM2xVFitgF8hE_ab", YOUTUBE_TIMEOUT_MS)?
+    }
+    assert listing.video_ids.len() == MAX_PLAYLIST_VIDEOS
+    assert listing.truncated
+    assert listing.title == "YouTube playlist"
+    let paged = provide { http.Client.Stub(.empty()) } {
+        serve_json(WEB_BROWSE, browse_json("Paged", [video_id_of(1)], true))
+        list_playlist("https://www.youtube.com/playlist?list=PLZHQObOWTQDPD3MizzM2xVFitgF8hE_ab", YOUTUBE_TIMEOUT_MS)?
+    }
+    assert paged.truncated
+}
+
+test "playlists that cannot be read are errors" {
+    provide { http.Client.Stub(.empty()) } {
+        assert playlist_error("https://www.youtube.com/watch?v=$VIDEO") == "This does not look like a YouTube playlist link."
+        serve_json(WEB_BROWSE, browse_json("Private", [], false))
+        assert playlist_error("https://www.youtube.com/playlist?list=PLZHQObOWTQDPD3MizzM2xVFitgF8hE_ab") == "This playlist has no videos that can be read. It may be private."
+        http.ClientStubCtrl.clear_routes()
+        fail_url(WEB_BROWSE, .Timeout { phase: .Header })
+        assert playlist_error("https://www.youtube.com/playlist?list=PLZHQObOWTQDPD3MizzM2xVFitgF8hE_ab") == "Could not load this YouTube playlist (Loading the playlist took longer than 30 s)."
+    }
+}
+
+test "a video without a transcript is saved as needing one" {
+    let parsed = Parsed { kind: .Youtube, title: "Lecture", video_id: .Some(VIDEO), needs_transcript: true, sections: [] }
+    let doc = to_doc(parsed, NewSource { id: "src1", class_id: "c1", added_at: "2026-01-01T00:00:00.000Z" }, "")
+    assert doc.meta.needs_transcript == .Some(true)
+    assert doc.meta.video_id == .Some(VIDEO)
+    assert doc.meta.original_file == .None
+}

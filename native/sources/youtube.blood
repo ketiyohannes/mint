@@ -1,0 +1,811 @@
+namespace mint.sources
+
+// YouTube videos and playlists. The Electron app reads them with youtubei.js; this speaks the
+// same InnerTube API over `http.Client`: the player answer gives the title and author, the
+// transcript panel gives the cues, and when the panel is missing the caption track a mobile
+// client lists is read instead. Cues are grouped into sections of about a minute.
+
+pub const NO_TRANSCRIPT_MESSAGE: str = "No transcript is available for this video yet. Paste one from the Library to read along."
+
+/// Sections close once they reach this length at a sentence end...
+priv const SECTION_MIN_SECONDS: f64 = 60.0
+/// ...and always close at this length.
+priv const SECTION_MAX_SECONDS: f64 = 90.0
+/// Untimed transcripts are chunked into cues of roughly this many words.
+priv const CUE_WORDS: u64 = 120
+/// How long one call to YouTube may take before the import gives up on it.
+pub const YOUTUBE_TIMEOUT_MS: u64 = 30_000
+/// A playlist longer than this is imported up to here: each video is a transcript to fetch.
+pub const MAX_PLAYLIST_VIDEOS: u64 = 30
+/// InnerTube answers larger than this are refused.
+priv const MAX_ANSWER_BYTES: u64 = 16 * 1024 * 1024
+/// A caption file is fetched with at most this much time.
+priv const CAPTION_TIMEOUT_MS: u64 = 20_000
+
+priv const INNERTUBE_WEB: str = "https://www.youtube.com/youtubei/v1"
+/// The mobile clients' InnerTube host, which still lists caption tracks.
+priv const INNERTUBE_MOBILE: str = "https://youtubei.googleapis.com/youtubei/v1"
+
+// ----- Links -----
+
+priv fn is_youtube_host(host: str) -> bool {
+    host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" || host == "youtube-nocookie.com"
+}
+
+/// `/^[A-Za-z0-9_-]{min,max}$/`.
+priv fn is_id_text(s: str, min: u64, max: u64) -> bool {
+    if s.len() < min || s.len() > max { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_alnum(b) && b != '_' && b != '-' { return false }
+    }
+    true
+}
+
+priv fn is_video_id(s: str) -> bool {
+    is_id_text(s, 11, 11)
+}
+
+priv fn bare_host(u: Url) -> str {
+    let host = lower(u.host)
+    if host.starts_with("www.") { host[4..host.len()].clone() } else { host }
+}
+
+/// Whether the text starts with a scheme and `://`.
+priv fn has_scheme(s: str) -> bool {
+    if s.is_empty() || !is_ascii_alpha(s.byte(0)) { return false }
+    let i: u64 = 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ':' { return std.text.matches_at(s, i, "://") }
+        if !is_ascii_alnum(b) && b != '+' && b != '.' && b != '-' { return false }
+        i += 1
+    }
+    false
+}
+
+/// The 11-character video id of any common YouTube link form.
+pub fn parse_youtube_id(url: str) -> Option<str> {
+    let trimmed = trim_space(url)
+    let input = if has_scheme(trimmed) { trimmed } else { "https://$trimmed" }
+    let .Ok(u) = try parse_url(input) else { return .None }
+    let host = bare_host(u)
+    let segments = u.segments()
+    let candidate: Option<str> = .None
+    if host == "youtu.be" {
+        candidate = segments.get_cloned(0)
+    } else if is_youtube_host(host) {
+        let first = segments.get_cloned(0) ?? ""
+        if first == "watch" {
+            candidate = u.param("v")
+        } else if first == "embed" || first == "shorts" || first == "live" || first == "v" || first == "e" {
+            candidate = segments.get_cloned(1)
+        }
+    }
+    let .Some(id) = candidate else { return .None }
+    if is_video_id(id) { .Some(id) } else { .None }
+}
+
+/// The id of a playlist link (`/playlist?list=…`). A video opened from a playlist is that video.
+pub fn parse_youtube_playlist_id(url: str) -> Option<str> {
+    let .Ok(u) = try parse_url(trim_space(url)) else { return .None }
+    let path = u.path.clone()
+    while path.len() > 1 && path.ends_with("/") { path = path[0..path.len() - 1].clone() }
+    if path == "/" { path = "" }
+    if !is_youtube_host(bare_host(u)) || path != "/playlist" { return .None }
+    let .Some(id) = u.param("list") else { return .None }
+    if is_id_text(id, 10, 10_000) { .Some(id) } else { .None }
+}
+
+// ----- Cues and sections -----
+
+@derive(std.Eq, Show)
+priv struct Cue {
+    pub t: f64,
+    pub text: str,
+}
+
+/// `/[.!?]["')\]]*$/`: the text ends a sentence, closing quotes and brackets allowed.
+priv fn ends_with_sentence(text: str) -> bool {
+    let end = text.len()
+    while end > 0 {
+        let b = text.byte(end - 1)
+        if b == '"' || b == '\'' || b == ')' || b == ']' { end -= 1 } else { break }
+    }
+    if end == 0 { return false }
+    let b = text.byte(end - 1)
+    b == '.' || b == '!' || b == '?'
+}
+
+/// Groups timed cues into sections of about 60-90 seconds, breaking after a cue that ends a
+/// sentence when it can. Labels are the section start time.
+priv fn group_cues(cues: [Cue]) -> Vec<RawSection> {
+    let sections: Vec<RawSection> = []
+    let previous = ""
+    for cue in cues {
+        let n = sections.len()
+        let elapsed = if n == 0 { 0.0 } else { cue.t - (sections[n - 1].t ?? 0.0) }
+        let should_break = elapsed >= SECTION_MAX_SECONDS || (elapsed >= SECTION_MIN_SECONDS && ends_with_sentence(trim_space(previous)))
+        if n == 0 || should_break {
+            sections.push(RawSection { label: format_timestamp(cue.t), t: .Some(cue.t), blocks: [] })
+        }
+        let last = sections.len() - 1
+        sections[last].blocks.push(RawBlock { kind: .Cue, text: cue.text.clone(), t: .Some(cue.t) })
+        previous = cue.text.clone()
+    }
+    sections
+}
+
+// ----- Pasted transcripts -----
+
+/// Digits from `at`, between `min` and `max` of them, longest first: the ends that fit.
+priv fn digit_ends(s: str, at: u64, min: u64, max: u64) -> Vec<u64> {
+    let run: u64 = 0
+    while at + run < s.len() && run < max && std.text.is_ascii_digit(s.byte(at + run)) { run += 1 }
+    let out: Vec<u64> = []
+    let k = run
+    while k >= min && k > 0 {
+        out.push(at + k)
+        k -= 1
+    }
+    out
+}
+
+/// Where `((?:\d{1,2}:)?\d{1,2}:\d{2})` ends when it matches at `at`, trying the forms in the
+/// order the regular expression does.
+priv fn stamp_end(s: str, at: u64) -> Option<u64> {
+    for h in digit_ends(s, at, 1, 2) {
+        if h < s.len() && s.byte(h) == ':' {
+            for m in digit_ends(s, h + 1, 1, 2) {
+                if m < s.len() && s.byte(m) == ':' {
+                    let secs = digit_ends(s, m + 1, 2, 2)
+                    if !secs.is_empty() { return .Some(secs[0]) }
+                }
+            }
+        }
+    }
+    for m in digit_ends(s, at, 1, 2) {
+        if m < s.len() && s.byte(m) == ':' {
+            let secs = digit_ends(s, m + 1, 2, 2)
+            if !secs.is_empty() { return .Some(secs[0]) }
+        }
+    }
+    .None
+}
+
+priv fn skip_js_spaces(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() {
+        let (c, len) = char_at(s, i)
+        if !is_space(c) { break }
+        i += len
+    }
+    i
+}
+
+/// A line that starts with a timestamp, as `TIMESTAMP_LINE` reads it: `0:05`, `00:01:23`,
+/// `[12:30]`, `(1:02:03)`, `12:30 -` and SRT/VTT cue timings. Returns the stamp and the rest.
+priv fn match_timestamp_line(line: str) -> Option<(str, str)> {
+    let i = skip_js_spaces(line, 0)
+    if i < line.len() && (line.byte(i) == '[' || line.byte(i) == '(') { i += 1 }
+    let .Some(end) = stamp_end(line, i) else { return .None }
+    let stamp = line[i..end].clone()
+    let j = end
+    if j < line.len() && (line.byte(j) == '.' || line.byte(j) == ',') {
+        let frac = digit_ends(line, j + 1, 1, 3)
+        if !frac.is_empty() { j = frac[0] }
+    }
+    if j < line.len() && (line.byte(j) == ']' || line.byte(j) == ')') { j += 1 }
+    // An SRT/VTT end time: `--> 00:00:04,000`.
+    let arrow = skip_js_spaces(line, j)
+    if std.text.matches_at(line, arrow, "-->") {
+        let k = skip_js_spaces(line, arrow + 3)
+        let start = k
+        while k < line.len() && (std.text.is_ascii_digit(line.byte(k)) || line.byte(k) == ':' || line.byte(k) == '.' || line.byte(k) == ',') { k += 1 }
+        if k > start { j = k }
+    }
+    j = skip_js_spaces(line, j)
+    for sep in ["-", "–", "—", ":", "|"] {
+        if std.text.matches_at(line, j, sep) {
+            j = skip_js_spaces(line, j + sep.len())
+            break
+        }
+    }
+    .Some((stamp, line[j..line.len()].clone()))
+}
+
+priv fn timestamp_seconds(stamp: str) -> f64 {
+    let total: f64 = 0.0
+    for part in stamp.split(":") { total = total * 60.0 + (std.num.parse_u64(part) ?? 0).to_f64() }
+    total
+}
+
+/// Words of text, split on white space.
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        at = skip_js_spaces(text, at)
+        let start = at
+        while at < text.len() && !is_space_at(text, at) {
+            let (_, len) = char_at(text, at)
+            at += len
+        }
+        if at > start { out.push(text[start..at].clone()) }
+    }
+    out
+}
+
+/// Untimed text as cues of about 120 words, ending at a sentence when one comes in time.
+priv fn chunk_untimed(text: str) -> Vec<RawBlock> {
+    let blocks: Vec<RawBlock> = []
+    let current: Vec<str> = []
+    for word in words_of(text) {
+        current.push(word.clone())
+        if (current.len() >= CUE_WORDS && ends_with_sentence(word)) || current.len() * 2 >= CUE_WORDS * 3 {
+            blocks.push(RawBlock { kind: .Cue, text: std.text.join(current, " ") })
+            current = []
+        }
+    }
+    if !current.is_empty() { blocks.push(RawBlock { kind: .Cue, text: std.text.join(current, " ") }) }
+    blocks
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// A transcript the learner pasted. Lines with a leading timestamp become timed cues, grouped
+/// like a fetched transcript; untimed lines join the cue before them (YouTube's own copy puts
+/// the time on a line of its own). Without timestamps the text becomes cues of about 120
+/// words in one "Transcript" section.
+pub fn transcript_from_text(text: str) -> Vec<RawSection> {
+    let lines = unify_newlines(text).split("\n")
+    let timed: u64 = 0
+    for line in lines {
+        if match_timestamp_line(line).is_some() { timed += 1 }
+    }
+    if timed < 2 {
+        let blocks = chunk_untimed(text)
+        if blocks.is_empty() { return [] }
+        return [RawSection { label: "Transcript", blocks }]
+    }
+    let cues: Vec<Cue> = []
+    let pending: Option<Cue> = .None
+    for raw in lines {
+        let line = trim_space(raw)
+        if line.is_empty() || line == "WEBVTT" || is_all_digits(line) { continue }
+        if match_timestamp_line(line) is .Some((stamp, rest)) {
+            if pending is .Some(p) {
+                if !trim_space(p.text).is_empty() { cues.push(p.clone()) }
+            }
+            pending = .Some(Cue { t: timestamp_seconds(stamp), text: rest.clone() })
+        } else if pending is .Some(p) {
+            let joined = if p.text.is_empty() { line.clone() } else { "${p.text} $line" }
+            pending = .Some(Cue { t: p.t, text: joined })
+        } else {
+            // Text before the first timestamp belongs to the start of the video.
+            pending = .Some(Cue { t: 0.0, text: line.clone() })
+        }
+    }
+    if pending is .Some(p) {
+        if !trim_space(p.text).is_empty() { cues.push(p.clone()) }
+    }
+    group_cues(cues)
+}
+
+// ----- Caption files -----
+
+/// The five escapes, `&nbsp;` as a plain space, and numeric references.
+priv fn decode_caption_entities(text: str) -> str {
+    if !text.contains("&") { return text.clone() }
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '&' {
+            let end = text.find_from(";", at) ?? text.len()
+            if end < text.len() && end > at + 1 {
+                let code = text[at + 1..end].clone()
+                let replaced = caption_entity(code)
+                if replaced is .Some(r) {
+                    out.push(r)
+                    at = end + 1
+                    continue
+                }
+            }
+        }
+        let (_, len) = char_at(text, at)
+        out.push(text[at..at + len])
+        at += len
+    }
+    out
+}
+
+priv fn caption_entity(code: str) -> Option<str> {
+    if code.starts_with("#") {
+        let hex = code.len() > 1 && (code.byte(1) == 'x' || code.byte(1) == 'X')
+        let digits = if hex { code[2..code.len()].clone() } else { code[1..code.len()].clone() }
+        if digits.is_empty() { return .None }
+        let value: u32 = 0
+        for i in 0..digits.len() {
+            let .Some(v) = digit_value(digits.byte(i), hex) else { return .None }
+            if value > 0x10ffff { return .None }
+            value = value * (if hex { 16 } else { 10 }) + v
+        }
+        if value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) { return .None }
+        return .Some(std.text.from_scalar(value))
+    }
+    for i in 0..code.len() {
+        if !is_ascii_alpha(code.byte(i)) { return .None }
+    }
+    match lower(code) {
+        "amp" => .Some("&"),
+        "lt" => .Some("<"),
+        "gt" => .Some(">"),
+        "quot" => .Some("\""),
+        "apos" => .Some("'"),
+        "nbsp" => .Some(" "),
+        _ => .None,
+    }
+}
+
+/// A cue's text: tags removed, entities decoded twice (YouTube escapes them twice), white space
+/// collapsed.
+priv fn caption_text(inner: str) -> str {
+    let stripped = ""
+    let at: u64 = 0
+    while at < inner.len() {
+        if inner.byte(at) == '<' {
+            let close = inner.find_from(">", at + 1) ?? inner.len()
+            if close < inner.len() && close > at + 1 {
+                at = close + 1
+                continue
+            }
+        }
+        let (_, len) = char_at(inner, at)
+        stripped.push(inner[at..at + len])
+        at += len
+    }
+    collapse_whitespace(decode_caption_entities(decode_caption_entities(stripped)))
+}
+
+/// The value of attribute `name` in a tag's text, found as `\bname="..."`, the last one when
+/// written twice (as a greedy match finds it).
+priv fn quoted_attr(tag: str, name: str, digits_only: bool) -> Option<str> {
+    let needle = "$name=\""
+    let found: Option<str> = .None
+    let from: u64 = 0
+    while from < tag.len() {
+        let .Ok(at) = try tag.find_from(needle, from) else { break }
+        from = at + 1
+        if at > 0 && is_word_byte(tag.byte(at - 1)) { continue }
+        let start = at + needle.len()
+        let end = start
+        while end < tag.len() && (std.text.is_ascii_digit(tag.byte(end)) || (!digits_only && tag.byte(end) == '.')) { end += 1 }
+        if end > start && end < tag.len() && tag.byte(end) == '"' { found = .Some(tag[start..end].clone()) }
+    }
+    found
+}
+
+/// Cues of element `name` in timed text: the start attribute and the text up to the closing tag.
+priv fn timed_elements(xml: str, name: str, attr: str, millis: bool) -> Vec<Cue> {
+    let cues: Vec<Cue> = []
+    let open = "<$name"
+    let close = "</$name>"
+    let at: u64 = 0
+    while at < xml.len() {
+        let .Ok(start) = try xml.find_from(open, at) else { break }
+        at = start + 1
+        let after = start + open.len()
+        if after < xml.len() && is_word_byte(xml.byte(after)) { continue }
+        let .Ok(tag_end) = try xml.find_from(">", after) else { break }
+        let .Some(value) = quoted_attr(xml[after..tag_end].clone(), attr, millis) else { continue }
+        let .Ok(end) = try xml.find_from(close, tag_end + 1) else { break }
+        let text = caption_text(xml[tag_end + 1..end].clone())
+        at = end + close.len()
+        let .Ok(seconds) = try std.num.parse_f64(value) else { continue }
+        if !text.is_empty() { cues.push(Cue { t: if millis { seconds / 1000.0 } else { seconds }, text }) }
+    }
+    cues
+}
+
+/// YouTube timed text in either format: format 3 (`<p t="1230">`, milliseconds) or the legacy
+/// one (`<text start="1.23">`, seconds).
+priv fn parse_timed_text(xml: str) -> Vec<Cue> {
+    let cues = timed_elements(xml, "p", "t", true)
+    if !cues.is_empty() { return cues }
+    timed_elements(xml, "text", "start", false)
+}
+
+// ----- InnerTube -----
+
+@derive(std.Eq, Show)
+priv enum InnerTubeClient {
+    Web,
+    Android,
+    Ios,
+}
+
+priv fn client_context(client: InnerTubeClient) -> str {
+    match client {
+        .Web => "{\"clientName\":\"WEB\",\"clientVersion\":\"2.20250312.04.00\",\"hl\":\"en\",\"gl\":\"US\"}",
+        .Android => "{\"clientName\":\"ANDROID\",\"clientVersion\":\"19.44.38\",\"androidSdkVersion\":30,\"osName\":\"Android\",\"osVersion\":\"11\",\"hl\":\"en\",\"gl\":\"US\"}",
+        .Ios => "{\"clientName\":\"IOS\",\"clientVersion\":\"19.45.4\",\"deviceMake\":\"Apple\",\"deviceModel\":\"iPhone16,2\",\"osName\":\"iPhone\",\"osVersion\":\"18.1.0.22B83\",\"hl\":\"en\",\"gl\":\"US\"}",
+    }
+}
+
+priv fn client_user_agent(client: InnerTubeClient) -> str {
+    match client {
+        .Web => USER_AGENT,
+        .Android => "com.google.android.youtube/19.44.38 (Linux; U; Android 11) gzip",
+        .Ios => "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X;)",
+    }
+}
+
+priv fn client_id(client: InnerTubeClient) -> str {
+    match client {
+        .Web => "1",
+        .Android => "3",
+        .Ios => "5",
+    }
+}
+
+priv fn client_version(client: InnerTubeClient) -> str {
+    match client {
+        .Web => "2.20250312.04.00",
+        .Android => "19.44.38",
+        .Ios => "19.45.4",
+    }
+}
+
+priv fn endpoint(client: InnerTubeClient, name: str) -> str {
+    let base = if client == InnerTubeClient.Web { INNERTUBE_WEB } else { INNERTUBE_MOBILE }
+    "$base/$name?prettyPrint=false"
+}
+
+priv fn bounded_timeout(ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout { connect_ms: ms, headers_ms: ms, idle_ms: ms, total_ms: ms }
+}
+
+priv fn is_timeout(e: http.ClientError) -> bool {
+    match e {
+        http.ClientError.Request { kind, .. } => kind is http.RequestError.Timeout { .. },
+        _ => false,
+    }
+}
+
+/// `"$what took longer than N s"`, as the Electron app words a call that ran out of time.
+priv fn took_too_long(what: str, ms: u64) -> ImportError {
+    import_error("$what took longer than ${(ms + 500) / 1000} s")
+}
+
+priv fn without_period(message: str) -> str {
+    if message.ends_with(".") { message[0..message.len() - 1].clone() } else { message.clone() }
+}
+
+/// Sends a request and reads its body. Failures carry a reason to put in brackets.
+priv fn send_bounded(move req: http.ClientRequest, host: str, what: str, timeout_ms: u64) -> Vec<u8> needs { http.Client } fails { ImportError } {
+    let opened = try http.Client.open(req)
+    match move opened {
+        .Err(e) => {
+            if is_timeout(e) { fail took_too_long(what, timeout_ms) }
+            fail import_error(without_period(client_failure(e, host, timeout_ms, MAX_ANSWER_BYTES).message))
+        },
+        .Ok(r) => {
+            let (status, _headers, body) = r.into_parts()
+            if status < 200 || status > 299 {
+                http.Client.close_body_quiet(move body)
+                let reason = status_text(status)
+                let suffix = if reason.is_empty() { "" } else { " $reason" }
+                fail import_error("$host answered HTTP ${status}${suffix}")
+            }
+            let opts = FetchOptions { timeout_ms, max_bytes: MAX_ANSWER_BYTES, accept: "*/*" }
+            let read = try read_capped(mut body, host, opts)
+            http.Client.close_body_quiet(move body)
+            match read {
+                .Ok(bytes) => bytes,
+                .Err(e) => fail import_error(without_period(e.message)),
+            }
+        },
+    }
+}
+
+/// One InnerTube call: `body` is the JSON request without its context.
+priv fn innertube(client: InnerTubeClient, name: str, fields: str, what: str, timeout_ms: u64) -> std.json.Value needs { http.Client } fails { ImportError } {
+    let url = endpoint(client, name)
+    let host = if client == InnerTubeClient.Web { "www.youtube.com" } else { "youtubei.googleapis.com" }
+    let body = "{\"context\":{\"client\":${client_context(client)}},$fields}"
+    let req = try {
+        http.ClientRequest.post(url)
+            .with_header("User-Agent", client_user_agent(client))?
+            .with_header("X-Youtube-Client-Name", client_id(client))?
+            .with_header("X-Youtube-Client-Version", client_version(client))?
+            .with_header("Origin", "https://www.youtube.com")?
+    } catch {
+        _ => fail import_error("the request could not be made"),
+    }
+    let sent = req.with_json_body(body).with_timeout(bounded_timeout(timeout_ms)).with_max_response_bytes(MAX_ANSWER_BYTES)
+    let bytes = send_bounded(sent, host, what, timeout_ms)?
+    std.json.Value.parse(std.text.from_utf8_lossy(bytes)) catch {
+        _ => fail import_error("YouTube sent an answer mint could not read"),
+    }
+}
+
+// ----- Reading the answers -----
+
+/// The value at a path of keys; a key of digits indexes a list.
+priv fn json_path(v: std.json.Value, keys: [str]) -> Option<std.json.Value> {
+    let current = v.clone()
+    for k in keys {
+        let next: Option<std.json.Value> = if current.is_array() {
+            let index: Option<u64> = try std.num.parse_u64(k)
+            let .Some(i) = index else { return .None }
+            if current.at_view(i) is .Some(item) { .Some(item.to_owned()) } else { .None }
+        } else if current.get_view(k) is .Some(field) { .Some(field.to_owned()) } else { .None }
+        let .Some(found) = next else { return .None }
+        current = found
+    }
+    .Some(current)
+}
+
+priv fn json_text(v: std.json.Value, keys: [str]) -> Option<str> {
+    let .Some(found) = json_path(v, keys) else { return .None }
+    found.as_str()
+}
+
+/// InnerTube's text objects: `simpleText`, or `runs` joined; plain strings as they are.
+priv fn text_object(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return s }
+    if json_text(v, ["simpleText"]) is .Some(s) { return s }
+    if json_text(v, ["content"]) is .Some(s) { return s }
+    let out = ""
+    if v.get_view("runs") is .Some(runs) {
+        let i: u64 = 0
+        while i < runs.len() {
+            if runs.at_view(i) is .Some(run) {
+                if json_text(run.to_owned(), ["text"]) is .Some(t) { out.push(t) }
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// The first value of `key` anywhere below `v`, depth first.
+priv fn find_key(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == key { return .Some(values[i].clone()) }
+            }
+            for i in 0..keys.len() {
+                if find_key(values[i], key) is .Some(found) { return .Some(found) }
+            }
+            .None
+        },
+        std.json.Value.List { items } => {
+            for i in 0..items.len() {
+                if find_key(items[i], key) is .Some(found) { return .Some(found) }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+@derive(std.Eq, Show)
+priv struct VideoDetails {
+    pub title: str,
+    pub author: str,
+}
+
+/// The player answer's title and author; an unplayable video is an error, as youtubei.js has it.
+priv fn video_details(player: std.json.Value) -> VideoDetails fails { ImportError } {
+    let status = json_text(player, ["playabilityStatus", "status"]) ?? ""
+    if status == "ERROR" { fail import_error("This video is unavailable") }
+    VideoDetails {
+        title: trim_space(json_text(player, ["videoDetails", "title"]) ?? ""),
+        author: trim_space(json_text(player, ["videoDetails", "author"]) ?? ""),
+    }
+}
+
+priv fn video_fields(video_id: str) -> str {
+    "\"videoId\":${std.json.encode(video_id)}"
+}
+
+/// The transcript panel's cues; any failure means there is no transcript to read.
+priv fn fetch_transcript(video_id: str, timeout_ms: u64) -> Vec<Cue> needs { http.Client } {
+    let .Ok(next) = try innertube(.Web, "next", video_fields(video_id), "Reading the transcript", timeout_ms) else { return [] }
+    let .Some(endpoint_value) = find_key(next, "getTranscriptEndpoint") else { return [] }
+    let .Some(params) = json_text(endpoint_value, ["params"]) else { return [] }
+    let fields = "\"params\":${std.json.encode(params)}"
+    let .Ok(answer) = try innertube(.Web, "get_transcript", fields, "Reading the transcript", timeout_ms) else { return [] }
+    let .Some(segments) = find_key(answer, "initialSegments") else { return [] }
+    let cues: Vec<Cue> = []
+    let i: u64 = 0
+    while i < segments.len() {
+        if segments.at_view(i) is .Some(item) {
+            if item.get_view("transcriptSegmentRenderer") is .Some(seg) {
+                let segment = seg.to_owned()
+                let start = json_text(segment, ["startMs"]) ?? ""
+                let text = if json_path(segment, ["snippet"]) is .Some(snippet) { text_object(snippet) } else { "" }
+                if (try std.num.parse_f64(start)) is .Ok(ms) {
+                    if !trim_space(text).is_empty() { cues.push(Cue { t: ms / 1000.0, text }) }
+                }
+            }
+        }
+        i += 1
+    }
+    cues
+}
+
+@derive(std.Eq, Show)
+priv struct CaptionTrack {
+    pub base_url: str,
+    pub language: str,
+    pub kind: str,
+}
+
+priv fn caption_tracks(player: std.json.Value) -> Vec<CaptionTrack> {
+    let out: Vec<CaptionTrack> = []
+    let .Some(tracks) = json_path(player, ["captions", "playerCaptionsTracklistRenderer", "captionTracks"]) else { return out }
+    let i: u64 = 0
+    while i < tracks.len() {
+        if tracks.at_view(i) is .Some(t) {
+            let track = t.to_owned()
+            out.push(CaptionTrack {
+                base_url: json_text(track, ["baseUrl"]) ?? "",
+                language: json_text(track, ["languageCode"]) ?? "",
+                kind: json_text(track, ["kind"]) ?? "",
+            })
+        }
+        i += 1
+    }
+    out
+}
+
+/// Human-made English captions, then automatic English ones, then anything.
+priv fn pick_track(tracks: [CaptionTrack]) -> Option<CaptionTrack> {
+    let english: Vec<CaptionTrack> = []
+    for t in tracks {
+        if lower(t.language).starts_with("en") { english.push(t.clone()) }
+    }
+    for t in english {
+        if t.kind != "asr" { return .Some(t.clone()) }
+    }
+    if english.len() > 0 { return .Some(english[0].clone()) }
+    for t in tracks {
+        if t.kind != "asr" { return .Some(t.clone()) }
+    }
+    if tracks.is_empty() { .None } else { .Some(tracks[0].clone()) }
+}
+
+priv fn is_youtube_com(host: str) -> bool {
+    let h = lower(host)
+    h == "youtube.com" || h.ends_with(".youtube.com")
+}
+
+/// The caption track a mobile client lists, when the transcript panel is missing. Only
+/// YouTube's own timed-text addresses are fetched.
+priv fn fetch_caption_track(video_id: str, timeout_ms: u64) -> Vec<Cue> needs { http.Client } {
+    for client in [InnerTubeClient.Android, InnerTubeClient.Ios] {
+        let .Ok(player) = try innertube(client, "player", video_fields(video_id), "Reading the captions", timeout_ms) else { continue }
+        let .Some(track) = pick_track(caption_tracks(player)) else { continue }
+        if track.base_url.is_empty() { continue }
+        let .Ok(u) = try parse_url(track.base_url) else { continue }
+        if !is_youtube_com(u.host) { continue }
+        let wait = std.num.min(CAPTION_TIMEOUT_MS, timeout_ms)
+        let req = http.ClientRequest.get(u.href()).with_timeout(bounded_timeout(wait)).with_max_response_bytes(MAX_ANSWER_BYTES)
+        let .Ok(bytes) = try send_bounded(req, u.host, "Reading the captions", wait) else { continue }
+        let cues = parse_timed_text(std.text.from_utf8_lossy(bytes))
+        if !cues.is_empty() { return cues }
+    }
+    []
+}
+
+/// Imports a YouTube video's transcript. Fails when the video itself cannot be loaded; a missing
+/// transcript gives a placeholder section and `needs_transcript`.
+pub fn import_youtube(url: str, timeout_ms: u64) -> Parsed needs { http.Client } fails { ImportError } {
+    let .Some(video_id) = parse_youtube_id(url) else { fail import_error("This does not look like a YouTube video link.") }
+    let player = innertube(.Web, "player", video_fields(video_id), "Loading the video", timeout_ms) catch {
+        ImportError { message } => fail import_error("Could not load this YouTube video ($message)."),
+    }
+    let details = video_details(player) catch {
+        ImportError { message } => fail import_error("Could not load this YouTube video ($message)."),
+    }
+    let title = if details.title.is_empty() { "YouTube video $video_id" } else { details.title.clone() }
+    let cues = fetch_transcript(video_id, timeout_ms)
+    if cues.is_empty() { cues = fetch_caption_track(video_id, timeout_ms) }
+    let author: Option<str> = if details.author.is_empty() { .None } else { .Some(details.author.clone()) }
+    let base = Parsed {
+        kind: .Youtube,
+        title,
+        author,
+        url: .Some("https://www.youtube.com/watch?v=$video_id"),
+        domain: .Some("youtube.com"),
+        video_id: .Some(video_id.clone()),
+        sections: [],
+    }
+    if cues.is_empty() {
+        let placeholder = RawSection { label: "00:00", t: .Some(0.0), blocks: [RawBlock { kind: .Paragraph, text: NO_TRANSCRIPT_MESSAGE }] }
+        return Parsed { sections: normalize_sections([placeholder]), needs_transcript: true, ..base }
+    }
+    Parsed { sections: normalize_sections(group_cues(cues)), ..base }
+}
+
+// ----- Playlists -----
+
+/// A playlist's videos, in order, up to `MAX_PLAYLIST_VIDEOS`.
+@derive(std.Eq, Show)
+pub struct PlaylistListing {
+    pub title: str,
+    pub video_ids: Vec<str>,
+    /// More videos than were listed: past the limit, or on pages not loaded.
+    pub truncated: bool,
+}
+
+priv struct PlaylistScan {
+    pub ids: Vec<str> = [],
+    pub more: bool = false,
+}
+
+/// Collects the playlist's video ids in document order, and whether a next page exists.
+priv fn scan_playlist(v: std.json.Value, mut scan: PlaylistScan) {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let key = keys[i].clone()
+                if key == "playlistVideoRenderer" {
+                    if json_text(values[i], ["videoId"]) is .Some(id) { add_video(mut scan, id) }
+                } else if key == "lockupViewModel" {
+                    if json_text(values[i], ["contentId"]) is .Some(id) { add_video(mut scan, id) }
+                } else if key == "continuationItemRenderer" {
+                    scan.more = true
+                }
+                scan_playlist(values[i], mut scan)
+            }
+        },
+        std.json.Value.List { items } => {
+            for i in 0..items.len() { scan_playlist(items[i], mut scan) }
+        },
+        _ => {},
+    }
+}
+
+priv fn add_video(mut scan: PlaylistScan, id: str) {
+    if is_video_id(id) && !scan.ids.contains(id) { scan.ids.push(id.clone()) }
+}
+
+priv fn playlist_title(browse: std.json.Value) -> str {
+    if json_text(browse, ["metadata", "playlistMetadataRenderer", "title"]) is .Some(t) { return trim_space(t) }
+    if json_path(browse, ["header", "playlistHeaderRenderer", "title"]) is .Some(t) { return trim_space(text_object(t)) }
+    if json_path(browse, ["header", "pageHeaderRenderer", "pageTitle"]) is .Some(t) { return trim_space(text_object(t)) }
+    ""
+}
+
+/// The videos of a playlist link. Each is then imported like any video.
+pub fn list_playlist(url: str, timeout_ms: u64) -> PlaylistListing needs { http.Client } fails { ImportError } {
+    let .Some(playlist_id) = parse_youtube_playlist_id(url) else { fail import_error("This does not look like a YouTube playlist link.") }
+    let fields = "\"browseId\":${std.json.encode("VL$playlist_id")}"
+    let browse = innertube(.Web, "browse", fields, "Loading the playlist", timeout_ms) catch {
+        ImportError { message } => fail import_error("Could not load this YouTube playlist ($message)."),
+    }
+    let scan = PlaylistScan {}
+    scan_playlist(browse, mut scan)
+    if scan.ids.is_empty() { fail import_error("This playlist has no videos that can be read. It may be private.") }
+    let title = playlist_title(browse)
+    let total = scan.ids.len()
+    let kept: Vec<str> = []
+    for id in scan.ids {
+        if kept.len() < MAX_PLAYLIST_VIDEOS { kept.push(id.clone()) }
+    }
+    PlaylistListing {
+        title: if title.is_empty() { "YouTube playlist" } else { title },
+        video_ids: kept,
+        truncated: total > MAX_PLAYLIST_VIDEOS || scan.more,
+    }
+}
