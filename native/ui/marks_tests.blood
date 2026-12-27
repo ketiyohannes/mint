@@ -1,0 +1,553 @@
+namespace mint.ui
+
+// Selections, marks and floating windows driven headless on the Sources tab of a Demo course:
+// text selected in the reader and dragged over a PDF page, the bar's buttons pressed, side chats
+// asked in and pinned, the term form answered, and `marks_turn` run after each frame as the
+// window loop runs it.
+
+/// Runs the reader's and the marks' turns as the window loop does, sending what they ask, until
+/// they ask nothing.
+priv fn marks_turns(mut r: Rig) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process, PdfPagesSys } {
+    for _ in 0..8 {
+        let t = reader_turn(mut r.scene, mut r.screen)
+        let mk = marks_turn(mut r.scene, mut r.screen)
+        let quiet = t.msgs.is_empty() && !t.redraw && mk.msgs.is_empty() && !mk.redraw
+        for m in move t.msgs {
+            send(mut r, move m)
+        }
+        for m in move mk.msgs {
+            send(mut r, move m)
+        }
+        redraw(mut r)
+        if quiet {
+            return
+        }
+    }
+}
+
+/// The Sources tab with the Markdown source shown as text.
+priv fn marks_text_rig() -> Rig needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process, PdfPagesSys } fails { std.sys.IoError } {
+    let r = sources_rig()?
+    let md = sources_doc(r, .Markdown)
+    app(mut r, .Reader(.Focus { source_id: md.meta.id.clone(), section: .None, quote: .None }))
+    marks_turns(mut r)
+    r
+}
+
+/// The first paragraph of the Markdown source long enough to select in, with its section.
+priv fn marks_paragraph(r: Rig) -> (mint.model.SourceSection, mint.model.SourceBlock) {
+    let doc = sources_doc(r, .Markdown)
+    for sec in doc.sections {
+        for b in sec.blocks {
+            if b.kind == .Paragraph && b.text.len() >= 60 && b.text.is_ascii() {
+                return (sec.clone(), b.clone())
+            }
+        }
+    }
+    assert false
+    (doc.sections[0].clone(), doc.sections[0].blocks[0].clone())
+}
+
+/// Selects characters `[start, end)` of block `b`, with the pointer over the block as a drag
+/// leaves it, then lets the bar find its place.
+priv fn marks_select(mut r: Rig, sec: mint.model.SourceSection, b: mint.model.SourceBlock, start: u64, end: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process, PdfPagesSys } {
+    let page = sources_page_in(r.scene) ?? ui.Id.root()
+    let .Some(at) = reader_block_rect(r.scene, page, sec.id, b.id) else {
+        assert false
+        return
+    }
+    r.scene.input_with(mut r.screen, .Move { x: at.x + 40.0, y: at.y + 6.0 }, draw, on)
+    send(mut r, Msg.Text(.Select(mint.model.TextRange { block_id: b.id.clone(), start, end })))
+    marks_turns(mut r)
+}
+
+priv fn marks_bar(more: str) -> Vec<str> {
+    ["root", "marks", "bar", "at", "bar", more.clone()]
+}
+
+priv fn marks_side(more: [str]) -> Vec<str> {
+    at(["root", "marks", "side", "frame", "panel"], more)
+}
+
+priv fn marks_annotations(r: Rig) -> Vec<mint.model.Annotation> {
+    let ci = r.screen.app.open_class_index() ?? 0
+    r.screen.app.loaded[ci].state.annotations.clone()
+}
+
+priv fn marks_threads(r: Rig) -> Vec<mint.model.Thread> {
+    let ci = r.screen.app.open_class_index() ?? 0
+    r.screen.app.loaded[ci].state.threads.clone()
+}
+
+priv fn marks_block_path(r: Rig, sec: mint.model.SourceSection, b: mint.model.SourceBlock, more: [str]) -> Vec<str> {
+    at(sources_path(["body", "reader", "doc", sec.id.clone(), b.id.clone()]), more)
+}
+
+/// Asks `question` in the open side chat through its box and send button.
+priv fn marks_ask(mut r: Rig, question: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process, PdfPagesSys } {
+    set_text(mut r.screen.text, SIDE_BOX, question)
+    redraw(mut r)
+    press(mut r, marks_side(["composer", "send"]))
+    marks_turns(mut r)
+}
+
+test "a reader selection's bar highlights, takes a note and opens a side chat, each drawn in the text with its pin" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = marks_text_rig()?
+        let md = sources_doc(r, .Markdown)
+        let (sec, b) = marks_paragraph(r)
+        let l = frame_of(r.screen).look
+        // Highlight.
+        marks_select(mut r, sec, b, 0, 12)
+        for k in ["sel-chat", "sel-ask", "sel-note", "sel-highlight", "sel-diagram", "sel-term", "sel-search"] {
+            expect_shown(r, marks_bar(k))
+        }
+        press(mut r, marks_bar("sel-highlight"))
+        let anns = marks_annotations(r)
+        assert anns.len() == 1
+        assert anns[0].kind == .Highlight
+        let .Source { source_id, ranges, quote, .. } = anns[0].anchor.clone() else {
+            assert false
+            return
+        }
+        assert source_id == md.meta.id
+        assert ranges[0].block_id == b.id && ranges[0].start == 0 && ranges[0].end == 12
+        assert quote == b.text[0..12].trim()
+        assert r.screen.text.selection.is_none()
+        assert !shows(r, marks_bar("sel-highlight"))
+        let drawn = block_marks(r.screen, l, md.meta.id, b)
+        assert drawn.len() == 1 && drawn[0].fill == .Some(l.highlight) && drawn[0].start == 0 && drawn[0].end == 12
+        // A note opens its sticky for writing, and leaves a pin that opens it again.
+        marks_select(mut r, sec, b, 20, 32)
+        press(mut r, marks_bar("sel-note"))
+        marks_turns(mut r)
+        let note = marks_annotations(r).find({ a => a.kind == .Note }) ?? anns[0].clone()
+        assert note.kind == .Note
+        assert r.screen.sticky.editing == .Some(note.id.clone())
+        expect_shown(r, ["root", "marks", "note", "frame", "panel", "body", "input"])
+        set_text(mut r.screen.text, NOTE_BOX, "Scaling, not turning.")
+        press(mut r, ["root", "marks", "note", "frame", "panel", "body", "actions", "save"])
+        assert r.screen.sticky.editing.is_none()
+        assert (marks_annotations(r).find({ a => a.id == note.id }) ?? note.clone()).text == .Some("Scaling, not turning.")
+        expect_shown(r, marks_block_path(r, sec, b, ["pins", "n-${note.id}"]))
+        click(mut r, marks_block_path(r, sec, b, ["pins", "n-${note.id}"]))
+        assert r.screen.sticky.editing == .Some(note.id.clone())
+        assert text_value(r.screen.text, NOTE_BOX) == "Scaling, not turning."
+        press(mut r, ["root", "marks", "note", "frame", "panel", "head", "bar", "close"])
+        assert r.screen.sticky.editing.is_none()
+        // A side chat on a passage: asked, it underlines the passage and pins itself on Escape.
+        marks_select(mut r, sec, b, 40, 55)
+        press(mut r, marks_bar("sel-ask"))
+        expect_shown(r, marks_side(["head", "bar", "place"]))
+        expect_shown(r, marks_side(["quote"]))
+        expect_shown(r, marks_side(["body", "suggestions", "#0", "s0"]))
+        marks_ask(mut r, "Why does the direction stay?")
+        let threads = marks_threads(r)
+        let .Some(t) = threads.find({ t => t.anchor is .Source { .. } }) else {
+            assert false
+            return
+        }
+        assert r.screen.sticky.side is .Some(side) && side.thread_id == .Some(t.id.clone())
+        assert t.messages.len() == 2 && t.messages[1].role == .Tutor
+        expect_shown(r, marks_side(["body", "#1", "text"]))
+        let under = block_marks(r.screen, l, md.meta.id, b).find({ m => m.line.is_some() })
+        assert under is .Some(u) && u.line == .Some(l.thread_underline) && u.start == 40 && u.end == 55
+        expect_shown(r, marks_block_path(r, sec, b, ["pins", "q-${t.id}"]))
+        key(mut r, .Escape)
+        assert r.screen.sticky.side.is_none()
+        assert (marks_threads(r).find({ x => x.id == t.id }) ?? t.clone()).pinned
+        expect_shown(r, marks_block_path(r, sec, b, ["pins", "q-${t.id}"]))
+        // Its pin opens it again.
+        click(mut r, marks_block_path(r, sec, b, ["pins", "q-${t.id}"]))
+        assert r.screen.sticky.side is .Some(again) && again.thread_id == .Some(t.id.clone())
+        expect_shown(r, marks_side(["head", "bar", "minimize"]))
+    }
+}
+
+/// A side chat on the first long paragraph, asked once.
+priv fn marks_asked_rig() -> Rig needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process, PdfPagesSys } fails { std.sys.IoError } {
+    let r = marks_text_rig()?
+    let (sec, b) = marks_paragraph(r)
+    marks_select(mut r, sec, b, 0, 20)
+    press(mut r, marks_bar("sel-ask"))
+    marks_ask(mut r, "What does this mean?")
+    r
+}
+
+/// The id of the tutor's last reply in the open side chat.
+priv fn marks_side_reply(r: Rig) -> str {
+    let id = marks_open_thread(r.screen) ?? ""
+    let .Some(thread) = marks_threads(r).find({ t => t.id == id }) else {
+        assert false
+        return ""
+    }
+    let last = ""
+    for m in thread.messages {
+        if m.role == .Tutor {
+            last = m.id.clone()
+        }
+    }
+    assert !last.is_empty()
+    last
+}
+
+test "a side chat's reply asks a nested side chat; it pins the one before, goes back to it, and folds deeper follow-ups in" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = marks_asked_rig()?
+        let first = marks_open_thread(r.screen) ?? ""
+        assert !first.is_empty()
+        assert !shows(r, marks_side(["head", "bar", "back"]))
+        // Selecting in the reply offers only "Ask about this".
+        let reply = marks_side_reply(r)
+        send(mut r, Msg.Text(.Select(mint.model.TextRange { block_id: "side/$reply", start: 0, end: 10 })))
+        marks_turns(mut r)
+        expect_shown(r, marks_bar("ask-followup"))
+        assert !shows(r, marks_bar("sel-chat"))
+        press(mut r, marks_bar("ask-followup"))
+        assert marks_threads(r).any({ t => t.id == first && t.pinned })
+        assert r.screen.sticky.side is .Some(side) && side.thread_id.is_none() && side.anchor is .Message { thread_id, .. } && thread_id == first
+        expect_shown(r, marks_side(["head", "bar", "back"]))
+        assert !shows(r, marks_side(["head", "bar", "save-note"]))
+        marks_ask(mut r, "And for a rotation?")
+        let second = marks_open_thread(r.screen) ?? ""
+        assert !second.is_empty() && second != first
+        let .Some(nested) = marks_threads(r).find({ t => t.id == second }) else {
+            assert false
+            return
+        }
+        assert nested.anchor is .Message { thread_id, message_id, .. } && thread_id == first && message_id == reply
+        // A follow-up on the nested reply stays in the nested chat, quoting it.
+        let deeper = marks_side_reply(r)
+        send(mut r, Msg.Text(.Select(mint.model.TextRange { block_id: "side/$deeper", start: 0, end: 8 })))
+        marks_turns(mut r)
+        press(mut r, marks_bar("ask-followup"))
+        marks_ask(mut r, "Why?")
+        assert marks_open_thread(r.screen) == .Some(second.clone())
+        let folded = marks_threads(r).find({ t => t.id == second }) ?? nested.clone()
+        assert folded.messages.len() == 4 && folded.messages[2].text.starts_with("> ")
+        assert marks_threads(r).len() == 2
+        // Back returns to the chat it came from.
+        press(mut r, marks_side(["head", "bar", "back"]))
+        assert marks_open_thread(r.screen) == .Some(first.clone())
+        assert !shows(r, marks_side(["head", "bar", "back"]))
+    }
+}
+
+test "a side chat saves to the notes, grows and shrinks, stops its reply, and is deleted" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = marks_asked_rig()?
+        let id = marks_open_thread(r.screen) ?? ""
+        let small = r.scene.rect_of(id_of(marks_side([]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert small.w == SIDE_W
+        press(mut r, marks_side(["head", "bar", "expand"]))
+        let big = r.scene.rect_of(id_of(marks_side([]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert big.w == SIDE_BIG_W && big.h > small.h
+        press(mut r, marks_side(["head", "bar", "expand"]))
+        assert (r.scene.rect_of(id_of(marks_side([]))) ?? big).w == SIDE_W
+        press(mut r, marks_side(["head", "bar", "save-note"]))
+        assert r.screen.app.toasts.any({ t => t.text == mint.app.NOTE_FROM_THREAD_MESSAGE })
+        assert r.screen.sticky.side is .Some(side) && side.saved
+        // A reply on its way shows Stop, which stops only this chat's.
+        r.hold = true
+        set_text(mut r.screen.text, SIDE_BOX, "One more?")
+        redraw(mut r)
+        press(mut r, marks_side(["composer", "send"]))
+        expect_shown(r, marks_side(["body", "stream", "reading"]))
+        press(mut r, marks_side(["composer", "stop-at", "stop"]))
+        assert !mint.app.thread_busy(r.screen.app, id)
+        r.hold = false
+        r.held = []
+        redraw(mut r)
+        press(mut r, marks_side(["head", "bar", "delete"]))
+        assert r.screen.sticky.side.is_none()
+        assert !marks_threads(r).any({ t => t.id == id })
+    }
+}
+
+test "a diagram part opens a side chat on it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = marks_text_rig()?
+        // What a click on a part leaves for this unit (expand.blood `AskPart`).
+        r.screen.expand.ask = .Some(mint.model.Anchor.Diagram { explorable_id: "exp1", element_id: "axis", label: "Eigen axis" })
+        r.screen.expand.ask_seq += 1
+        marks_turns(mut r)
+        let .Some(side) = r.screen.sticky.side.clone() else {
+            assert false
+            return
+        }
+        assert side.anchor is .Diagram { label, .. } && label == "Eigen axis"
+        assert side_place(side.anchor) == "Diagram"
+        assert side_quote(side.anchor) == "Diagram part: Eigen axis"
+        expect_shown(r, marks_side(["quote"]))
+        // The same ask is not taken twice.
+        press(mut r, marks_side(["head", "bar", "minimize"]))
+        marks_turns(mut r)
+        assert r.screen.sticky.side.is_none()
+    }
+}
+
+test "the term form refuses a thin definition, then adds a full one and closes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = marks_text_rig()?
+        let (sec, b) = marks_paragraph(r)
+        let word_end = b.text.find(" ") ?? 5
+        marks_select(mut r, sec, b, 0, word_end)
+        press(mut r, marks_bar("sel-term"))
+        let .Some(form) = r.screen.sticky.term.clone() else {
+            assert false
+            return
+        }
+        assert form.term == term_of(b.text[0..word_end])
+        expect_shown(r, ["root", "marks", "term", "frame", "panel", "body", "hint"])
+        let term_path = ["root", "marks", "term", "frame", "panel", "body"]
+        send(mut r, Msg.Sticky(.TermName("eigenvector")))
+        set_text(mut r.screen.text, TERM_BOX, "a vector")
+        redraw(mut r)
+        press(mut r, at(term_path, ["actions", "submit"]))
+        let ci = r.screen.app.open_class_index() ?? 0
+        let .Some(refused) = r.screen.app.notes.term.clone() else {
+            assert false
+            return
+        }
+        assert !refused.accepted && refused.feedback.starts_with("Try a fuller definition")
+        expect_shown(r, at(term_path, ["verdict", "text"]))
+        assert !r.screen.app.loaded[ci].state.glossary.any({ g => g.term == "eigenvector" })
+        marks_turns(mut r)
+        assert r.screen.sticky.term.is_some()
+        set_text(mut r.screen.text, TERM_BOX, "a vector that a map only stretches, never turns")
+        redraw(mut r)
+        press(mut r, at(term_path, ["actions", "submit"]))
+        assert r.screen.app.notes.term is .Some(ok) && ok.accepted
+        assert r.screen.app.loaded[ci].state.glossary.any({ g => g.term == "eigenvector" })
+        marks_turns(mut r)
+        assert r.screen.sticky.term is .Some(f) && f.closing_at > 0
+        // It closes on its own once the verdict has shown.
+        r.screen.app.now = std.time.Timestamp { ns: r.screen.app.now.ns + TERM_CLOSE_NS + 1 }
+        marks_turns(mut r)
+        assert r.screen.sticky.term.is_none()
+        assert r.screen.app.notes.term.is_none()
+    }
+}
+
+test "hiding stickies hides the pins and side chat underlines, and keeps highlights" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = marks_asked_rig()?
+        let md = sources_doc(r, .Markdown)
+        let (sec, b) = marks_paragraph(r)
+        let l = frame_of(r.screen).look
+        let id = marks_open_thread(r.screen) ?? ""
+        key(mut r, .Escape)
+        marks_select(mut r, sec, b, 30, 40)
+        press(mut r, marks_bar("sel-highlight"))
+        expect_shown(r, marks_block_path(r, sec, b, ["pins", "q-$id"]))
+        assert block_marks(r.screen, l, md.meta.id, b).any({ m => m.line.is_some() })
+        press(mut r, sources_path(["bar", "toggle-pins"]))
+        assert r.screen.reader.hide_pins
+        assert !shows(r, marks_block_path(r, sec, b, ["pins", "q-$id"]))
+        let drawn = block_marks(r.screen, l, md.meta.id, b)
+        assert !drawn.any({ m => m.line.is_some() })
+        assert drawn.any({ m => m.fill == .Some(l.highlight) })
+        press(mut r, sources_path(["bar", "toggle-pins"]))
+        expect_shown(r, marks_block_path(r, sec, b, ["pins", "q-$id"]))
+    }
+}
+
+/// The Sources tab with the PDF shown as pages, at page 1.
+priv fn marks_pdf_rig() -> Rig needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process, PdfPagesSys } fails { std.sys.IoError } {
+    let r = sources_rig()?
+    let pdf = sources_doc(r, .Pdf)
+    app(mut r, .Reader(.Focus { source_id: pdf.meta.id.clone(), section: .Some("p. 1"), quote: .None }))
+    marks_turns(mut r)
+    r
+}
+
+priv fn marks_page_path(more: [str]) -> Vec<str> {
+    at(sources_path(["body", "pdf", "pages", "list", "#0", "page"]), more)
+}
+
+/// Drags the pointer over page 1 from `(fx0, fy0)` to `(fx1, fy1)`, as fractions of the page.
+priv fn marks_drag_page(mut r: Rig, fx0: f32, fy0: f32, fx1: f32, fy1: f32) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process, PdfPagesSys } {
+    let .Some(p) = r.scene.rect_of(id_of(marks_page_path([]))) else {
+        assert false
+        return
+    }
+    let x0 = p.x + fx0 * p.w
+    let y0 = p.y + fy0 * p.h
+    let x1 = p.x + fx1 * p.w
+    let y1 = p.y + fy1 * p.h
+    r.scene.input_with(mut r.screen, .Move { x: x0, y: y0 }, draw, on)
+    r.scene.input_with(mut r.screen, .Down { x: x0, y: y0 }, draw, on)
+    r.scene.input_with(mut r.screen, .Move { x: (x0 + x1) / 2.0, y: (y0 + y1) / 2.0 }, draw, on)
+    r.scene.input_with(mut r.screen, .Move { x: x1, y: y1 }, draw, on)
+    r.scene.input_with(mut r.screen, .Up { x: x1, y: y1 }, draw, on)
+    drain(mut r)
+    redraw(mut r)
+    marks_turns(mut r)
+}
+
+/// The marks found on page 1 of the shown PDF, of kind `kind`.
+priv fn marks_on_page(r: Rig, kind: MarkKind) -> Vec<PageMark> {
+    let out: Vec<PageMark> = []
+    for m in r.screen.sticky.page_marks {
+        if m.page == 1 && m.kind == kind {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+test "a drag over a PDF page selects its words; highlight, note and side chat are drawn on the page with pins" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = marks_pdf_rig()?
+        let pdf = sources_doc(r, .Pdf)
+        expect_shown(r, marks_page_path(["marks"]))
+        marks_drag_page(mut r, 0.05, 0.05, 0.95, 0.2)
+        let .Some(sel) = r.screen.sticky.page_sel.clone() else {
+            assert false
+            return
+        }
+        assert !sel.dragging && !sel.text.is_empty() && !sel.boxes.is_empty()
+        assert sel.anchor is .Some(.Source { source_id, section_label, ranges, .. }) && source_id == pdf.meta.id && section_label == "p. 1" && !ranges.is_empty()
+        expect_shown(r, marks_bar("sel-highlight"))
+        press(mut r, marks_bar("sel-highlight"))
+        marks_turns(mut r)
+        assert r.screen.sticky.page_sel.is_none()
+        assert marks_annotations(r).len() == 1
+        assert marks_on_page(r, .Highlight).len() == 1
+        // A note: its sticky opens, and its pin sits right of the page.
+        marks_drag_page(mut r, 0.05, 0.05, 0.6, 0.12)
+        press(mut r, marks_bar("sel-note"))
+        marks_turns(mut r)
+        let .Some(note_id) = r.screen.sticky.editing.clone() else {
+            assert false
+            return
+        }
+        press(mut r, ["root", "marks", "note", "frame", "panel", "head", "bar", "close"])
+        assert marks_on_page(r, .Note).len() == 1
+        expect_shown(r, marks_page_path(["pins", "#0", "n-$note_id"]))
+        let page = r.scene.rect_of(id_of(marks_page_path([]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let pin = r.scene.rect_of(id_of(marks_page_path(["pins", "#0", "n-$note_id"]))) ?? page
+        assert pin.x >= page.x + page.w
+        // A side chat, asked and pinned with Escape, underlines its passage with its own pin.
+        marks_drag_page(mut r, 0.05, 0.05, 0.6, 0.12)
+        press(mut r, marks_bar("sel-ask"))
+        marks_ask(mut r, "What is this about?")
+        let tid = marks_open_thread(r.screen) ?? ""
+        assert !tid.is_empty()
+        key(mut r, .Escape)
+        marks_turns(mut r)
+        assert marks_on_page(r, .Thread).len() == 1
+        expect_shown(r, marks_page_path(["pins", "#1", "q-$tid"]))
+        click(mut r, marks_page_path(["pins", "#1", "q-$tid"]))
+        assert marks_open_thread(r.screen) == .Some(tid.clone())
+        press(mut r, marks_side(["head", "bar", "minimize"]))
+        // Hidden stickies take the side chat's pin and underline off the page, and the note's pin.
+        press(mut r, sources_path(["bar", "toggle-pins"]))
+        assert !shows(r, marks_page_path(["pins"]))
+        // A click without a drag selects nothing.
+        marks_drag_page(mut r, 0.5, 0.5, 0.5, 0.5)
+        assert r.screen.sticky.page_sel.is_none()
+        assert !shows(r, marks_bar("sel-highlight"))
+    }
+}
+
+test "a tutor reply's selection quotes it in the chat or asks a side chat on it; a source passage searches and quotes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = marks_text_rig()?
+        let (sec, b) = marks_paragraph(r)
+        // Search opens the browser tab on the passage; Chat quotes it in the composer.
+        marks_select(mut r, sec, b, 0, 12)
+        press(mut r, marks_bar("sel-search"))
+        assert r.screen.app.prefs.panel.tab == .Browser
+        let ci = r.screen.app.open_class_index() ?? 0
+        let class_id = r.screen.app.loaded[ci].meta.id.clone()
+        assert r.screen.app.prefs.browser_pages.get_cloned(class_id) == .Some(search_url(b.text[0..12]))
+        app(mut r, .SetPanelTab(.Sources))
+        marks_turns(mut r)
+        marks_select(mut r, sec, b, 0, 12)
+        press(mut r, marks_bar("sel-chat"))
+        assert r.screen.app.threads.quote is .Some(q) && q.text == b.text[0..12].trim() && q.source.ends_with(sec.label)
+        // A reply in the main chat: Chat quotes it from the tutor, Side chat follows up on it.
+        app(mut r, .Threads(.ClearQuote))
+        app(mut r, .Send("What is an eigenvector?"))
+        marks_turns(mut r)
+        let .Some(t) = r.screen.app.open_thread() else {
+            assert false
+            return
+        }
+        let .Some(reply) = t.messages.find({ m => m.role == .Tutor }) else {
+            assert false
+            return
+        }
+        send(mut r, Msg.Text(.Select(mint.model.TextRange { block_id: "msg/${reply.id}", start: 0, end: 10 })))
+        marks_turns(mut r)
+        expect_shown(r, marks_bar("quote-in-chat"))
+        expect_shown(r, marks_bar("ask-followup"))
+        press(mut r, marks_bar("quote-in-chat"))
+        assert r.screen.app.threads.quote is .Some(q) && q.source == "Tutor"
+        send(mut r, Msg.Text(.Select(mint.model.TextRange { block_id: "msg/${reply.id}", start: 0, end: 10 })))
+        marks_turns(mut r)
+        press(mut r, marks_bar("ask-followup"))
+        let .Some(side) = r.screen.sticky.side.clone() else {
+            assert false
+            return
+        }
+        assert side.anchor is .Message { thread_id, message_id, .. } && thread_id == t.id && message_id == reply.id
+        assert side_place(side.anchor) == "Follow-up on a reply"
+    }
+}
+
+test "screenshots: the selection bar, marks and pins in text and on a page, a side chat small and big, a sticky and the term form" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys, ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        // The reader: a highlight, a note and a pinned side chat, with a new selection's bar.
+        let r = marks_asked_rig()?
+        let (sec, b) = marks_paragraph(r)
+        let _ = shoot(mut r.screen, "u7-side-chat")
+        press(mut r, marks_side(["head", "bar", "expand"]))
+        let _ = shoot(mut r.screen, "u7-side-chat-expanded")
+        press(mut r, marks_side(["head", "bar", "expand"]))
+        key(mut r, .Escape)
+        marks_select(mut r, sec, b, 30, 44)
+        press(mut r, marks_bar("sel-highlight"))
+        marks_select(mut r, sec, b, 48, 58)
+        press(mut r, marks_bar("sel-note"))
+        marks_turns(mut r)
+        set_text(mut r.screen.text, NOTE_BOX, "Scaling, not turning.")
+        let _ = shoot(mut r.screen, "u7-sticky")
+        press(mut r, ["root", "marks", "note", "frame", "panel", "body", "actions", "save"])
+        marks_select(mut r, sec, b, 60, 70)
+        let _ = shoot(mut r.screen, "u7-reader-marks")
+        // The term form, refused.
+        press(mut r, marks_bar("sel-term"))
+        send(mut r, Msg.Sticky(.TermName("eigenvector")))
+        set_text(mut r.screen.text, TERM_BOX, "a vector")
+        redraw(mut r)
+        press(mut r, ["root", "marks", "term", "frame", "panel", "body", "actions", "submit"])
+        let _ = shoot(mut r.screen, "u7-term")
+        // A tutor reply's bar in the chat.
+        send(mut r, Msg.Sticky(.TermClose))
+        app(mut r, .Send("What is an eigenvector?"))
+        let t = r.screen.app.open_thread() ?? marks_threads(r)[0].clone()
+        let reply = t.messages.find({ m => m.role == .Tutor }) ?? t.messages[0].clone()
+        send(mut r, Msg.Text(.Select(mint.model.TextRange { block_id: "msg/${reply.id}", start: 0, end: 24 })))
+        let msgs = r.scene.rect_of(id_of(messages_path())) ?? ui.Rect.new(400.0, 200.0, 400.0, 200.0)
+        r.scene.input_with(mut r.screen, .Move { x: msgs.x + msgs.w / 2.0, y: msgs.y + 90.0 }, draw, on)
+        marks_turns(mut r)
+        let _ = shoot(mut r.screen, "u7-quote")
+        // A PDF page with a highlight, a note and a side chat's pin.
+        let p = marks_pdf_rig()?
+        marks_drag_page(mut p, 0.05, 0.05, 0.95, 0.2)
+        press(mut p, marks_bar("sel-highlight"))
+        marks_drag_page(mut p, 0.05, 0.05, 0.6, 0.12)
+        press(mut p, marks_bar("sel-note"))
+        marks_turns(mut p)
+        press(mut p, ["root", "marks", "note", "frame", "panel", "head", "bar", "close"])
+        marks_drag_page(mut p, 0.05, 0.05, 0.6, 0.12)
+        press(mut p, marks_bar("sel-ask"))
+        marks_ask(mut p, "What is this about?")
+        key(mut p, .Escape)
+        marks_drag_page(mut p, 0.1, 0.3, 0.9, 0.36)
+        let _ = shoot(mut p.screen, "u7-pdf-marks")
+    }
+}

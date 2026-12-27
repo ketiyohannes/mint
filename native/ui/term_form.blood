@@ -1,3 +1,116 @@
 namespace mint.ui
 
-// The form that proposes a glossary term. Owned by U7.
+// The form that proposes a glossary term (Popovers.tsx `TermPopover`): a term, prefilled from a
+// short selection, and the learner's own definition, which the tutor checks against the materials.
+// An accepted term joins the glossary and the form closes on its own; a refused one shows why and
+// stays open for another try.
+//
+// Paths: `root/marks/term/frame/panel` with `head/bar/close`, `body/hint`, `body/name/field`,
+// `body/definition/input` (the box), `body/verdict`, and `body/actions/submit`.
+
+/// How long an accepted term's verdict shows before the form closes.
+pub const TERM_CLOSE_NS: i64 = 1_400_000_000
+/// The longest selection that becomes the term by itself.
+pub const TERM_PREFILL_MAX: u64 = 60
+pub const TERM_HINT: str = "Terms join your glossary only once you can define them. Write it in your own words; the tutor checks it against your materials."
+priv const TERM_W: f32 = 380.0
+
+/// The open term form.
+@derive(std.Eq)
+pub struct TermForm {
+    pub key: u64,
+    pub anchor: mint.model.Anchor,
+    pub x: f32,
+    pub y: f32,
+    pub term: str,
+    /// When the accepted verdict closes the form, on the app's clock; 0 until then.
+    pub closing_at: i64 = 0,
+}
+
+/// Opens the term form on `anchor` beside `rect`; a check left from an earlier form is cleared.
+priv fn open_term(mut s: Screen, anchor: mint.model.Anchor, quote: str, rect: Option<ui.Rect>, mut cmds: ui.Cmds<Msg>) {
+    s.sticky.opened += 1
+    let at = place_near(s, rect)
+    s.sticky.term = .Some(TermForm { key: s.sticky.opened, anchor: anchor.clone(), x: at.0, y: at.1, term: term_of(quote) })
+    set_text(mut s.text, TERM_BOX, "")
+    focus_box(mut s.text, TERM_BOX)
+    app_update(mut s, .Notes(.ClearTerm), mut cmds)
+}
+
+/// The tutor is checking the definition.
+priv fn term_checking(s: Screen) -> bool {
+    s.app.notes.term is .Some(t) && t.checking
+}
+
+/// Closes the form a moment after its term was accepted.
+priv fn term_turn(mut s: Screen, mut out: MarksTurn) {
+    let .Some(form) = s.sticky.term.clone() else {
+        return
+    }
+    let accepted = s.app.notes.term is .Some(t) && t.accepted && !t.checking
+    if !accepted {
+        return
+    }
+    let now = s.app.now.ns
+    if form.closing_at == 0 {
+        s.sticky.term = .Some(TermForm { closing_at: now + TERM_CLOSE_NS, ..form })
+    } else if now >= form.closing_at {
+        out.msgs.push(Msg.Sticky(.TermClose))
+    }
+}
+
+/// The open term form's window.
+pub fn term_window(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    let .Some(form) = s.sticky.term.clone() else {
+        return
+    }
+    let l = f.look
+    let check: Option<mint.app.TermCheck> = s.app.notes.term.clone()
+    let checking = term_checking(s)
+    let defined = !text_value(s.text, TERM_BOX).trim().is_empty()
+    let ready = !form.term.trim().is_empty() && defined && !checking
+    let quote = side_quote(form.anchor)
+    floating(mut v, "term", form.x, form.y, TERM_W, .Hug, 0.0, l) { mut v =>
+        float_head(mut v, .Term, .Term, "Add to my glossary", l) { mut v =>
+            icon_btn(mut v, "close", .X, 13.0, l, .Ready, Msg.Sticky(.TermClose))
+        }
+        if !quote.is_empty() {
+            quote_line(mut v, quote, l.highlight_strong, l, TERM_W, 72.0)
+        }
+        v.col("body", ui.Box { w: .Fill, gap: 10.0, pad: ui.Insets.all(12.0) }) { mut v =>
+            v.text("hint", TERM_HINT, v.style(type_of(l.muted, 12.0, .Regular)))
+            v.col("name", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("label", "Term", v.style(type_of(l.fg_2, 12.0, .Medium)))
+                text_input(mut v, "field", "Term", form.term, l, .Md) { move t => Msg.Sticky(.TermName(t)) }
+            }
+            v.col("definition", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+                v.text("label", "Your definition", v.style(type_of(l.fg_2, 12.0, .Medium)))
+                let spec = TextSpec {
+                    key: TERM_BOX,
+                    slot: TERM_SLOT,
+                    placeholder: "Your definition",
+                    on_run: [Msg.Sticky(.TermSubmit)],
+                    on_escape: [Msg.Sticky(.TermClose)],
+                }
+                v.col("input", ui.Box { w: .Fill }) { mut v =>
+                    let _ = text_box(mut v, s.text, f, spec, .Fill, 72.0, 180.0)
+                }
+            }
+            if check is .Some(c) && !c.checking && !c.feedback.is_empty() {
+                let st = v.style(ui.Style { bg: .Some(if c.accepted { l.ok_soft } else { l.warn_soft }), radius: 8.0, pad: ui.Insets.xy(10.0, 8.0) })
+                v.row("verdict", ui.Box { w: .Fill, gap: 8.0, style: st }) { mut v =>
+                    icon(mut v, "icon", if c.accepted { .Check } else { .Lifebuoy }, 13.0, l.fg_2)
+                    v.text("text", c.feedback, v.style(type_of(l.fg, 12.5, .Regular)))
+                }
+            }
+            v.row("actions", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                if checking {
+                    spinner(mut v, "spinner", 11.0, l.muted)
+                    v.text("checking", "Checking…", v.style(type_of(l.muted, 12.0, .Regular)))
+                }
+                v.spacer("spacer", .Fill, .Fixed(1.0))
+                btn(mut v, "submit", "Check and add", l, .Primary, .Sm, ready, Msg.Sticky(.TermSubmit))
+            }
+        }
+    }
+}

@@ -1,0 +1,101 @@
+namespace mint.app
+
+// Highlights and sticky notes kept with a class, through `Driver` on the Demo runtime, and a side
+// chat's reply stopped on its own.
+
+/// A source anchor on `quote` in the open class's Markdown source.
+priv fn marks_anchor(d: Driver, quote: str) -> mint.model.Anchor {
+    let c = class_of(d)
+    let i = c.materials.find_index({ m => m.doc.meta.kind == .Markdown }) ?? 0
+    let doc = c.materials[i].doc.clone()
+    for sec in doc.sections {
+        let ranges = mint.learning.quote_to_ranges(sec.blocks, quote)
+        if !ranges.is_empty() {
+            return .Source { source_id: doc.meta.id.clone(), section_label: sec.label.clone(), ranges, quote: quote.clone() }
+        }
+    }
+    .Source { source_id: doc.meta.id.clone(), section_label: "", ranges: [], quote: quote.clone() }
+}
+
+priv fn marks_of(d: Driver) -> Vec<mint.model.Annotation> {
+    class_of(d).state.annotations.clone()
+}
+
+test "a highlight and a note keep their passage, and a note opens for writing" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let hl = marks_anchor(d, "These special vectors are called eigenvectors")
+        d.send(.Marks(.Create { anchor: hl.clone(), kind: .Highlight, text: .None }))
+        assert marks_of(d).len() == 1
+        assert marks_of(d)[0].kind == .Highlight && marks_of(d)[0].anchor == hl
+        // A highlight is not a note: nothing opens.
+        assert d.state.marks.created.is_none()
+        let note = marks_anchor(d, "Most vectors change direction")
+        d.send(.Marks(.Create { anchor: note, kind: .Note, text: .Some("") }))
+        let list = marks_of(d)
+        assert list.len() == 2 && list[1].kind == .Note
+        assert d.state.marks.created == .Some(list[1].id.clone()) && d.state.marks.created_seq == 1
+        d.send(.Marks(.SetText { id: list[1].id.clone(), text: "Directions the matrix only stretches." }))
+        assert marks_of(d)[1].text == .Some("Directions the matrix only stretches.")
+        d.send(.Marks(.Remove(list[0].id.clone())))
+        assert marks_of(d).len() == 1 && marks_of(d)[0].kind == .Note
+    }
+}
+
+test "a mark off the source's text is refused" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let .Source { source_id, section_label, quote, .. } = marks_anchor(d, "These special vectors are called eigenvectors") else {
+            assert false
+            return
+        }
+        let off: mint.model.Anchor = .Source { source_id, section_label, ranges: [mint.model.TextRange { block_id: "no-such-block", start: 0, end: 4 }], quote }
+        d.send(.Marks(.Create { anchor: off, kind: .Highlight, text: .None }))
+        assert marks_of(d).is_empty()
+        assert d.state.toasts.any({ t => t.text == mint.learning.SELECTION_NOT_FOUND })
+        d.send(.Marks(.Create { anchor: .General { context: .None }, kind: .Note, text: .None }))
+        assert marks_of(d).is_empty()
+        assert d.state.toasts.any({ t => t.text == SELECT_TEXT_MESSAGE })
+    }
+}
+
+test "marks survive a restart" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        d.send(.Marks(.Create { anchor: marks_anchor(d, "These special vectors are called eigenvectors"), kind: .Highlight, text: .None }))
+        d.send(.Marks(.Create { anchor: marks_anchor(d, "Most vectors change direction"), kind: .Note, text: .Some("Mine.") }))
+        let kept = marks_of(d)
+        let again = Driver.open(data(), at(NOW))
+        again.send(.OpenClass(d.state.open_class_id.clone() ?? ""))
+        assert marks_of(again) == kept
+    }
+}
+
+test "a side chat's reply stops on its own, leaving the main chat's alone" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        d.hold_model = true
+        d.send(.Threads(.Ask { anchor: marks_anchor(d, "These special vectors are called eigenvectors"), message: "Why?" }))
+        let .Some(side) = d.state.threads.asked.clone() else {
+            assert false
+            return
+        }
+        assert thread_busy(d.state, side)
+        d.send(.Marks(.StopThread(side.clone())))
+        assert !thread_busy(d.state, side)
+        let t = class_of(d).state.threads.find({ x => x.id == side })
+        assert t is .Some(th) && th.messages.len() == 2 && th.messages[1].text == STOPPED_NOTE
+    }
+}
