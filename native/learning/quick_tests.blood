@@ -1,0 +1,114 @@
+namespace mint.learning
+
+// Ported from "the plan of a quick course, checked by code" in `tests/unit/modes.test.ts`.
+
+priv fn quick_when() -> std.time.Timestamp {
+    std.time.parse_rfc3339("2026-12-26T09:00:00.000Z") ?? std.time.Timestamp { ns: 0 }
+}
+
+priv fn quick_part(title: str, minutes: f64) -> RawQuickSection {
+    RawQuickSection { title: title.clone(), covers: "What $title covers.", minutes }
+}
+
+priv fn quick_plan_of(title: str, minutes: f64, sections: Vec<RawQuickSection>) -> RawQuickPlan {
+    RawQuickPlan { title: title.clone(), summary: "S", minutes, sections: sections.clone() }
+}
+
+priv fn quick_section(i: u64, body: Option<str>) -> mint.model.QuickSection {
+    mint.model.QuickSection { id: "p$i", title: "Part $i", covers: "Covers $i", minutes: 10.0, body: body.clone() }
+}
+
+test "a quick plan's parts add up to the length the learner asked for" {
+    let raw = quick_plan_of("Hashing", 90.0, [quick_part("Why", 10.0), quick_part("How", 20.0), quick_part("Use", 10.0)])
+    let .Some(course) = validate_quick_plan(raw, "teach me hashing", .Some(20), quick_when()) else {
+        assert false
+        return
+    }
+    assert course.minutes == 20.0
+    assert course.sections.len() == 3
+    assert course.sections[0].minutes == 5.0 && course.sections[1].minutes == 10.0 && course.sections[2].minutes == 5.0
+    assert course.sections[0].id == "p1" && course.sections[2].id == "p3"
+    assert course.status == .Writing
+    assert course.sections.all { s => s.body.is_none() }
+    assert course.request == "teach me hashing"
+}
+
+test "a quick plan bounds what a model may ask of one turn and of the reader" {
+    // One part cannot be a three-hour read: it is cut to what one turn writes well.
+    let long = validate_quick_plan(quick_plan_of("T", 180.0, [quick_part("Everything", 180.0)]), "x", .None, quick_when())
+    assert long is .Some(c) && c.minutes == 25.0
+    let parts: Vec<RawQuickSection> = []
+    for i in 0..30 {
+        parts.push(quick_part("Part $i", 20.0))
+    }
+    let .Some(many) = validate_quick_plan(quick_plan_of("T", 600.0, parts), "x", .None, quick_when()) else {
+        assert false
+        return
+    }
+    assert many.sections.len() == 14
+    assert many.minutes <= 240.0
+}
+
+test "a quick plan with nothing to write is refused, and an untitled one is named after the request" {
+    assert validate_quick_plan(quick_plan_of("T", 10.0, [quick_part("  ", 10.0)]), "x", .None, quick_when()).is_none()
+    let named = validate_quick_plan(quick_plan_of(" ", 10.0, [quick_part("Only part", 10.0)]), "How DNS works", .None, quick_when())
+    assert named is .Some(c) && c.title == "How DNS works"
+}
+
+test "the length asked for is read in range, and a part is stored without the heading mint shows" {
+    assert clean_minutes(20.0) == .Some(20)
+    assert clean_minutes(100000.0) == .Some(240)
+    assert clean_minutes(1.0) == .Some(3)
+    assert clean_minutes(0.0).is_none()
+    assert clean_minutes(-5.0).is_none()
+    assert clean_section_body("## Why it matters\n\nBecause.\n") == "Because."
+    assert clean_section_body("Because.\n\n### Later\n\nMore.") == "Because.\n\n### Later\n\nMore."
+    assert clean_section_body("#nospace\n\nKept.") == "#nospace\n\nKept."
+}
+
+test "times and quick streams read the way the interface reads them" {
+    assert mint.model.reading_time(5.0) == "5 min"
+    assert mint.model.reading_time(60.0) == "1 h"
+    assert mint.model.reading_time(90.0) == "1 h 30 min"
+    assert mint.model.reading_time(180.0) == "3 h"
+    assert quick_stream_section("class_1", mint.model.quick_stream_id("class_1", "p2")) == .Some("p2")
+    assert quick_stream_section("class_2", mint.model.quick_stream_id("class_1", "p2")).is_none()
+}
+
+test "raw tool-call markup is found in prose and ignored in code" {
+    let lt = "<"
+    let ns = "antml:"
+    assert has_tool_call_markup("${lt}invoke name=\"Read\">\n${lt}parameter name=\"file_path\">/Users/me/COURSE.md${lt}/parameter>\n${lt}/invoke>")
+    assert has_tool_call_markup("${lt}invoke name=\"Read\">\n${lt}parameter name=\"file_path\">")
+    assert has_tool_call_markup("${lt}function_calls>${lt}invoke name=\"Bash\">")
+    assert has_tool_call_markup("${lt}${ns}invoke name=\"Read\">\n${lt}${ns}parameter name=\"x\">")
+    assert !has_tool_call_markup("```xml\n${lt}invoke name=\"Read\">\n${lt}parameter name=\"file_path\">/tmp/a${lt}/parameter>\n${lt}/invoke>\n```")
+    assert !has_tool_call_markup("Show `${lt}invoke name=\"Read\">${lt}parameter name=\"file_path\">x${lt}/parameter>${lt}/invoke>` inline.")
+    assert has_tool_call_markup("```foo``` ${lt}invoke name=\"Read\">${lt}parameter name=\"file_path\">x${lt}/parameter>${lt}/invoke>")
+    assert !has_tool_call_markup("Launch `vecAdd<<<blocks, threads>>>(a, b, c)` when `i < n`.")
+    assert !has_tool_call_markup("An ${lt}invoke> tag with no name is just text.")
+}
+
+test "the writer of a part gets the earlier parts, bounded, without corrupted ones" {
+    assert earlier_parts_context([quick_section(1, .Some("First"))], 0, MAX_PRIOR_CONTEXT) == ""
+    // Short courses include all earlier parts in full.
+    let small = [quick_section(1, .Some("Alpha example.")), quick_section(2, .Some("Beta example.")), quick_section(3, .None)]
+    let full = earlier_parts_context(small, 2, 5000)
+    assert full.contains("### Part 1: Part 1\n\nAlpha example.")
+    assert full.contains("### Part 2: Part 2\n\nBeta example.")
+    // Long courses stay within the budget and keep most of the part just before.
+    let words = std.text.repeat("word ", 2500)
+    let huge = [quick_section(1, .Some("START_1 $words END_1")), quick_section(2, .Some("START_2 $words END_2")), quick_section(3, .Some("START_3 $words END_3")), quick_section(4, .None)]
+    let clipped = earlier_parts_context(huge, 3, 4000)
+    assert clipped.len() <= 4000
+    assert clipped.contains("START_1")
+    assert clipped.contains("START_3")
+    assert clipped.contains("END_3")
+    assert clipped.contains("[…]")
+    // A part that holds raw tool-call markup is skipped.
+    let lt = "<"
+    let dirty = [quick_section(1, .Some("Clean opening.")), quick_section(2, .Some("${lt}invoke name=\"Read\">\n${lt}parameter name=\"file_path\">/tmp/COURSE.md${lt}/parameter>\n${lt}/invoke>")), quick_section(3, .None)]
+    let cleaned = earlier_parts_context(dirty, 2, MAX_PRIOR_CONTEXT)
+    assert cleaned.contains("Clean opening.")
+    assert !cleaned.contains("${lt}invoke")
+}

@@ -1,3 +1,89 @@
 namespace mint.learning
 
-// Rules for the contents of Simple classes. Owned by U5.
+// Rules for the contents of Simple classes (`src/main/learning/contents.ts`): code checks the list
+// the model wrote before it becomes the class's contents.
+
+/// More than this is a table of contents, not a list to pick from.
+pub const MAX_CONTENTS_ITEMS: u64 = 60
+/// Where an item is developed: at most this many places.
+pub const MAX_ITEM_REFS: u64 = 3
+
+/// One item as the model wrote it (already decoded).
+@derive(std.Eq, Show)
+pub struct RawContentsItem {
+    pub title: str,
+    pub summary: str,
+    pub sources: Vec<mint.model.SourceRef>,
+}
+
+/// The list as the model wrote it.
+@derive(std.Eq, Show)
+pub struct RawContents {
+    pub summary: str,
+    pub items: Vec<RawContentsItem>,
+}
+
+/// Whitespace runs as one space, trimmed, then cut to `max` (the TS `oneLine`).
+pub fn one_line(s: str, max: u64) -> str {
+    clip(std.text.join(std.text.split_whitespace(s), " "), max)
+}
+
+/// The model's list as the class's contents. Code guarantees what the rest of the app relies on:
+/// every item has a title and no title appears twice; ids are unique, and an item keeps its id
+/// across refreshes while its title stays (the chat that explains it is found by that id); every
+/// reference points at a real source and section.
+pub fn validate_contents(raw: RawContents, sources: [SourceIndex], previous: Option<mint.model.Contents>, now: std.time.Timestamp) -> mint.model.Contents {
+    let previous_ids: Map<str, str> = Map.new()
+    if previous is .Some(p) {
+        for item in p.items {
+            previous_ids.insert(std.text.lower(item.title), item.id.clone())
+        }
+    }
+    let used: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    let items: Vec<mint.model.ContentsItem> = []
+    for r in raw.items {
+        if items.len() >= MAX_CONTENTS_ITEMS {
+            break
+        }
+        let title = one_line(r.title, 120)
+        let key = std.text.lower(title)
+        if title.is_empty() || seen.contains(key) {
+            continue
+        }
+        let _ = seen.insert(key.clone())
+        let id = previous_ids.lookup(key) ?? slugify(title, 40)
+        if used.contains(id) {
+            let n: u64 = 2
+            while used.contains("$id-$n") {
+                n += 1
+            }
+            id = "$id-$n"
+        }
+        let _ = used.insert(id.clone())
+        items.push(mint.model.ContentsItem { id, title, summary: one_line(r.summary, 400), sources: item_refs(r.sources, sources) })
+    }
+    mint.model.Contents { updated_at: mint.model.iso(now), summary: one_line(raw.summary, 600), items }
+}
+
+/// The references that name a real source, each at a section it has. A section the material does
+/// not have points at its start instead of nowhere; a source that is gone is dropped.
+priv fn item_refs(refs: [mint.model.SourceRef], sources: [SourceIndex]) -> Vec<mint.model.SourceRef> {
+    let out: Vec<mint.model.SourceRef> = []
+    for r in refs {
+        let wanted = r.source_id.trim()
+        let .Some(i) = sources.find_index({ s => s.source_id == wanted }) else {
+            continue
+        }
+        let src = sources[i].clone()
+        let first = src.section_labels.get_cloned(0) ?? ""
+        let section = match_section(r.section, src.section_labels) ?? first
+        if !out.any({ x => x.source_id == src.source_id && x.section == section }) {
+            out.push(mint.model.SourceRef { source_id: src.source_id.clone(), section, note: .None })
+        }
+        if out.len() >= MAX_ITEM_REFS {
+            break
+        }
+    }
+    out
+}
