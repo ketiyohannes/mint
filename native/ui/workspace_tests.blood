@@ -146,3 +146,130 @@ test "crumbs short of room give way in proportion to their widths" {
     assert crumb_widths(100.0, 200.0, 150.0) == (50.0, 100.0)
     assert crumb_widths(100.0, 200.0, -5.0) == (0.0, 0.0)
 }
+
+/// Presses and releases the pointer at (`x`, `y`) and says whether the press asked to drag the
+/// window, then clears the request as the window loop does.
+priv fn window_drag_press(mut r: Rig, x: f32, y: f32) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    r.scene.input_with(mut r.screen, .Move { x, y }, draw, on)
+    r.scene.input_with(mut r.screen, .Down { x, y }, draw, on)
+    let asked = r.screen.local.drag_window
+    r.scene.input_with(mut r.screen, .Up { x, y }, draw, on)
+    r.screen.local.drag_window = false
+    drain(mut r)
+    redraw(mut r)
+    asked
+}
+
+/// The middle of the control at `path`.
+priv fn window_drag_mid(r: Rig, path: [str]) -> (f32, f32) {
+    let at = r.scene.rect_of(id_of(path)) ?? ui.Rect.new(-100.0, -100.0, 0.0, 0.0)
+    (at.x + at.w / 2.0, at.y + at.h / 2.0)
+}
+
+test "the chat head drags the window where it has no control, and its buttons still press" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = chat_rig()?
+        let head: Vec<str> = ["root", "main", "workspace", "chat", "head"]
+        let .Some(h) = r.scene.rect_of(id_of(head)) else { assert false; return }
+        let .Some(title) = r.scene.rect_of(id_of(at(head, ["crumbs", "title"]))) else { assert false; return }
+        let mid = h.y + h.h / 2.0
+        // The empty stretch after the title, the crumbs themselves, and the edge under the rule.
+        assert window_drag_press(mut r, title.x + title.w + 30.0, mid)
+        assert window_drag_press(mut r, title.x + 4.0, mid)
+        assert window_drag_press(mut r, h.x + 4.0, h.y + h.h - 3.0)
+        // The buttons take their own presses.
+        let swapped = r.screen.app.prefs.swapped
+        let (sx, sy) = window_drag_mid(r, at(head, ["swap"]))
+        assert !window_drag_press(mut r, sx, sy)
+        assert r.screen.app.prefs.swapped != swapped
+        let (tx, ty) = window_drag_mid(r, at(head, ["toggle-panel"]))
+        assert !window_drag_press(mut r, tx, ty)
+        let (mx, my) = window_drag_mid(r, at(head, ["class-menu"]))
+        assert !window_drag_press(mut r, mx, my)
+        assert r.screen.overlay.menu.is_some()
+        // Under the head, the chat does not drag the window.
+        assert !window_drag_press(mut r, title.x, h.y + h.h + 40.0)
+    }
+}
+
+test "the panel's head, the sidebar's head and Settings' bar drag the window, and their buttons still press" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = chat_rig()?
+        let none = ui.Rect.new(-100.0, -100.0, 0.0, 0.0)
+        // The panel's head: the gap after its tabs drags; the split button splits.
+        let panel: Vec<str> = ["root", "main", "workspace", "panel", "head"]
+        let tabs = r.scene.rect_of(id_of(at(panel, ["tabs"]))) ?? none
+        assert window_drag_press(mut r, tabs.x + tabs.w + 20.0, tabs.y + tabs.h / 2.0)
+        let (px, py) = window_drag_mid(r, at(panel, ["split-toggle"]))
+        assert !window_drag_press(mut r, px, py)
+        assert mint.app.split_tab(r.screen.app.prefs).is_some()
+        // The sidebar's top 52 points drag, beside its buttons and above its label; under them it does not.
+        let side: Vec<str> = ["root", "main", "sidebar"]
+        let brand = r.scene.rect_of(id_of(at(side, ["head", "brand"]))) ?? none
+        assert window_drag_press(mut r, brand.x + brand.w + 20.0, brand.y + brand.h / 2.0)
+        assert window_drag_press(mut r, brand.x, HEAD_HEIGHT - 4.0)
+        assert !window_drag_press(mut r, brand.x, HEAD_HEIGHT + 4.0)
+        // Settings' bar drags, by its crumb too.
+        send(mut r, .OpenSettings)
+        let top: Vec<str> = ["root", "main", "settings", "top"]
+        let crumb = r.scene.rect_of(id_of(at(top, ["crumb"]))) ?? none
+        assert window_drag_press(mut r, crumb.x + crumb.w + 40.0, crumb.y + crumb.h / 2.0)
+        assert window_drag_press(mut r, crumb.x + 2.0, crumb.y + crumb.h / 2.0)
+        // Hidden, the sidebar leaves its button over the head (flow.spec: nothing draggable may
+        // take a press meant for it), and the head around the button still drags.
+        let (hx, hy) = window_drag_mid(r, at(side, ["head", "hide"]))
+        assert !window_drag_press(mut r, hx, hy)
+        assert r.screen.app.prefs.sidebar_hidden
+        let (bx, by) = window_drag_mid(r, at(top, ["back"]))
+        assert !window_drag_press(mut r, bx, by)
+        assert !r.screen.local.settings_open
+        let show = r.scene.rect_of(id_of(["root", "reopen", "show"])) ?? none
+        assert window_drag_press(mut r, show.x + show.w + 6.0, show.y + show.h / 2.0)
+        assert !window_drag_press(mut r, show.x + show.w / 2.0, show.y + show.h / 2.0)
+        assert !r.screen.app.prefs.sidebar_hidden
+    }
+}
+
+test "the lesson window's head drags its window, and its button still presses" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = lesson_rig()?
+        click(mut r, lesson_bar(["popout"]))
+        assert r.screen.app.windows.lesson_detached
+        let scene = ui.Scene.open<Msg>(8192, 560.0, 760.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(r.screen, mut sh, ui.OutlineText {}, lesson_window)
+        let head: Vec<str> = ["root", "lesson-window", "head"]
+        let none = ui.Rect.new(-100.0, -100.0, 0.0, 0.0)
+        let crumbs = scene.rect_of(id_of(at(head, ["crumbs"]))) ?? none
+        let dock = scene.rect_of(id_of(at(head, ["lesson-window-dock"]))) ?? none
+        let presses: Vec<(f32, f32, bool)> = [
+            (crumbs.x + crumbs.w + 20.0, crumbs.y + crumbs.h / 2.0, true),
+            (crumbs.x + 4.0, crumbs.y + crumbs.h / 2.0, true),
+            (dock.x + dock.w / 2.0, dock.y + dock.h / 2.0, false),
+        ]
+        for (x, y, drags) in presses {
+            scene.input_with(mut r.screen, .Move { x, y }, lesson_window, on)
+            scene.input_with(mut r.screen, .Down { x, y }, lesson_window, on)
+            assert r.screen.local.drag_window == drags
+            scene.input_with(mut r.screen, .Up { x, y }, lesson_window, on)
+            r.screen.local.drag_window = false
+        }
+        drain(mut r)
+        assert !r.screen.app.windows.lesson_detached
+    }
+}
+
+test "the welcome screen drags the window around its card, not on it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = rig()
+        let card: Vec<str> = ["root", "main", "welcome", "card"]
+        let .Some(c) = r.scene.rect_of(id_of(card)) else { assert false; return }
+        assert window_drag_press(mut r, c.x - 40.0, c.y + c.h / 2.0)
+        assert window_drag_press(mut r, c.x + c.w / 2.0, c.y - 40.0)
+        let (ix, iy) = window_drag_mid(r, at(card, ["intro"]))
+        assert !window_drag_press(mut r, ix, iy)
+        let (fx, fy) = window_drag_mid(r, at(card, ["folder"]))
+        assert !window_drag_press(mut r, fx, fy)
+        assert r.screen.local.picking_folder
+    }
+}

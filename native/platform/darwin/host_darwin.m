@@ -180,3 +180,32 @@ int32_t mint_host_offscreen(uint64_t handle, float w, float h) {
         return win.isVisible ? -2 : 1;
     }
 }
+
+// Starts AppKit's window drag for the press being handled, as a title bar does, so a header drags
+// the window it is in. The loop reads input before it gets here, and a wake-up may have come in
+// since, so when the current event is not the left button's, a press is made where the pointer is,
+// in the window under it. 1 the drag ran, 0 the button is up or no window of mint's is under it.
+uint32_t mint_window_drag(void) {
+    @autoreleasepool {
+        if (!NSApp || ([NSEvent pressedMouseButtons] & 1) == 0) return 0;
+        NSEvent *e = NSApp.currentEvent;
+        BOOL left = e.window && (e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeLeftMouseDragged);
+        if (!left) {
+            NSInteger number = [NSWindow windowNumberAtPoint:NSEvent.mouseLocation belowWindowWithWindowNumber:0];
+            NSWindow *w = [NSApp windowWithWindowNumber:number];
+            if (!w || !w.isVisible) return 0;
+            e = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                   location:w.mouseLocationOutsideOfEventStream
+                              modifierFlags:0
+                                  timestamp:NSProcessInfo.processInfo.systemUptime
+                               windowNumber:w.windowNumber
+                                    context:nil
+                                eventNumber:0
+                                 clickCount:1
+                                   pressure:1.0];
+            if (!e) return 0;
+        }
+        [e.window performWindowDragWithEvent:e];
+        return 1;
+    }
+}
