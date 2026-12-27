@@ -1,24 +1,552 @@
 namespace mint.ui
 
-// The chat composer and its slash menu. Owned by U2.
+// The prompt box under the chat (`Composer.tsx`): a hosted text box that grows with its text, the
+// slash list of tools, the attached passage, the actions menu, the model pill and Send or Stop.
+//
+// The open chat's draft lives in the app (`prefs.drafts`, written on every edit); the box holds
+// what is being typed. `composer_sync` puts the draft back in the box when the app changed it
+// (a send cleared it, Try again restored it, another chat opened), and `chat_turn` runs it with
+// the bottom-follow of the messages once a window turn.
+//
+// Composer messages carry no `ui.Cmds`, so app messages they start go through `app_now`, which
+// keeps the app's timers for its next update.
 
-/// The highlighted command while the slash menu is open; `None` while it is closed.
-@derive(std.Eq, Copy)
+/// The composer's text box: its key in `TextLocal` and on screen (`composer/bar/input`).
+pub const COMPOSER_BOX: str = "input"
+/// Its hosted view's slot: the first text slot of the main window.
+pub const COMPOSER_SLOT: u32 = 200
+
+/// How tall the box starts: one line, or three in a new chat's centred box.
+priv const COMPOSER_MIN: f32 = 32.0
+priv const COMPOSER_MIN_HERO: f32 = 62.0
+priv const COMPOSER_MAX: f32 = 220.0
+
+priv const TOOLS_HINT: str = "/ for tools"
+
+/// The open chat's composer on screen, and the chat cards' choices in progress.
+@derive(std.Eq)
 pub struct ComposerLocal {
+    /// The highlighted command of the slash list; `None` after Escape put the list away.
     pub slash: Option<u64>,
+    /// Escape put the slash list away until the text changes.
+    pub slash_off: bool = false,
+    /// The draft key whose text the box holds.
+    pub shown: str = "",
+    /// Which of the composer's menus is open: `actions` or `models`.
+    pub menu: Option<str> = .None,
+    /// A model id being typed in the model menu; `None` while the field is closed.
+    pub custom_model: Option<str> = .None,
+    /// The reading time asked of a quick course; `None` lets mint pick.
+    pub minutes: Option<u32> = .None,
+    /// The question each questions card shows, by message id.
+    pub tabs: Map<str, u64> = Map.new(),
+    /// The messages keep the newest one in view (`stickToBottom`).
+    pub follow: bool = true,
+    /// Within 80 points of the end at the last turn; otherwise "Jump to latest" shows.
+    pub at_bottom: bool = true,
+    /// The scroll offset the last turn left, to tell the learner's scrolling from ours.
+    pub last_at: f32 = 0.0,
+    /// The chat the follow state is for.
+    pub follow_key: str = "",
 }
 
-@derive(std.Eq, Copy)
+@derive(std.Eq)
 pub enum ComposerMsg {
     OpenSlash,
     HighlightSlash(u64),
     CloseSlash,
+    /// The box's text changed.
+    Changed,
+    /// Enter in the box, or Send: sends the draft, or completes the highlighted tool.
+    Submit,
+    /// Puts "/<command> " in the box (a click on the slash list).
+    Complete(mint.model.ChatCommand),
+    /// Up in an empty box: the last message sent comes back.
+    Recall,
+    /// Escape in the box: puts the slash list away, else stops the reply.
+    Escape,
+    /// Puts text in the box to finish ("/diagram ").
+    Insert(str),
+    /// An item of the actions menu: text ending in a space is put in the box, the rest is sent.
+    Action(str),
+    OpenMenu(str),
+    CloseMenu,
+    SetMinutes(Option<u32>),
+    /// The model menu's custom id field: opened with `Some`, typed, used.
+    EditModel(Option<str>),
+    UseModel,
+    /// Shows question `index` of the questions card under message `message_id`.
+    Tab { message_id: str, index: u64 },
+    /// Picks an option of the questions card; a single choice moves on to the next question.
+    PickOption { message_id: str, question_id: str, label: str, multi: bool, index: u64, count: u64 },
+    /// "Jump to latest".
+    Jump,
+    /// A menu item: closes the menu and hands `m` to the app.
+    Run(mint.app.Msg),
+    /// "Switch harness in Settings…".
+    ToSettings,
 }
+
+pub const ACTIONS_MENU: str = "actions"
+pub const MODELS_MENU: str = "models"
 
 priv fn update_composer(mut s: Screen, move m: ComposerMsg) {
     match move m {
-        .OpenSlash => s.composer.slash = .Some(0),
+        .OpenSlash => {
+            s.composer.slash = .Some(0)
+            s.composer.slash_off = false
+        },
         .HighlightSlash(i) => s.composer.slash = .Some(i),
-        .CloseSlash => s.composer.slash = .None,
+        .CloseSlash => {
+            s.composer.slash = .None
+            s.composer.slash_off = true
+        },
+        .Changed => {
+            let text = text_value(s.text, COMPOSER_BOX)
+            s.composer.slash = .Some(0)
+            s.composer.slash_off = false
+            s.composer.shown = composer_key(s)
+            if text != s.app.draft() {
+                app_now(mut s, .SetDraft(text))
+            }
+        },
+        .Submit => submit(mut s),
+        .Complete(command) => complete(mut s, command),
+        .Recall => {
+            if text_value(s.text, COMPOSER_BOX).is_empty() && s.app.recall() is .Some(text) {
+                put_draft(mut s, text)
+            }
+        },
+        .Escape => {
+            if !slash_shown(s).is_empty() {
+                s.composer.slash = .None
+                s.composer.slash_off = true
+            } else if s.app.open_chat_busy() {
+                app_now(mut s, .Stop)
+            }
+        },
+        .Insert(text) => {
+            s.composer.menu = .None
+            put_draft(mut s, text)
+            focus_box(mut s.text, COMPOSER_BOX)
+        },
+        .Action(text) => {
+            s.composer.menu = .None
+            if text.ends_with(" ") {
+                put_draft(mut s, text)
+                focus_box(mut s.text, COMPOSER_BOX)
+            } else if !s.app.open_chat_busy() {
+                s.composer.follow = true
+                app_now(mut s, .Send(text))
+            }
+        },
+        .OpenMenu(key) => {
+            if key == MODELS_MENU {
+                s.composer.custom_model = .None
+                let p = s.app.settings.provider
+                if p != .Demo && model_options(s.app, p).is_empty() {
+                    app_now(mut s, .Models(.Refresh(p)))
+                }
+            }
+            s.composer.menu = .Some(key)
+        },
+        .CloseMenu => {
+            s.composer.menu = .None
+            s.composer.custom_model = .None
+        },
+        .SetMinutes(minutes) => s.composer.minutes = minutes,
+        .EditModel(text) => s.composer.custom_model = text,
+        .UseModel => {
+            if std.mem.replace(mut s.composer.custom_model, .None) is .Some(id) {
+                s.composer.menu = .None
+                app_now(mut s, model_msg(s.app.settings.provider, id))
+            }
+        },
+        .Tab { message_id, index } => s.composer.tabs.insert(message_id, index),
+        .PickOption { message_id, question_id, label, multi, index, count } => {
+            let key = pick_key(message_id, question_id)
+            let was = s.local.picks.get_cloned(key) ?? []
+            if !multi && was.contains(label) {
+                // A single choice picked again is taken back, as in the Electron card.
+                s.local.picks.insert(key, [])
+            } else {
+                pick(mut s.local, key, label, multi)
+                if !multi && index + 1 < count {
+                    s.composer.tabs.insert(message_id, index + 1)
+                }
+            }
+        },
+        .Jump => s.composer.follow = true,
+        .Run(app_msg) => {
+            s.composer.menu = .None
+            app_now(mut s, move app_msg)
+        },
+        .ToSettings => {
+            s.composer.menu = .None
+            s.local.settings_open = true
+        },
     }
+}
+
+/// The draft key of the open chat, as the box tracks it.
+priv fn composer_key(s: Screen) -> str {
+    mint.model.draft_key_of(s.app.open_class_id.clone() ?? "", s.app.open_thread_id)
+}
+
+/// Hands `m` to the app from a composer message. Its timers (the drafts' write, a toast's
+/// dismissal) wait for the app's next update, which sends them on.
+priv fn app_now(mut s: Screen, move m: mint.app.Msg) {
+    let inner: ui.Cmds<mint.app.Msg> = ui.Cmds.new()
+    mint.app.update(mut s.app, move m, mut inner)
+    while inner.pop() is .Some(e) {
+        match move e {
+            .After { delay_ns, msg } => s.app.after((delay_ns / 1000000).to_i64(), msg),
+            .Send { msg } => s.app.after(0, msg),
+            _ => {},
+        }
+    }
+}
+
+/// Makes `text` the open chat's draft and the box's text.
+priv fn put_draft(mut s: Screen, text: str) {
+    app_now(mut s, .SetDraft(text.clone()))
+    composer_sync(mut s)
+}
+
+/// Puts the open chat's draft in the box when the app changed it, or another chat opened.
+pub fn composer_sync(mut s: Screen) {
+    let key = composer_key(s)
+    let want = s.app.draft()
+    if text_value(s.text, COMPOSER_BOX) != want {
+        set_text(mut s.text, COMPOSER_BOX, want)
+    }
+    if s.composer.shown != key {
+        s.composer.shown = key
+        s.composer.slash = .Some(0)
+        s.composer.slash_off = false
+    }
+}
+
+priv fn submit(mut s: Screen) {
+    let shown = slash_shown(s)
+    if !shown.is_empty() {
+        let at = std.num.min(s.composer.slash ?? 0, shown.len() - 1)
+        complete(mut s, shown[at].command)
+        return
+    }
+    if s.app.draft().trim().is_empty() && s.app.quote().is_none() {
+        return
+    }
+    if s.app.open_chat_busy() {
+        return
+    }
+    s.composer.follow = true
+    app_now(mut s, .Threads(.SendDraft))
+    composer_sync(mut s)
+    focus_box(mut s.text, COMPOSER_BOX)
+}
+
+priv fn complete(mut s: Screen, command: mint.model.ChatCommand) {
+    put_draft(mut s, "/${slash_word(command)} ")
+    s.composer.slash = .Some(0)
+    focus_box(mut s.text, COMPOSER_BOX)
+}
+
+/// One window turn of the chat: the box catches up with the draft, the messages follow the newest
+/// one. True when the messages moved, so the window draws again.
+pub fn chat_turn(mut scene: ui.Scene<Msg>, mut s: Screen) -> bool {
+    composer_sync(mut s)
+    follow_turn(mut scene, mut s)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Slash commands
+// ---------------------------------------------------------------------------------------------
+
+/// A tool the slash list offers.
+@derive(std.Eq, Show)
+pub struct Slash {
+    pub command: mint.model.ChatCommand,
+    /// "/quiz".
+    pub name: str,
+    /// What it takes: "[focus]".
+    pub args: str,
+    pub hint: str,
+    pub icon: IconName,
+}
+
+/// The word after "/" for `command`.
+pub fn slash_word(command: mint.model.ChatCommand) -> str {
+    match command {
+        .Quiz => "quiz",
+        .Code => "code",
+        .Diagram => "diagram",
+        .Lesson => "lesson",
+        .Plan => "plan",
+        .Explain => "explain",
+    }
+}
+
+pub fn command_icon(command: mint.model.ChatCommand) -> IconName {
+    match command {
+        .Quiz => .Quiz,
+        .Code => .Code,
+        .Diagram => .Diagram,
+        .Lesson => .Lesson,
+        .Plan => .Path,
+        .Explain => .Sparkle,
+    }
+}
+
+priv fn tool(command: mint.model.ChatCommand, move args: str, move hint: str) -> Slash {
+    Slash { command, name: "/${slash_word(command)}", args, hint, icon: command_icon(command) }
+}
+
+/// The tools of a class: lessons and the plan belong to a course.
+pub fn slash_tools(mode: mint.model.ClassMode) -> Vec<Slash> {
+    let all: Vec<Slash> = [
+        tool(.Lesson, "[topic]", "Start the next lesson (or a named one)"),
+        tool(.Quiz, "[focus]", "A short quiz on what you are studying"),
+        tool(.Code, "[focus] [python|js]", "A small coding exercise with tests"),
+        tool(.Diagram, "<what to draw>", "An interactive diagram you can explore"),
+        tool(.Plan, "[what to change]", "Re-plan the curriculum"),
+    ]
+    if mode == .Course {
+        return all
+    }
+    all.filter({ t => t.command != .Lesson && t.command != .Plan })
+}
+
+/// The tools whose word starts with what follows "/" in a draft that is only "/" and a word.
+pub fn slash_matches(draft: str, mode: mint.model.ClassMode) -> Vec<Slash> {
+    let out: Vec<Slash> = []
+    if !draft.starts_with("/") {
+        return out
+    }
+    let word = ascii_lower(draft[1..draft.len()].clone())
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        let wordy = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !wordy {
+            return out
+        }
+    }
+    for t in slash_tools(mode) {
+        if slash_word(t.command).starts_with(word) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+/// The tools the slash list shows now: none after Escape, none before a class is planned.
+pub fn slash_shown(s: Screen) -> Vec<Slash> {
+    let .Some(ci) = s.app.open_class_index() else {
+        return []
+    }
+    if s.composer.slash_off {
+        return []
+    }
+    slash_matches(s.app.draft(), s.app.loaded[ci].meta.class_mode())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing
+// ---------------------------------------------------------------------------------------------
+
+/// The composer, keyed `composer`: the slash list, then the box (`bar`). `hero` is a new chat's
+/// centred box, `width` the column's.
+pub fn composer(s: Screen, f: Frame, d: mint.app.ClassData, hero: bool, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let pad = if hero { ui.Insets.zero() } else { ui.Insets { top: 6.0, bottom: 14.0 } }
+    v.col("composer", ui.Box { align: .Center, gap: 6.0, pad }) { mut v =>
+        let shown = slash_shown(s)
+        if !shown.is_empty() {
+            slash_list(s, f, shown, width, mut v)
+        }
+        let focused = s.text.focused is .Some(k) && k == COMPOSER_BOX
+        let box_style = ui.Style {
+            bg: .Some(l.surface),
+            border_w: 1.0,
+            border: .Some(if focused { l.ring } else { l.border_strong }),
+            radius: 14.0,
+            pad: if hero { ui.Insets { left: 14.0, top: 14.0, right: 12.0, bottom: 8.0 } } else { ui.Insets { left: 12.0, top: 10.0, right: 10.0, bottom: 6.0 } },
+        }
+        let st = v.style(if hero { l.float_shadow(box_style) } else { l.key_shadow(box_style) })
+        v.col("bar", ui.Box { w: .Fixed(width), gap: 6.0, style: st }) { mut v =>
+            if s.app.quote() is .Some(q) {
+                quote_chip(f, q.text, q.source, mut v)
+            }
+            let _ = text_box(mut v, s.text, f, TextSpec {
+                key: COMPOSER_BOX,
+                slot: COMPOSER_SLOT,
+                placeholder: placeholder(s, d),
+                submit_on_enter: true,
+                on_submit: [Msg.Composer(.Submit)],
+                on_escape: [Msg.Composer(.Escape)],
+                on_up: [Msg.Composer(.Recall)],
+                on_change: [Msg.Composer(.Changed)],
+            }, .Fill, if hero { COMPOSER_MIN_HERO } else { COMPOSER_MIN }, COMPOSER_MAX)
+            v.row("tools", ui.Box { h: .Fixed(28.0), align: .Center, gap: 4.0 }) { mut v =>
+                let menu_open = s.composer.menu == .Some(ACTIONS_MENU)
+                icon_btn(mut v, "actions", .Plus, 15.0, l, IconState.on_if(menu_open), Msg.Composer(if menu_open { .CloseMenu } else { .OpenMenu(ACTIONS_MENU) }))
+                model_pill(s, f, mut v)
+                v.space()
+                v.text("hint", TOOLS_HINT, v.style(type_of(l.muted, 11.0, .Regular)))
+                v.spacer("gap", .Fixed(2.0), .Fixed(1.0))
+                send_button(s, f, mut v)
+            }
+        }
+    }
+}
+
+/// What the box says while it is empty.
+pub fn placeholder(s: Screen, d: mint.app.ClassData) -> str {
+    let mode = d.meta.class_mode()
+    if mode == .Quick && d.state.quick_course.is_none() {
+        return "Describe what you want to learn, and how much you already know…"
+    }
+    let empty = if s.app.open_thread() is .Some(t) { t.messages.is_empty() } else { true }
+    if !empty {
+        return "Reply… (/ for tools)"
+    }
+    if mode == .Course && d.meta.stage == .Intake {
+        return "What do you want to learn from this?"
+    }
+    if mode == .Simple { "Ask anything about this material, or type / for tools" } else { "Ask anything, or type / for tools" }
+}
+
+/// Send, or Stop while the tutor answers (`.send-btn`).
+priv fn send_button(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    let l = f.look
+    let busy = s.app.open_chat_busy()
+    let ready = !busy && (!s.app.draft().trim().is_empty() || s.app.quote().is_some())
+    let live = busy || ready
+    let st = v.style(ui.Style {
+        bg: .Some(if live { l.primary } else { l.surface_3 }),
+        hover_bg: .Some(if live { l.primary_hover } else { l.surface_3 }),
+        pressed_bg: .Some(if live { l.primary_hover } else { l.surface_3 }),
+        radius: RADIUS,
+        shadow_dy: if live { 1.0 } else { 0.0 },
+        shadow_alpha: if live { 0.25 } else { 0.0 },
+    })
+    let key = if busy { "stop" } else { "send" }
+    v.row(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        if busy {
+            v.on_click(Msg.App(.Stop))
+            icon(mut v, "icon", .Stop, 11.0, l.primary_fg)
+        } else {
+            if ready {
+                v.on_click(Msg.Composer(.Submit))
+            }
+            icon(mut v, "icon", .ArrowUp, 14.0, if ready { l.primary_fg } else { l.muted })
+        }
+    }
+}
+
+/// The passage attached to the next message (`.composer-quote`).
+priv fn quote_chip(f: Frame, text: str, source: str, mut v: ui.View<Msg>) {
+    let l = f.look
+    let st = v.style(ui.Style { bg: .Some(l.surface_2), border_w: 1.0, border: .Some(l.border), radius: RADIUS, pad: ui.Insets { left: 10.0, top: 7.0, right: 6.0, bottom: 7.0 } })
+    v.row("quote", ui.Box { align: .Start, gap: 8.0, style: st }) { mut v =>
+        v.col("mark", ui.Box { w: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v =>
+            icon(mut v, "icon", .Quote, 13.0, l.muted)
+        }
+        v.col("text", ui.Box { gap: 1.0 }) { mut v =>
+            line_text(mut v, "quote", text.replace("\n", " "), type_of(l.fg, 12.5, .Regular), 600.0)
+            if !source.is_empty() {
+                line_text(mut v, "source", source, type_of(l.muted, 11.5, .Regular), 600.0)
+            }
+        }
+        icon_btn_sized(mut v, "clear", .X, 12.0, 22.0, l, .Ready, Msg.App(.Threads(.ClearQuote)))
+    }
+}
+
+/// The slash list over the box (`.slash-menu`): a row per tool, the highlighted one filled.
+priv fn slash_list(s: Screen, f: Frame, shown: [Slash], width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let st = v.style(l.float_shadow(ui.Style { bg: .Some(l.surface), border_w: 1.0, border: .Some(l.border_strong), radius: 10.0, pad: ui.Insets.all(4.0) }))
+    let on = std.num.min(s.composer.slash ?? 0, shown.len() - 1)
+    v.col("slash", ui.Box { w: .Fixed(width), style: st }) { mut v =>
+        for i in 0..shown.len() {
+            let t = shown[i].clone()
+            v.row_ix(i, ui.Box { h: .Fixed(30.0), align: .Center }) { mut v =>
+                let row = v.style(ui.Style {
+                    bg: .Some(if i == on { l.surface_3 } else { ui.Color.clear() }),
+                    hover_bg: .Some(l.surface_3),
+                    pressed_bg: .Some(ui.Color.over_srgb(l.surface_3, l.fg, 0.05)),
+                    radius: RADIUS_SM,
+                    pad: ui.Insets.xy(8.0, 0.0),
+                })
+                v.row("run", ui.Box { h: .Fill, align: .Center, gap: 8.0, style: row }) { mut v =>
+                    v.on_click(Msg.Composer(.Complete(t.command)))
+                    icon(mut v, "icon", t.icon, 13.0, l.fg_2)
+                    v.text("name", t.name, v.style(type_of(l.fg, 12.5, .Semibold)))
+                    v.text("args", t.args, v.style(type_of(l.muted, 12.5, .Regular)))
+                    v.space()
+                    line_text(mut v, "hint", t.hint, type_of(l.muted, 12.5, .Regular), std.num.max(80.0, width - 260.0))
+                }
+            }
+        }
+    }
+}
+
+/// Where the composer's menus open: their left edge from the chat body's left, `w` wide, just
+/// above the box.
+priv fn menu_at(s: Screen, f: Frame, x_in_box: f32, w: f32, mut v: ui.View<Msg>) -> MenuAt {
+    let vp = v.vp()
+    let left = chat_left(s, vp.w)
+    let pane = chat_right(s, vp.w) - left
+    let col = chat_column_width(pane)
+    let x = (pane - col) / 2.0 + x_in_box
+    MenuAt { x, y: 6.0, w, up: true, gap: 2.0, pad: 4.0 }
+}
+
+/// The actions menu over the "+" button (`.menu.up`): materials, links and the tools.
+pub fn actions_menu(s: Screen, f: Frame, d: mint.app.ClassData, mut v: ui.View<Msg>) {
+    if s.composer.menu != .Some(ACTIONS_MENU) {
+        return
+    }
+    let l = f.look
+    let busy = s.app.open_chat_busy()
+    let mode = d.meta.class_mode()
+    let at = menu_at(s, f, 12.0, 220.0, mut v)
+    menu_layer(mut v, "actions-menu", at, l, Msg.Composer(.CloseMenu)) { mut v =>
+        // Files and links are added in the Sources tab, where the importers live.
+        menu_item(mut v, "add-materials", .Some(.Upload), "Add materials…", l, .Plain, true, Msg.Composer(.Run(.SetPanelTab(.Sources))))
+        if mode != .Quick {
+            menu_item(mut v, "add-links", .Some(.Link), "Add links…", l, .Plain, true, Msg.Composer(.Run(.SetPanelTab(.Sources))))
+        }
+        if mode == .Course {
+            menu_item(mut v, "lesson", .Some(.Lesson), "Start the next lesson", l, .Plain, !busy, Msg.Composer(.Action("/lesson")))
+        }
+        menu_item(mut v, "quiz", .Some(.Quiz), "Quiz me", l, .Plain, !busy, Msg.Composer(.Action("/quiz")))
+        menu_item(mut v, "code", .Some(.Code), "Code exercise", l, .Plain, !busy, Msg.Composer(.Action("/code")))
+        menu_item(mut v, "diagram", .Some(.Diagram), "Diagram…", l, .Plain, true, Msg.Composer(.Action("/diagram ")))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Where the chat sits across the window
+// ---------------------------------------------------------------------------------------------
+
+/// The chat column's widest (`.chat-col`), and its side padding.
+pub const CHAT_COL_MAX: f32 = 780.0
+pub const CHAT_COL_PAD: f32 = 24.0
+
+/// The chat pane's left edge in a window `vp_w` wide.
+pub fn chat_left(s: Screen, vp_w: f32) -> f32 {
+    let left = workspace_left(s)
+    if panel_shown(s) && s.app.prefs.swapped { left + panel_width(s, vp_w) + 1.0 } else { left }
+}
+
+/// The width of the column the chat's messages and box share, in a pane `pane` wide.
+pub fn chat_column_width(pane: f32) -> f32 {
+    std.num.max(120.0, std.num.min(pane, CHAT_COL_MAX) - 2.0 * CHAT_COL_PAD)
+}
+
+/// The column width of the chat drawn in `v`.
+pub fn chat_width(s: Screen, mut v: ui.View<Msg>) -> f32 {
+    let vp = v.vp()
+    chat_column_width(chat_right(s, vp.w) - chat_left(s, vp.w))
 }

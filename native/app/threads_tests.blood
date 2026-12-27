@@ -1,0 +1,246 @@
+namespace mint.app
+
+// The help ladder, side chats, quotes and Try again, run through `Driver` on the Demo runtime.
+
+/// The open chat's tutor messages.
+priv fn threads_replies(d: Driver) -> Vec<mint.model.ThreadMessage> {
+    let out: Vec<mint.model.ThreadMessage> = []
+    if d.state.open_thread() is .Some(t) {
+        for m in t.messages {
+            if m.role == .Tutor {
+                out.push(m.clone())
+            }
+        }
+    }
+    out
+}
+
+/// A source anchor on the fixture's first paragraph.
+priv fn threads_passage(d: Driver) -> mint.model.Anchor {
+    let c = class_of(d)
+    let doc = c.materials[0].doc.clone()
+    let sec = doc.sections[1].clone()
+    let block = sec.blocks[1].clone()
+    mint.model.Anchor.Source {
+        source_id: doc.meta.id.clone(),
+        section_label: sec.label.clone(),
+        ranges: [mint.model.TextRange { block_id: block.id.clone(), start: 0, end: 20 }],
+        quote: "  Most vectors   change direction when a matrix multiplies them.",
+    }
+}
+
+test "quotes travel as a blockquote with their source, and split back apart" {
+    let text = quote_message("  the first line\nthe second  \n", " Primer · p. 1 ", " Why? ")
+    assert text == "> the first line\n> the second\n> — Primer · p. 1\n\nWhy?"
+    let q = split_quoted(text)
+    assert q.quote == .Some("the first line\nthe second") && q.source == .Some("Primer · p. 1") && q.body == "Why?"
+    assert split_quoted("plain") == Quoted { quote: .None, source: .None, body: "plain" }
+    assert title_text("> only a passage") == "only a passage"
+    assert title_text("> a passage\n\n  What   is it? ") == "What is it?"
+    assert anchor_title(mint.model.Anchor.Diagram { explorable_id: "e", element_id: "v", label: "vector" }, "Why?") == "vector"
+    assert anchor_title(mint.model.Anchor.Message { thread_id: "t", message_id: "m", quote: "y".repeat(80) }, "Why?") == "${"y".repeat(67)}…"
+}
+
+test "slash commands take any case, end at the first non-word character, and include code and diagram" {
+    assert slash_command("/Code  vectors js") == .Some((mint.model.ChatCommand.Code, "vectors js"))
+    assert slash_command("/diagram\nhow a matrix stretches") == .Some((mint.model.ChatCommand.Diagram, "how a matrix stretches"))
+    assert slash_command("  /plan") == .Some((mint.model.ChatCommand.Plan, ""))
+    assert slash_command("/quiz: eigenvalues") == .Some((mint.model.ChatCommand.Quiz, ": eigenvalues"))
+    assert slash_command("/unknown") == .None
+}
+
+test "each independence level starts the ladder where the Electron app does" {
+    assert mint.learning.level_default_rung(0) == 3 && mint.learning.level_default_rung(1) == 2 && mint.learning.level_default_rung(2) == 1 && mint.learning.level_default_rung(3) == 1
+}
+
+test "Teach answers every question in full and logs no help" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        d.send(.NewChat)
+        d.send(.Send("What does the eigenvalue measure?"))
+        let reply = last_message(d)
+        assert reply.rung == .Some(4) && reply.text.starts_with("Here is the full explanation.")
+        assert class_of(d).state.help_events.is_empty()
+        assert !d.state.can_more_help(d.state.open_thread() ?? stopped_thread())
+    }
+}
+
+test "Coach starts at the pointer for a learner who needs help, More help climbs to the full explanation, then stops" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        d.send(.SetTutorStyle(.Coach))
+        let start = class_of(d).independence.default_rung
+        d.send(.NewChat)
+        d.hold_model = true
+        d.send(.Send("What does the eigenvalue measure?"))
+        let job = d.state.jobs[0].clone()
+        assert job.request.purpose == "tutor-rung-$start" && job.request.effort == .Low
+        d.release()
+        assert last_message(d).rung == .Some(start)
+        let thread_id = d.state.open_thread_id.clone() ?? ""
+        let events = class_of(d).state.help_events.clone()
+        assert events.len() == 1 && events[0].rung == start && events[0].default_rung == start && !events[0].escalated && events[0].thread_id == thread_id
+        // One rung per press, each logged as asked for.
+        for _ in start..4 {
+            assert d.state.can_more_help(d.state.open_thread() ?? stopped_thread())
+            d.send(.Threads(.MoreHelp { thread_id: thread_id.clone() }))
+        }
+        let replies = threads_replies(d)
+        assert replies[replies.len() - 1].rung == .Some(4)
+        assert replies[replies.len() - 1].text.starts_with("Here is the full explanation.")
+        let after = class_of(d).state.help_events.clone()
+        assert after.len() == 1 + (4 - start).to_u64()
+        assert after[after.len() - 1].escalated && after[after.len() - 1].rung == 4
+        assert !d.state.can_more_help(d.state.open_thread() ?? stopped_thread())
+        d.send(.Threads(.MoreHelp { thread_id: thread_id.clone() }))
+        assert d.state.toasts.any { t => t.text == FULL_EXPLANATION_MESSAGE }
+        // A new question starts at the bottom of the ladder again.
+        d.send(.Send("And the eigenvector?"))
+        assert last_message(d).rung == .Some(start)
+    }
+}
+
+test "Coach does not climb in a Simple class: it explains" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        d.send(.SetTutorStyle(.Coach))
+        let i = d.state.open_class_index() ?? 0
+        d.state.loaded[i].meta.mode = .Some(.Simple)
+        assert start_rung(d.state, d.state.loaded[i]) == StartRung { rung: 4, default_rung: d.state.loaded[i].independence.default_rung, ladder: false }
+        d.send(.NewChat)
+        d.send(.Send("/lesson"))
+        assert d.state.toasts.any { t => t.text == course_only_message(.Simple) }
+        d.send(.Send("/plan"))
+        assert d.state.open_thread_id.is_none()
+    }
+}
+
+test "a passage quoted into the composer goes at the top of the message, or is a tool's focus" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        d.send(.NewChat)
+        d.send(.Threads(.Quote { text: "they stay on the same line", source: "Primer · p. 1" }))
+        assert d.state.quote().map({ move q => q.text }) == .Some("they stay on the same line")
+        // Nothing typed: the passage asks for help with itself.
+        d.send(.Threads(.SendDraft))
+        let t = d.state.open_thread() ?? stopped_thread()
+        assert t.messages[0].text == "> they stay on the same line\n> — Primer · p. 1\n\n$QUOTE_QUESTION"
+        assert t.title == QUOTE_QUESTION
+        assert d.state.quote().is_none()
+        d.send(.Threads(.Quote { text: "the eigenvalue", source: "Tutor" }))
+        d.hold_model = true
+        d.send(.Send("/quiz"))
+        assert d.state.jobs[0].purpose is .Quiz { focus, .. } && focus == "\"the eigenvalue\""
+        d.release()
+    }
+}
+
+test "Try again puts the question a failed reply answered back in the box, with its quote" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        d.send(.NewChat)
+        d.send(.Threads(.Quote { text: "A x equals lambda x", source: "Primer" }))
+        d.hold_model = true
+        d.send(.Send("Why is x not zero?"))
+        let job_id = d.state.jobs[0].id.clone()
+        d.send(.JobFailed { job_id, error: mint.agent.AgentError { kind: .Unavailable, message: "The service is busy." } })
+        d.release()
+        let failed = last_message(d)
+        assert failed.error == .Some(true) && failed.text == "Sorry, I could not answer: The service is busy."
+        assert d.state.draft() == ""
+        d.send(.Threads(.Retry { message_id: failed.id.clone() }))
+        assert d.state.draft() == "Why is x not zero?"
+        assert d.state.quote() == .Some(ComposerQuote { key: chat_draft_key(class_of(d).meta.id, d.state.open_thread_id), text: "A x equals lambda x", source: "Primer" })
+    }
+}
+
+test "a side chat on a passage reads its surroundings, takes its title from the quote, and keeps the main chat open" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        let main = d.state.open_thread_id.clone()
+        let anchor = threads_passage(d)
+        d.hold_model = true
+        d.send(.Threads(.Ask { anchor: anchor.clone(), message: "Why only those?" }))
+        assert d.state.open_thread_id == main
+        let .Some(side_id) = d.state.threads.asked.clone() else {
+            assert false
+            return
+        }
+        let side = class_of(d).state.threads.find({ t => t.id == side_id }) ?? stopped_thread()
+        assert side.title == "Most vectors change direction when a matrix multiplies them."
+        assert side.anchor is .Source { quote, .. } && quote.starts_with("  Most vectors")
+        let prompt = d.state.jobs[0].request.prompt.clone()
+        assert prompt.contains("The learner highlighted this passage in source")
+        // Three blocks before and after the highlight, each with its id.
+        let c = class_of(d)
+        let sec = c.materials[0].doc.sections[1].clone()
+        assert prompt.contains("${sec.blocks[0].text}  ^${sec.blocks[0].id}")
+        d.release()
+        let answered = class_of(d).state.threads.find({ t => t.id == side_id }) ?? stopped_thread()
+        assert answered.messages.len() == 2 && answered.messages[1].role == .Tutor
+        // A follow-up stays in the side chat.
+        d.send(.Threads(.SendIn { thread_id: side_id.clone(), message: "And the rest?" }))
+        let followed = class_of(d).state.threads.find({ t => t.id == side_id }) ?? stopped_thread()
+        assert followed.messages.len() == 4
+        // A selection that is not in the source is refused.
+        d.send(.Threads(.Ask { anchor: mint.model.Anchor.Source { source_id: "nope", section_label: "x", ranges: [], quote: "x" }, message: "Hm?" }))
+        assert d.state.toasts.any { t => t.text == NOT_LOCATED_MESSAGE }
+    }
+}
+
+test "a follow-up on a reply inside a reply's side chat stays in that chat, quoting the reply" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        d.send(.NewChat)
+        d.send(.Send("What does the eigenvalue measure?"))
+        let main_id = d.state.open_thread_id.clone() ?? ""
+        let reply = last_message(d)
+        d.send(.Threads(.Ask { anchor: mint.model.Anchor.Message { thread_id: main_id.clone(), message_id: reply.id.clone(), quote: "the full explanation" }, message: "What is full?" }))
+        let side_id = d.state.threads.asked.clone() ?? ""
+        let side = class_of(d).state.threads.find({ t => t.id == side_id }) ?? stopped_thread()
+        assert side.anchor is .Message { .. } && side.title == "the full explanation"
+        let before = class_of(d).state.threads.len()
+        let side_reply = side.messages[1].clone()
+        d.send(.Threads(.Ask { anchor: mint.model.Anchor.Message { thread_id: side_id.clone(), message_id: side_reply.id.clone(), quote: "a relationship" }, message: "Which one?" }))
+        assert class_of(d).state.threads.len() == before
+        assert d.state.threads.asked == .Some(side_id.clone())
+        let nested = class_of(d).state.threads.find({ t => t.id == side_id }) ?? stopped_thread()
+        assert nested.messages[2].text == "> a relationship\n\nWhich one?"
+    }
+}
+
+test "a new chat's draft moves to the chat it becomes" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        planned_class(mut d)
+        d.send(.NewChat)
+        d.send(.SetDraft("/quiz"))
+        d.send(.Threads(.SendDraft))
+        assert d.state.open_thread_id.is_some()
+        assert d.state.draft() == ""
+        assert !d.state.prefs.drafts.contains(chat_draft_key(class_of(d).meta.id, .None))
+    }
+}

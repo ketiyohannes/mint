@@ -1,0 +1,396 @@
+namespace mint.sources
+
+// Web pages and HTML files. Readability finds the article; when it cannot, the whole body is
+// walked without the page chrome. Either way the walk turns the tree into sections: every
+// h1/h2 starts one, h3-h6 become heading blocks, and lists, quotes, code and tables keep their
+// shape.
+
+priv const NO_PAGE_TEXT_MESSAGE: str = "Could not find any readable text on this page."
+priv const NO_PAGE_TEXT_HINT: str = " If it needs you to sign in, or fills in as it loads, open it in the Browser tab and add it from there."
+
+/// Elements whose content is never reading material.
+priv fn is_skip_tag(tag: str) -> bool {
+    match tag {
+        "script" | "style" | "noscript" | "template" | "svg" | "canvas" | "iframe" | "object" | "embed" | "button"
+            | "input" | "select" | "textarea" | "form" | "math" | "video" | "audio" | "picture" | "img" | "head" => true,
+        _ => false,
+    }
+}
+
+/// Page chrome, skipped only in the fallback walk (Readability already removes it).
+priv fn is_chrome_tag(tag: str) -> bool {
+    match tag {
+        "nav" | "aside" | "header" | "footer" | "menu" => true,
+        _ => false,
+    }
+}
+
+/// Elements that start a new block; everything else is inline text.
+priv fn is_block_tag(tag: str) -> bool {
+    match tag {
+        "address" | "article" | "aside" | "blockquote" | "details" | "dialog" | "dd" | "div" | "dl" | "dt"
+            | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+            | "header" | "hgroup" | "hr" | "li" | "main" | "menu" | "nav" | "ol" | "p" | "pre" | "section"
+            | "summary" | "table" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th" | "caption" | "ul" | "body"
+            | "center" => true,
+        _ => false,
+    }
+}
+
+priv fn is_block_element(d: Dom, id: u64) -> bool {
+    d.is_element(id) && is_block_tag(d.nodes[id].tag)
+}
+
+/// Visible text of an inline subtree; `<br>` becomes a space so words do not run together.
+priv fn inline_text(d: Dom, id: u64) -> str {
+    if d.is_text(id) { return d.nodes[id].text.clone() }
+    let tag = d.tag_of(id)
+    if tag == "br" { return " " }
+    if is_skip_tag(tag) { return "" }
+    let out = ""
+    for c in d.child_ids(id) { out.push(inline_text(d, c)) }
+    out
+}
+
+priv fn has_block_child(d: Dom, id: u64) -> bool {
+    for c in d.element_children(id) {
+        if is_block_tag(d.nodes[c].tag) { return true }
+    }
+    false
+}
+
+priv struct HtmlWalk {
+    pub sections: Vec<RawSection> = [],
+    pub preamble: Vec<RawBlock> = [],
+    /// Skip nav, aside, header and footer: the fallback walk, without Readability.
+    pub skip_chrome: bool,
+}
+
+priv fn HtmlWalk.push(mut w: HtmlWalk, kind: mint.model.BlockType, text: str, level: Option<u8>) {
+    if collapse_whitespace(text).is_empty() { return }
+    let block = RawBlock { kind, text: text.clone(), level }
+    let n = w.sections.len()
+    if n > 0 { w.sections[n - 1].blocks.push(block) } else { w.preamble.push(block) }
+}
+
+priv fn HtmlWalk.start_section(mut w: HtmlWalk, heading: str) {
+    let text = collapse_whitespace(heading)
+    if text.is_empty() { return }
+    let label = truncate_label(text)
+    let title: Option<str> = if label != text { .Some(text) } else { .None }
+    w.sections.push(RawSection { label, title, blocks: [] })
+}
+
+/// A list item's own text, then the lists nested in it, in order.
+priv fn HtmlWalk.list_item(mut w: HtmlWalk, d: Dom, item: u64) {
+    let own = ""
+    let nested: Vec<u64> = []
+    for c in d.child_ids(item) {
+        if !d.is_element(c) {
+            own.push(inline_text(d, c))
+            continue
+        }
+        let tag = d.tag_of(c)
+        if tag == "ul" || tag == "ol" {
+            nested.push(c)
+        } else if is_block_tag(tag) && tag != "p" && tag != "div" {
+            // Rare: code or a quote inside a list item. The text so far, then the block.
+            w.push(.ListItem, own, .None)
+            own = ""
+            w.walk(d, c)
+        } else {
+            own.push(" ${inline_text(d, c)} ")
+        }
+    }
+    w.push(.ListItem, own, .None)
+    for list in nested { w.list(d, list) }
+}
+
+priv fn HtmlWalk.list(mut w: HtmlWalk, d: Dom, list: u64) {
+    for item in d.element_children(list) {
+        if d.is(item, "li") { w.list_item(d, item) } else { w.walk(d, item) }
+    }
+}
+
+/// The caption, then one paragraph per row with the cells joined by " | ".
+priv fn HtmlWalk.table(mut w: HtmlWalk, d: Dom, table: u64) {
+    if d.first_tag(table, "caption") is .Some(caption) { w.push(.Paragraph, inline_text(d, caption), .None) }
+    for row in d.find_all(table, ["tr"]) {
+        let cells: Vec<str> = []
+        for cell in d.element_children(row) {
+            if !d.is(cell, "td") && !d.is(cell, "th") { continue }
+            let text = collapse_whitespace(inline_text(d, cell))
+            if !text.is_empty() { cells.push(text) }
+        }
+        if !cells.is_empty() { w.push(.Paragraph, std.text.join(cells, " | "), .None) }
+    }
+}
+
+/// One quote block per paragraph-like child; inline runs between them are quotes of their own.
+priv fn HtmlWalk.quote(mut w: HtmlWalk, d: Dom, quote: u64) {
+    if !has_block_child(d, quote) {
+        w.push(.Quote, inline_text(d, quote), .None)
+        return
+    }
+    let inline = ""
+    for c in d.child_ids(quote) {
+        if is_block_element(d, c) {
+            w.push(.Quote, inline, .None)
+            inline = ""
+            let text = if has_block_child(d, c) { d.text_content(c) } else { inline_text(d, c) }
+            w.push(.Quote, text, .None)
+        } else {
+            inline.push(inline_text(d, c))
+        }
+    }
+    w.push(.Quote, inline, .None)
+}
+
+/// A generic container: inline runs become paragraphs and block children are walked.
+priv fn HtmlWalk.children(mut w: HtmlWalk, d: Dom, id: u64) {
+    let inline = ""
+    for c in d.child_ids(id) {
+        if is_block_element(d, c) {
+            w.push(.Paragraph, inline, .None)
+            inline = ""
+            w.walk(d, c)
+        } else {
+            inline.push(inline_text(d, c))
+        }
+    }
+    w.push(.Paragraph, inline, .None)
+}
+
+priv fn HtmlWalk.walk(mut w: HtmlWalk, d: Dom, id: u64) {
+    if !d.is_element(id) { return }
+    let tag = d.tag_of(id)
+    if is_skip_tag(tag) { return }
+    if w.skip_chrome && is_chrome_tag(tag) { return }
+    if d.has_attr(id, "hidden") || d.attr(id, "aria-hidden") == .Some("true") { return }
+    match tag {
+        "h1" | "h2" => w.start_section(inline_text(d, id)),
+        "h3" | "h4" | "h5" | "h6" => {
+            let level: u8 = tag.byte(1) - '0'
+            w.push(.Heading, inline_text(d, id), .Some(level))
+        },
+        "p" | "figcaption" | "dt" | "dd" | "summary" | "caption" => {
+            if has_block_child(d, id) { w.children(d, id) } else { w.push(.Paragraph, inline_text(d, id), .None) }
+        },
+        "ul" | "ol" | "menu" => w.list(d, id),
+        "li" => w.list_item(d, id),
+        "blockquote" => w.quote(d, id),
+        "pre" => w.push(.Code, d.text_content(id), .None),
+        "table" => w.table(d, id),
+        "hr" => {},
+        _ => w.children(d, id),
+    }
+}
+
+/// Walks HTML in document order into sections. Every h1/h2 starts a section (label = heading
+/// text, cut short); h3-h6 become heading blocks. Content before the first h1/h2 goes in
+/// "Introduction", and a document with no h1/h2 at all is split into "Part N" sections.
+priv fn html_to_raw_sections(d: Dom, root: u64, skip_chrome: bool) -> Vec<RawSection> {
+    let w = HtmlWalk { skip_chrome }
+    w.walk(d, root)
+    if w.sections.is_empty() { return chunk_into_parts(w.preamble, 30) }
+    if w.preamble.is_empty() { return w.sections }
+    let out: Vec<RawSection> = [RawSection { label: "Introduction", blocks: w.preamble }]
+    for s in move w.sections { out.push(s) }
+    out
+}
+
+/// Drops elements that are page chrome by definition. Readability scores content by heuristics
+/// and can keep a nav bar on a short page, so the landmarks go first. header, footer and aside
+/// inside an article stay: article headers hold the title, and asides may be callouts.
+priv fn remove_page_chrome(mut d: Dom) {
+    for e in d.descendants(DOCUMENT_NODE) {
+        let role = d.attr(e, "role") ?? ""
+        if d.is(e, "nav") || role == "navigation" || role == "banner" || role == "contentinfo" || role == "search" { d.detach(e) }
+    }
+    for e in d.find_all(DOCUMENT_NODE, ["header", "footer", "aside"]) {
+        if !inside_main_content(d, e) { d.detach(e) }
+    }
+}
+
+/// `el.closest('article, main, [role="main"]')` found something.
+priv fn inside_main_content(d: Dom, id: u64) -> bool {
+    let at: Option<u64> = .Some(id)
+    while at is .Some(n) {
+        if d.is(n, "article") || d.is(n, "main") || (d.is_element(n) && d.attr(n, "role") == .Some("main")) { return true }
+        at = d.parent_of(n)
+    }
+    false
+}
+
+@derive(std.Eq, Show)
+priv struct ParsedArticle {
+    pub title: str,
+    pub byline: str,
+    pub sections: Vec<RawSection>,
+}
+
+priv fn has_blocks(sections: [RawSection]) -> bool {
+    for s in sections {
+        if !s.blocks.is_empty() { return true }
+    }
+    false
+}
+
+/// Readability's article, or `.None` when it finds none or nothing in it is text.
+priv fn parse_with_readability(html: str) -> Option<ParsedArticle> {
+    let d = parse_html(html)
+    remove_page_chrome(mut d)
+    let .Some(article) = readability_parse(move d) else { return .None }
+    let sections = html_to_raw_sections(article.dom, article.root, false)
+    if !has_blocks(sections) { return .None }
+    .Some(ParsedArticle { title: article.title, byline: article.byline, sections })
+}
+
+/// The fallback: the whole body, minus page chrome.
+priv fn parse_body(html: str) -> ParsedArticle {
+    let d = parse_html(html)
+    let title = d.document_title()
+    if title.is_empty() {
+        if d.first_tag(DOCUMENT_NODE, "h1") is .Some(h1) { title = d.text_content(h1) }
+    }
+    ParsedArticle { title, byline: "", sections: html_to_raw_sections(d, BODY_NODE, true) }
+}
+
+/// `by ` at the start of a byline, in any case, with the space after it.
+priv fn strip_by(author: str) -> str {
+    if author.len() > 2 && (author.byte(0) == 'b' || author.byte(0) == 'B') && (author.byte(1) == 'y' || author.byte(1) == 'Y') && is_space_at(author, 2) {
+        let at: u64 = 2
+        while at < author.len() && is_space_at(author, at) {
+            let (_, len) = char_at(author, at)
+            at += len
+        }
+        return author[at..author.len()].clone()
+    }
+    author.clone()
+}
+
+/// Imports an HTML document: a fetched web page when `url` is set, otherwise a local .html file.
+/// Readability strips navigation, sidebars and ads.
+pub fn import_html(html: str, url: Option<str>, fallback_title: str) -> Parsed fails { ImportError } {
+    let parsed = parse_with_readability(html) ?? parse_body(html)
+    let sections = normalize_sections(parsed.sections)
+    if sections.is_empty() {
+        // A page with no text usually writes itself with scripts, or wants a sign-in first.
+        let hint = if url.is_some() { NO_PAGE_TEXT_HINT } else { "" }
+        fail import_error("$NO_PAGE_TEXT_MESSAGE$hint")
+    }
+    let title = collapse_whitespace(parsed.title)
+    if title.is_empty() { title = collapse_whitespace(fallback_title) }
+    if title.is_empty() { title = "Untitled" }
+    let author = strip_by(collapse_whitespace(parsed.byline))
+    let domain: Option<str> = if url is .Some(u) { .Some(domain_of(u)) } else { .None }
+    Parsed {
+        kind: if url.is_some() { .Web } else { .Html },
+        title,
+        author: if author.is_empty() { .None } else { .Some(author) },
+        url: url.clone(),
+        domain,
+        sections,
+    }
+}
+
+/// Clean HTML (Word documents turned into HTML) into raw sections, without Readability.
+priv fn html_fragment_to_raw_sections(html: str) -> Vec<RawSection> {
+    let d = parse_html(html)
+    html_to_raw_sections(d, BODY_NODE, false)
+}
+
+// ----- Text encodings -----
+
+/// UTF-16 code units to text; unpaired surrogates become U+FFFD.
+priv fn decode_utf16(bytes: [u8], big_endian: bool) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = bytes.len()
+    let pending: u32 = 0
+    while i + 1 < n {
+        let a = bytes[i].to_u32()
+        let b = bytes[i + 1].to_u32()
+        let unit = if big_endian { (a << 8) | b } else { (b << 8) | a }
+        i += 2
+        if unit >= 0xd800 && unit <= 0xdbff {
+            if pending != 0 { out.push("\u{fffd}") }
+            pending = unit
+            continue
+        }
+        if unit >= 0xdc00 && unit <= 0xdfff {
+            if pending != 0 {
+                out.push(std.text.from_scalar(0x10000 + ((pending - 0xd800) << 10) + (unit - 0xdc00)))
+                pending = 0
+            } else {
+                out.push("\u{fffd}")
+            }
+            continue
+        }
+        if pending != 0 {
+            out.push("\u{fffd}")
+            pending = 0
+        }
+        out.push(std.text.from_scalar(unit))
+    }
+    if pending != 0 || i < n { out.push("\u{fffd}") }
+    out
+}
+
+/// Text from bytes in the named encoding, as `TextDecoder` reads it: a byte order mark of the
+/// same encoding is dropped, and an unknown label reads as UTF-8.
+priv fn decode_text(bytes: [u8], charset: str) -> str {
+    let label = lower(trim_space(charset))
+    match label {
+        "iso-8859-1" | "latin1" | "l1" | "iso8859-1" | "iso_8859-1" | "ascii" | "us-ascii" | "windows-1252" | "cp1252"
+            | "x-cp1252" | "cp819" | "ibm819" | "csisolatin1" | "iso-ir-100" => std.text.from_windows_1252(bytes),
+        "utf-16" | "utf-16le" | "unicode" | "ucs-2" | "csunicode" | "iso-10646-ucs-2" | "unicodefeff" => {
+            let skip: u64 = if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xfe { 2 } else { 0 }
+            decode_utf16(bytes[skip..bytes.len()], false)
+        },
+        "utf-16be" | "unicodefffe" => {
+            let skip: u64 = if bytes.len() >= 2 && bytes[0] == 0xfe && bytes[1] == 0xff { 2 } else { 0 }
+            decode_utf16(bytes[skip..bytes.len()], true)
+        },
+        _ => {
+            let skip: u64 = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf { 3 } else { 0 }
+            std.text.from_utf8_lossy(bytes[skip..bytes.len()])
+        },
+    }
+}
+
+/// The charset a `<meta charset>` or `http-equiv` tag names in the first 2048 bytes of a page.
+priv fn sniff_html_charset(bytes: [u8]) -> Option<str> {
+    let head = std.text.from_windows_1252(bytes[0..std.num.min(bytes.len(), 2048)])
+    let at: u64 = 0
+    while at < head.len() {
+        let start = find_ci(head, "<meta", at)
+        if start >= head.len() { return .None }
+        let end = head.find_from(">", start) ?? head.len()
+        let tag = lower(head[start..end].clone())
+        // `[^>]+` is greedy, so the last `charset=` in the tag is the one that counts.
+        let found: Option<str> = .None
+        let from: u64 = 0
+        while from < tag.len() {
+            let .Ok(c) = try tag.find_from("charset", from) else { break }
+            let i = skip_ascii_spaces(tag, c + 7)
+            if i < tag.len() && tag.byte(i) == '=' {
+                i = skip_ascii_spaces(tag, i + 1)
+                if i < tag.len() && (tag.byte(i) == '"' || tag.byte(i) == '\'') { i += 1 }
+                let j = i
+                while j < tag.len() && (is_word_byte(tag.byte(j)) || tag.byte(j) == '-') { j += 1 }
+                if j > i { found = .Some(head[start + i..start + j].clone()) }
+            }
+            from = c + 1
+        }
+        if found.is_some() { return found }
+        at = start + 5
+    }
+    .None
+}
+
+/// An HTML file or page as text: the declared charset, else the one the page names.
+priv fn decode_html(bytes: [u8], charset: Option<str>) -> str {
+    let label = charset ?? sniff_html_charset(bytes) ?? ""
+    decode_text(bytes, label)
+}

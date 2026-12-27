@@ -1,0 +1,1410 @@
+namespace mint.sources
+
+// A port of Mozilla Readability 0.6.0, the version the Electron app runs, over `Dom`. It keeps
+// the parts that decide which text survives: metadata (JSON-LD and meta tags) for the title
+// and byline, the scoring and candidate selection of `_grabArticle`, sibling joining, the
+// clean-up of `_prepArticle`, and the retries with fewer heuristics when too little text is
+// found. Steps that only rewrite attributes or images (lazy images, styles, classes, relative
+// links, nested-div simplification) are left out: the reader never sees what they change.
+
+priv const FLAG_STRIP_UNLIKELYS: u8 = 1
+priv const FLAG_WEIGHT_CLASSES: u8 = 2
+priv const FLAG_CLEAN_CONDITIONALLY: u8 = 4
+priv const ALL_FLAGS: u8 = 7
+
+/// Fewer characters than this in the article and the next attempt drops a heuristic.
+priv const CHAR_THRESHOLD: u64 = 500
+priv const N_TOP_CANDIDATES: u64 = 5
+
+/// What Readability found: the title, the byline and the article element inside `dom`.
+@derive(std.Eq, Show)
+priv struct Article {
+    pub title: str,
+    pub byline: str,
+    pub dom: Dom,
+    pub root: u64,
+}
+
+@derive(std.Eq, Show)
+priv struct Reader {
+    pub flags: u8 = ALL_FLAGS,
+    /// `_articleTitle`.
+    pub title: str = "",
+    /// The byline from metadata; when set, the page is not searched for one.
+    pub meta_byline: str = "",
+    /// `_articleByline`, found in the page.
+    pub byline: str = "",
+}
+
+@derive(std.Eq, Show)
+priv struct Attempt {
+    pub dom: Dom,
+    pub root: u64,
+    pub length: u64,
+}
+
+// ----- Text measures -----
+
+/// `_getInnerText`: the trimmed text, with runs of two or more spaces made one when `normalize`.
+priv fn inner_text(d: Dom, id: u64, normalize: bool) -> str {
+    let t = trim_space(d.text_content(id))
+    if normalize { normalize_spaces(t) } else { t }
+}
+
+priv fn text_length(d: Dom, id: u64) -> u64 {
+    char_count(inner_text(d, id, true))
+}
+
+/// `/\s{2,}/g` replaced with one space; a single white space character stays as it is.
+priv fn normalize_spaces(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let (c, len) = char_at(s, at)
+        if !is_space(c) {
+            out.push(s[at..at + len])
+            at += len
+            continue
+        }
+        let end = at + len
+        let run: u64 = 1
+        while end < s.len() {
+            let (c2, len2) = char_at(s, end)
+            if !is_space(c2) { break }
+            end += len2
+            run += 1
+        }
+        if run >= 2 { out.push(" ") } else { out.push(s[at..end]) }
+        at = end
+    }
+    out
+}
+
+/// `str.split(/\s+/).length`.
+priv fn split_word_count(s: str) -> u64 {
+    let count: u64 = 1
+    let in_space = false
+    let at: u64 = 0
+    while at < s.len() {
+        let (c, len) = char_at(s, at)
+        if is_space(c) {
+            if !in_space { count += 1 }
+            in_space = true
+        } else {
+            in_space = false
+        }
+        at += len
+    }
+    count
+}
+
+/// The comma characters of several scripts, as Readability counts them.
+priv fn is_comma(c: u32) -> bool {
+    c == 0x2c || c == 0x60c || c == 0xfe50 || c == 0xfe10 || c == 0xfe11 || c == 0x2e41 || c == 0x2e34 || c == 0x2e32 || c == 0xff0c
+}
+
+/// `text.split(commas).length`.
+priv fn comma_pieces(s: str) -> u64 {
+    let n: u64 = 1
+    let at: u64 = 0
+    while at < s.len() {
+        let (c, len) = char_at(s, at)
+        if is_comma(c) { n += 1 }
+        at += len
+    }
+    n
+}
+
+/// ASCII words of `s` in lower case: `toLowerCase().split(/\W+/).filter(Boolean)`.
+priv fn word_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_word_byte(b) {
+            word.push(std.text.from_scalar(ascii_lower_byte(b).to_u32()))
+        } else if !word.is_empty() {
+            out.push(word.clone())
+            word = ""
+        }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+/// `_textSimilarity`: 1 when `b` adds no words to `a`, 0 when it shares none.
+priv fn text_similarity(a: str, b: str) -> f64 {
+    let ta = word_tokens(a)
+    let tb = word_tokens(b)
+    if ta.is_empty() || tb.is_empty() { return 0.0 }
+    let unique: Vec<str> = []
+    for t in tb {
+        if !ta.contains(t) { unique.push(t.clone()) }
+    }
+    let distance = std.text.join(unique, " ").len().to_f64() / std.text.join(tb, " ").len().to_f64()
+    1.0 - distance
+}
+
+// ----- The regular expressions, as word lists -----
+
+/// Whether `haystack`, in lower case, contains any of `words`.
+priv fn contains_any(haystack: str, words: [str]) -> bool {
+    for w in words {
+        if haystack.contains(w) { return true }
+    }
+    false
+}
+
+priv fn lower(s: str) -> str {
+    std.text.ascii_lower_str(s).clone()
+}
+
+priv fn is_unlikely_candidate(match_string: str) -> bool {
+    contains_any(lower(match_string), ["-ad-", "ai2html", "banner", "breadcrumbs", "combx", "comment", "community", "cover-wrap", "disqus", "extra", "footer", "gdpr", "header", "legends", "menu", "related", "remark", "replies", "rss", "shoutbox", "sidebar", "skyscraper", "social", "sponsor", "supplemental", "ad-break", "agegate", "pagination", "pager", "popup", "yom-remote"])
+}
+
+priv fn is_maybe_candidate(match_string: str) -> bool {
+    contains_any(lower(match_string), ["and", "article", "body", "column", "content", "main", "shadow"])
+}
+
+priv fn is_positive(s: str) -> bool {
+    contains_any(lower(s), ["article", "body", "content", "entry", "hentry", "h-entry", "main", "page", "pagination", "post", "text", "blog", "story"])
+}
+
+priv fn is_negative(s: str) -> bool {
+    let l = lower(s)
+    if l == "hid" || l.starts_with("hid ") || l.ends_with(" hid") || l.contains(" hid ") { return true }
+    contains_any(l, ["-ad-", "hidden", "banner", "combx", "comment", "com-", "contact", "footer", "gdpr", "masthead", "media", "meta", "outbrain", "promo", "related", "scroll", "share", "shoutbox", "sidebar", "skyscraper", "sponsor", "shopping", "tags", "widget"])
+}
+
+priv fn is_byline_name(match_string: str) -> bool {
+    contains_any(lower(match_string), ["byline", "author", "dateline", "writtenby", "p-author"])
+}
+
+/// `/(\b|_)(share|sharedaddy)(\b|_)/i`.
+priv fn has_share_word(match_string: str) -> bool {
+    let l = lower(match_string)
+    let at: u64 = 0
+    while at < l.len() {
+        let .Ok(found) = try l.find_from("share", at) else { return false }
+        let before_ok = found == 0 || !is_word_byte(l.byte(found - 1)) || l.byte(found - 1) == '_'
+        if before_ok {
+            for word_len in [5u64, 10u64] {
+                let end = found + word_len
+                if end <= l.len() && (word_len == 5 || std.text.matches_at(l, found, "sharedaddy")) {
+                    if end == l.len() || !is_word_byte(l.byte(end)) || l.byte(end) == '_' { return true }
+                }
+            }
+        }
+        at = found + 1
+    }
+    false
+}
+
+/// Readability's allowed-video pattern: an address on a known video host.
+priv fn is_video_address(value: str) -> bool {
+    let l = lower(value)
+    let at: u64 = 0
+    while at < l.len() {
+        let .Ok(found) = try l.find_from("//", at) else { return false }
+        let host = found + 2
+        if std.text.matches_at(l, host, "www.") { host += 4 }
+        for name in ["dailymotion.com", "youtube.com", "youtube-nocookie.com", "player.vimeo.com", "v.qq.com", "archive.org", "upload.wikimedia.org", "player.twitch.tv"] {
+            if std.text.matches_at(l, host, name) { return true }
+        }
+        at = found + 1
+    }
+    false
+}
+
+/// Text that is only an advertising or loading label.
+priv fn is_ad_or_loading(text: str) -> bool {
+    let l = lower(text)
+    let words = ["ad", "advertising", "advertisement", "pub", "publicité", "publicitÉ", "werb", "werbung", "广告", "реклама", "Реклама", "РЕКЛАМА", "anuncio"]
+    for w in words {
+        if l == w { return true }
+    }
+    for w in ["loading", "正在加载", "загрузка", "Загрузка", "ЗАГРУЗКА", "chargement", "cargando"] {
+        if l == w || l == "$w…" || l == "$w..." { return true }
+    }
+    false
+}
+
+// ----- Node tests -----
+
+priv fn class_of(d: Dom, id: u64) -> str {
+    d.attr(id, "class") ?? ""
+}
+
+priv fn id_of(d: Dom, id: u64) -> str {
+    d.attr(id, "id") ?? ""
+}
+
+priv fn is_document(id: u64) -> bool {
+    id == DOCUMENT_NODE
+}
+
+/// Whether an inline style hides the element; the last declaration of a property wins.
+priv fn style_hides(style: str) -> bool {
+    let display = ""
+    let visibility = ""
+    for decl in style.split(";") {
+        let .Ok(colon) = try decl.find(":") else { continue }
+        let prop = lower(trim_space(decl[0..colon].clone()))
+        let value = lower(trim_space(decl[colon + 1..decl.len()].clone()))
+        if value.ends_with("!important") { value = trim_space(value[0..value.len() - 10].clone()) }
+        if prop == "display" { display = value } else if prop == "visibility" { visibility = value }
+    }
+    display == "none" || visibility == "hidden"
+}
+
+priv fn is_probably_visible(d: Dom, id: u64) -> bool {
+    if style_hides(d.attr(id, "style") ?? "") { return false }
+    if d.has_attr(id, "hidden") { return false }
+    if d.attr(id, "aria-hidden") == .Some("true") && !class_of(d, id).contains("fallback-image") { return false }
+    true
+}
+
+priv fn is_valid_byline(d: Dom, id: u64, match_string: str) -> bool {
+    let rel = d.attr(id, "rel") ?? ""
+    let itemprop = d.attr(id, "itemprop") ?? ""
+    let length = char_count(trim_space(d.text_content(id)))
+    (rel == "author" || itemprop.contains("author") || is_byline_name(match_string)) && length > 0 && length < 100
+}
+
+priv fn is_phrasing_tag(tag: str) -> bool {
+    match tag {
+        "abbr" | "audio" | "b" | "bdo" | "br" | "button" | "cite" | "code" | "data" | "datalist" | "dfn" | "em"
+            | "embed" | "i" | "img" | "input" | "kbd" | "label" | "mark" | "math" | "meter" | "noscript"
+            | "object" | "output" | "progress" | "q" | "ruby" | "samp" | "script" | "select" | "small" | "span"
+            | "strong" | "sub" | "sup" | "textarea" | "time" | "var" | "wbr" => true,
+        _ => false,
+    }
+}
+
+priv fn is_phrasing_content(d: Dom, id: u64) -> bool {
+    if d.is_text(id) { return true }
+    let tag = d.tag_of(id)
+    if is_phrasing_tag(tag) { return true }
+    if tag == "a" || tag == "del" || tag == "ins" {
+        for c in d.child_ids(id) {
+            if !is_phrasing_content(d, c) { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn is_whitespace_node(d: Dom, id: u64) -> bool {
+    if d.is_text(id) { return trim_space(d.nodes[id].text).is_empty() }
+    d.is(id, "br")
+}
+
+/// Elements whose presence makes a `div` more than a paragraph.
+priv fn is_div_to_p_block(tag: str) -> bool {
+    match tag {
+        "blockquote" | "dl" | "div" | "img" | "ol" | "p" | "pre" | "table" | "ul" => true,
+        _ => false,
+    }
+}
+
+priv fn has_child_block_element(d: Dom, id: u64) -> bool {
+    for c in d.child_ids(id) {
+        if d.is_element(c) && (is_div_to_p_block(d.nodes[c].tag) || has_child_block_element(d, c)) { return true }
+    }
+    false
+}
+
+/// `_hasSingleTagInsideElement`: exactly one element child, named `tag`, and no text beside it.
+priv fn has_single_tag_inside(d: Dom, id: u64, tag: str) -> bool {
+    let kids = d.element_children(id)
+    if kids.len() != 1 || !d.is(kids[0], tag) { return false }
+    for c in d.child_ids(id) {
+        if d.is_text(c) && ends_with_non_space(d.nodes[c].text) { return false }
+    }
+    true
+}
+
+/// `/\S$/`.
+priv fn ends_with_non_space(s: str) -> bool {
+    if s.is_empty() { return false }
+    !is_space_before(s, s.len())
+}
+
+priv fn is_element_without_content(d: Dom, id: u64) -> bool {
+    if !d.is_element(id) { return false }
+    if !trim_space(d.text_content(id)).is_empty() { return false }
+    let kids = d.element_children(id).len()
+    kids == 0 || kids == d.count_tag(id, "br") + d.count_tag(id, "hr")
+}
+
+/// `_hasAncestorTag`. A `max_depth` of 0 or less searches every ancestor.
+priv fn has_ancestor_tag(d: Dom, id: u64, tag: str, max_depth: i64, data_table_only: bool) -> bool {
+    let depth: i64 = 0
+    let at = id
+    while d.parent_of(at) is .Some(p) {
+        if max_depth > 0 && depth > max_depth { return false }
+        if d.is(p, tag) && (!data_table_only || d.nodes[p].data_table) { return true }
+        at = p
+        depth += 1
+    }
+    false
+}
+
+/// `_getNodeAncestors`: parent first; `max_depth` 0 means all of them.
+priv fn node_ancestors(d: Dom, id: u64, max_depth: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = id
+    while d.parent_of(at) is .Some(p) {
+        out.push(p)
+        if max_depth > 0 && out.len() == max_depth { break }
+        at = p
+    }
+    out
+}
+
+priv fn link_density(d: Dom, id: u64) -> f64 {
+    let total = text_length(d, id)
+    if total == 0 { return 0.0 }
+    let links: f64 = 0.0
+    for a in d.find_all(id, ["a"]) {
+        let href = d.attr(a, "href") ?? ""
+        let coefficient = if href.len() > 1 && href.starts_with("#") { 0.3 } else { 1.0 }
+        links += text_length(d, a).to_f64() * coefficient
+    }
+    links / total.to_f64()
+}
+
+priv fn text_density(d: Dom, id: u64, tags: [str]) -> f64 {
+    let total = text_length(d, id)
+    if total == 0 { return 0.0 }
+    let inside: u64 = 0
+    for c in d.find_all(id, tags) { inside += text_length(d, c) }
+    inside.to_f64() / total.to_f64()
+}
+
+priv fn class_weight(d: Dom, r: Reader, id: u64) -> f64 {
+    if (r.flags & FLAG_WEIGHT_CLASSES) == 0 { return 0.0 }
+    let weight: f64 = 0.0
+    let class = class_of(d, id)
+    if !class.is_empty() {
+        if is_negative(class) { weight -= 25.0 }
+        if is_positive(class) { weight += 25.0 }
+    }
+    let ident = id_of(d, id)
+    if !ident.is_empty() {
+        if is_negative(ident) { weight -= 25.0 }
+        if is_positive(ident) { weight += 25.0 }
+    }
+    weight
+}
+
+// ----- Traversal -----
+
+priv fn next_node(d: Dom, id: u64, skip_self_and_kids: bool) -> Option<u64> {
+    if !skip_self_and_kids {
+        if d.first_element_child(id) is .Some(c) { return .Some(c) }
+    }
+    if d.next_element_sibling(id) is .Some(s) { return .Some(s) }
+    let at = d.parent_of(id)
+    while at is .Some(p) {
+        if d.next_element_sibling(p) is .Some(s) { return .Some(s) }
+        at = d.parent_of(p)
+    }
+    .None
+}
+
+priv fn remove_and_get_next(mut d: Dom, id: u64) -> Option<u64> {
+    let next = next_node(d, id, true)
+    d.detach(id)
+    next
+}
+
+/// `_nextNode`: from `start`, the first element or text with something other than white space.
+priv fn next_significant(d: Dom, start: Option<u64>) -> Option<u64> {
+    let at = start
+    while at is .Some(n) {
+        if d.is_element(n) || !trim_space(d.nodes[n].text).is_empty() { return .Some(n) }
+        at = d.next_sibling(n)
+    }
+    .None
+}
+
+/// `_setNodeTag`. Changing the name in place keeps the node's score, as the original copies it.
+priv fn set_tag(mut d: Dom, id: u64, tag: str) {
+    d.nodes[id].tag = tag.clone()
+}
+
+// ----- Document preparation -----
+
+/// `_replaceBrs`: two or more `<br>` in a row end a paragraph; what follows becomes a `<p>`.
+priv fn replace_brs(mut d: Dom, root: u64) {
+    for br in d.find_all(root, ["br"]) {
+        let next = d.next_sibling(br)
+        let replaced = false
+        while true {
+            next = next_significant(d, next)
+            let .Some(n) = next else { break }
+            if !d.is(n, "br") { break }
+            replaced = true
+            let after = d.next_sibling(n)
+            d.detach(n)
+            next = after
+        }
+        if !replaced { continue }
+        let p = d.new_element("p")
+        d.replace(br, p)
+        let at = d.next_sibling(p)
+        while at is .Some(n) {
+            if d.is(n, "br") {
+                if next_significant(d, d.next_sibling(n)) is .Some(e) {
+                    if d.is(e, "br") { break }
+                }
+            }
+            if !is_phrasing_content(d, n) { break }
+            let sibling = d.next_sibling(n)
+            d.append(p, n)
+            at = sibling
+        }
+        while d.last_child(p) is .Some(last) {
+            if !is_whitespace_node(d, last) { break }
+            d.detach(last)
+        }
+        if d.parent_of(p) is .Some(parent) {
+            if d.is(parent, "p") { set_tag(mut d, parent, "div") }
+        }
+    }
+}
+
+/// Scripts and styles go, runs of `<br>` become paragraphs and `<font>` becomes `<span>`.
+priv fn prep_document(mut d: Dom) {
+    for e in d.find_all(DOCUMENT_NODE, ["script", "noscript"]) { d.detach(e) }
+    for e in d.find_all(DOCUMENT_NODE, ["style"]) { d.detach(e) }
+    replace_brs(mut d, BODY_NODE)
+    for e in d.find_all(DOCUMENT_NODE, ["font"]) { set_tag(mut d, e, "span") }
+}
+
+// ----- Metadata -----
+
+@derive(std.Eq, Show)
+priv struct Metadata {
+    pub title: str = "",
+    pub byline: str = "",
+}
+
+/// `/^Article|...|APIReference$/`: the anchors bind only the first and last names.
+priv fn is_article_type(t: str) -> bool {
+    if t.starts_with("Article") || t.ends_with("APIReference") { return true }
+    contains_any(t, ["AdvertiserContentArticle", "NewsArticle", "AnalysisNewsArticle", "AskPublicNewsArticle", "BackgroundNewsArticle", "OpinionNewsArticle", "ReportageNewsArticle", "ReviewNewsArticle", "Report", "SatiricalArticle", "ScholarlyArticle", "MedicalScholarlyArticle", "SocialMediaPosting", "BlogPosting", "LiveBlogPosting", "DiscussionForumPosting", "TechArticle"])
+}
+
+priv fn is_schema_org(s: str) -> bool {
+    s == "http://schema.org" || s == "https://schema.org" || s == "http://schema.org/" || s == "https://schema.org/"
+}
+
+priv fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(field) = v.get_view(key) else { return .None }
+    field.as_str()
+}
+
+/// The `@type` of an object, which must be text; a list there makes the original give up.
+@derive(std.Eq, Show)
+priv enum TypeField {
+    Missing,
+    Text(str),
+    Other,
+}
+
+priv fn type_field(v: std.json.Value) -> TypeField {
+    let .Some(field) = v.get_view("@type") else { return .Missing }
+    if field.is_null() { return .Missing }
+    if field.as_str() is .Some(s) { return if s.is_empty() { .Missing } else { .Text(s) } }
+    if field.as_bool() == .Some(false) { return .Missing }
+    .Other
+}
+
+/// The first article object in a JSON-LD list, or the reason to give up on this script.
+priv fn find_article(list: std.json.Value) -> Option<std.json.Value> fails { NotFound } {
+    let i: u64 = 0
+    while i < list.len() {
+        let .Some(item) = list.at_view(i) else { break }
+        match type_field(item) {
+            .Text(t) => if is_article_type(t) { return .Some(item.to_owned()) },
+            .Missing => {},
+            .Other => fail NotFound {},
+        }
+        i += 1
+    }
+    .None
+}
+
+/// `_getJSONLD`: title and byline from the first schema.org article in the page's JSON-LD.
+priv fn json_ld(d: Dom) -> Metadata {
+    for script in d.find_all(DOCUMENT_NODE, ["script"]) {
+        if d.attr(script, "type") != .Some("application/ld+json") { continue }
+        if json_ld_script(d, script) is .Some(found) { return found }
+    }
+    Metadata {}
+}
+
+priv fn strip_cdata(s: str) -> str {
+    let t = trim_space(s)
+    if t.starts_with("<![CDATA[") { t = trim_space(t[9..t.len()].clone()) }
+    if t.ends_with("]]>") { t = t[0..t.len() - 3].clone() }
+    t
+}
+
+priv fn json_ld_script(d: Dom, script: u64) -> Option<Metadata> {
+    let .Ok(value) = try std.json.Value.parse(strip_cdata(d.text_content(script))) else { return .None }
+    let parsed = value
+    if parsed.is_array() {
+        let .Ok(found) = try find_article(parsed) else { return .None }
+        let .Some(item) = found else { return .None }
+        parsed = item
+    }
+    if !parsed.is_object() { return .None }
+    let context_ok = if json_str(parsed, "@context") is .Some(c) { is_schema_org(c) } else if parsed.get_view("@context") is .Some(ctx) {
+        if json_str(ctx, "@vocab") is .Some(vocab) { is_schema_org(vocab) } else { false }
+    } else { false }
+    if !context_ok { return .None }
+    if type_field(parsed) == TypeField.Missing {
+        if parsed.get_view("@graph") is .Some(graph) {
+            if graph.is_array() {
+                let .Ok(found) = try find_article(graph) else { return .None }
+                let .Some(item) = found else { return .None }
+                parsed = item
+            }
+        }
+    }
+    let .Text(kind) = type_field(parsed) else { return .None }
+    if !is_article_type(kind) { return .None }
+
+    let meta = Metadata {}
+    let name = json_str(parsed, "name")
+    let headline = json_str(parsed, "headline")
+    if name is .Some(n) && headline is .Some(h) && n != h {
+        // Some sites put their own name in `name`; prefer whichever is close to the page title.
+        let title = article_title(d)
+        let name_matches = text_similarity(n, title) > 0.75
+        let headline_matches = text_similarity(h, title) > 0.75
+        meta.title = if headline_matches && !name_matches { h.clone() } else { n.clone() }
+    } else if name is .Some(n) {
+        meta.title = trim_space(n)
+    } else if headline is .Some(h) {
+        meta.title = trim_space(h)
+    }
+    if parsed.get_view("author") is .Some(author) {
+        if json_str(author, "name") is .Some(n) {
+            meta.byline = trim_space(n)
+        } else if author.is_array() && author.len() > 0 {
+            let first_named = if author.at_view(0) is .Some(first) { json_str(first, "name").is_some() } else { false }
+            if first_named {
+                let names: Vec<str> = []
+                let i: u64 = 0
+                while i < author.len() {
+                    if author.at_view(i) is .Some(a) {
+                        if json_str(a, "name") is .Some(n) { names.push(trim_space(n)) }
+                    }
+                    i += 1
+                }
+                meta.byline = std.text.join(names, ", ")
+            }
+        }
+    }
+    .Some(meta)
+}
+
+/// Readability's title separators: `|`, `-`, `\`, `/`, `>` and `»`.
+priv fn separator_at(s: str, at: u64) -> u64 {
+    let b = s.byte(at)
+    if b == '|' || b == '-' || b == '\\' || b == '/' || b == '>' { return 1 }
+    if std.text.matches_at(s, at, "»") { return 2 }
+    0
+}
+
+/// Byte offsets of each ` X ` where X is a separator, without overlaps.
+priv fn separator_matches(s: str, hierarchical_only: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    while at + 2 < s.len() {
+        if s.byte(at) == ' ' {
+            let len = separator_at(s, at + 1)
+            let hierarchical = len == 2 || (len == 1 && s.byte(at + 1) != '|' && s.byte(at + 1) != '-')
+            if len > 0 && (!hierarchical_only || hierarchical) && at + 1 + len < s.len() && s.byte(at + 1 + len) == ' ' {
+                out.push(at)
+                at += len + 2
+                continue
+            }
+        }
+        at += 1
+    }
+    out
+}
+
+/// `_getArticleTitle`: the document title without the site name around it.
+priv fn article_title(d: Dom) -> str {
+    let orig = trim_space(d.document_title())
+    let cur = orig.clone()
+    let hierarchical = false
+    let separators = separator_matches(cur, false)
+    if !separators.is_empty() {
+        hierarchical = !separator_matches(cur, true).is_empty()
+        cur = orig[0..separators[separators.len() - 1]].clone()
+        if split_word_count(cur) < 3 {
+            // Everything up to and including the first separator character goes.
+            let at: u64 = 0
+            let cut: u64 = 0
+            while at < orig.len() {
+                let len = separator_at(orig, at)
+                if len > 0 {
+                    cut = at + len
+                    break
+                }
+                at += 1
+            }
+            cur = if cut > 0 { orig[cut..orig.len()].clone() } else { orig.clone() }
+        }
+    } else if cur.contains(": ") {
+        let trimmed = trim_space(cur)
+        let matched = false
+        for h in d.find_all(DOCUMENT_NODE, ["h1", "h2"]) {
+            if trim_space(d.text_content(h)) == trimmed { matched = true }
+        }
+        if !matched {
+            let last = cur.rfind(":") ?? 0
+            cur = orig[last + 1..orig.len()].clone()
+            let first = orig.find(":") ?? 0
+            if split_word_count(cur) < 3 {
+                cur = orig[first + 1..orig.len()].clone()
+            } else if split_word_count(orig[0..first].clone()) > 5 {
+                cur = orig.clone()
+            }
+        }
+    } else if char_count(cur) > 150 || char_count(cur) < 15 {
+        let h1s = d.find_all(DOCUMENT_NODE, ["h1"])
+        if h1s.len() == 1 { cur = inner_text(d, h1s[0], true) }
+    }
+    cur = normalize_spaces(trim_space(cur))
+    let count = split_word_count(cur)
+    if count <= 4 {
+        let without = ""
+        let at: u64 = 0
+        while at < orig.len() {
+            let len = separator_at(orig, at)
+            if len > 0 {
+                at += len
+                continue
+            }
+            let (_, clen) = char_at(orig, at)
+            without.push(orig[at..at + clen])
+            at += clen
+        }
+        if !hierarchical || count != split_word_count(without) - 1 { cur = orig.clone() }
+    }
+    cur
+}
+
+/// The five escapes and numeric references, which pages often double-encode in meta tags.
+priv fn unescape_html(s: str) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = s.replace("&quot;", "\"").replace("&amp;", "&").replace("&apos;", "'").replace("&lt;", "<").replace("&gt;", ">")
+    if !out.contains("&#") { return out }
+    let result = ""
+    let at: u64 = 0
+    while at < out.len() {
+        if std.text.matches_at(out, at, "&#") {
+            let j = at + 2
+            let hex = j < out.len() && (out.byte(j) == 'x' || out.byte(j) == 'X')
+            if hex { j += 1 }
+            let start = j
+            let value: u32 = 0
+            while j < out.len() {
+                let .Some(v) = digit_value(out.byte(j), hex) else { break }
+                if value < 0x110000 { value = value * (if hex { 16 } else { 10 }) + v }
+                j += 1
+            }
+            if j > start && j < out.len() && out.byte(j) == ';' {
+                if value == 0 || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) { result.push("\u{fffd}") } else { result.push(std.text.from_scalar(value)) }
+                at = j + 1
+                continue
+            }
+        }
+        let (_, len) = char_at(out, at)
+        result.push(out[at..at + len])
+        at += len
+    }
+    result
+}
+
+/// Skips ASCII spaces from `at`.
+priv fn skip_ascii_spaces(s: str, at: u64) -> u64 {
+    let i = at
+    while i < s.len() && is_html_space(s.byte(i)) { i += 1 }
+    i
+}
+
+/// The first `prefix:name` a meta `property` holds, in lower case without spaces.
+priv fn meta_property_name(property: str) -> Option<str> {
+    let l = lower(property)
+    let prefixes = ["article", "dcterm", "dc", "og", "twitter"]
+    let names = ["author", "creator", "description", "published_time", "title", "site_name"]
+    for start in 0..l.len() {
+        for p in prefixes {
+            if !std.text.matches_at(l, start, p) { continue }
+            let i = skip_ascii_spaces(l, start + p.len())
+            if i >= l.len() || l.byte(i) != ':' { continue }
+            i = skip_ascii_spaces(l, i + 1)
+            for n in names {
+                if std.text.matches_at(l, i, n) { return .Some("$p:$n") }
+            }
+        }
+    }
+    .None
+}
+
+/// A meta `name` Readability reads, normalized: lower case, no spaces, dots as colons.
+priv fn meta_name_key(name: str) -> Option<str> {
+    let l = trim_space(lower(name))
+    let names = ["author", "creator", "pub-date", "description", "title", "site_name"]
+    let matched = false
+    for n in names {
+        if l == n { matched = true }
+    }
+    if !matched {
+        for p in ["dcterm", "dc", "og", "twitter", "parsely", "weibo:article", "weibo:webpage"] {
+            if !l.starts_with(p) { continue }
+            let i = skip_ascii_spaces(l, p.len())
+            if i >= l.len() || (l.byte(i) != '-' && l.byte(i) != '.' && l.byte(i) != ':') { continue }
+            i = skip_ascii_spaces(l, i + 1)
+            let rest = l[i..l.len()].clone()
+            for n in names {
+                if rest == n { matched = true }
+            }
+        }
+    }
+    if !matched { return .None }
+    let key = ""
+    for i in 0..l.len() {
+        let b = l.byte(i)
+        if is_html_space(b) { continue }
+        key.push(if b == '.' { ":" } else { std.text.from_scalar(b.to_u32()) })
+    }
+    .Some(key)
+}
+
+priv fn first_value(values: Map<str, str>, keys: [str]) -> str {
+    for k in keys {
+        if values.lookup(k) is .Some(v) {
+            if !v.is_empty() { return v }
+        }
+    }
+    ""
+}
+
+/// `_getArticleMetadata`: title and byline from JSON-LD, then meta tags, then the page title.
+priv fn article_metadata(d: Dom, jsonld: Metadata) -> Metadata {
+    let values: Map<str, str> = Map.new()
+    for meta in d.find_all(DOCUMENT_NODE, ["meta"]) {
+        let content = d.attr(meta, "content") ?? ""
+        if content.is_empty() { continue }
+        let matched = false
+        if d.attr(meta, "property") is .Some(property) {
+            if meta_property_name(property) is .Some(key) {
+                matched = true
+                values.insert(key, trim_space(content))
+            }
+        }
+        if !matched {
+            if d.attr(meta, "name") is .Some(name) {
+                if meta_name_key(name) is .Some(key) { values.insert(key, trim_space(content)) }
+            }
+        }
+    }
+    let title = if !jsonld.title.is_empty() { jsonld.title.clone() } else {
+        first_value(values, ["dc:title", "dcterm:title", "og:title", "weibo:article:title", "weibo:webpage:title", "title", "twitter:title", "parsely-title"])
+    }
+    if title.is_empty() { title = article_title(d) }
+    let article_author = values.lookup("article:author") ?? ""
+    if (try parse_url(article_author)) is .Ok(_) { article_author = "" }
+    let byline = if !jsonld.byline.is_empty() { jsonld.byline.clone() } else {
+        first_value(values, ["dc:creator", "dcterm:creator", "author", "parsely-author"])
+    }
+    if byline.is_empty() { byline = article_author }
+    Metadata { title: unescape_html(title), byline: unescape_html(byline) }
+}
+
+// ----- Article clean-up -----
+
+priv fn initialize_node(mut d: Dom, r: Reader, id: u64) {
+    let score = match d.nodes[id].tag {
+        "div" => 5.0,
+        "pre" | "td" | "blockquote" => 3.0,
+        "address" | "ol" | "ul" | "dl" | "dd" | "dt" | "li" | "form" => -3.0,
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "th" => -5.0,
+        _ => 0.0,
+    }
+    d.nodes[id].score = .Some(score + class_weight(d, r, id))
+}
+
+priv fn score_of(d: Dom, id: u64) -> f64 {
+    d.nodes[id].score ?? 0.0
+}
+
+/// Whether an embed's attributes, or an object's content, point at a known video host.
+priv fn is_allowed_video(d: Dom, id: u64) -> bool {
+    for a in d.nodes[id].attrs {
+        if is_video_address(a.value) { return true }
+    }
+    if d.is(id, "object") {
+        for e in d.descendants(id) {
+            for a in d.nodes[e].attrs {
+                if is_video_address(a.value) { return true }
+            }
+        }
+        if is_video_address(d.text_content(id)) { return true }
+    }
+    false
+}
+
+/// `_clean`: every `tag` below `root` goes, except embeds of known video hosts.
+priv fn clean_tag(mut d: Dom, root: u64, tag: str) {
+    let embed = tag == "object" || tag == "embed" || tag == "iframe"
+    let found = d.find_all(root, [tag.clone()])
+    let i = found.len()
+    while i > 0 {
+        i -= 1
+        let e = found[i]
+        if d.parent_of(e).is_none() { continue }
+        if embed && is_allowed_video(d, e) { continue }
+        d.detach(e)
+    }
+}
+
+priv fn parse_js_int(s: str) -> u64 {
+    let t = trim_space(s)
+    let value: u64 = 0
+    let i: u64 = 0
+    if i < t.len() && t.byte(i) == '+' { i += 1 }
+    while i < t.len() && t.byte(i) >= '0' && t.byte(i) <= '9' && value < 100000 {
+        value = value * 10 + (t.byte(i) - '0').to_u64()
+        i += 1
+    }
+    value
+}
+
+/// `_markDataTables`: tables that hold data, as opposed to page layout.
+priv fn mark_data_tables(mut d: Dom, root: u64) {
+    for table in d.find_all(root, ["table"]) {
+        d.nodes[table].data_table = is_data_table(d, table)
+    }
+}
+
+priv fn is_data_table(d: Dom, table: u64) -> bool {
+    if d.attr(table, "role") == .Some("presentation") { return false }
+    if d.attr(table, "datatable") == .Some("0") { return false }
+    if !(d.attr(table, "summary") ?? "").is_empty() { return true }
+    if d.first_tag(table, "caption") is .Some(caption) {
+        if !d.child_ids(caption).is_empty() { return true }
+    }
+    if !d.find_all(table, ["col", "colgroup", "tfoot", "thead", "th"]).is_empty() { return true }
+    if d.first_tag(table, "table").is_some() { return false }
+    let rows: u64 = 0
+    let columns: u64 = 0
+    for tr in d.find_all(table, ["tr"]) {
+        let rowspan = parse_js_int(d.attr(tr, "rowspan") ?? "")
+        rows += if rowspan == 0 { 1 } else { rowspan }
+        let in_row: u64 = 0
+        for td in d.find_all(tr, ["td"]) {
+            let colspan = parse_js_int(d.attr(td, "colspan") ?? "")
+            in_row += if colspan == 0 { 1 } else { colspan }
+        }
+        columns = std.num.max(columns, in_row)
+    }
+    if columns == 1 || rows == 1 { return false }
+    if rows >= 10 || columns > 4 { return true }
+    rows * columns > 10
+}
+
+/// `_cleanConditionally`: removes `tag` elements that look like chrome rather than content.
+priv fn clean_conditionally(mut d: Dom, r: Reader, root: u64, tag: str) {
+    if (r.flags & FLAG_CLEAN_CONDITIONALLY) == 0 { return }
+    let found = d.find_all(root, [tag.clone()])
+    let i = found.len()
+    while i > 0 {
+        i -= 1
+        let node = found[i]
+        if d.parent_of(node).is_none() { continue }
+        if should_clean(d, r, node, tag) { d.detach(node) }
+    }
+}
+
+priv fn should_clean(d: Dom, r: Reader, node: u64, tag: str) -> bool {
+    let is_list = tag == "ul" || tag == "ol"
+    if !is_list {
+        let list_length: u64 = 0
+        for list in d.find_all(node, ["ul", "ol"]) { list_length += text_length(d, list) }
+        let own = text_length(d, node)
+        is_list = own > 0 && list_length.to_f64() / own.to_f64() > 0.9
+    }
+    if tag == "table" && d.nodes[node].data_table { return false }
+    if has_ancestor_tag(d, node, "table", -1, true) { return false }
+    if has_ancestor_tag(d, node, "code", 3, false) { return false }
+    for t in d.find_all(node, ["table"]) {
+        if d.nodes[t].data_table { return false }
+    }
+    let weight = class_weight(d, r, node)
+    if weight < 0.0 { return true }
+    let text = inner_text(d, node, true)
+    let commas: u64 = 0
+    for k in 0..text.len() {
+        if text.byte(k) == ',' { commas += 1 }
+    }
+    if commas >= 10 { return false }
+
+    let p = d.count_tag(node, "p")
+    let img = d.count_tag(node, "img")
+    let li_count = d.count_tag(node, "li")
+    let input = d.count_tag(node, "input")
+    let heading_density = text_density(d, node, ["h1", "h2", "h3", "h4", "h5", "h6"])
+    let embed_count: u64 = 0
+    for e in d.find_all(node, ["object", "embed", "iframe"]) {
+        if is_allowed_video(d, e) { return false }
+        embed_count += 1
+    }
+    if is_ad_or_loading(text) { return true }
+    let content_length = char_count(text)
+    let density = link_density(d, node)
+    let textish = text_density(d, node, ["span", "li", "td", "blockquote", "dl", "div", "img", "ol", "p", "pre", "table", "ul"])
+    let figure_child = has_ancestor_tag(d, node, "figure", 3, false)
+
+    let pf = p.to_f64()
+    let imgf = img.to_f64()
+    let remove = false
+    if !figure_child && img > 1 && pf / imgf < 0.5 { remove = true }
+    if !is_list && li_count > p + 100 { remove = true }
+    if input.to_f64() > (pf / 3.0).floor() { remove = true }
+    if !is_list && !figure_child && heading_density < 0.9 && content_length < 25 && (img == 0 || img > 2) && density > 0.0 { remove = true }
+    if !is_list && weight < 25.0 && density > 0.2 { remove = true }
+    if weight >= 25.0 && density > 0.5 { remove = true }
+    if (embed_count == 1 && content_length < 75) || embed_count > 1 { remove = true }
+    if img == 0 && textish == 0.0 { remove = true }
+
+    if is_list && remove {
+        // A list of images may stay, when every item holds one image and nothing more.
+        for child in d.element_children(node) {
+            if d.element_children(child).len() > 1 { return remove }
+        }
+        if img == li_count { return false }
+    }
+    remove
+}
+
+/// `_cleanMatchedNodes` for share widgets: small elements whose class or id says "share".
+priv fn clean_share_nodes(mut d: Dom, top: u64) {
+    let end = next_node(d, top, true)
+    let next = next_node(d, top, false)
+    while next is .Some(n) {
+        if next == end { break }
+        let match_string = "${class_of(d, n)} ${id_of(d, n)}"
+        if has_share_word(match_string) && char_count(d.text_content(n)) < CHAR_THRESHOLD {
+            next = remove_and_get_next(mut d, n)
+        } else {
+            next = next_node(d, n, false)
+        }
+    }
+}
+
+priv fn prep_article(mut d: Dom, r: Reader, article: u64) {
+    mark_data_tables(mut d, article)
+    clean_conditionally(mut d, r, article, "form")
+    clean_conditionally(mut d, r, article, "fieldset")
+    for tag in ["object", "embed", "footer", "link", "aside"] { clean_tag(mut d, article, tag) }
+    for top in d.element_children(article) { clean_share_nodes(mut d, top) }
+    for tag in ["iframe", "input", "textarea", "select", "button"] { clean_tag(mut d, article, tag) }
+
+    // Headings that look like chrome by their class.
+    let headings = d.find_all(article, ["h1", "h2"])
+    let i = headings.len()
+    while i > 0 {
+        i -= 1
+        let h = headings[i]
+        if d.parent_of(h).is_some() && class_weight(d, r, h) < 0.0 { d.detach(h) }
+    }
+
+    clean_conditionally(mut d, r, article, "table")
+    clean_conditionally(mut d, r, article, "ul")
+    clean_conditionally(mut d, r, article, "div")
+
+    // The title is shown on its own, so an h1 in the article becomes an h2.
+    for h in d.find_all(article, ["h1"]) { set_tag(mut d, h, "h2") }
+
+    let paragraphs = d.find_all(article, ["p"])
+    let j = paragraphs.len()
+    while j > 0 {
+        j -= 1
+        let p = paragraphs[j]
+        if d.parent_of(p).is_none() { continue }
+        let media = d.find_all(p, ["img", "embed", "object", "iframe"]).len()
+        if media == 0 && inner_text(d, p, false).is_empty() { d.detach(p) }
+    }
+
+    for br in d.find_all(article, ["br"]) {
+        if next_significant(d, d.next_sibling(br)) is .Some(n) {
+            if d.is(n, "p") { d.detach(br) }
+        }
+    }
+
+    // A table of one cell is just its content.
+    for table in d.find_all(article, ["table"]) {
+        let body = if has_single_tag_inside(d, table, "tbody") { d.first_element_child(table) ?? table } else { table }
+        if !has_single_tag_inside(d, body, "tr") { continue }
+        let row = d.first_element_child(body) ?? body
+        if !has_single_tag_inside(d, row, "td") { continue }
+        let cell = d.first_element_child(row) ?? row
+        let phrasing = true
+        for c in d.child_ids(cell) {
+            if !is_phrasing_content(d, c) { phrasing = false }
+        }
+        set_tag(mut d, cell, if phrasing { "p" } else { "div" })
+        d.replace(table, cell)
+    }
+}
+
+// ----- Finding the article -----
+
+/// Tags whose text is scored.
+priv fn is_scored_tag(tag: str) -> bool {
+    match tag {
+        "section" | "h2" | "h3" | "h4" | "h5" | "h6" | "p" | "td" | "pre" => true,
+        _ => false,
+    }
+}
+
+priv fn is_unlikely_role(role: str) -> bool {
+    match role {
+        "menu" | "menubar" | "complementary" | "navigation" | "alert" | "alertdialog" | "dialog" => true,
+        _ => false,
+    }
+}
+
+/// `_headerDuplicatesTitle`.
+priv fn header_duplicates_title(d: Dom, r: Reader, id: u64) -> bool {
+    if !d.is(id, "h1") && !d.is(id, "h2") { return false }
+    text_similarity(r.title, inner_text(d, id, false)) > 0.75
+}
+
+/// The first walk: drops hidden and unlikely nodes, finds the byline and turns `div`s used as
+/// paragraphs into `p`s. Returns the elements to score.
+priv fn prepare_nodes(mut d: Dom, mut r: Reader) -> Vec<u64> {
+    let to_score: Vec<u64> = []
+    let node: Option<u64> = .Some(HTML_NODE)
+    let remove_title_header = true
+    let strip_unlikely = (r.flags & FLAG_STRIP_UNLIKELYS) != 0
+    while node is .Some(n) {
+        let match_string = "${class_of(d, n)} ${id_of(d, n)}"
+        if !is_probably_visible(d, n) {
+            node = remove_and_get_next(mut d, n)
+            continue
+        }
+        if d.attr(n, "aria-modal") == .Some("true") && d.attr(n, "role") == .Some("dialog") {
+            node = remove_and_get_next(mut d, n)
+            continue
+        }
+        if r.byline.is_empty() && r.meta_byline.is_empty() && is_valid_byline(d, n, match_string) {
+            // A child marked as the name is a more exact byline than the whole element.
+            let end = next_node(d, n, true)
+            let next = next_node(d, n, false)
+            let name_node = n
+            while next is .Some(x) {
+                if next == end { break }
+                if (d.attr(x, "itemprop") ?? "").contains("name") {
+                    name_node = x
+                    break
+                }
+                next = next_node(d, x, false)
+            }
+            r.byline = trim_space(d.text_content(name_node))
+            node = remove_and_get_next(mut d, n)
+            continue
+        }
+        if remove_title_header && header_duplicates_title(d, r, n) {
+            remove_title_header = false
+            node = remove_and_get_next(mut d, n)
+            continue
+        }
+        let tag = d.tag_of(n)
+        if strip_unlikely {
+            if is_unlikely_candidate(match_string) && !is_maybe_candidate(match_string) && !has_ancestor_tag(d, n, "table", 3, false) && !has_ancestor_tag(d, n, "code", 3, false) && tag != "body" && tag != "a" {
+                node = remove_and_get_next(mut d, n)
+                continue
+            }
+            if is_unlikely_role(d.attr(n, "role") ?? "") {
+                node = remove_and_get_next(mut d, n)
+                continue
+            }
+        }
+        let emptiable = tag == "div" || tag == "section" || tag == "header" || is_heading_tag(tag)
+        if emptiable && is_element_without_content(d, n) {
+            node = remove_and_get_next(mut d, n)
+            continue
+        }
+        if is_scored_tag(tag) { to_score.push(n) }
+
+        let current = n
+        if tag == "div" {
+            wrap_phrasing(mut d, n)
+            if has_single_tag_inside(d, n, "p") && link_density(d, n) < 0.25 {
+                // A div around a single paragraph is that paragraph.
+                let child = d.element_children(n)[0]
+                d.replace(n, child)
+                current = child
+                to_score.push(child)
+            } else if !has_child_block_element(d, n) {
+                set_tag(mut d, n, "p")
+                to_score.push(n)
+            }
+        }
+        node = next_node(d, current, false)
+    }
+    to_score
+}
+
+/// Runs of phrasing content directly in a `div` go into paragraphs of their own.
+priv fn wrap_phrasing(mut d: Dom, div: u64) {
+    let p: Option<u64> = .None
+    let child: Option<u64> = if d.child_ids(div).is_empty() { .None } else { .Some(d.child_ids(div)[0]) }
+    while child is .Some(c) {
+        let next = d.next_sibling(c)
+        if is_phrasing_content(d, c) {
+            if p is .Some(open) {
+                d.append(open, c)
+            } else if !is_whitespace_node(d, c) {
+                let made = d.new_element("p")
+                d.replace(c, made)
+                d.append(made, c)
+                p = .Some(made)
+            }
+        } else if p is .Some(open) {
+            while d.last_child(open) is .Some(last) {
+                if !is_whitespace_node(d, last) { break }
+                d.detach(last)
+            }
+            p = .None
+        }
+        child = next
+    }
+}
+
+/// Scores the elements, spreading each score to five ancestors. Returns the candidates in the
+/// order they were first scored.
+priv fn score_nodes(mut d: Dom, r: Reader, to_score: [u64]) -> Vec<u64> {
+    let candidates: Vec<u64> = []
+    for e in to_score {
+        let .Some(parent) = d.parent_of(e) else { continue }
+        if is_document(parent) { continue }
+        let text = inner_text(d, e, true)
+        let length = char_count(text)
+        if length < 25 { continue }
+        let ancestors = node_ancestors(d, e, 5)
+        if ancestors.is_empty() { continue }
+        let score = 1.0 + comma_pieces(text).to_f64() + std.num.min(length / 100, 3).to_f64()
+        let level: u64 = 0
+        for a in ancestors {
+            let skip = is_document(a) || d.parent_of(a) is .None || d.parent_of(a) == .Some(DOCUMENT_NODE)
+            if !skip {
+                if d.nodes[a].score.is_none() {
+                    initialize_node(mut d, r, a)
+                    candidates.push(a)
+                }
+                let divider = if level == 0 { 1.0 } else if level == 1 { 2.0 } else { (level * 3).to_f64() }
+                d.nodes[a].score = .Some(score_of(d, a) + score / divider)
+            }
+            level += 1
+        }
+    }
+    candidates
+}
+
+/// One pass of `_grabArticle` with the reader's current flags. Returns the article element.
+priv fn grab_pass(mut d: Dom, mut r: Reader) -> u64 {
+    let to_score = prepare_nodes(mut d, mut r)
+    let candidates = score_nodes(mut d, r, to_score)
+
+    let top_candidates: Vec<u64> = []
+    for c in candidates {
+        let scaled = score_of(d, c) * (1.0 - link_density(d, c))
+        d.nodes[c].score = .Some(scaled)
+        let t: u64 = 0
+        while t < N_TOP_CANDIDATES {
+            if t >= top_candidates.len() || scaled > score_of(d, top_candidates[t]) {
+                if (try top_candidates.insert(t, c)) is .Ok(_) {}
+                if top_candidates.len() > N_TOP_CANDIDATES { top_candidates.truncate(N_TOP_CANDIDATES) }
+                break
+            }
+            t += 1
+        }
+    }
+
+    let top: u64 = 0
+    let created = false
+    if top_candidates.is_empty() || d.is(top_candidates[0], "body") {
+        // No candidate: the whole body, moved into a div, is the article.
+        top = d.new_element("div")
+        created = true
+        d.move_children(BODY_NODE, top)
+        d.append(BODY_NODE, top)
+        initialize_node(mut d, r, top)
+    } else {
+        top = top_candidates[0]
+        top = better_top_candidate(d, top, top_candidates)
+        if d.nodes[top].score.is_none() { initialize_node(mut d, r, top) }
+        top = climb_scores(d, top)
+        // An only child gives way to its parent, so siblings of the parent can join.
+        while d.parent_of(top) is .Some(parent) {
+            if d.is(parent, "body") || is_document(parent) || d.element_children(parent).len() != 1 { break }
+            top = parent
+        }
+        if d.nodes[top].score.is_none() { initialize_node(mut d, r, top) }
+    }
+
+    let article = d.new_element("div")
+    let threshold = std.num.max(10.0, score_of(d, top) * 0.2)
+    if d.parent_of(top) is .Some(parent) {
+        let siblings = d.element_children(parent)
+        let s: u64 = 0
+        while s < siblings.len() {
+            let sibling = siblings[s]
+            if sibling_belongs(d, top, sibling, threshold) {
+                let tag = d.tag_of(sibling)
+                if tag != "div" && tag != "article" && tag != "section" && tag != "p" && tag != "ol" && tag != "ul" {
+                    set_tag(mut d, sibling, "div")
+                }
+                d.append(article, sibling)
+                siblings = d.element_children(parent)
+            } else {
+                s += 1
+            }
+        }
+    } else {
+        d.append(article, top)
+    }
+
+    prep_article(mut d, r, article)
+
+    if created {
+        d.set_attr(top, "id", "readability-page-1")
+        d.set_attr(top, "class", "page")
+    } else {
+        let page = d.new_element("div")
+        d.set_attr(page, "id", "readability-page-1")
+        d.set_attr(page, "class", "page")
+        d.move_children(article, page)
+        d.append(article, page)
+    }
+    article
+}
+
+/// A parent shared by at least three close runners-up is a better top candidate.
+priv fn better_top_candidate(d: Dom, top: u64, top_candidates: [u64]) -> u64 {
+    let lists: Vec<Vec<u64>> = []
+    for i in 1..top_candidates.len() {
+        if score_of(d, top_candidates[i]) / score_of(d, top) >= 0.75 { lists.push(node_ancestors(d, top_candidates[i], 0)) }
+    }
+    if lists.len() < 3 { return top }
+    let at = d.parent_of(top)
+    while at is .Some(p) {
+        if d.is(p, "body") || is_document(p) { break }
+        let containing: u64 = 0
+        for list in lists {
+            if containing < 3 && list.contains(p) { containing += 1 }
+        }
+        if containing >= 3 { return p }
+        at = d.parent_of(p)
+    }
+    top
+}
+
+/// Walks up while the parents' scores stay high: a parent scoring more than its child holds
+/// more of the article.
+priv fn climb_scores(d: Dom, top: u64) -> u64 {
+    let last = score_of(d, top)
+    let threshold = last / 3.0
+    let at = d.parent_of(top)
+    while at is .Some(p) {
+        if d.is(p, "body") || is_document(p) { break }
+        if d.nodes[p].score is .Some(parent_score) {
+            if parent_score < threshold { break }
+            if parent_score > last { return p }
+            last = parent_score
+        }
+        at = d.parent_of(p)
+    }
+    top
+}
+
+/// Whether a sibling of the top candidate is part of the article too.
+priv fn sibling_belongs(d: Dom, top: u64, sibling: u64, threshold: f64) -> bool {
+    if sibling == top { return true }
+    let bonus: f64 = 0.0
+    let top_class = class_of(d, top)
+    if !top_class.is_empty() && class_of(d, sibling) == top_class { bonus += score_of(d, top) * 0.2 }
+    if d.nodes[sibling].score is .Some(score) {
+        if score + bonus >= threshold { return true }
+    }
+    if !d.is(sibling, "p") { return false }
+    let density = link_density(d, sibling)
+    let content = inner_text(d, sibling, true)
+    let length = char_count(content)
+    if length > 80 && density < 0.25 { return true }
+    length < 80 && length > 0 && density == 0.0 && has_full_stop(content)
+}
+
+/// `/\.( |$)/`: a full stop followed by a space or the end.
+priv fn has_full_stop(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == '.' && (i + 1 == s.len() || s.byte(i + 1) == ' ') { return true }
+    }
+    false
+}
+
+/// `_grabArticle` with its retries: each pass that finds too little text drops one heuristic,
+/// and when none are left the longest attempt wins.
+priv fn grab_article(prepared: Dom, mut r: Reader) -> Option<Attempt> {
+    let attempts: Vec<Attempt> = []
+    while true {
+        let d = prepared.clone()
+        let root = grab_pass(mut d, mut r)
+        let length = text_length(d, root)
+        if length >= CHAR_THRESHOLD { return .Some(Attempt { dom: d, root, length }) }
+        attempts.push(Attempt { dom: d, root, length })
+        if (r.flags & FLAG_STRIP_UNLIKELYS) != 0 {
+            r.flags -= FLAG_STRIP_UNLIKELYS
+        } else if (r.flags & FLAG_WEIGHT_CLASSES) != 0 {
+            r.flags -= FLAG_WEIGHT_CLASSES
+        } else if (r.flags & FLAG_CLEAN_CONDITIONALLY) != 0 {
+            r.flags -= FLAG_CLEAN_CONDITIONALLY
+        } else {
+            break
+        }
+    }
+    let best: u64 = 0
+    for i in 0..attempts.len() {
+        if attempts[i].length > attempts[best].length { best = i }
+    }
+    if attempts[best].length == 0 { return .None }
+    attempts.try_remove(best)
+}
+
+/// Runs Readability over a parsed page; `.None` when it finds no article.
+priv fn readability_parse(move doc: Dom) -> Option<Article> {
+    let d = doc
+    let r = Reader {}
+    let jsonld = json_ld(d)
+    prep_document(mut d)
+    let meta = article_metadata(d, jsonld)
+    r.title = meta.title.clone()
+    r.meta_byline = meta.byline.clone()
+    let .Some(found) = grab_article(d, mut r) else { return .None }
+    let byline = if !meta.byline.is_empty() { meta.byline.clone() } else { r.byline.clone() }
+    .Some(Article { title: meta.title, byline, dom: found.dom, root: found.root })
+}
