@@ -1,61 +1,898 @@
 namespace mint.app
 
-// Notes, reference sheets and the glossary of the open class. Owned by U8.
+// Notes, reference sheets, the glossary and record corrections of the open class: the Electron
+// app's notebook service (`src/main/services/notebook.ts`) and the note editor's saving
+// (`views/notes/NotesPanel.tsx`). Owned by U8.
+//
+// The editor's text lives in an AppKit view; the window loop reports each edit as HTML
+// (`EditBody`). A note saves 600 ms after the last change and when the learner leaves it. The
+// write's outcome comes back as `Written`, which the status line shows as "Saved" or "Not saved".
 
-@derive(std.Eq)
-pub enum NotesMsg {
-    /// Shows a note in the Notes tab; `None` shows the list.
-    OpenNote(Option<str>),
-    RemoveNote(str),
+/// A note saves this long after the last change.
+pub const NOTE_SAVE_MILLIS: i64 = 600
+priv const MAX_NOTE_TITLE: u64 = 160
+priv const MAX_NOTE_BODY: u64 = 400000
+priv const MAX_TERM: u64 = 120
+priv const MAX_DEFINITION: u64 = 1200
+priv const MAX_AVOID: u64 = 6
+
+pub const UNTITLED: str = "Untitled"
+pub const NOTE_GONE_MESSAGE: str = "That note no longer exists."
+pub const THREAD_GONE_MESSAGE: str = "That thread no longer exists."
+pub const REVIEW_EMPTY_MESSAGE: str = "Write something first, then ask for a review."
+pub const REFERENCE_LEVEL_MESSAGE: str = "At your independence level you write reference sheets yourself, then ask the tutor to review them."
+pub const TERM_MISSING_MESSAGE: str = "Give the term and your own definition."
+pub const RECORD_MISSING_MESSAGE: str = "Give the new record a title and a description."
+pub const RECORD_GONE_MESSAGE: str = "That record no longer exists."
+pub const RECORD_SUPERSEDED_MESSAGE: str = "That record was already superseded."
+pub const NOTE_FROM_THREAD_MESSAGE: str = "Saved to your notes."
+pub const LEAVE_UNSAVED_MESSAGE: str = "This note could not be saved. Leave it and lose your last changes?"
+pub const DELETE_NOTE_MESSAGE: str = "Delete this note?"
+
+/// What the editor's status line says.
+@derive(std.Eq, Copy, Show)
+pub enum NoteSaveStatus {
+    /// Nothing saved since it opened: "New note", or "Edited 5 min ago".
+    Idle,
+    Saving,
+    Saved,
+    Error,
+}
+
+/// Inline marks the toolbar toggles.
+@derive(std.Eq, Copy, Show)
+pub enum NoteMark {
+    Bold,
+    Italic,
+    Underline,
+    Strike,
+    Highlight,
+    Code,
+    Sub,
+    Sup,
+}
+
+@derive(std.Eq, Copy, Show)
+pub enum NoteAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// A change the toolbar asks of the editor view; the view applies it to its selection.
+@derive(std.Eq, Show)
+pub enum NoteCommand {
+    Undo,
+    Redo,
+    /// Toggles heading 1 to 3.
+    Heading(u8),
+    Mark(NoteMark),
+    BulletList,
+    OrderedList,
+    TaskList,
+    Quote,
+    CodeBlock,
+    /// Inserts an empty formula and opens its source.
+    InsertMath,
+    /// Replaces the source of the formula being edited.
+    SetMath(str),
+    /// Leaves the formula being edited; an empty one is deleted.
+    LeaveMath,
+    Rule,
+    /// Links the selection to `href`; with nothing selected, `text` is inserted as the link.
+    Link { href: str, text: str },
+    Unlink,
+    Align(NoteAlign),
+    ClearFormatting,
+    /// Puts the caret in the body: at its start from the title, else where it was.
+    Focus { start: bool },
+}
+
+/// The note being edited.
+@derive(std.Eq, Show)
+pub struct NoteDraft {
+    /// The class the note belongs to; its saves go there even after another class opens.
+    pub class_id: str,
+    /// `None` until a new note is first saved.
+    pub id: Option<str>,
+    pub kind: mint.model.NoteKind,
+    pub title: str,
+    /// The body as HTML, as the editor view last reported it.
+    pub body: str,
+    /// The first non-blank line of the body (80 characters): the title of an untitled note.
+    pub first_line: str = "",
+    /// Whether the body holds nothing.
+    pub empty: bool = true,
+    /// When the note was last saved before it opened; empty for a new note.
+    pub edited_at: str = "",
+    pub status: NoteSaveStatus = .Idle,
+    pub dirty: bool = false,
+    /// Counts edits; only the timer of the last one saves.
+    pub edits: u64 = 0,
+    /// The write the status waits on, and the note it writes; 0 when none.
+    pub waiting: u64 = 0,
+    pub writing: Option<mint.model.NoteDoc> = .None,
+    /// The note as last written, restored when the learner leaves unsaved changes behind.
+    pub saved: Option<mint.model.NoteDoc> = .None,
+    /// The learner pressed back: the editor closes once the last save is written.
+    pub closing: bool = false,
+    /// The save failed while closing: ask whether to leave anyway.
+    pub ask_leave: bool = false,
+    /// Counts the times the view must load the note (`body_of_note`); the view loads each once.
+    pub load_seq: u64 = 1,
+}
+
+/// What the editor view reports back to the toolbar.
+@derive(std.Eq, Show)
+pub struct NoteViewState {
+    /// Commands for the view; it applies those past `applied`, in order.
+    pub commands: Vec<NoteCommand> = [],
+    pub sent: u64 = 0,
+    pub applied: u64 = 0,
+    /// Formatting at the caret, as `NOTE_ACTIVE_*` bits of the view.
+    pub active: u64 = 0,
+    pub can_undo: bool = false,
+    pub can_redo: bool = false,
+    /// The link being typed, while the link field is open.
+    pub linking: Option<str> = .None,
+    /// The source of the formula being edited, while one is.
+    pub math: Option<str> = .None,
+}
+
+/// A glossary term being checked, for the term form.
+@derive(std.Eq, Show)
+pub struct TermCheck {
+    pub term: str,
+    pub checking: bool,
+    pub accepted: bool,
+    /// The tutor's feedback, or why the term could not be checked.
+    pub feedback: str,
+}
+
+/// The tutor's review of a note (`notes.review`).
+@derive(std.Eq, Show)
+pub struct NoteReview {
+    pub note_id: str,
+    pub text: str,
+    pub done: bool,
+    pub error: Option<str> = .None,
 }
 
 @derive(std.Eq, Show)
 pub struct NotesState {
-    pub open_note: Option<str> = .None,
+    /// The search box of the notes list.
+    pub query: str = "",
+    /// Counts requests to put the caret in the search box.
+    pub search_focus: u64 = 0,
+    pub editor: Option<NoteDraft> = .None,
+    pub view: NoteViewState = NoteViewState {},
+    pub term: Option<TermCheck> = .None,
+    pub review: Option<NoteReview> = .None,
+    /// Counts note writes, so each answer finds the write it belongs to.
+    pub writes: u64 = 0,
+    pub exports: ExportsState = ExportsState {},
+}
+
+@derive(std.Eq)
+pub enum NotesMsg {
+    SetQuery(str),
+    /// The clear buttons: empties the search and puts the caret back in it.
+    ClearQuery,
+    /// Opens a stored note in the editor.
+    OpenNote(str),
+    NewNote,
+    /// The back button: saves, then shows the list.
+    Back,
+    EditTitle(str),
+    /// The editor view's body after an edit, with its first line and whether it is empty.
+    EditBody { html: str, first_line: str, empty: bool },
+    SaveDue(u64),
+    /// Leave a note whose last save failed, dropping the changes (the confirm's "Leave").
+    LeaveUnsaved,
+    /// Keep editing a note whose last save failed.
+    StayInNote,
+    /// Deletes the open note (already confirmed) and shows the list.
+    DeleteOpen,
+    RemoveNote(str),
+    Format(NoteCommand),
+    /// The view applied the commands up to this count.
+    Applied(u64),
+    /// What the view reports about its caret.
+    ViewState { active: u64, can_undo: bool, can_redo: bool },
+    /// The link button: removes the link at the caret, or opens and closes the link field.
+    ToggleLink,
+    SetLinkDraft(str),
+    /// Enter in the link field.
+    ApplyLink,
+    /// Escape in the link field.
+    CancelLink,
+    /// A formula was selected in the view (`None`: the caret left it).
+    MathSelected(Option<str>),
+    /// The formula source field changed.
+    SetMathSource(str),
+    /// Enter or Escape in the formula source field.
+    LeaveMath,
+    /// Reference sheets, reviews, side chats, the glossary and records (no button in the notes
+    /// list calls these; the Electron app's API has them).
+    DraftReference(Option<str>),
+    ReviewNote(str),
+    FromThread(str),
+    ProposeTerm { term: str, definition: str, anchor: Option<mint.model.Anchor> },
+    ClearTerm,
+    UpdateTerm { id: str, term: Option<str>, definition: Option<str>, avoid: Option<Vec<str>> },
+    RemoveTerm(str),
+    SupersedeRecord { record_id: str, title: str, body: str },
+    /// The IO worker wrote `state/notes.json`, or could not.
+    Written { class_id: str, write: u64, error: Option<str> },
 }
 
 priv fn update_notes(mut s: State, move m: NotesMsg) {
     match move m {
-        .OpenNote(id) => s.notes.open_note = id,
-        .RemoveNote(id) => {
-            let .Some(d) = take_open_class(mut s) else {
-                error(mut s, NO_CLASS_MESSAGE)
+        .SetQuery(q) => s.notes.query = q,
+        .ClearQuery => {
+            s.notes.query = ""
+            s.notes.search_focus += 1
+        },
+        .OpenNote(id) => open_note(mut s, .Some(id)),
+        .NewNote => open_note(mut s, .None),
+        .Back => leave_note(mut s),
+        .EditTitle(title) => {
+            let .Some(d) = s.notes.editor.clone() else {
                 return
             }
-            if d.state.notes.find_index({ n => n.id == id }) is .Some(_) {
-                d.state.notes.retain { n => n.id != id }
-                save_state(mut s, d, .Notes)
-                if s.notes.open_note == .Some(id.clone()) {
-                    s.notes.open_note = .None
-                }
+            d.title = title
+            s.notes.editor = .Some(d)
+            note_edited(mut s)
+        },
+        .EditBody { html, first_line, empty } => {
+            let .Some(d) = s.notes.editor.clone() else {
+                return
+            }
+            d.body = html
+            d.first_line = first_line
+            d.empty = empty
+            s.notes.editor = .Some(d)
+            note_edited(mut s)
+        },
+        .SaveDue(edit) => {
+            if s.notes.editor is .Some(d) && d.edits == edit {
+                save_draft(mut s)
+            }
+        },
+        .LeaveUnsaved => leave_unsaved(mut s),
+        .StayInNote => {
+            let .Some(d) = s.notes.editor.clone() else {
+                return
+            }
+            d.ask_leave = false
+            d.closing = false
+            s.notes.editor = .Some(d)
+        },
+        .DeleteOpen => delete_open(mut s),
+        .RemoveNote(id) => {
+            let .Some(d) = take_open_class(mut s) else {
+                return
+            }
+            remove_note(mut s, mut d, id)
+            put_class(mut s, move d)
+        },
+        .Format(cmd) => push_command(mut s, cmd),
+        .Applied(n) => {
+            if n > s.notes.view.applied {
+                let drop = std.num.min(n - s.notes.view.applied, s.notes.view.commands.len())
+                s.notes.view.commands = s.notes.view.commands[drop..s.notes.view.commands.len()].to_vec()
+                s.notes.view.applied = n
+            }
+        },
+        .ViewState { active, can_undo, can_redo } => {
+            s.notes.view.active = active
+            s.notes.view.can_undo = can_undo
+            s.notes.view.can_redo = can_redo
+        },
+        .ToggleLink => {
+            if (s.notes.view.active & NOTE_ACTIVE_LINK) != 0 {
+                push_command(mut s, .Unlink)
+            } else {
+                s.notes.view.linking = if s.notes.view.linking.is_some() { .None } else { .Some("") }
+            }
+        },
+        .SetLinkDraft(text) => {
+            if s.notes.view.linking.is_some() {
+                s.notes.view.linking = .Some(text)
+            }
+        },
+        .ApplyLink => apply_link(mut s),
+        .CancelLink => {
+            s.notes.view.linking = .None
+            push_command(mut s, .Focus { start: false })
+        },
+        .MathSelected(latex) => s.notes.view.math = latex,
+        .SetMathSource(latex) => {
+            if s.notes.view.math.is_some() {
+                s.notes.view.math = .Some(latex.clone())
+                push_command(mut s, .SetMath(latex))
+            }
+        },
+        .LeaveMath => {
+            s.notes.view.math = .None
+            push_command(mut s, .LeaveMath)
+        },
+        .DraftReference(topic_id) => draft_reference(mut s, topic_id),
+        .ReviewNote(note_id) => review_note(mut s, note_id),
+        .FromThread(thread_id) => note_from_thread(mut s, thread_id),
+        .ProposeTerm { term, definition, anchor } => propose_term(mut s, term, definition, anchor),
+        .ClearTerm => s.notes.term = .None,
+        .UpdateTerm { id, term, definition, avoid } => update_term(mut s, id, term, definition, avoid),
+        .RemoveTerm(id) => {
+            let .Some(d) = take_open_class(mut s) else {
+                return
+            }
+            if d.state.glossary.any({ g => g.id == id }) {
+                d.state.glossary.retain { g => g.id != id }
+                notebook_changed(mut s, d, .Glossary)
             }
             put_class(mut s, move d)
         },
+        .SupersedeRecord { record_id, title, body } => supersede_record(mut s, record_id, title, body),
+        .Written { class_id, write, error } => note_written(mut s, class_id, write, error),
     }
 }
+
+/// The formatting bit the view sets while the caret is in a link (`NOTE_ACTIVE_LINK` in
+/// `ui/note_editor.blood` has the same value).
+pub const NOTE_ACTIVE_LINK: u64 = 1 << 16
+
+priv fn push_command(mut s: State, move cmd: NoteCommand) {
+    s.notes.view.commands.push(cmd)
+    s.notes.view.sent += 1
+}
+
+/// The commands the view has not applied yet, with the count the last of them reaches.
+pub fn pending_commands(n: NotesState) -> (Vec<NoteCommand>, u64) {
+    (n.view.commands.clone(), n.view.sent)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The editor
+// ---------------------------------------------------------------------------------------------
+
+/// Opens note `id`, or a new note, in the editor, saving the one open before.
+priv fn open_note(mut s: State, id: Option<str>) {
+    let .Some(class_id) = s.open_class_id.clone() else {
+        error(mut s, NO_CLASS_MESSAGE)
+        return
+    }
+    let .Some(ci) = class_index(s, class_id) else {
+        error(mut s, "This class is still loading.")
+        return
+    }
+    flush_editor(mut s)
+    let load_seq = if s.notes.editor is .Some(d) { d.load_seq + 1 } else { 1 }
+    let draft = NoteDraft { class_id: class_id.clone(), id: .None, kind: .Note, title: "", body: "", load_seq }
+    if id is .Some(note_id) {
+        let .Some(ni) = s.loaded[ci].state.notes.find_index({ n => n.id == note_id }) else {
+            error(mut s, NOTE_GONE_MESSAGE)
+            return
+        }
+        let note = s.loaded[ci].state.notes[ni].clone()
+        draft.id = .Some(note.id.clone())
+        draft.kind = note.kind
+        draft.title = if note.title == UNTITLED { "" } else { note.title.clone() }
+        draft.body = if note.format == .Some(.Html) { note.body.clone() } else { "" }
+        draft.empty = note.body.trim().is_empty()
+        draft.edited_at = note.updated_at.clone()
+        draft.saved = .Some(note)
+    }
+    s.notes.editor = .Some(draft)
+    s.notes.view = NoteViewState { sent: s.notes.view.sent, applied: s.notes.view.sent }
+}
+
+priv fn note_edited(mut s: State) {
+    let .Some(d) = s.notes.editor.clone() else {
+        return
+    }
+    d.dirty = true
+    d.edits += 1
+    let edit = d.edits
+    s.notes.editor = .Some(d)
+    s.after(NOTE_SAVE_MILLIS, .Notes(.SaveDue(edit)))
+}
+
+/// Saves the open note now if it changed (leaving it, or opening another).
+priv fn flush_editor(mut s: State) {
+    if s.notes.editor is .Some(d) && d.dirty {
+        save_draft(mut s)
+    }
+}
+
+/// What the learner typed, saved as `notes.save` would: a blank new note is not kept, and an
+/// untitled note takes its first line.
+priv fn save_draft(mut s: State) {
+    let .Some(dr) = s.notes.editor.clone() else {
+        return
+    }
+    if !dr.dirty {
+        return
+    }
+    dr.dirty = false
+    let title = dr.title.trim()
+    // A brand-new note that is still blank is not worth keeping.
+    if dr.id.is_none() && dr.empty && title.is_empty() {
+        s.notes.editor = .Some(dr)
+        return
+    }
+    let .Some(d) = take_class(mut s, dr.class_id) else {
+        dr.status = .Error
+        dr.dirty = true
+        s.notes.editor = .Some(dr)
+        error(mut s, CLASS_GONE_MESSAGE)
+        return
+    }
+    let name = if !title.is_empty() { title } else if !dr.first_line.is_empty() { dr.first_line.clone() } else { UNTITLED }
+    let note = save_note(mut s, mut d, dr.id.clone(), dr.kind, name, dr.body, .Some(.Html))
+    s.notes.writes += 1
+    let write = s.notes.writes
+    dr.id = .Some(note.id.clone())
+    dr.status = .Saving
+    dr.waiting = write
+    dr.writing = .Some(note)
+    s.notes.editor = .Some(dr)
+    write_notes(mut s, d, write)
+    put_class(mut s, move d)
+}
+
+/// `notes.save`: the note with id `id` changed, or a new one. Title trimmed and cut to 160
+/// characters (`Untitled` when blank), body cut to 400 000. Once the learner edits a tutor draft,
+/// it is theirs.
+priv fn save_note(mut s: State, mut d: ClassData, id: Option<str>, kind: mint.model.NoteKind, title: str, body: str, format: Option<mint.model.NoteFormat>) -> mint.model.NoteDoc {
+    let clean_title = mint.learning.clip(title.trim(), MAX_NOTE_TITLE)
+    let name = if clean_title.is_empty() { UNTITLED } else { clean_title }
+    let text = mint.learning.clip(body, MAX_NOTE_BODY)
+    let now = mint.model.iso(s.now)
+    if id is .Some(note_id) {
+        if d.state.notes.find_index({ n => n.id == note_id }) is .Some(i) {
+            let old = d.state.notes[i].clone()
+            let author: mint.model.NoteAuthor = if old.body != text { .Learner } else { old.authored_by }
+            let saved = mint.model.NoteDoc {
+                title: name,
+                body: text,
+                kind,
+                format: if format.is_some() { format } else { old.format },
+                authored_by: author,
+                updated_at: now,
+                ..old
+            }
+            let _ = std.mem.replace(mut d.state.notes[i], saved.clone())
+            return saved
+        }
+    }
+    let note = mint.model.NoteDoc {
+        id: s.ids.next_id("note"),
+        class_id: d.meta.id.clone(),
+        kind,
+        title: name,
+        body: text,
+        format,
+        authored_by: .Learner,
+        created_at: now.clone(),
+        updated_at: now,
+    }
+    d.state.notes.push(note.clone())
+    note
+}
+
+/// Queues the write of the class's notes; `write` is the editor's count, or 0.
+priv fn write_notes(mut s: State, d: ClassData, write: u64) {
+    s.outbox.push(.Io(.Exports(.SaveNotes { class_id: d.meta.id.clone(), file: d.state.file(.Notes), write })))
+    schedule_exports(mut s, d.meta.id)
+}
+
+/// Queues the write of one notebook state file and the exports after it.
+priv fn notebook_changed(mut s: State, d: ClassData, key: mint.store.StateKey) {
+    save_state(mut s, d, key)
+    schedule_exports(mut s, d.meta.id)
+}
+
+/// The back button: save what changed, then close once it is written. A save that fails asks
+/// first (`LEAVE_UNSAVED_MESSAGE`).
+priv fn leave_note(mut s: State) {
+    flush_editor(mut s)
+    let .Some(d) = s.notes.editor.clone() else {
+        return
+    }
+    if d.waiting != 0 {
+        d.closing = true
+        s.notes.editor = .Some(d)
+        return
+    }
+    if d.dirty {
+        d.ask_leave = true
+        s.notes.editor = .Some(d)
+        return
+    }
+    close_editor(mut s)
+}
+
+priv fn close_editor(mut s: State) {
+    s.notes.editor = .None
+    s.notes.view.linking = .None
+    s.notes.view.math = .None
+}
+
+/// Leaves a note whose last save failed: the note goes back to what was last written (or away,
+/// when it never was), so memory holds what the disk does.
+priv fn leave_unsaved(mut s: State) {
+    let .Some(dr) = s.notes.editor.clone() else {
+        return
+    }
+    close_editor(mut s)
+    let .Some(id) = dr.id.clone() else {
+        return
+    }
+    let .Some(d) = take_class(mut s, dr.class_id) else {
+        return
+    }
+    if d.state.notes.find_index({ n => n.id == id }) is .Some(i) {
+        if dr.saved is .Some(old) {
+            let _ = std.mem.replace(mut d.state.notes[i], old.clone())
+        } else {
+            d.state.notes.retain { n => n.id != id }
+        }
+        write_notes(mut s, d, 0)
+    }
+    put_class(mut s, move d)
+}
+
+/// The delete button, once confirmed: a saved note is removed; a new one is just dropped.
+priv fn delete_open(mut s: State) {
+    let .Some(dr) = s.notes.editor.clone() else {
+        return
+    }
+    close_editor(mut s)
+    let .Some(id) = dr.id.clone() else {
+        return
+    }
+    let .Some(d) = take_class(mut s, dr.class_id) else {
+        error(mut s, CLASS_GONE_MESSAGE)
+        return
+    }
+    remove_note(mut s, mut d, id)
+    put_class(mut s, move d)
+}
+
+priv fn remove_note(mut s: State, mut d: ClassData, id: str) {
+    if d.state.notes.any({ n => n.id == id }) {
+        d.state.notes.retain { n => n.id != id }
+        write_notes(mut s, d, 0)
+    }
+    if s.notes.editor is .Some(e) && e.id == .Some(id.clone()) {
+        close_editor(mut s)
+    }
+}
+
+/// The IO worker's answer to a notes write.
+priv fn note_written(mut s: State, class_id: str, write: u64, error_text: Option<str>) {
+    let mine = s.notes.editor is .Some(d) && write != 0 && d.waiting == write
+    if !mine {
+        if error_text is .Some(message) && has_summary(s, class_id) {
+            error(mut s, message)
+        }
+        return
+    }
+    let .Some(dr) = s.notes.editor.clone() else {
+        return
+    }
+    dr.waiting = 0
+    if error_text is .Some(message) {
+        dr.status = .Error
+        dr.dirty = true
+        dr.writing = .None
+        if dr.closing {
+            dr.closing = false
+            dr.ask_leave = true
+        }
+        s.notes.editor = .Some(dr)
+        error(mut s, message)
+        return
+    }
+    dr.status = .Saved
+    dr.saved = std.mem.replace(mut dr.writing, .None)
+    let closing = dr.closing && !dr.dirty
+    s.notes.editor = .Some(dr)
+    if closing {
+        close_editor(mut s)
+    }
+}
+
+/// Enter in the link field: a bare address gets `https://`; with nothing selected the address
+/// itself becomes the linked text.
+priv fn apply_link(mut s: State) {
+    let raw = (s.notes.view.linking ?? "").trim()
+    s.notes.view.linking = .None
+    if raw.is_empty() {
+        push_command(mut s, .Focus { start: false })
+        return
+    }
+    let lower = std.text.ascii_lower_str(raw)
+    let href = if lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("mailto:") { raw.clone() } else { "https://${raw}" }
+    push_command(mut s, .Link { href, text: raw })
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reference sheets, reviews and notes from side chats
+// ---------------------------------------------------------------------------------------------
+
+/// `notes.draftReference`: the tutor drafts only while the learner is still at a low
+/// independence level; later the learner writes and the tutor reviews.
+priv fn draft_reference(mut s: State, topic_id: Option<str>) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    if d.independence.level >= 2 {
+        error(mut s, REFERENCE_LEVEL_MESSAGE)
+        put_class(mut s, move d)
+        return
+    }
+    let topic: Option<mint.model.Topic> = if topic_id is .Some(id) { mint.learning.find_topic(d.state.curriculum, id) } else { .None }
+    let request = mint.jobs.build_reference_draft(context(d), topic)
+    start_job(mut s, d, "Drafting a reference sheet", .Notes(.Reference), request)
+    put_class(mut s, move d)
+}
+
+/// `notes.review`: the tutor's review of a note, kept in `NotesState.review`.
+priv fn review_note(mut s: State, note_id: str) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    let .Some(i) = d.state.notes.find_index({ n => n.id == note_id }) else {
+        error(mut s, NOTE_GONE_MESSAGE)
+        put_class(mut s, move d)
+        return
+    }
+    let note = d.state.notes[i].clone()
+    if note.body.trim().is_empty() {
+        error(mut s, REVIEW_EMPTY_MESSAGE)
+        put_class(mut s, move d)
+        return
+    }
+    s.notes.review = .Some(NoteReview { note_id: note_id.clone(), text: "", done: false })
+    start_job(mut s, d, "Reviewing your note", .Notes(.Review { note_id: note_id.clone() }), mint.jobs.build_note_review(context(d), note))
+    put_class(mut s, move d)
+}
+
+/// `notes.fromThread`: a side chat becomes a note to finish in the learner's own words.
+priv fn note_from_thread(mut s: State, thread_id: str) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    let .Some(i) = d.state.threads.find_index({ t => t.id == thread_id }) else {
+        error(mut s, THREAD_GONE_MESSAGE)
+        put_class(mut s, move d)
+        return
+    }
+    let thread = d.state.threads[i].clone()
+    let quote = match thread.anchor {
+        .Source { quote, .. } => "> ${quote}\n\n",
+        .Message { quote, .. } => "> ${quote}\n\n",
+        _ => "",
+    }
+    let parts: Vec<str> = []
+    for m in thread.messages {
+        let who = if m.role == .User { "Me" } else { "Tutor" }
+        parts.push("**${who}:** ${m.text}")
+    }
+    let body = "${quote}${std.text.join(parts, "\n\n")}\n\n## In my own words\n\n"
+    let _ = save_note(mut s, mut d, .None, .Note, thread.title, body, .None)
+    write_notes(mut s, d, 0)
+    put_class(mut s, move d)
+    info(mut s, NOTE_FROM_THREAD_MESSAGE)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The glossary and records
+// ---------------------------------------------------------------------------------------------
+
+/// `glossary.propose`: a term joins the glossary only once the tutor accepts the learner's own
+/// definition. What the form shows is in `NotesState.term`.
+priv fn propose_term(mut s: State, term: str, definition: str, anchor: Option<mint.model.Anchor>) {
+    let name = mint.learning.clip(term.trim(), MAX_TERM)
+    let def = mint.learning.clip(definition.trim(), MAX_DEFINITION)
+    if name.is_empty() || def.is_empty() {
+        s.notes.term = .Some(TermCheck { term: name, checking: false, accepted: false, feedback: TERM_MISSING_MESSAGE })
+        return
+    }
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    let lower = std.text.lower(name)
+    if d.state.glossary.any({ g => std.text.lower(g.term) == lower }) {
+        s.notes.term = .Some(TermCheck { term: name.clone(), checking: false, accepted: false, feedback: "\"${name}\" is already in your glossary." })
+        put_class(mut s, move d)
+        return
+    }
+    let (where_met, source_ref): (str, Option<mint.model.SourceRef>) = match anchor {
+        .Some(.Source { source_id, section_label, quote, .. }) => ("\"${quote}\" (${section_label})", .Some(mint.model.SourceRef { source_id: source_id.clone(), section: section_label.clone(), note: .None })),
+        _ => ("", .None),
+    }
+    let request = mint.jobs.build_glossary_check(context(d), name, def, where_met)
+    s.notes.term = .Some(TermCheck { term: name.clone(), checking: true, accepted: false, feedback: "" })
+    start_job(mut s, d, "Checking your definition", .Notes(.Glossary { term: name, definition: def, source_ref }), request)
+    put_class(mut s, move d)
+}
+
+/// `glossary.update`: each field given replaces the old one when it is not blank.
+priv fn update_term(mut s: State, id: str, term: Option<str>, definition: Option<str>, avoid: Option<Vec<str>>) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    let now = mint.model.iso(s.now)
+    let changed = false
+    for g in mut d.state.glossary {
+        if g.id != id {
+            continue
+        }
+        if term is .Some(t) {
+            let name = mint.learning.clip(t.trim(), MAX_TERM)
+            if !name.is_empty() {
+                g.term = name
+            }
+        }
+        if definition is .Some(t) {
+            let def = mint.learning.clip(t.trim(), MAX_DEFINITION)
+            if !def.is_empty() {
+                g.definition = def
+            }
+        }
+        if avoid is .Some(words) {
+            g.avoid = clean_avoid(words)
+        }
+        g.updated_at = now.clone()
+        changed = true
+    }
+    if changed {
+        notebook_changed(mut s, d, .Glossary)
+    }
+    put_class(mut s, move d)
+}
+
+/// Trimmed, non-empty, at most six.
+priv fn clean_avoid(words: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in words {
+        let t = w.trim()
+        if !t.is_empty() && out.len() < MAX_AVOID {
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// `records.supersede`: a corrected understanding replaces a record; the old one stays, marked.
+priv fn supersede_record(mut s: State, record_id: str, title: str, body: str) {
+    if title.trim().is_empty() || body.trim().is_empty() {
+        error(mut s, RECORD_MISSING_MESSAGE)
+        return
+    }
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    let .Some(i) = d.state.records.find_index({ r => r.id == record_id }) else {
+        error(mut s, RECORD_GONE_MESSAGE)
+        put_class(mut s, move d)
+        return
+    }
+    let old = d.state.records[i].clone()
+    if old.superseded_by.is_some() {
+        error(mut s, RECORD_SUPERSEDED_MESSAGE)
+        put_class(mut s, move d)
+        return
+    }
+    let number = "${old.number}"
+    let padded = ""
+    for _ in number.len()..4 {
+        padded.push("0")
+    }
+    padded.push(number)
+    let proposal = mint.model.RecordProposal { title: title.clone(), body: body.clone(), evidence: "Supersedes LR-${padded}.", kind: old.kind, topic_id: old.topic_id.clone() }
+    let ids: Vec<str> = [s.ids.next_id("lr")]
+    let proposals: Vec<mint.model.RecordProposal> = [proposal]
+    let created = mint.learning.new_records(d.state.records.view_of(), proposals.view_of(), ids.view_of(), .None, .None, s.now)
+    for r in move created {
+        d.state.records[i].superseded_by = .Some(r.id.clone())
+        d.state.records.push(r)
+    }
+    if d.state.records[i].superseded_by.is_some() {
+        notebook_changed(mut s, d, .Records)
+    }
+    put_class(mut s, move d)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Jobs
+// ---------------------------------------------------------------------------------------------
 
 /// Notes jobs, nested in `JobPurpose.Notes`.
 @derive(std.Eq, Show)
 pub enum NotesJob {
     /// Reviews a note against the class sources.
     Review { note_id: str },
+    /// Drafts a reference sheet.
+    Reference,
+    /// Checks the learner's definition of a term before it joins the glossary.
+    Glossary { term: str, definition: str, source_ref: Option<mint.model.SourceRef> },
 }
 
-/// The chat whose stop button stops the job, if any.
+/// The chat whose stop button stops the job: none of these runs in a chat.
 priv fn notes_job_thread(purpose: NotesJob) -> Option<str> {
     match purpose {
-        .Review { .. } => .None,
+        .Review { .. } | .Reference | .Glossary { .. } => .None,
     }
 }
 
-/// Uses a decoded, checked answer. Nothing starts these jobs yet, so an answer is refused.
+/// Uses a decoded, checked answer.
 priv fn notes_job_answered(mut s: State, mut d: ClassData, job: PendingJob, purpose: NotesJob, text: str) fails { mint.jobs.JobError } {
-    fail unusable(UNUSED_ANSWER_MESSAGE)
+    match purpose {
+        .Review { note_id } => {
+            let review = mint.jobs.decode_text(text)?
+            s.notes.review = .Some(NoteReview { note_id: note_id.clone(), text: review, done: true })
+        },
+        .Reference => {
+            let draft = mint.jobs.decode_reference_draft(text)?
+            let now = mint.model.iso(s.now)
+            d.state.notes.push(mint.model.NoteDoc {
+                id: s.ids.next_id("note"),
+                class_id: d.meta.id.clone(),
+                kind: .Reference,
+                title: draft.title,
+                body: draft.body,
+                format: .None,
+                authored_by: .TutorDraft,
+                created_at: now.clone(),
+                updated_at: now,
+            })
+            write_notes(mut s, d, 0)
+        },
+        .Glossary { term, definition, source_ref } => {
+            let check = mint.jobs.decode_glossary_check(text)?
+            if !check.accepted {
+                s.notes.term = .Some(TermCheck { term: term.clone(), checking: false, accepted: false, feedback: check.feedback })
+                return
+            }
+            let now = mint.model.iso(s.now)
+            let kept = if check.definition.is_empty() { definition.clone() } else { mint.learning.clip(check.definition, MAX_DEFINITION) }
+            d.state.glossary.push(mint.model.GlossaryTerm {
+                id: s.ids.next_id("term"),
+                term: term.clone(),
+                definition: kept,
+                avoid: clean_avoid(check.avoid),
+                source_ref: source_ref.clone(),
+                added_at: now.clone(),
+                updated_at: now,
+            })
+            notebook_changed(mut s, d, .Glossary)
+            s.notes.term = .Some(TermCheck { term: term.clone(), checking: false, accepted: true, feedback: check.feedback })
+            info(mut s, "\"${term}\" added to your glossary.")
+        },
+    }
 }
 
 /// Reports a job that failed or was stopped.
 priv fn notes_job_failed(mut s: State, mut d: ClassData, job: PendingJob, purpose: NotesJob, streamed: str, message: str, stopped: bool) {
-    if !stopped {
-        error(mut s, message)
+    match purpose {
+        .Glossary { term, .. } => {
+            // The term form shows why, where the learner is waiting.
+            s.notes.term = .Some(TermCheck { term: term.clone(), checking: false, accepted: false, feedback: message.clone() })
+        },
+        .Review { note_id } => {
+            s.notes.review = .Some(NoteReview { note_id: note_id.clone(), text: streamed.clone(), done: true, error: .Some(message.clone()) })
+            if !stopped {
+                error(mut s, message)
+            }
+        },
+        .Reference => {
+            if !stopped {
+                error(mut s, message)
+            }
+        },
     }
 }

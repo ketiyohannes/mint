@@ -1,48 +1,113 @@
 namespace mint.app
 
-// The Markdown files kept beside a class's data, written after the state they show. Owned by U8.
+// The Markdown files kept beside a class's data, rebuilt 400 ms after the last change to the
+// class and when the app quits (`kernel.ts` `changed`, `dispose`). Owned by U8.
+//
+// Hooks the shared files call: `schedule_exports` after every write of a class's state or meta,
+// and `State.flush_exports` once the window loop ends, before the last requests go to the workers.
+
+/// The quiet time after a change before the exports are written.
+pub const EXPORT_DELAY_MILLIS: i64 = 400
+
+/// Classes whose exports wait for their timer. Kept in `NotesState.exports`.
+@derive(std.Eq, Show)
+pub struct ExportsState {
+    /// The latest change of each waiting class, as a count: only that change's timer writes.
+    pub pending: Map<str, u64> = Map.new(),
+    pub changes: u64 = 0,
+    /// The last pass that failed, for the log; the learner is not told, as in the Electron app.
+    pub failed: Option<str> = .None,
+}
 
 @derive(std.Eq)
 pub enum ExportsMsg {
+    /// The timer of change `change` of a class ran out.
+    Due { class_id: str, change: u64 },
     Written { class_id: str },
+    Failed { class_id: str, message: str },
 }
 
 priv fn update_exports(mut s: State, move m: ExportsMsg) {
     match move m {
+        .Due { class_id, change } => {
+            if s.notes.exports.pending.get_cloned(class_id) == .Some(change) {
+                if s.notes.exports.pending.remove(class_id) is .Some(_) {}
+                write_exports_now(mut s, class_id)
+            }
+        },
         .Written { .. } => {},
+        .Failed { message, .. } => s.notes.exports.failed = .Some(message),
     }
 }
 
-/// One export file of a class, by its name in the class folder.
-@derive(std.Eq, Show)
-pub struct ExportFile {
-    pub name: str,
-    pub text: str,
+/// Records that class `class_id` changed: its exports are written once it has been quiet for
+/// `EXPORT_DELAY_MILLIS`, so a burst of changes writes them once.
+pub fn schedule_exports(mut s: State, class_id: str) {
+    s.notes.exports.changes += 1
+    let change = s.notes.exports.changes
+    s.notes.exports.pending.insert(class_id.clone(), change)
+    s.after(EXPORT_DELAY_MILLIS, .Exports(.Due { class_id: class_id.clone(), change }))
 }
 
-/// Export work for the IO worker.
+/// Queues every export still waiting for its timer, so quitting right after a change loses none.
+pub fn State.flush_exports(mut s: State) {
+    let waiting: Vec<str> = []
+    for id in s.notes.exports.pending.keys_view() {
+        waiting.push(id.clone())
+    }
+    s.notes.exports.pending = Map.new()
+    for id in waiting {
+        write_exports_now(mut s, id)
+    }
+}
+
+/// Drops the waiting export of a class being deleted.
+pub fn cancel_exports(mut s: State, class_id: str) {
+    if s.notes.exports.pending.remove(class_id) is .Some(_) {}
+}
+
+/// Queues the export pass of a loaded class. A class that is not loaded has not changed.
+priv fn write_exports_now(mut s: State, class_id: str) {
+    let .Some(i) = class_index(s, class_id) else {
+        return
+    }
+    let set = mint.store.class_exports(s.loaded[i].meta, s.loaded[i].state)
+    s.outbox.push(.Io(.Exports(.Write { class_id: class_id.clone(), set })))
+}
+
+/// Export and notes work for the IO worker.
 @derive(std.Eq, Show)
 pub enum ExportsIo {
-    Write { class_id: str, files: Vec<ExportFile> },
+    Write { class_id: str, set: mint.store.ExportSet },
+    /// Writes `state/notes.json`. The editor's own writes carry its `write` count, so it can say
+    /// "Saved" or "Not saved" for the write it waits on; other writes carry 0.
+    SaveNotes { class_id: str, file: mint.store.StateFile, write: u64 },
 }
 
 priv fn run_exports_io(dir: mint.store.DataDir, request: ExportsIo) -> Msg needs { std.sys.Fs, std.sys.Random } {
     match request {
-        .Write { class_id, files } => {
+        .Write { class_id, set } => {
             try {
-                let folder = dir.class_path(class_id)?
-                if !std.sys.Fs.exists(folder)? {
-                    return .Exports(.Written { class_id: class_id.clone() })
-                }
-                for file in files {
-                    mint.store.write_atomic(std.path.join(folder, std.path.file_name(file.name) ?? "export.md"), file.text)?
-                }
+                dir.write_exports(class_id, set)?
                 .Exports(.Written { class_id: class_id.clone() })
             } catch {
-                std.sys.IoError { kind, path } => .SaveFailed { class_id: .Some(class_id.clone()), message: unexpected("could not write the exports (${kind} at ${path})") },
-                mint.store.Error.InvalidId { id } => .SaveFailed { class_id: .Some(class_id.clone()), message: unexpected("invalid id ${id}") },
+                // Deleted meanwhile, or not made yet: nothing to write.
                 mint.store.Error.ClassGone { .. } | mint.store.Error.NoHome => .Exports(.Written { class_id: class_id.clone() }),
+                mint.store.Error.InvalidId { id } => .Exports(.Failed { class_id: class_id.clone(), message: "invalid export path ${id}" }),
+                std.sys.IoError { kind, path } => .Exports(.Failed { class_id: class_id.clone(), message: "export failed (${kind} at ${path})" }),
             }
+        },
+        .SaveNotes { class_id, file, write } => {
+            let error: Option<str> = try {
+                dir.write_state_file(class_id, file.clone())?
+                .None
+            } catch {
+                mint.store.Error.ClassGone { .. } => .Some(CLASS_GONE_MESSAGE),
+                mint.store.Error.NoHome => .Some(unexpected("there is no home folder")),
+                mint.store.Error.InvalidId { id } => .Some(unexpected("invalid id ${id}")),
+                std.sys.IoError { kind, path } => .Some(unexpected("could not write your notes (${kind} at ${path})")),
+            }
+            .Notes(.Written { class_id: class_id.clone(), write, error })
         },
     }
 }
