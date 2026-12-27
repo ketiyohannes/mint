@@ -26,6 +26,8 @@ enum {
     FLAG_READ_ONLY = 4,
     // The owner shows a list under the box: Up, Down and Tab move through it, not the caret.
     FLAG_LIST_KEYS = 8,
+    // No frame: the text sits in its owner's box, a textarea's 2 points in (`line_padding`).
+    FLAG_FRAMELESS = 16,
 };
 
 // Key codes of the keys handled before AppKit's own key bindings.
@@ -303,6 +305,7 @@ int32_t mint_text_mount(uint64_t handle, uint32_t slot, uint32_t flags, float fo
         NSRange all = NSMakeRange(0, tv.textStorage.length);
         [tv.textStorage addAttributes:tv.typingAttributes range:all];
         tv.textContainerInset = NSMakeSize(inset_x, inset_y);
+        tv.textContainer.lineFragmentPadding = (flags & FLAG_FRAMELESS) ? 2.0 : 5.0;
         tv.automaticQuoteSubstitutionEnabled = !code;
         tv.automaticDashSubstitutionEnabled = !code;
         tv.automaticTextReplacementEnabled = !code;
