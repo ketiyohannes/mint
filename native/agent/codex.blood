@@ -1,0 +1,819 @@
+namespace mint.agent
+
+// The Codex runtime: `codex app-server` as a child process, spoken to over `RpcClient`
+// (codex-cli 0.163.0 protocol). Each job starts the server, signs in, opens one ephemeral
+// read-only thread, runs one turn and shuts the server down. mint never grants anything Codex
+// asks for: the thread runs read-only with approval policy `never`, and every approval it asks
+// for anyway is declined.
+
+pub const CODEX_LOGIN_MESSAGE: str = "Codex is not logged in. Run `codex login` in a terminal, then try again."
+pub const CODEX_NOT_FOUND_MESSAGE: str = "Codex CLI not found. Install it (https://github.com/openai/codex) or set its path in settings."
+priv const CODEX_STOPPED_MESSAGE: str = "Stopped."
+priv const CODEX_DECLINED: str = "mint runs Codex read-only; this action is not allowed."
+priv const CODEX_INIT_TIMEOUT_NS: u64 = 30_000_000_000
+/// How long the server gets to confirm an interrupt or an unsubscribe before it is shut down.
+priv const CODEX_GOODBYE_NS: u64 = 1_000_000_000
+/// The shutdown grace after a stopped job; a finished one gets `KILL_GRACE_NS`.
+priv const CODEX_STOP_GRACE_NS: u64 = 300_000_000
+priv const CODEX_MODEL_PAGES: u64 = 10
+/// What `sh` answers when it cannot find the program it was asked to run.
+priv const SHELL_NOT_FOUND: u8 = 127
+
+/// Where and how Codex runs. Not secret: Codex keeps its own sign-in.
+@derive(std.Eq, Show)
+pub struct CodexConfig {
+    /// The `codex` binary. Blank looks on `PATH`, then in `~/.local/bin`, `/opt/homebrew/bin`,
+    /// `/usr/local/bin` and `~/.npm-global/bin`: an app opened from Finder gets a short `PATH`.
+    pub binary: str = "",
+    /// A Codex model id; blank is Codex's default.
+    pub model: str = "",
+    /// mint's version, reported to the server.
+    pub client_version: str = "0.0.0",
+    /// The thread's working directory. mint gives Codex the class's materials through tools,
+    /// so it starts in an empty folder with nothing to read.
+    pub cwd: str = "/var/empty",
+    /// A turn that has waited this long on the server is interrupted.
+    pub turn_timeout_ms: u64 = 360_000,
+    /// Each control request (`thread/start`, `model/list`, ...) gets this long.
+    pub request_timeout_ms: u64 = 60_000,
+}
+
+/// Runs jobs on Codex. Needs `std.sys.Process` to start the server. Its time limits count the
+/// time spent waiting on the server with nothing arriving (see `RpcClient.waited_ns`).
+pub layer Runtime.Codex(config: CodexConfig): Runtime needs { std.sys.Process } {
+    fn run(
+        request: JobRequest,
+        cancel: std.tasks.CancelSource,
+        on_event: (move StreamEvent) -> (),
+        on_tool: (ToolCall) -> ToolOutput,
+    ) -> JobResult fails { AgentError } {
+        codex_run(config, request, cancel, on_event, on_tool)?
+    }
+
+    fn check() -> ProviderCheck {
+        codex_check(config)
+    }
+
+    fn list_models() -> Vec<mint.model.ModelOption> fails { AgentError } {
+        codex_models(config)?
+    }
+}
+
+/// The command that starts the server: `sh` finds the binary as `CodexConfig.binary` says, adds
+/// the usual install folders to `PATH` (Codex runs shell commands of its own), and becomes
+/// `codex app-server`. A binary that cannot be found exits 127.
+pub fn codex_command(config: CodexConfig) -> std.sys.Command {
+    let script = std.text.join([
+        r#"want="$1""#,
+        r#"bin="""#,
+        r#"if [ -n "$want" ]; then"#,
+        r#"  case "$want" in */*) bin="$want" ;; *) bin=$(command -v -- "$want" 2>/dev/null || true) ;; esac"#,
+        r#"else"#,
+        r#"  IFS=:"#,
+        r#"  for d in $PATH; do if [ -n "$d" ] && [ -f "$d/codex" ] && [ -x "$d/codex" ]; then bin="$d/codex"; break; fi; done"#,
+        r#"  unset IFS"#,
+        r#"  if [ -z "$bin" ]; then"#,
+        r#"    for d in "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin "$HOME/.npm-global/bin"; do if [ -f "$d/codex" ] && [ -x "$d/codex" ]; then bin="$d/codex"; break; fi; done"#,
+        r#"  fi"#,
+        r#"fi"#,
+        r#"if [ -z "$bin" ] || [ ! -f "$bin" ] || [ ! -x "$bin" ]; then exit 127; fi"#,
+        r#"case "$bin" in */*) dir="${bin%/*}" ;; *) dir=. ;; esac"#,
+        r#"PATH="$PATH:$dir:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin""#,
+        r#"export PATH"#,
+        r#"exec "$bin" app-server"#,
+    ], "\n")
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", script, "codex", config.binary.trim()]
+    cmd
+}
+
+/// The policy appended to the job's system text. Codex always has a shell, so its limits are
+/// stated outright.
+pub fn codex_developer_text(request: JobRequest) -> str {
+    let rules: Vec<str> = []
+    if request.tools.is_empty() {
+        rules.push("Do not run shell commands or use any file tools. Answer only from the information given in this conversation.")
+    } else {
+        rules.push("Do not run shell commands or use any file tools. Read the class's materials only through the tools provided, and answer only from them and the information given in this conversation.")
+    }
+    let domains = web_domains(request.web)
+    if domains.is_empty() {
+        rules.push("Do not access the web.")
+    } else {
+        rules.push("Web search is available, restricted to these domains: ${std.text.join(domains, ", ")}. Do not use or cite any other web source.")
+    }
+    rules.push("Do not ask the user questions; this turn is non-interactive.")
+    let system: Vec<str> = []
+    for block in request.system {
+        system.push(block.text.trim())
+    }
+    let text = std.text.join(system, "\n\n").trim()
+    text.push("\n\n# Tool policy")
+    for rule in rules {
+        text.push("\n- ")
+        text.push(rule)
+    }
+    text
+}
+
+@derive(std.Json)
+priv struct CodexClientInfo {
+    name: str = "mint",
+    title: str = "mint",
+    version: str,
+}
+
+@derive(std.Json, Copy)
+priv struct CodexCapabilities {
+    @std.Json(rename: "experimentalApi") experimental_api: bool = true,
+    @std.Json(rename: "requestAttestation") request_attestation: bool = false,
+}
+
+@derive(std.Json)
+priv struct CodexInitialize {
+    @std.Json(rename: "clientInfo") client_info: CodexClientInfo,
+    capabilities: CodexCapabilities = CodexCapabilities {},
+}
+
+@derive(std.Json)
+priv struct CodexWebSearchTool {
+    allowed_domains: Vec<str>,
+}
+
+@derive(std.Json)
+priv struct CodexTools {
+    web_search: CodexWebSearchTool,
+}
+
+/// `thread/start`'s config overrides. `tools` is left out without the web: the server refuses
+/// `tools.web_search: null`.
+@derive(std.Json)
+priv struct CodexThreadConfig {
+    web_search: str,
+    @std.Json(omit_empty: true) tools: Option<CodexTools> = .None,
+}
+
+@derive(std.Json)
+priv struct CodexDynamicTool {
+    @std.Json(rename: "type") kind: str = "function",
+    name: str,
+    description: str,
+    @std.Json(rename: "inputSchema", raw: true) input_schema: str,
+}
+
+@derive(std.Json)
+priv struct CodexThreadStart {
+    cwd: str,
+    @std.Json(omit_empty: true) model: Option<str> = .None,
+    ephemeral: bool = true,
+    sandbox: str = "read-only",
+    @std.Json(rename: "approvalPolicy") approval_policy: str = "never",
+    @std.Json(rename: "developerInstructions") developer_instructions: str,
+    config: CodexThreadConfig,
+    @std.Json(rename: "dynamicTools", omit_empty: true) dynamic_tools: Vec<CodexDynamicTool> = [],
+}
+
+@derive(std.Json)
+priv struct CodexTextInput {
+    @std.Json(rename: "type") kind: str = "text",
+    text: str,
+    @std.Json(raw: true) text_elements: str = "[]",
+}
+
+@derive(std.Json)
+priv struct CodexTurnStart {
+    @std.Json(rename: "threadId") thread_id: str,
+    input: Vec<CodexTextInput>,
+    effort: str,
+}
+
+@derive(std.Json)
+priv struct CodexTurnRef {
+    @std.Json(rename: "threadId") thread_id: str,
+    @std.Json(rename: "turnId") turn_id: str,
+}
+
+@derive(std.Json)
+priv struct CodexThreadRef {
+    @std.Json(rename: "threadId") thread_id: str,
+}
+
+/// The `thread/start` parameters for `request`, as JSON text.
+pub fn codex_thread_params(config: CodexConfig, request: JobRequest) -> str {
+    let domains = web_domains(request.web)
+    let thread_config = if domains.is_empty() {
+        CodexThreadConfig { web_search: "disabled" }
+    } else {
+        CodexThreadConfig { web_search: "live", tools: .Some(CodexTools { web_search: CodexWebSearchTool { allowed_domains: domains } }) }
+    }
+    let tools: Vec<CodexDynamicTool> = []
+    for tool in request.tools {
+        tools.push(CodexDynamicTool { name: tool.name.clone(), description: tool.description.clone(), input_schema: tool.input_schema.clone() })
+    }
+    let model = config.model.trim()
+    std.json.encode(CodexThreadStart {
+        cwd: config.cwd.clone(),
+        model: if model.is_empty() { .None } else { .Some(model.clone()) },
+        developer_instructions: codex_developer_text(request),
+        config: thread_config,
+        dynamic_tools: tools,
+    })
+}
+
+/// The `turn/start` parameters for `request` on `thread_id`, as JSON text.
+pub fn codex_turn_params(thread_id: str, request: JobRequest) -> str {
+    let params = std.json.encode(CodexTurnStart {
+        thread_id: thread_id.clone(),
+        input: [CodexTextInput { text: request.prompt.clone() }],
+        effort: effort_name(request.effort),
+    })
+    // The schema goes in as JSON text, which a derived field holds only when always present.
+    let .Some(schema) = request.schema else { return params }
+    let open = params[0..params.len() - 1].clone()
+    open.push(",\"outputSchema\":")
+    open.push(schema)
+    open.push("}")
+    open
+}
+
+/// What the learner reads when Codex fails. `context` names the step that failed.
+priv fn codex_error(e: RpcError, context: str) -> AgentError {
+    match e {
+        .Stopped => AgentError { kind: .Aborted, message: CODEX_STOPPED_MESSAGE },
+        .Process { message, code } => {
+            if code == .Some(SHELL_NOT_FOUND) {
+                return AgentError { kind: .Unavailable, message: CODEX_NOT_FOUND_MESSAGE }
+            }
+            if is_codex_auth_failure(message) {
+                return AgentError { kind: .Auth, message: CODEX_LOGIN_MESSAGE }
+            }
+            AgentError { kind: .Unavailable, message: "Codex app-server unavailable ($context): $message" }
+        },
+        .Timeout { method, ms } => AgentError { kind: .Unavailable, message: "Codex app-server did not respond ($context): JSON-RPC request \"$method\" timed out after $ms ms" },
+        .Remote { message, .. } => {
+            if is_codex_auth_failure(message) {
+                return AgentError { kind: .Auth, message: CODEX_LOGIN_MESSAGE }
+            }
+            AgentError { kind: .Failed, message: "Codex $context failed: $message" }
+        },
+    }
+}
+
+/// Whether Codex's error text says it is not signed in.
+priv fn is_codex_auth_failure(message: str) -> bool {
+    let m = std.text.lower(message)
+    m.contains("not logged in") || m.contains("unauthorized") || m.contains("unauthorised") || m.contains("401") ||
+        m.contains("login required") || m.contains("codex login") || m.contains("authentication")
+}
+
+/// Starts the server and completes the handshake.
+priv fn codex_start(config: CodexConfig, cancel: std.tasks.CancelSource) -> RpcClient needs { std.sys.Process } fails { AgentError } {
+    let rpc = try { RpcClient.start(codex_command(config))? } catch { e => fail codex_error(e, "initialize") }
+    let version = config.client_version.trim()
+    let init = std.json.encode(CodexInitialize { client_info: CodexClientInfo { version: if version.is_empty() { "0.0.0" } else { version.clone() } } })
+    let id = rpc.request("initialize", .Some(init))
+    let handshake = try rpc.wait(id, CODEX_INIT_TIMEOUT_NS, cancel) { m => codex_idle_answer(m) }
+    if handshake is .Err(e) {
+        let error = codex_error(e, "initialize")
+        RpcClient.shutdown(move rpc, CODEX_STOP_GRACE_NS)
+        fail error
+    }
+    rpc.notify("initialized", .None)
+    rpc
+}
+
+/// Runs `body` on a started server and shuts the server down whatever happens.
+priv fn with_codex<T: ?Discard>(config: CodexConfig, cancel: std.tasks.CancelSource, body: (mut RpcClient) -> std.Result<T, AgentError>) -> T needs { std.sys.Process } fails { AgentError } {
+    let rpc = codex_start(config, cancel)?
+    let outcome = body(mut rpc)
+    let grace = if cancel.is_cancelled() { CODEX_STOP_GRACE_NS } else { KILL_GRACE_NS }
+    RpcClient.shutdown(move rpc, grace)
+    match move outcome {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn request_ns(config: CodexConfig) -> u64 {
+    config.request_timeout_ms * 1_000_000
+}
+
+/// Asks `method` and waits for its result, answering whatever the server asks meanwhile.
+priv fn codex_call(mut rpc: RpcClient, config: CodexConfig, method: str, params: str, cancel: std.tasks.CancelSource) -> str fails { AgentError } {
+    let id = rpc.request(method, .Some(params.clone()))
+    try { rpc.wait(id, request_ns(config), cancel) { m => codex_idle_answer(m) }? } catch { e => fail codex_error(e, method) }
+}
+
+/// The account, read without refreshing its token.
+priv struct CodexAccount {
+    /// `apiKey`, `chatgpt`, `amazonBedrock`; `None` when nobody is signed in.
+    kind: Option<str>,
+    requires_auth: bool,
+}
+
+priv fn codex_account(mut rpc: RpcClient, config: CodexConfig, cancel: std.tasks.CancelSource) -> CodexAccount fails { AgentError } {
+    let reply = codex_call(mut rpc, config, "account/read", r#"{"refreshToken":false}"#, cancel)?
+    let bytes = std.bytes.of_str(reply)
+    try {
+        let root = std.json.Cursor.new(bytes)
+        let account = root.opt_field("account")?
+        let kind: Option<str> = .None
+        if account is .Some(a) && a.kind()? == .Object {
+            kind = .Some(a.str_or("type", "signed in")?)
+        }
+        CodexAccount { kind, requires_auth: root.bool_or("requiresOpenaiAuth", true)? }
+    } catch {
+        std.json.Bad { .. } => fail AgentError { kind: .Failed, message: "Codex account/read failed: the reply could not be read" },
+    }
+}
+
+/// What Settings' Test button shows.
+priv fn codex_check(config: CodexConfig) -> ProviderCheck needs { std.sys.Process } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let outcome = try with_codex(config, cancel) { mut rpc => try codex_account(mut rpc, config, cancel) }
+    match move outcome {
+        .Ok(account) => match account.kind {
+            .None => if account.requires_auth {
+                ProviderCheck { ok: false, message: CODEX_LOGIN_MESSAGE }
+            } else {
+                ProviderCheck { ok: true, message: "Codex app-server ready (no login required)" }
+            },
+            .Some(kind) => {
+                let how = if kind == "chatgpt" { "ChatGPT login" } else if kind == "apiKey" { "API key" } else if kind == "amazonBedrock" { "Amazon Bedrock" } else { "signed in" }
+                ProviderCheck { ok: true, message: "Codex app-server ready ($how)" }
+            },
+        },
+        .Err(e) => ProviderCheck { ok: false, message: e.message },
+    }
+}
+
+/// The models the signed-in account may use, from `model/list`, at most `CODEX_MODEL_PAGES` pages.
+priv fn codex_models(config: CodexConfig) -> Vec<mint.model.ModelOption> needs { std.sys.Process } fails { AgentError } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    with_codex(config, cancel) { mut rpc => try codex_model_pages(mut rpc, config, cancel) }?
+}
+
+priv fn codex_model_pages(mut rpc: RpcClient, config: CodexConfig, cancel: std.tasks.CancelSource) -> Vec<mint.model.ModelOption> fails { AgentError } {
+    let models: Vec<mint.model.ModelOption> = []
+    let cursor = "null"
+    for _ in 0..CODEX_MODEL_PAGES {
+        let reply = codex_call(mut rpc, config, "model/list", "{\"cursor\":$cursor,\"includeHidden\":false}", cancel)?
+        let next = try { read_model_page(reply, mut models)? } catch {
+            std.json.Bad { .. } => fail AgentError { kind: .Failed, message: "Codex model/list failed: the reply could not be read" },
+        }
+        let .Some(c) = next else { break }
+        cursor = std.json.encode(c)
+    }
+    models
+}
+
+/// Adds one page's visible models to `models`; answers the next page's cursor.
+priv fn read_model_page(reply: str, mut models: Vec<mint.model.ModelOption>) -> Option<str> fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(reply)
+    let root = std.json.Cursor.new(bytes)
+    let found = root.opt_field("data")?
+    if found is .Some(d) && d.kind()? == .Array {
+        let data = d
+        loop {
+            let .Some(m) = data.next_elem()? else { break }
+            if m.bool_or("hidden", false)? {
+                continue
+            }
+            let id = m.str_or("id", "")?
+            let model = m.str_or("model", "")?
+            let name = m.str_or("displayName", "")?
+            let value = if model.is_empty() { id.clone() } else { model.clone() }
+            models.push(mint.model.ModelOption {
+                id: value.clone(),
+                label: if name.is_empty() { value } else { name },
+                description: m.str_or("description", "")?,
+                is_default: .Some(m.bool_or("isDefault", false)?),
+            })
+        }
+    }
+    let next = root.opt_str("nextCursor")?
+    match next {
+        .Some(c) if !c.is_empty() => .Some(c),
+        _ => .None,
+    }
+}
+
+/// One turn as the server reports it.
+priv struct CodexTurnState {
+    thread_id: str,
+    turn_id: str = "",
+    /// Text not yet passed on to the caller.
+    deltas: str = "",
+    streaming_item: str = "",
+    streamed_any: bool = false,
+    last_message: Option<str> = .None,
+    last_final: Option<str> = .None,
+    /// The last error the server will not retry: its message, and `codexErrorInfo` when a string.
+    last_error: Option<(str, str)> = .None,
+    /// Set by `turn/completed`: its status, error and the text found in its items.
+    status: Option<str> = .None,
+    turn_error: Option<(str, str)> = .None,
+    item_text: str = "",
+}
+
+/// Runs one job: account check, thread, turn.
+priv fn codex_run(
+    config: CodexConfig,
+    request: JobRequest,
+    cancel: std.tasks.CancelSource,
+    on_event: (move StreamEvent) -> (),
+    on_tool: (ToolCall) -> ToolOutput,
+) -> JobResult needs { std.sys.Process } fails { AgentError } {
+    stop_if_cancelled(cancel)?
+    let text = with_codex(config, cancel) { mut rpc => try codex_job(mut rpc, config, request, cancel, on_event, on_tool) }?
+    match request.schema {
+        .Some(_) => match structured_json(text) {
+            .Some(json) => JobResult { text: json, stop: .EndTurn },
+            .None => {
+                let preview = if text.len() > 200 { "${clip(text, 200)}..." } else if text.is_empty() { "(empty)" } else { text.clone() }
+                fail AgentError { kind: .InvalidOutput, message: "Codex returned invalid structured output: $preview" }
+            },
+        },
+        .None => JobResult { text, stop: .EndTurn },
+    }
+}
+
+priv fn codex_job(
+    mut rpc: RpcClient,
+    config: CodexConfig,
+    request: JobRequest,
+    cancel: std.tasks.CancelSource,
+    on_event: (move StreamEvent) -> (),
+    on_tool: (ToolCall) -> ToolOutput,
+) -> str fails { AgentError } {
+    // Fail fast with the login hint rather than waiting for the model call to be refused. A
+    // failed read is not fatal: the turn reports a real sign-in failure itself.
+    if (try codex_account(mut rpc, config, cancel)) is .Ok(account) && account.kind.is_none() && account.requires_auth {
+        fail AgentError { kind: .Auth, message: CODEX_LOGIN_MESSAGE }
+    }
+    stop_if_cancelled(cancel)?
+    let started = codex_call(mut rpc, config, "thread/start", codex_thread_params(config, request), cancel)?
+    let thread_id = try { std.json.Cursor.new(std.bytes.of_str(started)).field("thread")?.field("id")?.as_str()? } catch {
+        std.json.Bad { .. } => fail AgentError { kind: .Failed, message: "Codex thread/start failed: the reply had no thread" },
+    }
+    let state = CodexTurnState { thread_id: thread_id.clone() }
+    let outcome = try codex_turn(mut rpc, mut state, config, request, cancel, on_event, on_tool)
+    // Ephemeral threads are never saved, but the server keeps them loaded until released.
+    if rpc.alive() {
+        let id = rpc.request("thread/unsubscribe", .Some(std.json.encode(CodexThreadRef { thread_id })))
+        match try rpc.wait(id, CODEX_GOODBYE_NS, cancel, { m => codex_idle_answer(m) }) {
+            .Ok(_) => {},
+            // Shutting the server down next releases the thread anyway.
+            .Err(_) => {},
+        }
+    }
+    match move outcome {
+        .Ok(text) => text,
+        .Err(e) => fail e,
+    }
+}
+
+/// Starts the turn and follows it to `turn/completed`, a stop, the time limit or the server's exit.
+priv fn codex_turn(
+    mut rpc: RpcClient,
+    mut state: CodexTurnState,
+    config: CodexConfig,
+    request: JobRequest,
+    cancel: std.tasks.CancelSource,
+    on_event: (move StreamEvent) -> (),
+    on_tool: (ToolCall) -> ToolOutput,
+) -> str fails { AgentError } {
+    let started = rpc.waited_ns()
+    let id = rpc.request("turn/start", .Some(codex_turn_params(state.thread_id, request)))
+    let reply = try rpc.wait(id, request_ns(config), cancel) { m => codex_on_message(mut state, m, request, on_tool) }
+    flush_deltas(mut state, request, on_event)
+    match move reply {
+        .Ok(turn) => {
+            let turn_bytes = std.bytes.of_str(turn)
+            state.turn_id = (try { std.json.Cursor.new(turn_bytes).field("turn")?.field("id")?.as_str()? }).ok() ?? ""
+        },
+        .Err(e) => {
+            let error = codex_error(e, "turn/start")
+            if error.kind == .Aborted {
+                codex_interrupt(mut rpc, state, cancel)
+            }
+            fail error
+        },
+    }
+    let limit_ns = config.turn_timeout_ms * 1_000_000
+    loop {
+        if state.status.is_some() {
+            break
+        }
+        if cancel.is_cancelled() {
+            codex_interrupt(mut rpc, state, cancel)
+            fail AgentError { kind: .Aborted, message: CODEX_STOPPED_MESSAGE }
+        }
+        if rpc.waited_ns() - started >= limit_ns {
+            codex_interrupt(mut rpc, state, cancel)
+            fail AgentError { kind: .Failed, message: "Codex turn timed out after ${budget_text(config.turn_timeout_ms)}" }
+        }
+        if !rpc.alive() {
+            let detail = match rpc.exit_error() {
+                .Some(.Process { message, .. }) => message,
+                _ => "the server exited",
+            }
+            fail AgentError { kind: .Unavailable, message: "Codex app-server stopped unexpectedly: $detail" }
+        }
+        rpc.pump(50_000_000) { m => codex_on_message(mut state, m, request, on_tool) }
+        flush_deltas(mut state, request, on_event)
+    }
+    let status = state.status ?? ""
+    if status == "completed" {
+        if state.last_final is .Some(text) {
+            return text.clone()
+        }
+        if state.last_message is .Some(text) {
+            return text.clone()
+        }
+        return state.item_text.clone()
+    }
+    let error = state.turn_error ?? state.last_error ?? ("", "")
+    let (message, info) = error
+    if status == "interrupted" {
+        fail AgentError { kind: .Aborted, message: CODEX_STOPPED_MESSAGE }
+    }
+    if info == "unauthorized" || is_codex_auth_failure(message) {
+        fail AgentError { kind: .Auth, message: CODEX_LOGIN_MESSAGE }
+    }
+    fail AgentError { kind: .Failed, message: if message.is_empty() { "Codex turn failed" } else { "Codex turn failed: $message" } }
+}
+
+/// "6 min" or "45 s".
+priv fn budget_text(ms: u64) -> str {
+    let seconds = (ms + 500) / 1000
+    if seconds < 60 {
+        return "$seconds s"
+    }
+    let tenths = (seconds * 10 + 30) / 60
+    if tenths % 10 == 0 { "${tenths / 10} min" } else { "${tenths / 10}.${tenths % 10} min" }
+}
+
+/// Asks the server to stop the turn and gives it a moment to confirm. Nothing to do before the
+/// turn has an id: the server is shut down next either way.
+priv fn codex_interrupt(mut rpc: RpcClient, state: CodexTurnState, cancel: std.tasks.CancelSource) {
+    if state.turn_id.is_empty() || !rpc.alive() {
+        return
+    }
+    let params = std.json.encode(CodexTurnRef { thread_id: state.thread_id.clone(), turn_id: state.turn_id.clone() })
+    let id = rpc.request("turn/interrupt", .Some(params))
+    // `cancel` has fired by now, so wait on a source of our own.
+    let own = std.tasks.CancelSource.new()
+    match try rpc.wait(id, CODEX_GOODBYE_NS, own, { m => codex_idle_answer(m) }) {
+        .Ok(_) => {},
+        // The server may end the turn without confirming; it is shut down next either way.
+        .Err(_) => {},
+    }
+    std.tasks.CancelSource.close(move own)
+    let _ = cancel
+}
+
+priv fn flush_deltas(mut state: CodexTurnState, request: JobRequest, on_event: (move StreamEvent) -> ()) {
+    if state.deltas.is_empty() {
+        return
+    }
+    let text = std.mem.take(mut state.deltas)
+    if request.stream {
+        on_event(.Delta(text))
+    }
+}
+
+/// Handles one message while a turn runs: its notifications update `state`, and the server's
+/// requests are answered (tool calls by `on_tool`).
+priv fn codex_on_message(mut state: CodexTurnState, m: RpcMessage, request: JobRequest, on_tool: (ToolCall) -> ToolOutput) -> RpcAnswer {
+    match m {
+        .Notification { method, params } => {
+            match try codex_note(mut state, method, params) {
+                .Ok(_) => {},
+                // A notification mint cannot read changes nothing it follows.
+                .Err(_) => {},
+            }
+            .Unhandled
+        },
+        .Request { method, params, .. } => {
+            if method == "item/tool/call" {
+                return codex_tool_call(params, request, on_tool)
+            }
+            codex_answer(method)
+        },
+        .Reply { .. } => .Unhandled,
+        .Other(_) => .Unhandled,
+    }
+}
+
+/// Handles messages outside a turn: only the server's requests need an answer.
+priv fn codex_idle_answer(m: RpcMessage) -> RpcAnswer {
+    match m {
+        .Request { method, .. } => {
+            if method == "item/tool/call" {
+                return .Result(r#"{"contentItems":[{"type":"inputText","text":"Tool not available"}],"success":false}"#)
+            }
+            codex_answer(method)
+        },
+        _ => .Unhandled,
+    }
+}
+
+/// The answer to a request from the server: approvals are declined and nothing is granted.
+/// `currentTime/read` is not answered (-32601): a model worker holds no clock.
+priv fn codex_answer(method: str) -> RpcAnswer {
+    if method == "item/commandExecution/requestApproval" || method == "item/fileChange/requestApproval" {
+        return .Result(r#"{"decision":"decline"}"#)
+    }
+    if method == "item/permissions/requestApproval" {
+        return .Result(r#"{"permissions":{},"scope":"turn"}"#)
+    }
+    if method == "execCommandApproval" || method == "applyPatchApproval" {
+        return .Result("{\"decision\":{\"denied\":{\"rejection\":${std.json.encode(CODEX_DECLINED)}}}}")
+    }
+    if method == "item/tool/call" {
+        return .Result(r#"{"contentItems":[{"type":"inputText","text":"Tool not available"}],"success":false}"#)
+    }
+    if method == "mcpServer/elicitation/request" {
+        return .Result(r#"{"action":"decline","content":null,"_meta":null}"#)
+    }
+    if method == "item/tool/requestUserInput" {
+        return .Result(r#"{"answers":{}}"#)
+    }
+    .Unhandled
+}
+
+@derive(std.Json)
+priv struct CodexToolText {
+    @std.Json(rename: "type") kind: str = "inputText",
+    text: str,
+}
+
+@derive(std.Json)
+priv struct CodexToolReply {
+    @std.Json(rename: "contentItems") content_items: Vec<CodexToolText>,
+    success: bool,
+}
+
+/// Runs a dynamic tool call through `on_tool` when the job offers that tool.
+priv fn codex_tool_call(params: str, request: JobRequest, on_tool: (ToolCall) -> ToolOutput) -> RpcAnswer {
+    let bytes = std.bytes.of_str(params)
+    let call = try {
+        let root = std.json.Cursor.new(bytes)
+        ToolCall {
+            id: root.str_or("callId", "")?,
+            name: root.str_or("tool", "")?,
+            input: match root.opt_field("arguments")? {
+                .Some(a) => std.text.from_utf8_lossy(a.raw()?),
+                .None => "{}",
+            },
+        }
+    }
+    let .Ok(call) = call else { return codex_answer("item/tool/call") }
+    if request.tools.find_index({ t => t.name == call.name }).is_none() {
+        return codex_answer("item/tool/call")
+    }
+    let output = on_tool(call)
+    .Result(std.json.encode(CodexToolReply { content_items: [CodexToolText { text: output.content.clone() }], success: !output.is_error }))
+}
+
+/// Reads one notification into `state`. Notifications for other threads are ignored.
+priv fn codex_note(mut state: CodexTurnState, method: str, params: str) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(params)
+    let root = std.json.Cursor.new(bytes)
+    if root.kind()? != .Object || root.str_or("threadId", "")? != state.thread_id {
+        return
+    }
+    if method == "item/agentMessage/delta" {
+        let .Some(delta) = root.opt_str("delta")? else { return }
+        let item = root.str_or("itemId", "")?
+        if item != state.streaming_item {
+            // Consecutive messages (commentary, then the answer) are kept apart.
+            if state.streamed_any {
+                state.deltas.push("\n\n")
+            }
+            state.streaming_item = item
+        }
+        state.streamed_any = true
+        state.deltas.push(delta)
+    } else if method == "item/completed" {
+        let .Some(item) = root.opt_field("item")? else { return }
+        if item.str_or("type", "")? != "agentMessage" {
+            return
+        }
+        let .Some(text) = item.opt_str("text")? else { return }
+        if item.str_or("phase", "")? == "final_answer" {
+            state.last_final = .Some(text.clone())
+        }
+        state.last_message = .Some(text)
+    } else if method == "error" {
+        if root.bool_or("willRetry", false)? {
+            return
+        }
+        if root.opt_field("error")? is .Some(error) && error.kind()? == .Object {
+            state.last_error = .Some(read_turn_error(error)?)
+        }
+    } else if method == "turn/completed" {
+        let .Some(turn) = root.opt_field("turn")? else { return }
+        let .Some(status) = turn.opt_str("status")? else { return }
+        if turn.opt_field("error")? is .Some(error) && error.kind()? == .Object {
+            state.turn_error = .Some(read_turn_error(error)?)
+        }
+        state.item_text = turn_items_text(turn)?
+        state.status = .Some(status)
+    }
+}
+
+priv fn read_turn_error(error: std.json.Cursor) -> (str, str) fails { std.json.Bad } {
+    let found = error.opt_field("codexErrorInfo")?
+    let info = ""
+    if found is .Some(i) && i.kind()? == .Str {
+        info = i.as_str()?
+    }
+    (error.str_or("message", "")?, info)
+}
+
+/// The answer in a completed turn's items: the last final answer, else the last agent message.
+priv fn turn_items_text(turn: std.json.Cursor) -> str fails { std.json.Bad } {
+    let last = ""
+    let last_final: Option<str> = .None
+    let .Some(found) = turn.opt_field("items")? else { return "" }
+    let items = found
+    if items.kind()? != .Array {
+        return ""
+    }
+    loop {
+        let .Some(item) = items.next_elem()? else { break }
+        if item.kind()? != .Object || item.str_or("type", "")? != "agentMessage" {
+            continue
+        }
+        let .Some(text) = item.opt_str("text")? else { continue }
+        if item.str_or("phase", "")? == "final_answer" {
+            last_final = .Some(text.clone())
+        }
+        last = text
+    }
+    last_final ?? last
+}
+
+/// The one JSON value in a structured answer: the whole text, the inside of a ``` fence, or the
+/// outermost object or array in surrounding prose.
+pub fn structured_json(text: str) -> Option<str> {
+    let body = unfence(text.trim())
+    if is_json(body) {
+        return .Some(body)
+    }
+    let start = first_open(body)
+    let end = last_close(body)
+    let (.Some(s), .Some(e)) = (start, end) else { return .None }
+    if e <= s {
+        return .None
+    }
+    let inner = body[s..e + 1].clone()
+    if is_json(inner) { .Some(inner) } else { .None }
+}
+
+priv fn unfence(text: str) -> str {
+    if !text.starts_with("```") || !text.ends_with("```") || text.len() < 6 {
+        return text.clone()
+    }
+    let inner = text[3..text.len() - 3].clone()
+    // Drop the language tag on the fence's first line.
+    let body = match (try inner.find("\n")).ok() {
+        .Some(i) if is_fence_tag(inner[0..i]) => inner[i + 1..inner.len()].clone(),
+        _ => inner,
+    }
+    body.trim()
+}
+
+priv fn is_fence_tag(tag: str) -> bool {
+    for i in 0..tag.len() {
+        let b = tag.byte(i)
+        if !(is_ascii_letter(b) || (b >= '0' && b <= '9') || b == '_' || b == '-' || b == ' ' || b == '\r') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn first_open(text: str) -> Option<u64> {
+    for i in 0..text.len() {
+        if text.byte(i) == '{' || text.byte(i) == '[' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn last_close(text: str) -> Option<u64> {
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == '}' || text.byte(i) == ']' {
+            return .Some(i)
+        }
+    }
+    .None
+}

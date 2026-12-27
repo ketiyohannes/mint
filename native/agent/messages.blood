@@ -4,8 +4,14 @@ namespace mint.agent
 pub const ANTHROPIC_VERSION: str = "2026-10-21"
 /// The model the Live runtime uses when Settings names none.
 pub const DEFAULT_MODEL: str = "claude-opus-5-6"
-/// Model turns one job may take, tool rounds included; the Agent SDK's cap for jobs with tools.
+/// Model turns one job may take, tool rounds and resumed pauses included, unless the job sets its
+/// own; the Agent SDK's caps.
 priv const MAX_TOOL_TURNS: u64 = 16
+priv const MAX_PLAIN_TURNS: u64 = 4
+/// Server tools for jobs that may use the web. The 20260318 versions filter results with code
+/// before they reach the model, which is what lets a turn pause and run in a container.
+priv const WEB_SEARCH_TOOL: str = "web_search_20260318"
+priv const WEB_FETCH_TOOL: str = "web_fetch_20260318"
 
 pub const AUTH_MESSAGE: str = "Claude could not authenticate. Add an Anthropic API key in Settings."
 pub const INVALID_OUTPUT_MESSAGE: str = "The tutor could not produce a valid answer. Please try again."
@@ -40,11 +46,15 @@ priv struct WireMessage {
     @std.Json(raw: true) content: str,
 }
 
+/// A client tool (`name`, `description`, `input_schema`) or a server tool (`type`, `name`,
+/// `allowed_domains`); the fields the other kind has are left empty and not sent.
 @derive(std.Json)
 priv struct WireTool {
+    @std.Json(rename: "type", omit_empty: true) kind: str = "",
     name: str,
-    description: str,
-    @std.Json(raw: true) input_schema: str,
+    @std.Json(omit_empty: true) description: str = "",
+    @std.Json(raw: true, omit_empty: true) input_schema: str = "",
+    @std.Json(omit_empty: true) allowed_domains: Vec<str> = [],
 }
 
 @derive(std.Json)
@@ -68,6 +78,7 @@ priv struct WireRequest {
     @std.Json(omit_empty: true) tools: Vec<WireTool> = [],
     output_config: WireOutputConfig,
     @std.Json(omit_empty: true) stream: Option<bool> = .None,
+    @std.Json(omit_empty: true) container: str = "",
 }
 
 @derive(std.Json)
@@ -114,6 +125,8 @@ priv struct Turn {
     content: str,
     /// The API's `stop_reason`.
     stop: str,
+    /// The id of the container server tools ran in, or empty.
+    container: str = "",
 }
 
 priv fn effort_name(effort: Effort) -> str {
@@ -144,9 +157,44 @@ priv fn add_tool_round(mut messages: Vec<WireMessage>, content: str, results: Ve
     messages.push(WireMessage { role: "user", content: std.json.encode(wire) })
 }
 
-/// The JSON body of one Messages API request. Effort is always sent: the API's default is
-/// medium, and thinking stays on for the 5.6 models, so no `thinking` field is sent.
+/// Adds a paused assistant turn as the API sent it, so the next request picks it up where it stopped.
+priv fn add_assistant_turn(mut messages: Vec<WireMessage>, content: str) {
+    messages.push(WireMessage { role: "assistant", content: content.clone() })
+}
+
+/// The most model turns `request` may take: its own limit, at least one, else the default for
+/// whether it has tools.
+priv fn turn_limit(request: JobRequest) -> u64 {
+    match request.max_turns {
+        .Some(n) => std.num.max(n, 1),
+        .None => if request.tools.is_empty() { MAX_PLAIN_TURNS } else { MAX_TOOL_TURNS },
+    }
+}
+
+/// The domains of `web` worth sending. With none left the job gets no web tools at all: an empty
+/// list would mean any domain to the API.
+priv fn web_domains(web: Option<WebAccess>) -> Vec<str> {
+    let domains: Vec<str> = []
+    if web is .Some(access) {
+        for d in access.allowed_domains {
+            let domain = d.trim()
+            if !domain.is_empty() {
+                domains.push(domain.clone())
+            }
+        }
+    }
+    domains
+}
+
+/// The body of a job's first request.
 priv fn request_body(model: str, request: JobRequest, messages: Vec<WireMessage>) -> str {
+    turn_body(model, request, messages, "")
+}
+
+/// The JSON body of one Messages API request, in `container` when an earlier turn opened one.
+/// Effort is always sent: the API's default is medium, and thinking stays on for the 5.6 models,
+/// so no `thinking` field is sent.
+priv fn turn_body(model: str, request: JobRequest, messages: Vec<WireMessage>, container: str) -> str {
     let system: Vec<WireSystem> = []
     for block in request.system {
         system.push(WireSystem {
@@ -157,6 +205,11 @@ priv fn request_body(model: str, request: JobRequest, messages: Vec<WireMessage>
     let tools: Vec<WireTool> = []
     for tool in request.tools {
         tools.push(WireTool { name: tool.name.clone(), description: tool.description.clone(), input_schema: tool.input_schema.clone() })
+    }
+    let domains = web_domains(request.web)
+    if !domains.is_empty() {
+        tools.push(WireTool { kind: WEB_SEARCH_TOOL, name: "web_search", allowed_domains: domains.clone() })
+        tools.push(WireTool { kind: WEB_FETCH_TOOL, name: "web_fetch", allowed_domains: domains })
     }
     let format: Option<WireFormat> = match request.schema {
         .Some(schema) => .Some(WireFormat { schema: schema.clone() }),
@@ -170,6 +223,7 @@ priv fn request_body(model: str, request: JobRequest, messages: Vec<WireMessage>
         tools,
         output_config: WireOutputConfig { effort: effort_name(request.effort), format },
         stream: if request.stream { .Some(true) } else { .None },
+        container: container.clone(),
     })
 }
 
@@ -200,6 +254,7 @@ priv fn parse_message(body: [u8]) -> Turn fails { AgentError } {
     try {
         let root = std.json.Cursor.new(body)
         let stop = root.str_or("stop_reason", "")?
+        let container = container_id(root)?
         let blocks = root.field("content")?
         let content = std.text.from_utf8_slice(blocks.raw()?)?
         let text = ""
@@ -217,7 +272,7 @@ priv fn parse_message(body: [u8]) -> Turn fails { AgentError } {
                 })
             }
         }
-        Turn { text, calls, content, stop }
+        Turn { text, calls, content, stop, container }
     } catch {
         std.json.Bad { .. } => fail unreadable(),
         std.Malformed { .. } => fail unreadable(),
@@ -245,7 +300,17 @@ priv struct StreamTurn {
     parser: http.SseParser = http.SseParser.new(),
     blocks: Vec<StreamBlock> = [],
     stop: str = "",
+    container: str = "",
     ended: bool = false,
+}
+
+/// The id of the `container` object in `message`, or empty when it has none.
+priv fn container_id(message: std.json.Cursor) -> str fails { std.json.Bad } {
+    let .Some(container) = message.opt_field("container")? else { return "" }
+    if container.kind()? != .Object {
+        return ""
+    }
+    container.str_or("id", "")?
 }
 
 /// Reads one chunk of an event stream into `turn`, passing each piece of answer text to `on_text`.
@@ -278,7 +343,12 @@ priv fn stream_event(mut turn: StreamTurn, event: http.SseEvent, on_text: (str) 
     try {
         let data = std.json.Cursor.new(bytes)
         let kind = data.str_or("type", "")?
-        if kind == "content_block_start" {
+        if kind == "message_start" {
+            let id = container_id(data.field("message")?)?
+            if !id.is_empty() {
+                turn.container = id
+            }
+        } else if kind == "content_block_start" {
             let block = data.field("content_block")?
             turn.blocks.push(StreamBlock {
                 index: data.field("index")?.as_u64()?,
@@ -304,8 +374,13 @@ priv fn stream_event(mut turn: StreamTurn, event: http.SseEvent, on_text: (str) 
                 turn.blocks[i].input.push(delta.field("partial_json")?.as_str()?)
             }
         } else if kind == "message_delta" {
-            if data.field("delta")?.opt_str("stop_reason")? is .Some(stop) {
+            let delta = data.field("delta")?
+            if delta.opt_str("stop_reason")? is .Some(stop) {
                 turn.stop = stop
+            }
+            let id = container_id(delta)?
+            if !id.is_empty() {
+                turn.container = id
             }
         } else if kind == "message_stop" {
             turn.ended = true
@@ -345,7 +420,7 @@ priv fn stream_finish(move turn: StreamTurn) -> Turn fails { AgentError } {
             blocks.push(block.start.clone())
         }
     }
-    Turn { text, calls, content: "[${std.text.join(blocks, ",")}]", stop: turn.stop.clone() }
+    Turn { text, calls, content: "[${std.text.join(blocks, ",")}]", stop: turn.stop.clone(), container: turn.container.clone() }
 }
 
 /// Whether `text` is exactly one JSON value.
