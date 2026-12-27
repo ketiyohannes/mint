@@ -50,6 +50,18 @@ pub struct ImportTask {
     pub why: Option<str> = .None,
     /// The approved proposal this imports.
     pub proposal_id: Option<str> = .None,
+    /// The links request this belongs to (`ImportBatch.id`); 0 for none.
+    pub batch: u64 = 0,
+}
+
+/// Links asked for together, from the links dialog or the chat box. Once every one is done, more
+/// than one added is said in a toast, as the Electron app reports `addLinks`.
+@derive(std.Eq, Show)
+pub struct ImportBatch {
+    pub id: u64,
+    /// Imports of the batch not done yet; a playlist counts as one until its videos are queued.
+    pub waiting: u64,
+    pub added: u64,
 }
 
 @derive(std.Eq, Show)
@@ -70,6 +82,9 @@ pub struct ImportsState {
     pub queue: Vec<ImportTask> = [],
     /// The import the IO worker runs now.
     pub running: Option<ImportTask> = .None,
+    pub batches: Vec<ImportBatch> = [],
+    /// The id of the last batch started.
+    pub last_batch: u64 = 0,
 }
 
 priv fn update_imports(mut s: State, move m: ImportsMsg) {
@@ -134,10 +149,14 @@ priv fn existing_source(d: ClassData, url: str) -> Option<mint.model.SourceMeta>
 priv fn next_import(mut s: State) {
     while s.imports.running.is_none() && !s.imports.queue.is_empty() {
         let .Ok(task) = try s.imports.queue.pop() else { return }
-        let .Some(d) = take_class(mut s, task.class_id) else { continue }
+        let .Some(d) = take_class(mut s, task.class_id) else {
+            batch_step(mut s, task.batch, false, 0)
+            continue
+        }
         if task.target is .Link { url, duplicate_check } && duplicate_check {
             if existing_source(d, url) is .Some(have) {
                 error(mut s, "\"${have.title}\" is already in this class.")
+                batch_step(mut s, task.batch, false, 0)
                 import_step(mut s, mut d, 1)
                 put_class(mut s, move d)
                 continue
@@ -166,6 +185,7 @@ priv fn finish_running(mut s: State) -> Option<ImportTask> {
 
 priv fn source_added(mut s: State, class_id: str, move material: mint.jobs.Material) {
     let task = std.mem.replace(mut s.imports.running, .None)
+    batch_step(mut s, batch_of(task), true, 0)
     if take_class(mut s, class_id) is .Some(d) {
         browser_import_done(mut s, task, .Some(material.doc.meta.title.clone()))
         let source_id = material.doc.meta.id.clone()
@@ -184,6 +204,7 @@ priv fn source_added(mut s: State, class_id: str, move material: mint.jobs.Mater
 
 priv fn add_failed(mut s: State, class_id: str, message: str) {
     let task = std.mem.replace(mut s.imports.running, .None)
+    batch_step(mut s, batch_of(task), false, 0)
     browser_import_done(mut s, task, .None)
     if take_class(mut s, class_id) is .Some(d) {
         match task {
@@ -200,20 +221,24 @@ priv fn add_failed(mut s: State, class_id: str, message: str) {
 /// A playlist's videos go first in the queue, in order, as the Electron app imports them before
 /// the next link.
 priv fn playlist_listed(mut s: State, class_id: str, listing: mint.sources.PlaylistListing) {
-    let _ = std.mem.replace(mut s.imports.running, .None)
-    if take_class(mut s, class_id) is .Some(d) {
-        if listing.truncated {
-            error(mut s, "\"${listing.title}\" is a long playlist: added its first ${listing.video_ids.len()} videos.")
-        }
-        let videos: Vec<ImportTask> = []
-        for id in listing.video_ids {
-            videos.push(ImportTask { class_id: class_id.clone(), target: .Link { url: "https://www.youtube.com/watch?v=$id", duplicate_check: true }, name: "Video $id" })
-        }
-        expect_imports(mut d, videos.len())
-        push_reversed(mut s.imports.queue, videos)
-        import_step(mut s, mut d, 1)
-        put_class(mut s, move d)
+    let batch = batch_of(std.mem.replace(mut s.imports.running, .None))
+    let .Some(d) = take_class(mut s, class_id) else {
+        batch_step(mut s, batch, false, 0)
+        next_import(mut s)
+        return
     }
+    if listing.truncated {
+        error(mut s, "\"${listing.title}\" is a long playlist: added its first ${listing.video_ids.len()} videos.")
+    }
+    let videos: Vec<ImportTask> = []
+    for id in listing.video_ids {
+        videos.push(ImportTask { class_id: class_id.clone(), target: .Link { url: "https://www.youtube.com/watch?v=$id", duplicate_check: true }, name: "Video $id", batch })
+    }
+    batch_step(mut s, batch, false, videos.len())
+    expect_imports(mut d, videos.len())
+    push_reversed(mut s.imports.queue, videos)
+    import_step(mut s, mut d, 1)
+    put_class(mut s, move d)
     next_import(mut s)
 }
 
@@ -276,7 +301,12 @@ priv fn add_links(mut s: State, texts: Vec<str>) {
     if links.len() > mint.sources.MAX_LINKS {
         error(mut s, "Added the first ${mint.sources.MAX_LINKS} links. Add the rest separately.")
     }
-    queue_links(mut s, mut d, links)
+    s.imports.last_batch += 1
+    let batch = s.imports.last_batch
+    let queued = queue_links_in(mut s, mut d, links, batch)
+    if queued > 0 {
+        s.imports.batches.push(ImportBatch { id: batch, waiting: queued, added: 0 })
+    }
     put_class(mut s, move d)
     next_import(mut s)
 }
@@ -284,18 +314,53 @@ priv fn add_links(mut s: State, texts: Vec<str>) {
 /// Queues up to `MAX_LINKS` links for class `d`, each on its own so one that fails does not stop
 /// the others. Steps waiting for the class's import wait for these too.
 priv fn queue_links(mut s: State, mut d: ClassData, links: Vec<str>) {
+    let _ = queue_links_in(mut s, mut d, links, 0)
+}
+
+/// `queue_links` for the links request `batch`; answers how many imports it queued.
+priv fn queue_links_in(mut s: State, mut d: ClassData, links: Vec<str>, batch: u64) -> u64 {
     let tasks: Vec<ImportTask> = []
     for url in links {
         if tasks.len() == mint.sources.MAX_LINKS { break }
         if mint.sources.parse_youtube_playlist_id(url).is_some() {
-            tasks.push(ImportTask { class_id: d.meta.id.clone(), target: .Playlist(url.clone()) })
+            tasks.push(ImportTask { class_id: d.meta.id.clone(), target: .Playlist(url.clone()), batch })
         } else if !is_web_address(url) {
             error(mut s, "${link_name(url)}: Links must start with http:// or https://")
         } else {
-            tasks.push(ImportTask { class_id: d.meta.id.clone(), target: .Link { url: url.clone(), duplicate_check: true }, name: link_name(url) })
+            tasks.push(ImportTask { class_id: d.meta.id.clone(), target: .Link { url: url.clone(), duplicate_check: true }, name: link_name(url), batch })
         }
     }
+    let n = tasks.len()
     queue_imports(mut s, mut d, tasks)
+    n
+}
+
+priv fn batch_of(task: Option<ImportTask>) -> u64 {
+    if task is .Some(t) { t.batch } else { 0 }
+}
+
+/// One import of links request `batch` is done, `added` or not, and it led to `more` imports of
+/// the same request (a playlist's videos). The last one done says how many were added.
+priv fn batch_step(mut s: State, batch: u64, added: bool, more: u64) {
+    if batch == 0 {
+        return
+    }
+    let .Some(i) = s.imports.batches.find_index({ b => b.id == batch }) else {
+        return
+    }
+    s.imports.batches[i].waiting = s.imports.batches[i].waiting - 1 + more
+    if added {
+        s.imports.batches[i].added += 1
+    }
+    if s.imports.batches[i].waiting > 0 {
+        return
+    }
+    let .Ok(b) = try s.imports.batches.remove(i) else {
+        return
+    }
+    if b.added > 1 {
+        info(mut s, "Added ${b.added} sources.")
+    }
 }
 
 /// `String.length`: UTF-16 code units.
