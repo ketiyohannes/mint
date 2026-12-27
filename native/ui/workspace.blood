@@ -1,12 +1,129 @@
 namespace mint.ui
 
-// The open class: the chat beside the panel. Owned by U1.
+// The open class (`Workspace.tsx`): the chat beside the panel, with the splitter between them.
+// `swapped` trades their sides. The chat comes from `chat_column` (keyed `chat`), the panel from
+// `panel` (keyed `panel`). `chat_pane_head` is the chat's 52-point head, for `chat_column` to draw.
+//
+// Widths: the panel keeps its saved width (560 by default) within 340 and the workspace less 421,
+// so the chat never falls under 420. The splitter drags it, arrows move it 24 points and Home
+// puts it back.
+
+/// The splitter's hit width; only its middle point is drawn, as `.splitter::after` widens the line.
+pub const SPLITTER_HIT: f32 = 9.0
+
+/// The panel shows in this window: open, and not in a window of its own.
+pub fn panel_shown(s: Screen) -> bool {
+    s.app.prefs.panel.open && !s.app.windows.panel_detached
+}
+
+/// Where the workspace starts across the window: after the sidebar, unless it is hidden.
+pub fn workspace_left(s: Screen) -> f32 {
+    if s.app.prefs.sidebar_hidden { 0.0 } else { SIDEBAR_WIDTH }
+}
+
+/// The panel's width in a window `vp_w` points wide.
+pub fn panel_width(s: Screen, vp_w: f32) -> f32 {
+    let ws = (vp_w - workspace_left(s)).to_f64()
+    mint.app.panel_width_in(s.app.prefs.panel_width, ws).to_f32()
+}
+
+/// The chat pane's right edge in a window `vp_w` points wide.
+pub fn chat_right(s: Screen, vp_w: f32) -> f32 {
+    if !panel_shown(s) || s.app.prefs.swapped { vp_w } else { vp_w - panel_width(s, vp_w) - 1.0 }
+}
 
 priv fn workspace(s: Screen, f: Frame, ci: u64, mut v: ui.View<Msg>) {
-    let l = f.look
+    let vp = v.vp()
+    let shown = panel_shown(s)
+    let pw = panel_width(s, vp.w)
     v.row("workspace", ui.Box { h: .Fill }) { mut v =>
-        chat_column(s, f, ci, mut v)
-        v.rect("divider", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(l.border) }) })
-        panel(s, f, ci, mut v)
+        if shown && s.app.prefs.swapped {
+            panel_at(s, f, ci, pw, mut v)
+            splitter(s, f, vp.w, mut v)
+            chat_column(s, f, ci, mut v)
+        } else {
+            chat_column(s, f, ci, mut v)
+            if shown {
+                splitter(s, f, vp.w, mut v)
+                panel_at(s, f, ci, pw, mut v)
+            }
+        }
+    }
+}
+
+/// The panel, its width less the half of the splitter's hit area that lies over it.
+priv fn panel_at(s: Screen, f: Frame, ci: u64, pw: f32, mut v: ui.View<Msg>) {
+    panel(s, f, ci, pw - (SPLITTER_HIT - 1.0) / 2.0, mut v)
+}
+
+priv fn splitter(s: Screen, f: Frame, vp_w: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let left = workspace_left(s)
+    let ws = (vp_w - left).to_f64()
+    let swapped = s.app.prefs.swapped
+    let id = v.scope_id().child("splitter")
+    let hot = v.hover_within(id)
+    let now = panel_width(s, vp_w).to_f64()
+    v.row("splitter", ui.Box { w: .Fixed(SPLITTER_HIT), h: .Fill }) { mut v =>
+        let mid = (SPLITTER_HIT - 1.0) / 2.0
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(mid, 0.0, 1.0, 100000.0), fill: if hot { l.border_strong } else { l.border } })
+        // The heads' rule runs under the splitter's margins.
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, HEAD_HEIGHT - 1.0, SPLITTER_HIT, 1.0), fill: l.border })
+        v.on_drag({ e =>
+            if e.kind == .Start {
+                return .None
+            }
+            // The pointer holds the line: the panel ends just before it, or starts just after it.
+            let line = e.x.to_f64() - left.to_f64()
+            let wanted = if swapped { line } else { ws - line - 1.0 }
+            .Some(Msg.App(.Shell(.SetPanelWidth(clamp_panel(wanted, ws)))))
+        })
+        let step = if swapped { -mint.app.PANEL_STEP } else { mint.app.PANEL_STEP }
+        v.on_key(.Left, ui.Mods {}, Msg.App(.Shell(.SetPanelWidth(clamp_panel(now + step, ws)))))
+        v.on_key(.Right, ui.Mods {}, Msg.App(.Shell(.SetPanelWidth(clamp_panel(now - step, ws)))))
+        v.on_key(.Home, ui.Mods {}, Msg.App(.Shell(.ResetPanelWidth)))
+    }
+}
+
+/// `w` within the panel's bounds in a workspace `ws` points wide.
+pub fn clamp_panel(w: f64, ws: f64) -> f64 {
+    std.num.clamp(w, mint.app.MIN_PANEL, mint.app.max_panel_width(ws))
+}
+
+/// How far a pane head's content starts from its left edge: clear of the traffic lights and the
+/// reopen button when it is the first pane and the sidebar is hidden.
+pub fn head_inset(s: Screen, first: bool) -> f32 {
+    if first && s.app.prefs.sidebar_hidden { LEAD_INSET } else { 10.0 }
+}
+
+/// The chat pane's head (`.pane-head`): mode icon, class / chat, activity, swap, the panel toggle
+/// and the class menu. `chat_column` draws it as its first row, keyed `head`.
+pub fn chat_pane_head(s: Screen, f: Frame, ci: u64, mut v: ui.View<Msg>) {
+    let l = f.look
+    let d = s.app.loaded[ci].clone()
+    let first = !(panel_shown(s) && s.app.prefs.swapped)
+    let chat_title = if s.app.open_thread() is .Some(t) { t.title.clone() } else { "New chat" }
+    let menu_key = class_menu_key(d.meta.id)
+    let menu_open = s.overlay.menu == .Some(menu_key.clone())
+    let shown = panel_shown(s)
+    let st = v.style(ui.Style { bg: .Some(l.bg) })
+    v.row("head", ui.Box { h: .Fixed(HEAD_HEIGHT), align: .Center, gap: 4.0, pad: ui.Insets { left: head_inset(s, first), right: 10.0 }, style: st }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 100000.0, 1.0), fill: l.border, pin_y: .End })
+        v.row("crumbs", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            icon(mut v, "mode", mode_icon(d.meta.class_mode(), true), 14.0, l.muted)
+            line_text(mut v, "class", d.meta.title, type_of(l.muted, 12.5, .Regular), 220.0)
+            v.text("slash", "/", v.style(type_of(l.muted, 12.5, .Regular)))
+            line_text(mut v, "title", chat_title, type_of(l.fg, 12.5, .Semibold), 260.0)
+        }
+        let activity = s.app.activity(d.meta.id)
+        if !activity.is_empty() {
+            v.row("activity", ui.Box { w: .Hug, align: .Center, gap: 6.0, pad: ui.Insets { right: 4.0 } }) { mut v =>
+                spinner(mut v, "spinner", 11.0, l.muted)
+                line_text(mut v, "text", "${std.text.join(activity, " · ")}…", type_of(l.muted, 12.0, .Regular), 240.0)
+            }
+        }
+        icon_btn(mut v, "swap", .Swap, 14.0, l, IconState.on_if(s.app.prefs.swapped), Msg.App(.Shell(.SwapPanel)))
+        icon_btn(mut v, "toggle-panel", .Sidebar, 14.0, l, IconState.on_if(shown), Msg.App(.Shell(.TogglePanel)))
+        icon_btn(mut v, "class-menu", .More, 15.0, l, IconState.on_if(menu_open), Msg.Overlay(if menu_open { .CloseMenu } else { .OpenMenu(menu_key) }))
     }
 }
