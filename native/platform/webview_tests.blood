@@ -1,0 +1,327 @@
+namespace mint.platform
+
+// The protocol checks port `tests/unit/diagramProtocol.test.ts` and `diagramSandboxPath.test.ts`.
+// The live tests load the real sandbox pages in web views of no window: nothing reaches the
+// screen. Such a page is never shown, so WebKit pauses its animation frames: these tests assert on
+// the messages the pages post, never on pixels.
+
+priv const WEB_TEST_ROOT: str = "../resources/diagram-sandbox"
+
+priv fn web_test_read(file: str) -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text("$WEB_TEST_ROOT/$file")).ok() ?? ""
+}
+
+/// The content policy a page declares in its meta tag.
+priv fn web_test_meta_csp(html: str) -> str {
+    let marker = "http-equiv=\"Content-Security-Policy\" content=\""
+    let at = (try html.find(marker)).ok() ?? html.len()
+    if at == html.len() {
+        return ""
+    }
+    let from = at + marker.len()
+    let end = (try html.find_from("\"", from)).ok() ?? from
+    html[from..end].clone()
+}
+
+test "every well-formed sandbox message is accepted" {
+    assert sandbox_message(r#"{"type":"ready"}"#) == .Some(.Ready)
+    assert sandbox_message(r#"{"type":"loaded","registered":[]}"#) == .Some(.Loaded { registered: [] })
+    assert sandbox_message(r#"{"type":"loaded","registered":["bob","rod"]}"#) == .Some(.Loaded { registered: ["bob", "rod"] })
+    assert sandbox_message(r#"{"type":"element-click","id":"bob","label":"Pendulum bob"}"#) == .Some(.ElementClick { id: "bob", label: "Pendulum bob" })
+    assert sandbox_message(r#"{"type":"hover","id":"bob"}"#) == .Some(.Hover { id: .Some("bob") })
+    assert sandbox_message(r#"{"type":"hover","id":null}"#) == .Some(.Hover { id: .None })
+    assert sandbox_message(r#"{"type":"error","message":"boom"}"#) == .Some(.Error { message: "boom", stack: .None })
+    assert sandbox_message(r#"{"type":"error","message":"boom","stack":"at draw (mint-sketch.js:3)"}"#) == .Some(.Error { message: "boom", stack: .Some("at draw (mint-sketch.js:3)") })
+    assert sandbox_message(r#"{"type":"param-changed","id":"length","value":1.5}"#) == .Some(.ParamChanged { id: "length", value: 1.5 })
+}
+
+test "non-objects, unknown types and host-bound messages are refused" {
+    for text in ["null", "", "\"ready\"", "42", "[]", "{}", r#"{"type":"nope"}"#, r#"{"type":"load","spec":{}}"#, r#"{"type":"highlight","ids":[]}"#, "{not json"] {
+        assert sandbox_message(text) is .None
+    }
+}
+
+test "wrong field types are refused" {
+    for text in [
+        r#"{"type":"loaded"}"#,
+        r#"{"type":"loaded","registered":[1]}"#,
+        r#"{"type":"loaded","registered":[""]}"#,
+        r#"{"type":"element-click","id":"x"}"#,
+        r#"{"type":"element-click","id":"","label":"x"}"#,
+        r#"{"type":"element-click","id":3,"label":"x"}"#,
+        r#"{"type":"hover"}"#,
+        r#"{"type":"hover","id":5}"#,
+        r#"{"type":"error"}"#,
+        r#"{"type":"error","message":"x","stack":5}"#,
+        r#"{"type":"param-changed","id":"a","value":"1"}"#,
+        // JSON.stringify writes NaN and Infinity as null.
+        r#"{"type":"param-changed","id":"a","value":null}"#,
+        r#"{"type":"param-changed","id":"a","value":1e999}"#,
+    ] {
+        assert sandbox_message(text) is .None
+    }
+}
+
+test "oversized payloads are refused" {
+    let long_id = std.text.repeat("x", LIMIT_ID + 1)
+    assert sandbox_message("{\"type\":\"hover\",\"id\":\"$long_id\"}") is .None
+    assert sandbox_message("{\"type\":\"hover\",\"id\":\"${std.text.repeat("x", LIMIT_ID)}\"}") is .Some(_)
+    let long_message = std.text.repeat("x", LIMIT_MESSAGE + 1)
+    assert sandbox_message("{\"type\":\"error\",\"message\":\"$long_message\"}") is .None
+    let ids: Vec<str> = []
+    for i in 0..(LIMIT_REGISTERED + 1) {
+        ids.push("\"e$i\"")
+    }
+    assert sandbox_message("{\"type\":\"loaded\",\"registered\":[${std.text.join(ids, ",")}]}") is .None
+    // JavaScript counts an emoji as two units.
+    assert js_len("a😀") == 3
+}
+
+test "the pages declare exactly the content policies the scheme handler sends, and neither reaches the network" {
+    provide { std.sys.SystemFs } {
+        assert web_test_meta_csp(web_test_read(SANDBOX_PAGE)) == DIAGRAM_SANDBOX_CSP
+        assert web_test_meta_csp(web_test_read(RUNNER_PAGE)) == CODE_RUNNER_CSP
+    }
+    assert DIAGRAM_SANDBOX_CSP.contains("default-src 'none'") && DIAGRAM_SANDBOX_CSP.contains("connect-src 'none'")
+    assert CODE_RUNNER_CSP.contains("default-src 'none'") && CODE_RUNNER_CSP.contains("connect-src mint-sandbox:")
+    assert !DIAGRAM_SANDBOX_CSP.contains("http:") && !DIAGRAM_SANDBOX_CSP.contains("https:")
+    assert !CODE_RUNNER_CSP.contains("http:") && !CODE_RUNNER_CSP.contains("https:")
+    // The shim sends the same text as a header.
+    provide { std.sys.SystemFs } {
+        let shim = (try std.sys.Fs.read_text("platform/darwin/webview_darwin.m")).ok() ?? ""
+        assert shim.contains("@\"$DIAGRAM_SANDBOX_CSP\"") && shim.contains("@\"$CODE_RUNNER_CSP\"")
+    }
+}
+
+test "only well-formed runner messages are accepted" {
+    assert runner_message(r#"{"type":"runner-ready"}"#) == .Some(.Ready)
+    let ok = runner_message(r#"{"type":"result","id":"r1","ok":true,"output":["hi"],"tests":[{"name":"t","pass":true}]}"#)
+    assert ok == .Some(.Result { id: "r1", result: mint.model.CodeRunResult { ok: true, output: ["hi"], tests: [mint.model.CodeTestResult { name: "t", pass: true, message: .None }], error: .None } })
+    let failed = runner_message(r#"{"type":"result","id":"r2","ok":false,"output":[],"tests":[{"name":"t","pass":false,"message":"no"}],"error":"Stopped"}"#)
+    assert failed is .Some(.Result { result, .. }) && result.tests[0].message == .Some("no") && result.error == .Some("Stopped")
+    assert runner_message(r#"{"type":"result","id":"r1","ok":true,"output":"hi","tests":[]}"#) is .None
+    assert runner_message(r#"{"type":"result","id":"r1","ok":true,"output":[],"tests":[{"name":1,"pass":true}]}"#) is .None
+    assert runner_message("{\"type\":\"result\",\"id\":\"${std.text.repeat("x", 200)}\",\"ok\":true,\"output\":[],\"tests\":[]}") is .None
+    assert runner_message(r#"{"type":"load"}"#) is .None
+    assert runner_message("null") is .None
+}
+
+test "host messages are the JSON the sandbox pages read" {
+    assert param_message("angle", 40.0) == r#"{"type":"param","id":"angle","value":40}"# || param_message("angle", 40.0) == r#"{"type":"param","id":"angle","value":40.0}"#
+    assert highlight_message(["a", "b\"c"]) == r#"{"type":"highlight","ids":["a","b\"c"]}"#
+    assert highlight_message([]) == r#"{"type":"highlight","ids":[]}"#
+    let run = try std.json.Value.parse(run_message("r1", .Python, "x = 1", "def test_a():\n    pass", 5000))
+    assert run is .Ok(v) && v.get_view("language") is .Some(l) && l.as_str() == .Some("python") && v.get_view("timeoutMs") is .Some(t) && t.as_u64() == .Some(5000)
+}
+
+test "the sandbox folder is in the bundle's Resources, else at the repository root" {
+    assert sandbox_dir_for("/Applications/mint.app/Contents/MacOS/mint") == "/Applications/mint.app/Contents/Resources/diagram-sandbox"
+    assert sandbox_dir_for("/work/mint/native/out/mint") == "/work/mint/resources/diagram-sandbox"
+}
+
+// ---------------------------------------------------------------------------------------------
+// The scheme handler's path guard (`resolveSandboxPath`)
+// ---------------------------------------------------------------------------------------------
+
+priv fn web_test_resolve(url: str) -> Option<str> needs { WebHost } {
+    provide { std.mem.Arena } {
+        let buf: [u8] = std.slice.new<u8>(4096, 0u8)
+        let len: u64 = 0
+        let rc = WebHost.resolve(std.bytes.of_str("/opt/mint/resources/diagram-sandbox").view_of(), std.bytes.of_str(url).view_of(), mut buf, mut len)
+        if rc == 1 { .Some(std.text.from_utf8_lossy(buf[0u64..len])) } else { .None }
+    }
+}
+
+priv const WEB_TEST_FAKE_ROOT: str = "/opt/mint/resources/diagram-sandbox"
+
+test "the scheme serves files inside diagram-sandbox, and the bare origin is index.html" {
+    provide { WebHost } {
+        assert web_test_resolve("mint-sandbox://app/index.html") == .Some("$WEB_TEST_FAKE_ROOT/index.html")
+        assert web_test_resolve("mint-sandbox://app/runtime.js") == .Some("$WEB_TEST_FAKE_ROOT/runtime.js")
+        assert web_test_resolve("mint-sandbox://app/vendor/p5.min.js") == .Some("$WEB_TEST_FAKE_ROOT/vendor/p5.min.js")
+        assert web_test_resolve("mint-sandbox://app/sandbox.css?v=2#x") == .Some("$WEB_TEST_FAKE_ROOT/sandbox.css")
+        assert web_test_resolve("mint-sandbox://app/") == .Some("$WEB_TEST_FAKE_ROOT/index.html")
+        assert web_test_resolve("mint-sandbox://app") == .Some("$WEB_TEST_FAKE_ROOT/index.html")
+        assert web_test_resolve("mint-sandbox://app/runner.html") == .Some("$WEB_TEST_FAKE_ROOT/runner.html")
+        assert web_test_resolve("mint-sandbox://app/pyodide/pyodide.asm.wasm") == .Some("$WEB_TEST_FAKE_ROOT/pyodide/pyodide.asm.wasm")
+        assert web_test_resolve("mint-sandbox://app/pyodide/pyodide-lock.json") == .Some("$WEB_TEST_FAKE_ROOT/pyodide/pyodide-lock.json")
+    }
+}
+
+test "path traversal is refused in every encoding" {
+    provide { WebHost } {
+        for url in [
+            "mint-sandbox://app/../secrets.js",
+            "mint-sandbox://app/vendor/../../secrets.js",
+            "mint-sandbox://app/%2e%2e/secrets.js",
+            "mint-sandbox://app/%2E%2E/%2E%2E/secrets.js",
+            "mint-sandbox://app/..%2fsecrets.js",
+            "mint-sandbox://app/vendor%2f..%2f..%2fsecrets.js",
+            "mint-sandbox://app/..%5csecrets.js",
+            "mint-sandbox://app/%5c..%5c..%5csecrets.js",
+            "mint-sandbox://app/index.html%00.js",
+            "mint-sandbox://app/%E0%A4%A.js",
+        ] {
+            if web_test_resolve(url) is .Some(path) {
+                assert path.starts_with("$WEB_TEST_FAKE_ROOT/")
+            }
+        }
+        assert web_test_resolve("mint-sandbox://app/..%2fsecrets.js") is .None
+        assert web_test_resolve("mint-sandbox://app/..%5csecrets.js") is .None
+        assert web_test_resolve("mint-sandbox://app/index.html%00.js") is .None
+        assert web_test_resolve("mint-sandbox://app/%E0%A4%A.js") is .None
+    }
+}
+
+test "other schemes, hosts and file types are refused" {
+    provide { WebHost } {
+        for url in [
+            "file:///etc/passwd",
+            "https://app/index.html",
+            "mint-sandbox://evil/index.html",
+            "mint-sandbox://app/vendor/.stamp.json",
+            "mint-sandbox://app/README.md",
+            "mint-sandbox://app/vendor",
+            "not a url",
+            "mint-sandbox://app/fixtures.json",
+            "mint-sandbox://app/.hidden.js",
+        ] {
+            assert web_test_resolve(url) is .None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Live pages, in web views of no window
+// ---------------------------------------------------------------------------------------------
+
+/// Turns the run loop until `want` holds for a message from (handle, slot), or `ms` pass. Returns
+/// the messages seen, in order.
+priv fn web_test_wait(handle: u64, slot: u32, ms: u64, want: |str| -> bool) -> Vec<str> needs { WebHost } {
+    let seen: Vec<str> = []
+    let waited: u64 = 0
+    while waited < ms {
+        while web_message(handle, slot) is .Some(m) {
+            let done = want(m)
+            seen.push(m)
+            if done {
+                return seen
+            }
+        }
+        let _ = WebHost.spin(20)
+        waited += 20
+    }
+    seen
+}
+
+priv fn web_test_spec() -> mint.model.DiagramSpec {
+    mint.model.DiagramSpec {
+        engine: .P5,
+        title: "Pendulum",
+        code: "function setup() { createCanvas(mint.width, mint.height) }\nfunction draw() { background(250); mint.region('bob', { circle: [50, 50, 10] }) }",
+        elements: [mint.model.DiagramElement { id: "bob", label: "Bob", description: "The weight." }],
+        params: [mint.model.DiagramParam { id: "angle", label: "Angle", min: 0.0, max: 90.0, step: 1.0, value: 30.0 }],
+        caption: "",
+    }
+}
+
+test "the diagram page boots in a web view, takes a sketch, and reports a sketch that throws" {
+    provide { WebHost } {
+        let slot: u32 = 41
+        let root = std.bytes.of_str(WEB_TEST_ROOT)
+        assert WebHost.mount(RUNNER_HANDLE, slot, WEB_SANDBOX, root.view_of(), std.bytes.of_str(SANDBOX_PAGE).view_of()) == 1
+        // Mounting again keeps the page that is there.
+        assert WebHost.mount(RUNNER_HANDLE, slot, WEB_SANDBOX, root.view_of(), std.bytes.of_str(SANDBOX_PAGE).view_of()) == 0
+        let booted = web_test_wait(RUNNER_HANDLE, slot, 15000, { m => sandbox_message(m) == .Some(.Ready) })
+        assert booted.any({ m => sandbox_message(m) == .Some(.Ready) })
+        assert WebHost.send(RUNNER_HANDLE, slot, std.bytes.of_str(load_message(web_test_spec())).view_of()) == 1
+        let loaded = web_test_wait(RUNNER_HANDLE, slot, 15000, { m => sandbox_message(m) is .Some(.Loaded { .. }) })
+        assert loaded.any({ m => sandbox_message(m) is .Some(.Loaded { .. }) })
+        // A sketch that throws on load is reported for repair.
+        let broken = mint.model.DiagramSpec { code: "throw new Error('kaboom')", ..web_test_spec() }
+        assert WebHost.send(RUNNER_HANDLE, slot, std.bytes.of_str(load_message(broken)).view_of()) == 1
+        let errors = web_test_wait(RUNNER_HANDLE, slot, 15000, { m => sandbox_message(m) is .Some(.Error { .. }) })
+        let reported = errors.filter({ m => sandbox_message(m) is .Some(.Error { message, .. }) && message.contains("kaboom") })
+        assert reported.len() == 1
+        assert WebHost.unmount(RUNNER_HANDLE, slot) == 1
+        assert WebHost.unmount(RUNNER_HANDLE, slot) == 0
+        assert web_message(RUNNER_HANDLE, slot) is .None
+    }
+}
+
+test "the sandbox page reaches no network: fetches break its content policy and navigation off the scheme is refused" {
+    provide { WebHost } {
+        let slot: u32 = 42
+        assert WebHost.mount(RUNNER_HANDLE, slot, WEB_SANDBOX, std.bytes.of_str(WEB_TEST_ROOT).view_of(), std.bytes.of_str(SANDBOX_PAGE).view_of()) == 1
+        let _ = web_test_wait(RUNNER_HANDLE, slot, 15000, { m => sandbox_message(m) == .Some(.Ready) })
+        let probe = """
+            document.addEventListener('securitypolicyviolation', function (e) { window.postMessage({ type: 'probe-csp', directive: e.violatedDirective, blocked: e.blockedURI }, '*') });
+            fetch('https://example.com/').then(function () { window.postMessage({ type: 'probe-fetch', ok: true }, '*') }, function () { window.postMessage({ type: 'probe-fetch', ok: false }, '*') });
+            'started'
+            """
+        assert WebHost.eval(RUNNER_HANDLE, slot, 7, std.bytes.of_str(probe).view_of()) == 1
+        let seen = web_test_wait(RUNNER_HANDLE, slot, 10000, { m => m.contains("probe-fetch") })
+        assert seen.any({ m => m.contains("\"probe-fetch\"") && m.contains("\"ok\":false") })
+        assert seen.any({ m => m.contains("\"probe-csp\"") && m.contains("connect-src") && m.contains("example.com") })
+        assert !seen.any({ m => m.contains("\"ok\":true") && m.contains("probe-fetch") })
+        // Navigating away is cancelled; the page stays and keeps answering.
+        let denied = WebHost.denied(RUNNER_HANDLE, slot)
+        assert WebHost.eval(RUNNER_HANDLE, slot, 8, std.bytes.of_str("location.href = 'https://example.com/'; 'went'").view_of()) == 1
+        let _ = web_test_wait(RUNNER_HANDLE, slot, 3000, { m => false })
+        assert WebHost.denied(RUNNER_HANDLE, slot) == denied + 1
+        assert WebHost.loads(RUNNER_HANDLE, slot) == 1
+        assert WebHost.eval(RUNNER_HANDLE, slot, 9, std.bytes.of_str("location.href").view_of()) == 1
+        let still = web_test_wait(RUNNER_HANDLE, slot, 5000, { m => m.contains("\"id\":9") })
+        assert still.any({ m => m.contains("\"id\":9") && m.contains("mint-sandbox:\\/\\/app\\/index.html") || m.contains("\"id\":9") && m.contains("mint-sandbox://app/index.html") })
+        let _ = WebHost.unmount(RUNNER_HANDLE, slot)
+    }
+}
+
+priv fn web_test_run(slot: u32, id: str, language: mint.model.CodeLanguage, code: str, tests: str, timeout_ms: u64, wait_ms: u64) -> Option<mint.model.CodeRunResult> needs { WebHost } {
+    assert WebHost.send(RUNNER_HANDLE, slot, std.bytes.of_str(run_message(id, language, code, tests, timeout_ms)).view_of()) == 1
+    let seen = web_test_wait(RUNNER_HANDLE, slot, wait_ms, { m => runner_message(m) is .Some(.Result { id: got, .. }) && got == id })
+    for m in seen {
+        if runner_message(m) is .Some(.Result { id: got, result }) && got == id {
+            return .Some(result)
+        }
+    }
+    .None
+}
+
+test "the code runner runs JavaScript with its tests, and stops a runaway loop at the time limit" {
+    provide { WebHost } {
+        let slot: u32 = 43
+        assert WebHost.mount(RUNNER_HANDLE, slot, WEB_RUNNER, std.bytes.of_str(WEB_TEST_ROOT).view_of(), std.bytes.of_str(RUNNER_PAGE).view_of()) == 1
+        let ready = web_test_wait(RUNNER_HANDLE, slot, 15000, { m => runner_message(m) == .Some(.Ready) })
+        assert ready.any({ m => runner_message(m) == .Some(.Ready) })
+        let code = "function scale(v, k) { console.log('scaling', v); return v.map((x) => x * k) }"
+        let tests = "test('scales every entry', () => assertEqual(scale([1, 2], 3), [3, 6]))\ntest('wrong on purpose', () => assertEqual(scale([1], 2), [3]))"
+        let .Some(r) = web_test_run(slot, "js1", .Javascript, code, tests, 5000, 15000) else { assert false; return }
+        assert r.ok && r.error.is_none()
+        assert r.tests.len() == 2 && r.tests[0].pass && r.tests[0].name == "scales every entry"
+        assert !r.tests[1].pass && r.tests[1].message == .Some("Expected [3], got [2]")
+        assert r.output == ["scaling [1,2]", "scaling [1]"]
+        let .Some(stuck) = web_test_run(slot, "js2", .Javascript, "while (true) {}", "", 1000, 15000) else { assert false; return }
+        assert !stuck.ok && stuck.error == .Some("Stopped after 1 s. Is there an infinite loop?")
+        // The runner is still there for the next run.
+        let .Some(again) = web_test_run(slot, "js3", .Javascript, "console.log(6 * 7)", "", 5000, 15000) else { assert false; return }
+        assert again.ok && again.output == ["42"] && again.tests.is_empty()
+        let _ = WebHost.unmount(RUNNER_HANDLE, slot)
+    }
+}
+
+test "the code runner runs Python in Pyodide, with no network and no Python on the machine needed" {
+    provide { WebHost } {
+        let slot: u32 = 44
+        assert WebHost.mount(RUNNER_HANDLE, slot, WEB_RUNNER, std.bytes.of_str(WEB_TEST_ROOT).view_of(), std.bytes.of_str(RUNNER_PAGE).view_of()) == 1
+        let _ = web_test_wait(RUNNER_HANDLE, slot, 15000, { m => runner_message(m) == .Some(.Ready) })
+        let code = "def scale(v, k):\n    print('scaling', v)\n    return [x * k for x in v]\n"
+        let tests = "def test_basic():\n    assert scale([1, 2], 3) == [3, 6], 'scale([1, 2], 3) should be [3, 6]'\n\ndef test_wrong():\n    assert scale([1], 2) == [3], 'one entry'\n"
+        let .Some(r) = web_test_run(slot, "py1", .Python, code, tests, 20000, 90000) else { assert false; return }
+        assert r.error.is_none() && r.ok
+        assert r.tests.len() == 2 && r.tests[0].name == "test_basic" && r.tests[0].pass
+        assert !r.tests[1].pass && r.tests[1].message == .Some("AssertionError: one entry")
+        assert r.output.contains("scaling [1, 2]")
+        let _ = WebHost.unmount(RUNNER_HANDLE, slot)
+    }
+}
