@@ -1,0 +1,591 @@
+namespace mint.sources
+
+// Fetching a public web resource safely (src/main/sources/net.ts): http(s) only, no private,
+// loopback, link-local or reserved addresses at any hop, at most five redirects, a time limit to
+// the first answer and a longer one for the body, and a size cap enforced while the body arrives.
+// The transport (`http.Client.Live`) also refuses to dial a private address after it resolves a
+// name, which closes the gap the Electron app left between its own lookup and the fetch's.
+
+/// How long a server may take to answer.
+pub const DEFAULT_TIMEOUT_MS: u64 = 20_000
+
+/// Once a server has answered, its file may take this many times longer to arrive: a paper on a
+/// slow line is minutes, not seconds.
+priv const DOWNLOAD_TIMEOUT_FACTOR: u64 = 6
+
+/// The largest page or file a link may bring.
+pub const DEFAULT_MAX_BYTES: u64 = 25 * 1024 * 1024
+
+priv const MAX_REDIRECTS: u64 = 5
+
+/// Bytes asked of the transport per read while a body arrives.
+priv const READ_CHUNK_BYTES: u64 = 64 * 1024
+
+priv const USER_AGENT: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+
+pub const DEFAULT_ACCEPT: str = "text/html,application/xhtml+xml,application/pdf;q=0.9,text/plain;q=0.8,*/*;q=0.5"
+
+/// Limits of one fetch.
+@derive(std.Eq, Show)
+pub struct FetchOptions {
+    pub timeout_ms: u64 = DEFAULT_TIMEOUT_MS,
+    pub max_bytes: u64 = DEFAULT_MAX_BYTES,
+    pub accept: str = DEFAULT_ACCEPT,
+}
+
+/// What a fetch brought back.
+@derive(std.Eq, Show)
+pub struct Fetched {
+    /// The address after redirects.
+    pub final_url: str,
+    /// The raw Content-Type header, parameters included.
+    pub content_type: str,
+    /// The file name the server gives the download (Content-Disposition), when it gives one.
+    pub file_name: Option<str> = .None,
+    pub bytes: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// Address classification
+// ---------------------------------------------------------------------------------------------
+
+priv fn in_block(v: u64, a: u64, b: u64, c: u64, d: u64, prefix: u64) -> bool {
+    let base = (a << 24) | (b << 16) | (c << 8) | d
+    let size: u64 = 1 << (32 - prefix)
+    v >= base && v < base + size
+}
+
+/// Networks that are not publicly routable.
+priv fn is_blocked_ipv4_value(v: u64) -> bool {
+    in_block(v, 0, 0, 0, 0, 8) || in_block(v, 10, 0, 0, 0, 8) || in_block(v, 100, 64, 0, 0, 10) || in_block(v, 127, 0, 0, 0, 8)
+        || in_block(v, 169, 254, 0, 0, 16) || in_block(v, 172, 16, 0, 0, 12) || in_block(v, 192, 0, 0, 0, 24) || in_block(v, 192, 0, 2, 0, 24)
+        || in_block(v, 192, 168, 0, 0, 16) || in_block(v, 198, 18, 0, 0, 15) || in_block(v, 198, 51, 100, 0, 24) || in_block(v, 203, 0, 113, 0, 24)
+        || in_block(v, 224, 0, 0, 0, 4) || in_block(v, 240, 0, 0, 0, 4)
+}
+
+priv fn embedded_ipv4(hi: u64, lo: u64) -> u64 {
+    (hi << 16) | lo
+}
+
+priv fn is_blocked_ipv6(g: Vec<u64>) -> bool {
+    let zero5 = g[0] == 0 && g[1] == 0 && g[2] == 0 && g[3] == 0 && g[4] == 0
+    // :: and ::1
+    if zero5 && g[5] == 0 && g[6] == 0 && (g[7] == 0 || g[7] == 1) {
+        return true
+    }
+    // IPv4-mapped (::ffff:a.b.c.d) and the old IPv4-compatible form (::a.b.c.d).
+    if zero5 && (g[5] == 0xffff || g[5] == 0) {
+        return is_blocked_ipv4_value(embedded_ipv4(g[6], g[7]))
+    }
+    // NAT64 64:ff9b::/96
+    if g[0] == 0x64 && g[1] == 0xff9b && g[2] == 0 && g[3] == 0 && g[4] == 0 && g[5] == 0 {
+        return is_blocked_ipv4_value(embedded_ipv4(g[6], g[7]))
+    }
+    // 6to4 2002::/16 carries an IPv4 address in groups 1 and 2.
+    if g[0] == 0x2002 {
+        return is_blocked_ipv4_value(embedded_ipv4(g[1], g[2]))
+    }
+    (g[0] & 0xfe00) == 0xfc00 || (g[0] & 0xffc0) == 0xfe80 || (g[0] & 0xffc0) == 0xfec0 || (g[0] & 0xff00) == 0xff00 || (g[0] == 0x2001 && g[1] == 0x0db8)
+}
+
+/// True for a literal IP address that is not publicly routable; false for anything that is not
+/// an IP address.
+pub fn is_private_address(ip: str) -> bool {
+    let bare = ip.clone()
+    if (try bare.find("%")).ok() is .Some(i) {
+        bare = bare[0..i].clone()
+    }
+    if ipv4_value(bare) is .Some(v) {
+        return is_blocked_ipv4_value(v)
+    }
+    if bare.contains(":") && parse_ipv6(bare) is .Some(groups) {
+        return is_blocked_ipv6(groups)
+    }
+    false
+}
+
+priv fn is_ip_literal(host: str) -> bool {
+    ipv4_value(host).is_some() || (host.contains(":") && parse_ipv6(host).is_some())
+}
+
+/// The host of `u` in lower case, without brackets or a trailing dot.
+priv fn bare_hostname(u: Url) -> str {
+    let host = std.text.ascii_lower_str(u.host)
+    if host.ends_with(".") {
+        host = host[0..host.len() - 1].clone()
+    }
+    host
+}
+
+priv fn is_private_hostname(host: str) -> bool {
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host.ends_with(".internal") {
+        return true
+    }
+    if is_ip_literal(host) {
+        return is_private_address(host)
+    }
+    false
+}
+
+priv fn refusal(message: str) -> ImportError {
+    ImportError { message: message.clone() }
+}
+
+/// Checks one hop of a fetch: http(s) only, with a host that is not private.
+priv fn assert_public_url(u: Url) fails { ImportError } {
+    if u.scheme != "http" && u.scheme != "https" {
+        fail refusal("Blocked: only http and https links can be imported (got ${u.scheme}).")
+    }
+    let host = bare_hostname(u)
+    if host.is_empty() {
+        fail refusal("Blocked: the link has no host name.")
+    }
+    if is_private_hostname(host) {
+        fail refusal("Blocked: $host is a private address")
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Messages
+// ---------------------------------------------------------------------------------------------
+
+/// A size as the learner reads it: whole megabytes, one decimal, or kilobytes below one MB.
+pub fn format_size(bytes: u64) -> str {
+    let mib: u64 = 1024 * 1024
+    if bytes >= mib {
+        if bytes % mib == 0 {
+            return "${bytes / mib} MB"
+        }
+        let tenths = (bytes * 10 + mib / 2) / mib
+        return "${tenths / 10}.${tenths % 10} MB"
+    }
+    let kb = (bytes + 512) / 1024
+    "${std.num.max(1, kb)} KB"
+}
+
+priv fn format_duration(ms: u64) -> str {
+    if ms >= 1000 { "${(ms + 500) / 1000} s" } else { "$ms ms" }
+}
+
+priv fn timeout_error(host: str, ms: u64) -> ImportError {
+    refusal("Timed out after ${format_duration(ms)} waiting for $host.")
+}
+
+priv fn too_large(max: u64) -> ImportError {
+    refusal("Page is larger than ${format_size(max)}")
+}
+
+/// The reason phrase servers send with a status, for the message about it.
+priv fn status_text(status: u16) -> str {
+    match status {
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        408 => "Request Timeout",
+        410 => "Gone",
+        429 => "Too Many Requests",
+        451 => "Unavailable For Legal Reasons",
+        500 => "Internal Server Error",
+        501 => "Not Implemented",
+        502 => "Bad Gateway",
+        503 => "Service Unavailable",
+        504 => "Gateway Timeout",
+        _ => "",
+    }
+}
+
+/// What the learner is told when the transport could not complete a request to `host`.
+priv fn transport_failure(kind: http.RequestError, host: str, waited_ms: u64) -> ImportError {
+    match kind {
+        .Timeout { .. } => timeout_error(host, waited_ms),
+        .Connect { detail } => {
+            if detail.contains("private address") {
+                refusal("Blocked: $host is a private address")
+            } else {
+                refusal("Could not reach $host: $detail")
+            }
+        },
+        .Dns { .. } => refusal("Could not find $host. Check the link and your internet connection."),
+        .Tls { detail, .. } => refusal("Could not reach $host: a secure connection failed ($detail)."),
+        .Transport { detail } => refusal("Could not reach $host: $detail"),
+        .BodyRead { detail } => refusal("Could not reach $host: $detail"),
+        .Cancelled => refusal("The import was stopped."),
+        .InvalidUrl { .. } => refusal("$host redirected to an invalid link."),
+        _ => refusal("Could not reach $host."),
+    }
+}
+
+priv fn client_failure(e: http.ClientError, host: str, waited_ms: u64, max: u64) -> ImportError {
+    match e {
+        .Request { method: _, url: _, kind } => transport_failure(kind, host, waited_ms),
+        .Response { method: _, url: _, status: _, headers: _, body: _, kind } => {
+            if kind is .BodyTooLarge { .. } {
+                too_large(max)
+            } else {
+                refusal("Could not read the answer from $host.")
+            }
+        },
+    }
+}
+
+/// The file name in a Content-Disposition header: the encoded form when there is one, else the
+/// quoted one.
+pub fn disposition_file_name(header: Option<str>) -> Option<str> {
+    let .Some(h) = header else {
+        return .None
+    }
+    if encoded_file_name(h) is .Some(name) {
+        return .Some(name)
+    }
+    plain_file_name(h)
+}
+
+priv fn skip_ws(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && (s.byte(at) == ' ' || s.byte(at) == '\t') {
+        at += 1
+    }
+    at
+}
+
+/// `filename*=UTF-8''<percent-encoded>`.
+priv fn encoded_file_name(h: str) -> Option<str> {
+    let from: u64 = 0
+    while (try h.find_from("filename*", from)).ok() is .Some(i) {
+        from = i + 1
+        let at = skip_ws(h, i + 9)
+        if at >= h.len() || h.byte(at) != '=' {
+            continue
+        }
+        at = skip_ws(h, at + 1)
+        let rest: str = h[at..h.len()].clone()
+        if !rest.starts_with("UTF-8''") && !rest.starts_with("utf-8''") {
+            continue
+        }
+        let value_start = at + 7
+        let end = value_start
+        while end < h.len() && h.byte(end) != ';' {
+            end += 1
+        }
+        if end == value_start {
+            continue
+        }
+        let raw: str = h[value_start..end].trim()
+        if decode_component(raw) is .Some(name) {
+            if name.is_empty() {
+                return .None
+            }
+            return .Some(name)
+        }
+        return .None
+    }
+    .None
+}
+
+/// `filename="<name>"` or `filename=<name>`.
+priv fn plain_file_name(h: str) -> Option<str> {
+    let from: u64 = 0
+    while (try h.find_from("filename", from)).ok() is .Some(i) {
+        from = i + 1
+        let at = skip_ws(h, i + 8)
+        if at >= h.len() || h.byte(at) != '=' {
+            continue
+        }
+        at = skip_ws(h, at + 1)
+        if at >= h.len() {
+            continue
+        }
+        let value = ""
+        if h.byte(at) == '"' {
+            let end = at + 1
+            while end < h.len() && h.byte(end) != '"' {
+                end += 1
+            }
+            if end >= h.len() {
+                // An unclosed quote matches as an unquoted value, quote included.
+                let stop = at
+                while stop < h.len() && h.byte(stop) != ';' {
+                    stop += 1
+                }
+                value = h[at..stop].trim()
+            } else {
+                value = h[at + 1..end].trim()
+            }
+        } else {
+            let end = at
+            while end < h.len() && h.byte(end) != ';' {
+                end += 1
+            }
+            if end == at {
+                continue
+            }
+            value = h[at..end].trim()
+        }
+        if value.is_empty() {
+            return .None
+        }
+        return .Some(value)
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fetching
+// ---------------------------------------------------------------------------------------------
+
+priv fn is_redirect(status: u16) -> bool {
+    status == 301 || status == 302 || status == 303 || status == 307 || status == 308
+}
+
+/// A GET for `href` with the browser headers the Electron app sent.
+priv fn fetch_request(href: str, opts: FetchOptions) -> http.ClientRequest fails { ImportError } {
+    let timeout = http.ClientTimeout {
+        connect_ms: opts.timeout_ms,
+        headers_ms: opts.timeout_ms,
+        idle_ms: opts.timeout_ms * DOWNLOAD_TIMEOUT_FACTOR,
+        total_ms: opts.timeout_ms * (DOWNLOAD_TIMEOUT_FACTOR + 1),
+    }
+    let req = try {
+        http.ClientRequest.get(href)
+            .with_header("User-Agent", USER_AGENT)?
+            .with_header("Accept", opts.accept)?
+            .with_header("Accept-Language", "en-US,en;q=0.9")?
+            .with_header("Accept-Encoding", "gzip")?
+    } catch {
+        _ => fail refusal("\"$href\" is not a valid link."),
+    }
+    req.with_timeout(timeout).with_max_response_bytes(opts.max_bytes)
+}
+
+/// Fetches a public http(s) resource with the safety rules above. Every failure carries a
+/// message for the learner.
+pub fn safe_fetch(url: str, opts: FetchOptions) -> Fetched needs { http.Client } fails { ImportError } {
+    let current = parse_url(url.trim()) catch {
+        BadUrl { .. } => fail refusal("\"$url\" is not a valid link."),
+    }
+    let hop: u64 = 0
+    loop {
+        assert_public_url(current)?
+        let host = bare_hostname(current)
+        let answered = open_hop(current, opts, host)?
+        let status = answered.status
+        if is_redirect(status) {
+            let location = answered.location
+            let .Some(target) = location else {
+                fail refusal("$host sent a redirect without a destination.")
+            }
+            if hop >= MAX_REDIRECTS {
+                fail refusal("Too many redirects (more than $MAX_REDIRECTS).")
+            }
+            current = resolve_url(current, target) catch {
+                BadUrl { .. } => fail refusal("$host redirected to an invalid link."),
+            }
+            hop += 1
+            continue
+        }
+        if status < 200 || status > 299 {
+            let reason = status_text(status)
+            let suffix = if reason.is_empty() { "" } else { " $reason" }
+            fail refusal("$host answered HTTP ${status}${suffix}.")
+        }
+        let bytes = decode_body(answered, host, opts.max_bytes)?
+        return Fetched { final_url: current.href(), content_type: answered.content_type, file_name: answered.file_name, bytes }
+    }
+}
+
+/// One answered hop: its status, the headers the fetch reads, and the body when it was read.
+priv struct Hop {
+    status: u16,
+    location: Option<str>,
+    content_type: str,
+    content_encoding: str,
+    file_name: Option<str>,
+    body: Vec<u8>,
+}
+
+/// Sends one hop. Cleartext `http://` is refused by the transport mint runs on, so such a hop is
+/// sent again over `https://`, which nearly every site serves the same page on.
+priv fn open_hop(u: Url, opts: FetchOptions, host: str) -> Hop needs { http.Client } fails { ImportError } {
+    let first = send_hop(u.href(), opts, host)
+    match first {
+        .Ok(h) => h,
+        .Err(e) => {
+            if e.insecure && u.scheme == "http" {
+                let secure = Url { scheme: "https", port: if u.port == "80" { "" } else { u.port.clone() }, ..u.clone() }
+                match send_hop(secure.href(), opts, host) {
+                    .Ok(h) => h,
+                    .Err(again) => fail again.error,
+                }
+            } else {
+                fail e.error
+            }
+        },
+    }
+}
+
+priv struct HopError {
+    error: ImportError,
+    insecure: bool,
+}
+
+priv fn hop_error(move error: ImportError) -> HopError {
+    HopError { error, insecure: false }
+}
+
+priv fn send_hop(href: str, opts: FetchOptions, host: str) -> Result<Hop, HopError> needs { http.Client } {
+    let req = match try fetch_request(href, opts) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(hop_error(e)),
+    }
+    let opened = try http.Client.open(req)
+    match move opened {
+        .Err(e) => {
+            let insecure = e is .Request { method: _, url: _, kind: .Insecure }
+            .Err(HopError { error: client_failure(e, host, opts.timeout_ms, opts.max_bytes), insecure })
+        },
+        .Ok(r) => {
+            let (status, headers, body) = r.into_parts()
+            let hop = Hop {
+                status,
+                location: headers.get("location"),
+                content_type: headers.get("content-type") ?? "",
+                content_encoding: std.text.ascii_lower_str(headers.get("content-encoding") ?? ""),
+                file_name: disposition_file_name(headers.get("content-disposition")),
+                body: [],
+            }
+            if is_redirect(status) || status < 200 || status > 299 {
+                http.Client.close_body_quiet(move body)
+                return .Ok(hop)
+            }
+            let declared = headers.get("content-length")
+            if declared is .Some(text) {
+                if (try std.num.parse_u64(text.trim())).ok() is .Some(n) && n > opts.max_bytes {
+                    http.Client.close_body_quiet(move body)
+                    return .Err(hop_error(too_large(opts.max_bytes)))
+                }
+            }
+            let read = try read_capped(mut body, host, opts)
+            http.Client.close_body_quiet(move body)
+            match read {
+                .Ok(bytes) => .Ok(Hop { body: bytes, ..hop }),
+                .Err(e) => .Err(hop_error(e)),
+            }
+        },
+    }
+}
+
+/// Reads a body to its end, stopping as soon as it passes `opts.max_bytes`.
+priv fn read_capped(mut body: http.BodyHandle, host: str, opts: FetchOptions) -> Vec<u8> needs { http.Client } fails { ImportError } {
+    let out: Vec<u8> = []
+    let download_ms = opts.timeout_ms * DOWNLOAD_TIMEOUT_FACTOR
+    loop {
+        let chunk = http.Client.read_body(mut body, READ_CHUNK_BYTES) catch {
+            e => fail client_failure(e, host, download_ms, opts.max_bytes),
+        }
+        if out.len() + chunk.data.len() > opts.max_bytes {
+            fail too_large(opts.max_bytes)
+        }
+        out.append_copy(chunk.data)
+        if chunk.done {
+            return out
+        }
+    }
+}
+
+/// The body as the page sent it, unzipped when the server compressed it.
+priv fn decode_body(hop: Hop, host: str, max: u64) -> Vec<u8> fails { ImportError } {
+    if hop.content_encoding.contains("gzip") {
+        // A body cut off at the cap would decode to the same error, so the cap is the limit.
+        return std.compress.gzip.decompress(hop.body, max) catch {
+            _ => fail refusal("Could not read the page from $host: its compressed body is broken or larger than ${format_size(max)}."),
+        }
+    }
+    hop.body.clone()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Domains
+// ---------------------------------------------------------------------------------------------
+
+/// Lower-case host without a leading `www.`; empty for an address that cannot be read.
+pub fn domain_of(url: str) -> str {
+    let u = parse_url(url) catch {
+        BadUrl { .. } => return "",
+    }
+    let host = bare_hostname(u)
+    if host.starts_with("www.") {
+        return host[4..host.len()].clone()
+    }
+    host
+}
+
+/// Accepts loose allowlist entries such as "https://www.Wikipedia.org/" or "*.mit.edu".
+priv fn normalize_allow_entry(entry: str) -> str {
+    let value = std.text.ascii_lower_str(entry.trim())
+    if value.is_empty() {
+        return ""
+    }
+    if value.contains("://") && scheme_end(value).is_some() {
+        let u = parse_url(value) catch {
+            BadUrl { .. } => return "",
+        }
+        value = u.host.clone()
+    }
+    let cut = value.len()
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            cut = i
+            break
+        }
+    }
+    value = value[0..cut].clone()
+    if (try value.rfind(":")).ok() is .Some(i) && i + 1 < value.len() {
+        let digits = true
+        for k in i + 1..value.len() {
+            if !std.text.is_ascii_digit(value.byte(k)) {
+                digits = false
+            }
+        }
+        if digits {
+            value = value[0..i].clone()
+        }
+    }
+    if value.starts_with("*.") {
+        value = value[2..value.len()].clone()
+    }
+    if value.starts_with("www.") {
+        value = value[4..value.len()].clone()
+    }
+    if value.ends_with(".") {
+        value = value[0..value.len() - 1].clone()
+    }
+    value
+}
+
+priv fn host_matches(host: str, domain: str) -> bool {
+    host == domain || host.ends_with(".$domain")
+}
+
+/// True when the address's host is an allowlisted domain or one of its subdomains
+/// (`en.wikipedia.org` matches `wikipedia.org`). `youtube.com` also allows `youtu.be`.
+pub fn is_domain_allowed(url: str, allowlist: [str]) -> bool {
+    let host = domain_of(url)
+    if host.is_empty() {
+        return false
+    }
+    for raw in allowlist {
+        let entry = normalize_allow_entry(raw)
+        if entry.is_empty() {
+            continue
+        }
+        if host_matches(host, entry) || (entry == "youtube.com" && host_matches(host, "youtu.be")) {
+            return true
+        }
+    }
+    false
+}

@@ -1,0 +1,122 @@
+namespace mint.sources
+
+// Ported from tests/unit/sources.test.ts ("importDocx"), with the shapes mammoth gives lists,
+// tables, notes and tracked changes.
+
+priv const W_NS: str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+priv const XML_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>"
+priv const REL_NS: str = "http://schemas.openxmlformats.org/package/2006/relationships"
+priv const REL_TYPE: str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+priv fn escape_xml(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+/// One body paragraph, styled "Heading N" when `heading` is set.
+priv fn docx_paragraph(text: str, heading: u64) -> str {
+    let props = if heading > 0 { "<w:pPr><w:pStyle w:val=\"Heading$heading\"/></w:pPr>" } else { "" }
+    "<w:p>$props<w:r><w:t xml:space=\"preserve\">${escape_xml(text)}</w:t></w:r></w:p>"
+}
+
+/// A stored .docx with the given body XML and optional numbering and footnote parts, like the
+/// Electron tests' `buildDocx`.
+priv fn build_docx(body: str, numbering: str, footnotes: str) -> Vec<u8> {
+    let heading_styles = ""
+    for n in 1u64..4u64 { heading_styles.push("<w:style w:type=\"paragraph\" w:styleId=\"Heading$n\"><w:name w:val=\"heading $n\"/></w:style>") }
+    heading_styles.push("<w:style w:type=\"paragraph\" w:styleId=\"Quote\"><w:name w:val=\"Quote\"/></w:style>")
+    heading_styles.push("<w:style w:type=\"character\" w:styleId=\"Strong\"><w:name w:val=\"Strong\"/></w:style>")
+    let rels = "$XML_HEAD<Relationships xmlns=\"$REL_NS\"><Relationship Id=\"rId1\" Type=\"$REL_TYPE/styles\" Target=\"styles.xml\"/><Relationship Id=\"rId9\" Type=\"$REL_TYPE/hyperlink\" Target=\"https://example.org/cells\" TargetMode=\"External\"/>"
+    if !numbering.is_empty() { rels.push("<Relationship Id=\"rId2\" Type=\"$REL_TYPE/numbering\" Target=\"numbering.xml\"/>") }
+    if !footnotes.is_empty() { rels.push("<Relationship Id=\"rId3\" Type=\"$REL_TYPE/footnotes\" Target=\"footnotes.xml\"/>") }
+    rels.push("</Relationships>")
+    let archive = zip.Archive.new()
+    let parts: Vec<(str, str)> = [
+        ("[Content_Types].xml", "$XML_HEAD<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/></Types>"),
+        ("_rels/.rels", "$XML_HEAD<Relationships xmlns=\"$REL_NS\"><Relationship Id=\"rId1\" Type=\"$REL_TYPE/officeDocument\" Target=\"word/document.xml\"/></Relationships>"),
+        ("word/_rels/document.xml.rels", rels),
+        ("word/styles.xml", "$XML_HEAD<w:styles xmlns:w=\"$W_NS\">$heading_styles</w:styles>"),
+        ("word/document.xml", "$XML_HEAD<w:document xmlns:w=\"$W_NS\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\"><w:body>$body</w:body></w:document>"),
+    ]
+    if !numbering.is_empty() { parts.push(("word/numbering.xml", "$XML_HEAD<w:numbering xmlns:w=\"$W_NS\">$numbering</w:numbering>")) }
+    if !footnotes.is_empty() { parts.push(("word/footnotes.xml", "$XML_HEAD<w:footnotes xmlns:w=\"$W_NS\">$footnotes</w:footnotes>")) }
+    for (path, text) in parts {
+        if (try archive.put(path, std.bytes.of_str(text), zip.Method.Stored)) is .Err(_) { return [] }
+    }
+    archive.to_bytes()
+}
+
+priv fn docx_error(bytes: [u8]) -> str {
+    try { import_docx(bytes, "x.docx")?; "" } catch { ImportError { message } => message }
+}
+
+test "converts headings to sections and keeps the original" {
+    let body = ""
+    body.push(docx_paragraph("Opening remarks before any heading.", 0))
+    body.push(docx_paragraph("Cell Biology", 1))
+    body.push(docx_paragraph("Cells are the basic unit of life.", 0))
+    body.push(docx_paragraph("Organelles", 3))
+    body.push(docx_paragraph("Mitochondria produce energy.", 0))
+    body.push(docx_paragraph("Genetics", 2))
+    body.push(docx_paragraph("DNA carries hereditary information.", 0))
+    let bytes = build_docx(body, "", "")
+    let source = import_docx(bytes, "Biology Notes.docx")?
+    assert source.kind == mint.model.SourceKind.Docx
+    assert source.title == "Biology Notes"
+    let labels: Vec<str> = [s.label.clone() for s in source.sections]
+    let want: Vec<str> = ["Introduction", "Cell Biology", "Genetics"]
+    assert labels == want
+    let kinds: Vec<mint.model.BlockType> = [b.kind for b in source.sections[1].blocks]
+    let want_kinds: Vec<mint.model.BlockType> = [.Paragraph, .Heading, .Paragraph]
+    assert kinds == want_kinds
+    let texts: Vec<str> = ["Cells are the basic unit of life.", "Organelles", "Mitochondria produce energy."]
+    assert block_texts(source.sections[1]) == texts
+}
+
+test "rejects non-docx bytes" {
+    let message = docx_error(std.bytes.of_str("nope"))
+    assert message.contains("Word document")
+    assert message.starts_with("This file could not be read as a Word document (")
+    let empty_zip = zip.Archive.new().to_bytes()
+    assert docx_error(empty_zip) == "This file could not be read as a Word document (Could not find main document part. Are you sure this is a valid .docx file?)."
+    assert docx_error(build_docx("<w:p></w:p>", "", "")) == "This Word document has no text."
+}
+
+priv fn list_paragraph(text: str, num_id: str, level: u64) -> str {
+    "<w:p><w:pPr><w:numPr><w:ilvl w:val=\"$level\"/><w:numId w:val=\"$num_id\"/></w:numPr></w:pPr><w:r><w:t>$text</w:t></w:r></w:p>"
+}
+
+test "bulleted and numbered paragraphs become nested lists" {
+    let numbering = "<w:abstractNum w:abstractNumId=\"0\"><w:lvl w:ilvl=\"0\"><w:numFmt w:val=\"bullet\"/></w:lvl><w:lvl w:ilvl=\"1\"><w:numFmt w:val=\"decimal\"/></w:lvl></w:abstractNum><w:abstractNum w:abstractNumId=\"1\"><w:lvl w:ilvl=\"0\"><w:numFmt w:val=\"decimal\"/></w:lvl></w:abstractNum><w:num w:numId=\"1\"><w:abstractNumId w:val=\"0\"/></w:num><w:num w:numId=\"2\"><w:abstractNumId w:val=\"1\"/></w:num>"
+    let body = "${docx_paragraph("Cells", 1)}${list_paragraph("Nucleus", "1", 0)}${list_paragraph("Holds DNA", "1", 1)}${list_paragraph("Ribosome", "1", 0)}${docx_paragraph("Steps:", 0)}${list_paragraph("First", "2", 0)}${list_paragraph("Second", "2", 0)}"
+    let html = docx_to_html(build_docx(body, numbering, ""))?
+    assert html == "<h1>Cells</h1><ul><li>Nucleus<ol><li>Holds DNA</li></ol></li><li>Ribosome</li></ul><p>Steps:</p><ol><li>First</li><li>Second</li></ol>"
+    let source = import_docx(build_docx(body, numbering, ""), "x.docx")?
+    let kinds: Vec<mint.model.BlockType> = [b.kind for b in source.sections[0].blocks]
+    let want_kinds: Vec<mint.model.BlockType> = [.ListItem, .ListItem, .ListItem, .Paragraph, .ListItem, .ListItem]
+    assert kinds == want_kinds
+    let texts: Vec<str> = ["Nucleus", "Holds DNA", "Ribosome", "Steps:", "First", "Second"]
+    assert block_texts(source.sections[0]) == texts
+}
+
+test "tables, runs, links and quotes come out as mammoth writes them" {
+    let table = "<w:tbl><w:tr><w:trPr><w:tblHeader/></w:trPr><w:tc><w:p><w:r><w:t>Organelle</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Role</w:t></w:r></w:p></w:tc></w:tr><w:tr><w:tc><w:p><w:r><w:t>Nucleus</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Control</w:t></w:r></w:p></w:tc></w:tr></w:tbl>"
+    let runs = "<w:p><w:r><w:t xml:space=\"preserve\">A </w:t></w:r><w:r><w:rPr><w:b/><w:i/></w:rPr><w:t>bold</w:t></w:r><w:r><w:rPr><w:b w:val=\"0\"/></w:rPr><w:t xml:space=\"preserve\"> word</w:t></w:r><w:r><w:tab/><w:t>and</w:t><w:br/><w:t>more</w:t></w:r></w:p>"
+    let link = "<w:p><w:hyperlink r:id=\"rId9\"><w:r><w:t>Cells</w:t></w:r></w:hyperlink><w:r><w:rPr><w:rStyle w:val=\"Strong\"/></w:rPr><w:t xml:space=\"preserve\"> matter</w:t></w:r></w:p>"
+    let quote = "<w:p><w:pPr><w:pStyle w:val=\"Quote\"/></w:pPr><w:r><w:t>Quoted.</w:t></w:r></w:p>"
+    let html = docx_to_html(build_docx("$table$runs$link$quote", "", ""))?
+    assert html == "<table><thead><tr><th><p>Organelle</p></th><th><p>Role</p></th></tr></thead><tbody><tr><td><p>Nucleus</p></td><td><p>Control</p></td></tr></tbody></table><p>A <strong><em>bold</em></strong> word\tand<br />more</p><p><a href=\"https://example.org/cells\">Cells</a><strong> matter</strong></p><p>Quoted.</p>"
+    let source = import_docx(build_docx("$table$runs$link$quote", "", ""), "x.docx")?
+    let texts: Vec<str> = ["Organelle | Role", "Nucleus | Control", "A bold word and more", "Cells matter", "Quoted."]
+    assert block_texts(source.sections[0]) == texts
+}
+
+test "deleted text is left out, inserted text kept and notes follow the text" {
+    let tracked = "<w:p><w:r><w:t xml:space=\"preserve\">Kept </w:t></w:r><w:del><w:r><w:delText>gone</w:delText></w:r></w:del><w:ins><w:r><w:t>added</w:t></w:r></w:ins><w:r><w:footnoteReference w:id=\"2\"/></w:r></w:p>"
+    let field = "<w:p><w:r><w:fldChar w:fldCharType=\"begin\"/></w:r><w:r><w:instrText xml:space=\"preserve\"> HYPERLINK \"https://example.org/f\" </w:instrText></w:r><w:r><w:fldChar w:fldCharType=\"separate\"/></w:r><w:r><w:t>linked</w:t></w:r><w:r><w:fldChar w:fldCharType=\"end\"/></w:r></w:p>"
+    let notes = "<w:footnote w:id=\"2\"><w:p><w:r><w:t>A note.</w:t></w:r></w:p></w:footnote>"
+    let html = docx_to_html(build_docx("$tracked$field", "", notes))?
+    assert html == "<p>Kept added<sup><a href=\"#footnote-2\" id=\"footnote-ref-2\">[1]</a></sup></p><p><a href=\"https://example.org/f\">linked</a></p><ol><li id=\"footnote-2\"><p>A note. <a href=\"#footnote-ref-2\">↑</a></p></li></ol>"
+    let source = import_docx(build_docx("$tracked$field", "", notes), "x.docx")?
+    let texts: Vec<str> = ["Kept added[1]", "linked", "A note. ↑"]
+    assert block_texts(source.sections[0]) == texts
+}
