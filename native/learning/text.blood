@@ -260,3 +260,129 @@ pub fn match_section(wanted: str, labels: [str]) -> Option<str> {
         .None => .None,
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Answers with code (`src/shared/answer.ts`)
+// ---------------------------------------------------------------------------------------------
+
+/// One part of a check answer: prose, or code in a language. An answer is stored, sent to the
+/// tutor and kept as a draft as one string, each code part in a fenced block.
+@derive(std.Eq, Show)
+pub enum AnswerPart {
+    Text(str),
+    Code { language: mint.model.LanguageId, code: str },
+}
+
+priv fn is_blank_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// The backticks opening a fence at the start of `line`, with the language word after them
+/// (TS `/^(`{3,})[ \t]*([^\s`]*)[^\n`]*$/`).
+priv fn open_fence(line: str) -> Option<(u64, str)> {
+    let ticks = std.text.skip_bytes(line, 0, { b => b == '`' })
+    if ticks < 3 {
+        return .None
+    }
+    let at = std.text.skip_bytes(line, ticks, { b => b == ' ' || b == '\t' })
+    let end = std.text.skip_bytes(line, at, { b => !is_blank_byte(b) && b != '`' })
+    if line[end..].contains("`") {
+        return .None
+    }
+    .Some((ticks, line[at..end].clone()))
+}
+
+/// Whether `line` closes a fence opened with `ticks` backticks: at least as many, then nothing.
+priv fn closes_fence(line: str, ticks: u64) -> bool {
+    let n = std.text.skip_bytes(line, 0, { b => b == '`' })
+    n >= ticks && std.text.trim(line[n..]).is_empty()
+}
+
+/// Splits an answer into its parts. A fence left open runs to the end, as in Markdown.
+pub fn parse_answer(answer: str) -> Vec<AnswerPart> {
+    let parts: Vec<AnswerPart> = []
+    let prose: Vec<str> = []
+    let lines = answer.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    let i: u64 = 0
+    while i < lines.len() {
+        let .Some((ticks, lang)) = open_fence(lines[i]) else {
+            prose.push(lines[i].clone())
+            i += 1
+            continue
+        }
+        flush_prose(mut parts, mut prose)
+        let code: Vec<str> = []
+        i += 1
+        while i < lines.len() && !closes_fence(lines[i], ticks) {
+            code.push(lines[i].clone())
+            i += 1
+        }
+        i += 1
+        let language = mint.model.language_from_name(lang) ?? .Plain
+        parts.push(.Code { language, code: std.text.join(code, "\n") })
+    }
+    flush_prose(mut parts, mut prose)
+    parts
+}
+
+priv fn flush_prose(mut parts: Vec<AnswerPart>, mut prose: Vec<str>) {
+    let text = std.text.trim(std.text.join(prose, "\n"))
+    if !text.is_empty() {
+        parts.push(.Text(text))
+    }
+    prose = []
+}
+
+/// A fence longer than any run of backticks in `code`, so the code cannot close it.
+priv fn fence_for(code: str) -> str {
+    let longest: u64 = 0
+    let run: u64 = 0
+    for i in 0..code.len() {
+        if code.byte(i) == '`' {
+            run += 1
+            longest = std.num.max(longest, run)
+        } else {
+            run = 0
+        }
+    }
+    std.text.repeat("`", std.num.max(3, longest + 1))
+}
+
+/// The parts as one string. Empty parts are left out, unless `keep_empty` asks for empty code
+/// blocks too (a draft keeps a block the learner has just added).
+pub fn format_answer(parts: [AnswerPart], keep_empty: bool) -> str {
+    let out: Vec<str> = []
+    for part in parts {
+        match part {
+            .Text(t) => {
+                let text = std.text.trim(t)
+                if !text.is_empty() {
+                    out.push(text)
+                }
+            },
+            .Code { language, code } => {
+                let body = std.text.trim_end(code)
+                if std.text.trim(body).is_empty() && !keep_empty {
+                    continue
+                }
+                let fence = fence_for(body)
+                let lang = if language == .Plain { "" } else { language.id() }
+                let tail = if body.is_empty() { "" } else { "\n" }
+                out.push("$fence$lang\n$body$tail$fence")
+            },
+        }
+    }
+    std.text.join(out, "\n\n")
+}
+
+/// What a line typed alone in an answer's text means: `None` when it is not a fence, else the
+/// language it names (`None` inside when it names none of ours).
+pub fn fence_line(line: str) -> Option<Option<mint.model.LanguageId>> {
+    let .Some((_, lang)) = open_fence(line) else {
+        return .None
+    }
+    if lang.is_empty() {
+        return .Some(.None)
+    }
+    .Some(mint.model.language_from_name(lang))
+}
