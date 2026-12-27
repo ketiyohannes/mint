@@ -1,55 +1,543 @@
 namespace mint.app
 
-// Side chats, anchored chats, pins and more help. Owned by U2.
+// Chats as the tutor runs them (`ThreadService` in the Electron app): the help ladder, More help,
+// side chats anchored to a passage, a reply or a diagram part, the passage quoted into the composer,
+// and Try again on a failed reply.
+
+pub const FULL_EXPLANATION_MESSAGE: str = "This is already the full explanation."
+pub const ASK_FIRST_MESSAGE: str = "Ask a question first."
+pub const TYPE_QUESTION_MESSAGE: str = "Type your question first."
+pub const NOT_LOCATED_MESSAGE: str = "That selection could not be located in the source."
+/// What a quoted passage asks when the learner typed nothing with it.
+pub const QUOTE_QUESTION: str = "Can you help me understand this passage?"
+/// How much of a quoted passage becomes a tool's focus.
+pub const QUOTE_ARG_CHARS: u64 = 400
+/// How much of a selection a quote keeps.
+pub const QUOTE_MAX: u64 = 600
+/// A quote's source line starts with this, as `shared/quote.ts` writes it.
+priv const QUOTE_SOURCE_PREFIX: str = "— "
+/// Help events kept per class.
+priv const MAX_HELP_EVENTS: u64 = 2000
+/// The surrounding text of a highlighted passage: blocks before and after it, and its length.
+priv const CONTEXT_BLOCKS: u64 = 3
+priv const CONTEXT_MAX: u64 = 5000
 
 @derive(std.Eq)
 pub enum ThreadsMsg {
     SetPinned { thread_id: str, pinned: bool },
+    /// Sends the open chat's draft: the composer's Enter and its send button.
+    SendDraft,
+    /// Attaches a passage to the open chat's next message, with where it comes from.
+    Quote { text: str, source: str },
+    ClearQuote,
+    /// One rung more help on the last question of a chat (Coach).
+    MoreHelp { thread_id: str },
+    /// Puts the question a failed reply answered back in the composer (with its quote).
+    Retry { message_id: str },
+    /// A side chat about `anchor` that starts with `message`.
+    Ask { anchor: mint.model.Anchor, message: str },
+    /// A follow-up in a side chat.
+    SendIn { thread_id: str, message: str },
 }
 
-@derive(std.Eq, Show, Copy)
-pub struct ThreadsState {}
+/// A passage waiting in the composer of the chat whose draft key is `key`.
+@derive(std.Eq, Show)
+pub struct ComposerQuote {
+    pub key: str,
+    pub text: str,
+    pub source: str,
+}
+
+@derive(std.Eq, Show)
+pub struct ThreadsState {
+    pub quote: Option<ComposerQuote> = .None,
+    /// The side chat the last `Ask` made or answered in, for the popover to show.
+    pub asked: Option<str> = .None,
+}
 
 priv fn update_threads(mut s: State, move m: ThreadsMsg) {
     match move m {
         .SetPinned { thread_id, pinned } => {
             let .Some(d) = take_open_class(mut s) else {
-                error(mut s, NO_CLASS_MESSAGE)
                 return
             }
             if d.state.threads.find_index({ t => t.id == thread_id }) is .Some(ti) {
                 d.state.threads[ti].pinned = pinned
+                d.state.threads[ti].updated_at = mint.model.iso(s.now)
                 save_state(mut s, d, .Threads)
             } else {
                 error(mut s, CHAT_GONE_MESSAGE)
             }
             put_class(mut s, move d)
         },
+        .SendDraft => send(mut s, s.draft()),
+        .Quote { text, source } => {
+            let clean = squash(text, QUOTE_MAX)
+            if !clean.is_empty() {
+                s.threads.quote = .Some(ComposerQuote { key: draft_key(s), text: clean, source: squash(source, 300) })
+            }
+        },
+        .ClearQuote => s.threads.quote = .None,
+        .MoreHelp { thread_id } => more_help(mut s, thread_id),
+        .Retry { message_id } => retry_reply(mut s, message_id),
+        .Ask { anchor, message } => ask(mut s, anchor, message),
+        .SendIn { thread_id, message } => send_in(mut s, thread_id, message),
     }
 }
+
+/// The open chat's attached passage, if any.
+pub fn State.quote(s: State) -> Option<ComposerQuote> {
+    if s.threads.quote is .Some(q) && q.key == draft_key(s) { .Some(q.clone()) } else { .None }
+}
+
+/// Takes the open chat's attached passage off the composer.
+priv fn take_quote(mut s: State) -> Option<ComposerQuote> {
+    let q = s.quote()
+    if q.is_some() {
+        s.threads.quote = .None
+    }
+    q
+}
+
+// ---------------------------------------------------------------------------------------------
+// Quotes (`shared/quote.ts`)
+// ---------------------------------------------------------------------------------------------
+
+/// A message that quotes a passage: `> ` lines, then `> — source`, a blank line and the question.
+pub fn quote_message(quote: str, source: str, question: str) -> str {
+    let lines: Vec<str> = []
+    for l in quote.replace("\r\n", "\n").replace("\r", "\n").trim().split("\n") {
+        lines.push("> $l".trim_end())
+    }
+    if !source.trim().is_empty() {
+        lines.push("> ${QUOTE_SOURCE_PREFIX}${source.trim()}")
+    }
+    "${std.text.join(lines, "\n")}\n\n${question.trim()}"
+}
+
+/// A message split into its leading quote, the quote's source line, and the rest.
+@derive(std.Eq, Show)
+pub struct Quoted {
+    pub quote: Option<str>,
+    pub source: Option<str>,
+    pub body: str,
+}
+
+pub fn split_quoted(text: str) -> Quoted {
+    if !text.starts_with(">") {
+        return Quoted { quote: .None, source: .None, body: text.clone() }
+    }
+    let all = text.split("\n")
+    let lines: Vec<str> = []
+    let i: u64 = 0
+    while i < all.len() && all[i].starts_with(">") {
+        let l = all[i]
+        lines.push(if l.starts_with("> ") { l[2..l.len()].clone() } else { l[1..l.len()].clone() })
+        i += 1
+    }
+    let rest: Vec<str> = []
+    for j in i..all.len() {
+        rest.push(all[j].clone())
+    }
+    let source: Option<str> = .None
+    if lines.len() > 1 && lines[lines.len() - 1].starts_with(QUOTE_SOURCE_PREFIX) {
+        let last = lines.pop() ?? ""
+        let s = last[QUOTE_SOURCE_PREFIX.len()..last.len()].trim()
+        source = if s.is_empty() { .None } else { .Some(s) }
+    }
+    let quote = std.text.join(lines, "\n").trim()
+    Quoted { quote: if quote.is_empty() { .None } else { .Some(quote) }, source, body: std.text.join(rest, "\n").trim() }
+}
+
+/// A chat title from a message: the question when there is one, else the quoted passage.
+pub fn title_text(message: str) -> str {
+    let q = split_quoted(message)
+    let base = if !q.body.is_empty() { q.body.clone() } else if q.quote is .Some(x) { x.clone() } else { message.clone() }
+    squash(base, std.u64.MAX)
+}
+
+/// At most 70 characters, else 67 and an ellipsis.
+priv fn cut_title(t: str) -> str {
+    if js_length(t) > MAX_TITLE { "${mint.learning.clip(t, MAX_TITLE - 3)}…" } else { t.clone() }
+}
+
+/// A side chat's title: what it is anchored to, else the question.
+pub fn anchor_title(anchor: mint.model.Anchor, message: str) -> str {
+    let base = match anchor {
+        .Source { quote, .. } => quote.clone(),
+        .Message { quote, .. } => quote.clone(),
+        .Diagram { label, .. } => label.clone(),
+        .General { .. } => title_text(message),
+    }
+    let t = squash(if base.is_empty() { title_text(message) } else { base }, std.u64.MAX)
+    cut_title(t)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The help ladder
+// ---------------------------------------------------------------------------------------------
+
+/// Where a new question starts: Teach gives the full explanation; Coach (in a course only) starts at
+/// the rung the learner's independence calls for, and that rung is logged as evidence.
+@derive(std.Eq, Copy, Show)
+pub struct StartRung {
+    pub rung: u8,
+    pub default_rung: u8,
+    pub ladder: bool,
+}
+
+pub fn start_rung(s: State, d: ClassData) -> StartRung {
+    let ladder = s.settings.tutor_style == .Coach && d.meta.class_mode() == .Course
+    let default_rung = std.num.clamp(d.independence.default_rung, 1, mint.model.RUNG_EXPLANATION)
+    StartRung { rung: if ladder { default_rung } else { mint.model.RUNG_EXPLANATION }, default_rung, ladder }
+}
+
+/// The rung each independence level starts at (`LEVEL_DEFAULT_RUNG`).
+pub fn level_default_rung(level: u8) -> u8 {
+    match level {
+        0 => 3,
+        1 => 2,
+        _ => 1,
+    }
+}
+
+priv fn log_help(mut s: State, mut d: ClassData, thread_id: str, rung: u8, default_rung: u8, escalated: bool) {
+    d.state.help_events.push(mint.model.HelpEvent { id: s.ids.next_id("help"), at: mint.model.iso(s.now), thread_id: thread_id.clone(), rung, default_rung, escalated })
+    let n = d.state.help_events.len()
+    if n > MAX_HELP_EVENTS {
+        d.state.help_events = d.state.help_events.slice(n - MAX_HELP_EVENTS, n)
+    }
+    save_state(mut s, d, .HelpEvents)
+    snapshot_independence(mut s, mut d)
+}
+
+/// A new question in chat `ti` starts at the starting rung again: escalation is per question.
+priv fn start_question(mut s: State, mut d: ClassData, ti: u64) -> u8 {
+    let start = start_rung(s, d)
+    d.state.threads[ti].rung = start.rung
+    if start.ladder {
+        log_help(mut s, mut d, d.state.threads[ti].id, start.rung, start.default_rung, false)
+    }
+    start.rung
+}
+
+priv fn more_help(mut s: State, thread_id: str) {
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    climb(mut s, mut d, thread_id)
+    put_class(mut s, move d)
+}
+
+priv fn climb(mut s: State, mut d: ClassData, thread_id: str) {
+    let .Some(ti) = thread_index(d, thread_id) else {
+        error(mut s, CHAT_GONE_MESSAGE)
+        return
+    }
+    if thread_busy(s, thread_id) {
+        error(mut s, BUSY_MESSAGE)
+        return
+    }
+    if !d.state.threads[ti].messages.any({ m => m.role == .User }) {
+        error(mut s, ASK_FIRST_MESSAGE)
+        return
+    }
+    if d.state.threads[ti].rung >= mint.model.RUNG_EXPLANATION {
+        error(mut s, FULL_EXPLANATION_MESSAGE)
+        return
+    }
+    let rung = d.state.threads[ti].rung + 1
+    d.state.threads[ti].rung = rung
+    d.state.threads[ti].updated_at = mint.model.iso(s.now)
+    save_state(mut s, d, .Threads)
+    log_help(mut s, mut d, thread_id, rung, start_rung(s, d).default_rung, true)
+    reply_at(mut s, d, thread_id, rung, "More help")
+}
+
+/// Whether a chat offers More help on its last reply: Coach, a main chat, a reply below rung 4
+/// that is not a card, and nothing running.
+pub fn State.can_more_help(s: State, t: mint.model.Thread) -> bool {
+    if s.settings.tutor_style != .Coach || !(t.anchor is .General { .. }) || t.rung >= mint.model.RUNG_EXPLANATION || thread_busy(s, t.id) {
+        return false
+    }
+    let last: Option<mint.model.ThreadMessage> = .None
+    for m in t.messages {
+        if m.role == .Tutor {
+            last = .Some(m.clone())
+        }
+    }
+    let .Some(m) = last else {
+        return false
+    }
+    m.rung.is_some() && m.widget.is_none() && m.error != .Some(true)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Replies
+// ---------------------------------------------------------------------------------------------
+
+/// The text around a chat's anchor: for a passage, its section's blocks from 3 before to 3 after
+/// it, each as `<text>  ^<blockId>`; for a reply, that reply in full.
+priv fn anchor_context(d: ClassData, anchor: mint.model.Anchor) -> str {
+    match anchor {
+        .Source { source_id, section_label, ranges, .. } => {
+            let .Some(m) = d.materials.find({ m => m.doc.meta.id == source_id }) else {
+                return ""
+            }
+            let first_id = if ranges.get_view(0) is .Some(r) { r.block_id.clone() } else { "" }
+            let last_id = if ranges.len() > 0 { ranges[ranges.len() - 1].block_id.clone() } else { "" }
+            // Block ids are unique in a source; labels are not always.
+            let by_block = m.doc.sections.find({ sec => sec.blocks.any({ b => b.id == first_id }) })
+            let section = if by_block.is_some() { by_block } else { m.doc.sections.find({ sec => sec.label == section_label }) }
+            let .Some(sec) = section else {
+                return ""
+            }
+            let first = sec.blocks.find_index({ b => b.id == first_id })
+            let last = sec.blocks.find_index({ b => b.id == last_id })
+            let start = first ?? 0
+            let from = if start > CONTEXT_BLOCKS { start - CONTEXT_BLOCKS } else { 0 }
+            let to = std.num.min(sec.blocks.len(), (last ?? start) + CONTEXT_BLOCKS + 1)
+            let lines: Vec<str> = []
+            for i in from..to {
+                lines.push("${sec.blocks[i].text}  ^${sec.blocks[i].id}")
+            }
+            mint.learning.clip(std.text.join(lines, "\n"), CONTEXT_MAX)
+        },
+        .Message { thread_id, message_id, .. } => {
+            for t in d.state.threads {
+                if t.id == thread_id {
+                    for m in t.messages {
+                        if m.id == message_id {
+                            return m.text.clone()
+                        }
+                    }
+                }
+            }
+            ""
+        },
+        _ => "",
+    }
+}
+
+/// A tutor reply to the last message of a chat at `rung`, streamed. `label` is what the composer
+/// shows before the first words ("Thinking", "More help").
+priv fn reply_at(mut s: State, d: ClassData, thread_id: str, rung: u8, label: str) {
+    let .Some(i) = thread_index(d, thread_id) else {
+        return
+    }
+    let t = d.state.threads[i].clone()
+    let explorable: Option<mint.model.Explorable> = if t.anchor is .Diagram { explorable_id, .. } { d.state.explorables.find({ e => e.id == explorable_id }) } else { .None }
+    let input = mint.jobs.ReplyInput { thread: t.clone(), anchor_context: anchor_context(d, t.anchor), lesson: lesson_input(s, d), rung, explorable }
+    let request = mint.jobs.build_tutor_reply(context(d), input)
+    if rung >= mint.model.RUNG_EXPLANATION && label.is_empty() {
+        start_job(mut s, d, "", .Reply { thread_id: thread_id.clone() }, move request)
+    } else {
+        start_job(mut s, d, "", .Threads(.Reply { thread_id: thread_id.clone(), rung, label: label.clone() }), move request)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Side chats
+// ---------------------------------------------------------------------------------------------
+
+/// An anchor as the window sent it, with bounded text; a passage keeps only ranges on its
+/// source's real blocks.
+priv fn clean_anchor(d: ClassData, anchor: mint.model.Anchor) -> Option<mint.model.Anchor> {
+    match anchor {
+        .Source { source_id, section_label, ranges, quote } => {
+            let .Some(m) = d.materials.find({ m => m.doc.meta.id == source_id }) else {
+                return .None
+            }
+            let kept: Vec<mint.model.TextRange> = []
+            for r in ranges {
+                let real = m.doc.sections.any({ sec => sec.blocks.any({ b => b.id == r.block_id }) })
+                if real && r.end > r.start && kept.len() < 50 {
+                    kept.push(r.clone())
+                }
+            }
+            if kept.is_empty() {
+                return .None
+            }
+            .Some(.Source { source_id: m.doc.meta.id.clone(), section_label: mint.learning.clip(section_label, 300), ranges: kept, quote: mint.learning.clip(quote, 2000) })
+        },
+        .Message { thread_id, message_id, quote } => .Some(.Message { thread_id: mint.learning.clip(thread_id, 80), message_id: mint.learning.clip(message_id, 80), quote: mint.learning.clip(quote, 2000) }),
+        .Diagram { explorable_id, element_id, label } => {
+            let shown = if label.is_empty() { element_id.clone() } else { label.clone() }
+            .Some(.Diagram { explorable_id: mint.learning.clip(explorable_id, 80), element_id: mint.learning.clip(element_id, 200), label: mint.learning.clip(shown, 500) })
+        },
+        .General { context } => .Some(.General { context: context.clone().map({ move c => mint.learning.clip(c, 2000) }) }),
+    }
+}
+
+priv fn ask(mut s: State, anchor: mint.model.Anchor, message_text: str) {
+    let message = mint.learning.clip(message_text.trim(), MAX_MESSAGE)
+    if message.is_empty() {
+        error(mut s, TYPE_QUESTION_MESSAGE)
+        return
+    }
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    ask_in(mut s, mut d, anchor, message)
+    put_class(mut s, move d)
+}
+
+priv fn ask_in(mut s: State, mut d: ClassData, anchor: mint.model.Anchor, message: str) {
+    let .Some(clean) = clean_anchor(d, anchor) else {
+        error(mut s, if anchor is .Source { .. } { NOT_LOCATED_MESSAGE } else { "Unknown anchor." })
+        return
+    }
+    // A follow-up on a reply that is itself a follow-up stays in that chat, quoting it.
+    if clean is .Message { thread_id: parent, quote, .. } {
+        if thread_index(d, parent) is .Some(pi) && d.state.threads[pi].anchor is .Message { .. } {
+            follow_up(mut s, mut d, parent, "> $quote\n\n$message")
+            return
+        }
+    }
+    let now = mint.model.iso(s.now)
+    let id = s.ids.next_id("thr")
+    let session_id = d.meta.open_lesson_id.clone()
+    d.state.threads.push(mint.model.Thread {
+        id: id.clone(),
+        class_id: d.meta.id.clone(),
+        anchor: clean.clone(),
+        title: anchor_title(clean, message),
+        messages: [user_message(mut s, message)],
+        rung: mint.model.RUNG_EXPLANATION,
+        pinned: false,
+        session_id,
+        item_id: .None,
+        created_at: now.clone(),
+        updated_at: now,
+    })
+    let ti = d.state.threads.len() - 1
+    let rung = start_question(mut s, mut d, ti)
+    save_state(mut s, d, .Threads)
+    s.threads.asked = .Some(id.clone())
+    reply_at(mut s, d, id, rung, "Thinking")
+}
+
+priv fn send_in(mut s: State, thread_id: str, message_text: str) {
+    let message = mint.learning.clip(message_text.trim(), MAX_MESSAGE)
+    if message.is_empty() {
+        error(mut s, TYPE_QUESTION_MESSAGE)
+        return
+    }
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    follow_up(mut s, mut d, thread_id, message)
+    put_class(mut s, move d)
+}
+
+/// A new question in an existing chat: it starts at the starting rung again.
+priv fn follow_up(mut s: State, mut d: ClassData, thread_id: str, message: str) {
+    let .Some(ti) = thread_index(d, thread_id) else {
+        error(mut s, CHAT_GONE_MESSAGE)
+        return
+    }
+    if thread_busy(s, thread_id) {
+        error(mut s, BUSY_MESSAGE)
+        return
+    }
+    d.state.threads[ti].messages.push(user_message(mut s, message))
+    d.state.threads[ti].updated_at = mint.model.iso(s.now)
+    let rung = start_question(mut s, mut d, ti)
+    save_state(mut s, d, .Threads)
+    s.threads.asked = .Some(thread_id.clone())
+    reply_at(mut s, d, thread_id, rung, "Thinking")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Try again
+// ---------------------------------------------------------------------------------------------
+
+/// Puts the message a failed reply answered back in the composer, its quote on the quote chip.
+priv fn retry_reply(mut s: State, message_id: str) {
+    let .Some(t) = s.open_thread() else {
+        error(mut s, CHAT_GONE_MESSAGE)
+        return
+    }
+    let .Some(at) = t.messages.find_index({ m => m.id == message_id }) else {
+        error(mut s, "That item is no longer in the chat.")
+        return
+    }
+    let asked: Option<str> = .None
+    for i in 0..at {
+        if t.messages[i].role == .User {
+            asked = .Some(t.messages[i].text.clone())
+        }
+    }
+    let .Some(text) = asked else {
+        return
+    }
+    restore_draft(mut s, text)
+}
+
+/// A sent message back in the composer to edit and send again.
+priv fn restore_draft(mut s: State, text: str) {
+    let q = split_quoted(text)
+    let key = draft_key(s)
+    let body = if q.quote is .Some(quote) {
+        s.threads.quote = .Some(ComposerQuote { key: key.clone(), text: quote.clone(), source: q.source ?? "" })
+        q.body.clone()
+    } else {
+        text.clone()
+    }
+    s.prefs.drafts.insert(key, body)
+    s.prefs_changed()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Jobs
+// ---------------------------------------------------------------------------------------------
 
 /// Threads jobs, nested in `JobPurpose.Threads`.
 @derive(std.Eq, Show)
 pub enum ThreadsJob {
-    /// A reply in a side chat.
-    SideReply { thread_id: str },
+    /// A tutor reply below the full explanation, or one asked for by More help or a side chat;
+    /// `label` is what the chat shows before the first words.
+    Reply { thread_id: str, rung: u8, label: str },
 }
 
 /// The chat whose stop button stops the job, if any.
 priv fn threads_job_thread(purpose: ThreadsJob) -> Option<str> {
     match purpose {
-        .SideReply { thread_id } => .Some(thread_id.clone()),
+        .Reply { thread_id, .. } => .Some(thread_id.clone()),
     }
 }
 
-/// Uses a decoded, checked answer. Nothing starts these jobs yet, so an answer is refused.
-priv fn threads_job_answered(mut s: State, mut d: ClassData, job: PendingJob, purpose: ThreadsJob, text: str) fails { mint.jobs.JobError } {
-    fail unusable(UNUSED_ANSWER_MESSAGE)
+/// What a running threads job shows before its first words.
+pub fn threads_job_label(purpose: ThreadsJob) -> str {
+    match purpose {
+        .Reply { label, .. } => label.clone(),
+    }
 }
 
-/// Reports a job that failed or was stopped.
+/// The reply, kept with its rung.
+priv fn threads_job_answered(mut s: State, mut d: ClassData, job: PendingJob, purpose: ThreadsJob, text: str) fails { mint.jobs.JobError } {
+    match purpose {
+        .Reply { thread_id, rung, .. } => {
+            let reply = mint.jobs.decode_text(text)?
+            let m = tutor_message(mut s, reply, .None)
+            m.rung = .Some(rung)
+            append_messages(mut s, mut d, thread_id, [m])
+        },
+    }
+}
+
+/// A stopped reply keeps what the learner already read; a failed one says why.
 priv fn threads_job_failed(mut s: State, mut d: ClassData, job: PendingJob, purpose: ThreadsJob, streamed: str, message: str, stopped: bool) {
-    if !stopped {
-        error(mut s, message)
+    match purpose {
+        .Reply { thread_id, rung, .. } => {
+            let kept = streamed.trim_end()
+            let text = if !stopped { "Sorry, I could not answer: $message" } else if kept.trim().is_empty() { STOPPED_NOTE } else { "$kept\n\n${STOPPED_NOTE}" }
+            let m = tutor_message(mut s, text, .None)
+            m.rung = .Some(rung)
+            if !stopped {
+                m.error = .Some(true)
+            }
+            append_messages(mut s, mut d, thread_id, [m])
+        },
     }
 }

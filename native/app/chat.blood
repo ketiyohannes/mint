@@ -1,7 +1,8 @@
 namespace mint.app
 
-// The class chat (`ChatService` and `ThreadService` in the Electron app): the intake questions
-// before the first plan, tutor replies, and the tools (quiz, lesson, plan, explain).
+// The class chat (`ChatService` in the Electron app): the intake questions before the first plan,
+// questions to the tutor, and the tools (quiz, code, diagram, lesson, plan, and explain in a
+// Simple class). The help ladder and side chats are in `threads.blood`.
 
 pub const NO_MATERIALS_MESSAGE: str = "Thanks. I could not read any of your materials, so there is nothing to plan from yet. Start a class from a folder with PDF, Markdown or text files."
 pub const PLANNING_MESSAGE: str = "Thanks. I am reading your materials and drafting a plan, which takes a minute. Meanwhile your sources are open in the panel: start skimming, or ask me anything."
@@ -102,7 +103,7 @@ priv fn create_chat(mut s: State, mut d: ClassData, title: str, move messages: V
         anchor: .General { context },
         title: chat_title(title),
         messages,
-        rung: mint.model.RUNG_EXPLANATION,
+        rung: start_rung(s, d).rung,
         pinned: false,
         session_id: session_id.clone(),
         item_id,
@@ -119,8 +120,16 @@ priv fn post_user_message(mut s: State, mut d: ClassData, text: str, title: str)
         append_messages(mut s, mut d, id, [user_message(mut s, text)])
         return id
     }
+    let from = draft_key(s)
     let id = create_chat(mut s, mut d, title, [user_message(mut s, text)], .None, .None)
     s.open_thread_id = .Some(id.clone())
+    // A new chat that became a real one takes its draft along.
+    if s.prefs.drafts.remove(from) is .Some(kept) {
+        if !kept.is_empty() {
+            s.prefs.drafts.insert(draft_key(s), kept)
+        }
+        s.prefs_changed()
+    }
     id
 }
 
@@ -175,25 +184,45 @@ priv fn delete_chat(mut s: State, id: str) {
 // Sending
 // ---------------------------------------------------------------------------------------------
 
-/// The slash commands a message may start with.
-priv fn slash_command(text: str) -> Option<(mint.model.ChatCommand, str)> {
-    let commands: Vec<(str, mint.model.ChatCommand)> = [("/quiz", .Quiz), ("/lesson", .Lesson), ("/plan", .Plan), ("/explain", .Explain)]
+/// The slash commands a message may start with (`parseSlash`): the word after "/" in any case,
+/// then the argument. `/explain` is not in the tools list; it explains a topic by name.
+pub fn slash_command(text_in: str) -> Option<(mint.model.ChatCommand, str)> {
+    let text = text_in.trim()
+    if !text.starts_with("/") {
+        return .None
+    }
+    let end: u64 = 1
+    while end < text.len() && is_word_byte(text.byte(end)) {
+        end += 1
+    }
+    let word = std.text.lower(text[1..end])
+    let commands: Vec<(str, mint.model.ChatCommand)> = [("quiz", .Quiz), ("code", .Code), ("diagram", .Diagram), ("lesson", .Lesson), ("plan", .Plan), ("explain", .Explain)]
     for (name, command) in commands {
-        if text == name {
-            return .Some((command, ""))
-        }
-        if text.starts_with("$name ") || text.starts_with("$name\n") {
-            return .Some((command, text[name.len()..text.len()].trim()))
+        if word == name {
+            return .Some((command, text[end..text.len()].trim()))
         }
     }
     .None
 }
 
+/// A `\w` character of a JavaScript regex.
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
 priv fn send(mut s: State, text: str) {
-    let message = mint.learning.clip(text.trim(), MAX_MESSAGE)
-    if message.is_empty() {
+    let typed = mint.learning.clip(text.trim(), MAX_MESSAGE)
+    let quote = s.quote()
+    if typed.is_empty() && quote.is_none() {
         error(mut s, EMPTY_MESSAGE)
         return
+    }
+    // A passage attached in the composer travels as a quote at the top of the message, and is the
+    // focus of a tool called without one.
+    let message = if quote is .Some(q) && slash_command(typed).is_none() {
+        mint.learning.clip(quote_message(q.text, q.source, if typed.is_empty() { QUOTE_QUESTION } else { typed }), MAX_MESSAGE)
+    } else {
+        typed.clone()
     }
     if s.open_class_id.is_none() {
         error(mut s, NO_CLASS_MESSAGE)
@@ -213,7 +242,9 @@ priv fn send(mut s: State, text: str) {
     if s.prefs.drafts.remove(key) is .Some(_) {
         s.prefs_changed()
     }
-    if command is .Some((command, arg)) {
+    let _ = take_quote(mut s)
+    if command is .Some((command, typed_arg)) {
+        let arg = if typed_arg.is_empty() && quote is .Some(q) { "\"${mint.learning.clip(q.text, QUOTE_ARG_CHARS)}\"" } else { typed_arg }
         run_command(mut s, command, arg)
         return
     }
@@ -236,18 +267,19 @@ priv fn send_in_class(mut s: State, mut d: ClassData, message: str) {
             return
         }
     }
-    let thread_id = post_user_message(mut s, mut d, message, message)
-    reply(mut s, d, thread_id)
-}
-
-/// A tutor reply to the last message of a chat, streamed.
-priv fn reply(mut s: State, d: ClassData, thread_id: str) {
-    let .Some(i) = thread_index(d, thread_id) else {
+    let thread_id = post_user_message(mut s, mut d, message, title_text(message))
+    let .Some(ti) = thread_index(d, thread_id) else {
         return
     }
-    let input = mint.jobs.ReplyInput { thread: d.state.threads[i].clone(), anchor_context: "", lesson: lesson_input(s, d) }
-    let request = mint.jobs.build_tutor_reply(context(d), input)
-    start_job(mut s, d, "", .Reply { thread_id: thread_id.clone() }, move request)
+    let rung = start_question(mut s, mut d, ti)
+    save_state(mut s, d, .Threads)
+    reply_at(mut s, d, thread_id, rung, if rung >= mint.model.RUNG_EXPLANATION { "" } else { "Thinking" })
+}
+
+/// A tutor reply to the last message of a chat code started, at the starting rung.
+priv fn reply(mut s: State, d: ClassData, thread_id: str) {
+    let rung = start_rung(s, d).rung
+    reply_at(mut s, d, thread_id, rung, if rung >= mint.model.RUNG_EXPLANATION { "" } else { "Thinking" })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -653,9 +685,35 @@ priv fn command_name(command: mint.model.ChatCommand) -> str {
     std.text.lower(command_label(command))
 }
 
+/// Why a class that is not a course refuses lessons and the plan.
+pub fn course_only_message(mode: mint.model.ClassMode) -> str {
+    if mode == .Quick { "A quick course has no lessons: it is one piece to read." } else { "This class is in Simple mode, which has no lessons. Switch it to Course in the class menu to get a plan." }
+}
+
+/// What a tool shows while it runs (`TOOL_LABEL`).
+pub fn tool_label(command: mint.model.ChatCommand) -> str {
+    match command {
+        .Quiz => "Writing a quiz",
+        .Code => "Writing a code exercise",
+        .Diagram => "Drawing a diagram",
+        .Lesson => "Preparing the lesson",
+        .Plan => "Re-planning",
+        .Explain => "Reading the passage",
+    }
+}
+
+/// Why `/code` and `/diagram` stop here until their writers are wired in.
+pub const TOOL_MISSING_MESSAGE: str = "This build cannot write that yet."
+
 priv fn run_command(mut s: State, command: mint.model.ChatCommand, arg_text: str) {
     let arg = squash(arg_text, MAX_ARG)
     let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    let mode = d.meta.class_mode()
+    if (command == .Lesson || command == .Plan) && mode != .Course {
+        error(mut s, course_only_message(mode))
+        put_class(mut s, move d)
         return
     }
     match command {
@@ -698,13 +756,23 @@ priv fn tool(mut s: State, mut d: ClassData, command: mint.model.ChatCommand, ar
         d.meta.title.clone()
     }
     let call = if arg.is_empty() { "/${command_name(command)}" } else { "/${command_name(command)} $arg" }
-    let thread_id = post_user_message(mut s, mut d, call, "${command_label(command)}: $focus")
-    if command == .Plan {
-        start_plan(mut s, mut d, .Some(thread_id), if arg.is_empty() { mint.jobs.CHAT_PLAN_REASON } else { arg.clone() })
-        return
+    let thread_id = post_user_message(mut s, mut d, call, "${command_title(command)}: $focus")
+    match command {
+        .Plan => start_plan(mut s, mut d, .Some(thread_id), if arg.is_empty() { mint.jobs.CHAT_PLAN_REASON } else { arg.clone() }),
+        .Code | .Diagram => tutor_note(mut s, mut d, thread_id, "Sorry, that did not work: ${TOOL_MISSING_MESSAGE}", true),
+        _ => {
+            let request = mint.jobs.build_quiz(context(d), focus)
+            start_job(mut s, d, tool_label(.Quiz), .Quiz { thread_id, focus }, move request)
+        },
     }
-    let request = mint.jobs.build_quiz(context(d), focus)
-    start_job(mut s, d, "Writing a quiz", .Quiz { thread_id, focus }, move request)
+}
+
+/// How a tool names the chat it starts (`Quiz: <focus>`).
+priv fn command_title(command: mint.model.ChatCommand) -> str {
+    match command {
+        .Code => "Code exercise",
+        _ => command_label(command),
+    }
 }
 
 /// The topic `arg` names: its id, its title, or a title containing it (ignoring case).
@@ -727,8 +795,45 @@ priv fn find_topic_by_name(d: ClassData, arg: str) -> Option<mint.model.Topic> {
     .None
 }
 
-/// `/explain <topic>`: one chat per topic, where the tutor explains it in full.
+/// Explain: in a Simple class, one item of its contents (by id); in a course, a topic by name.
+/// Each has one chat: the first time the tutor explains it there, later it opens that chat.
 priv fn explain(mut s: State, mut d: ClassData, arg: str) {
+    if d.meta.class_mode() == .Simple {
+        explain_item(mut s, mut d, arg)
+        return
+    }
+    explain_topic(mut s, mut d, arg)
+}
+
+priv fn explain_item(mut s: State, mut d: ClassData, item_id: str) {
+    let .Some(contents) = d.state.contents.clone() else {
+        error(mut s, "That item is no longer in the list.")
+        return
+    }
+    let .Some(item) = contents.items.find({ i => i.id == item_id }) else {
+        error(mut s, "That item is no longer in the list.")
+        return
+    }
+    for t in d.state.threads {
+        if holds(t.item_id, item.id) {
+            s.open_thread_id = .Some(t.id.clone())
+            return
+        }
+    }
+    let places: Vec<str> = []
+    for r in item.sources {
+        let title = d.materials.find({ m => m.doc.meta.id == r.source_id }).map({ move m => m.doc.meta.title }) ?? r.source_id.clone()
+        places.push("$title [${r.section}] (sourceId ${r.source_id})")
+    }
+    let where_text = if places.is_empty() { "" } else { " It is developed in: ${std.text.join(places, "; ")}." }
+    let context_text = "The learner picked \"${item.title}\" from the list of what their materials contain, to have it explained. In the list it reads: ${item.summary}${where_text} Read those passages first."
+    let messages: Vec<mint.model.ThreadMessage> = [user_message(mut s, mint.jobs.explain_request(item.title))]
+    let thread_id = create_chat(mut s, mut d, item.title, messages, .None, .Some((item.id.clone(), context_text)))
+    s.open_thread_id = .Some(thread_id.clone())
+    reply(mut s, d, thread_id)
+}
+
+priv fn explain_topic(mut s: State, mut d: ClassData, arg: str) {
     let found = if arg.is_empty() { current_topic(d, s.now) } else { find_topic_by_name(d, arg) }
     let .Some(topic) = found else {
         error(mut s, if arg.is_empty() { "There is no plan yet. Answer the intake questions first." } else { "No lesson matches \"$arg\"." })
