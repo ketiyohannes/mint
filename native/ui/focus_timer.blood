@@ -1,3 +1,282 @@
 namespace mint.ui
 
-// The focus timer. Owned by U11.
+// The focus timer in the chat's pane head (`FocusTimer.tsx`): a timer button while idle, a pill
+// with the countdown while a phase runs or waits paused, "Break" while a break waits to start, and a
+// popover with the controls and the learner's rhythm. The timer itself is `mint.app` FocusMsg.
+//
+//     focus_timer(s, f, mut v)   // in the pane head, before the swap button
+//     focus_menu(s, f, mut v)    // in the menu layer, while `s.overlay.menu == FOCUS_MENU`
+//
+// Keys: the button is `focus-timer` (its time `time`), the popover `focus/frame/panel` with
+// `head/phase`, `head/rounds`, `clock`, `bar`, `actions/{start,skip,reset}`, `today`, and
+// `spec/{focus-minutes,short-break,long-break,rounds}/{less,value,more}`, `spec/{autostart,sound}`.
+
+/// The popover's key in `OverlayLocal.menu`.
+pub const FOCUS_MENU: str = "focus"
+/// The popover's width.
+pub const FOCUS_MENU_WIDTH: f32 = 272.0
+
+/// What the button shows for the timer at `now` (epoch ms): the countdown while a phase runs or is
+/// paused, "Break" while a break waits, and nothing (the timer icon) while a focus block waits.
+pub fn focus_label(timer: mint.model.FocusState, spec: mint.model.FocusSpec, now: i64) -> Option<str> {
+    if timer.is_running() || timer.left.is_some() {
+        return .Some(mint.model.focus_clock(timer.remaining(spec, now)))
+    }
+    if timer.phase != .Focus { .Some("Break") } else { .None }
+}
+
+/// The button's tooltip and spoken name.
+pub fn focus_title(timer: mint.model.FocusState, spec: mint.model.FocusSpec, now: i64) -> str {
+    let name = timer.phase.name()
+    let left = mint.model.focus_clock(timer.remaining(spec, now))
+    if timer.is_running() {
+        return "$name: $left left"
+    }
+    if timer.left.is_some() {
+        return "$name paused at $left"
+    }
+    if timer.phase != .Focus { "$name ready to start" } else { "Focus timer" }
+}
+
+/// The main button's label in the popover.
+pub fn focus_action(timer: mint.model.FocusState) -> str {
+    if timer.is_running() {
+        "Pause"
+    } else if timer.left.is_some() {
+        "Resume"
+    } else if timer.phase != .Focus {
+        "Start break"
+    } else {
+        "Start focus"
+    }
+}
+
+/// "Today: 2 blocks · 50 min focused".
+pub fn focus_today_text(t: mint.model.FocusToday) -> str {
+    "Today: ${t.blocks} ${if t.blocks == 1 { "block" } else { "blocks" }} · ${t.minutes} min focused"
+}
+
+/// The pane head's timer button; it opens and closes the popover.
+pub fn focus_timer(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    let l = f.look
+    let spec = s.app.settings.focus
+    let timer = s.app.prefs.focus_state
+    let now = mint.app.now_millis(s.app)
+    let open = s.overlay.menu == .Some(FOCUS_MENU)
+    let toggle = Msg.Overlay(if open { .CloseMenu } else { .OpenMenu(FOCUS_MENU) })
+    let .Some(label) = focus_label(timer, spec, now) else {
+        icon_btn(mut v, "focus-timer", .Timer, 15.0, l, IconState.on_if(open), toggle)
+        v.describe(0, focus_title(timer, spec, now))
+        return
+    }
+    let on_break = timer.phase != .Focus
+    let paused = timer.left.is_some()
+    let ink_color = if on_break { l.ok } else if paused { l.muted } else { l.fg }
+    let hovered = v.hover_within(v.scope_id().child("focus-timer"))
+    let fill = if on_break { l.ok_soft } else if hovered || open { l.surface_3 } else { l.surface }
+    let st = v.style(ui.Style {
+        bg: .Some(fill),
+        hover_bg: .Some(if on_break { l.ok_soft } else { l.surface_3 }),
+        border_w: 1.0,
+        border: .Some(if on_break { ui.Color.mix_srgb(l.ok, l.bg, 0.55) } else { l.border_strong }),
+        radius: 99.0,
+    })
+    v.row("focus-timer", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: st }) { mut v =>
+        v.on_click(toggle)
+        v.describe(0, focus_title(timer, spec, now))
+        icon(mut v, "icon", if paused { .Pause } else { .Timer }, 13.0, ink_color)
+        v.text("time", label, v.style(type_of(ink_color, 12.0, .Regular)))
+    }
+}
+
+/// The popover's left edge: right-aligned under the timer button, which sits before the pane
+/// head's swap, panel and class-menu buttons.
+pub fn focus_menu_x(s: Screen, vp_w: f32) -> f32 {
+    std.num.max(8.0, chat_right(s, vp_w) - 10.0 - 3.0 * 26.0 - 3.0 * 4.0 - FOCUS_MENU_WIDTH)
+}
+
+/// The popover (`.focus-menu`): phase and rounds, the clock and its bar, the controls, today's
+/// tally and the rhythm.
+pub fn focus_menu(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    let l = f.look
+    let spec = s.app.settings.focus
+    let timer = s.app.prefs.focus_state
+    let now = mint.app.now_millis(s.app)
+    let left = timer.remaining(spec, now)
+    let length = mint.model.phase_length(spec, timer.phase)
+    let done = std.num.clamp(1.0 - left.to_f64() / std.num.max(1i64, length).to_f64(), 0.0, 1.0)
+    let on_break = timer.phase != .Focus
+    let running = timer.is_running()
+    let at = MenuAt { x: focus_menu_x(s, v.vp().w), y: 43.0, w: FOCUS_MENU_WIDTH, gap: 10.0, pad: 12.0 }
+    menu_layer(mut v, FOCUS_MENU, at, l, Msg.Overlay(.CloseMenu)) { mut v =>
+        v.describe_dialog()
+        v.row("head", ui.Box { align: .Center }) { mut v =>
+            v.text("phase", std.text.upper(timer.phase.name()), v.style(type_of(l.fg_2, 11.5, .Semibold)))
+            v.space()
+            v.row("rounds", ui.Box { w: .Hug, gap: 4.0, align: .Center }) { mut v =>
+                v.describe(0, "${timer.done} of ${spec.rounds} focus blocks done this cycle")
+                for i in 0..spec.rounds.to_u64() {
+                    let on = i < timer.done.to_u64()
+                    let dot = v.style(ui.Style { bg: .Some(if on { l.fg } else { ui.Color.clear() }), border_w: 1.0, border: .Some(if on { l.fg } else { l.border_strong }), radius: 3.5 })
+                    v.rect("d$i", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: dot })
+                }
+            }
+        }
+        v.row("clock", ui.Box { justify: .Center }) { mut v =>
+            v.text("time", mint.model.focus_clock(left), v.style(ink(l.fg, 40.0, ui.FACE_LIGHT)))
+        }
+        let track = v.style(ui.Style { bg: .Some(l.border), radius: 99.0, clip_children: true })
+        v.row("bar", ui.Box { h: .Fixed(3.0), style: track }) { mut v =>
+            let fill_w = ((FOCUS_MENU_WIDTH - 24.0) * done.to_f32()).floor()
+            v.rect("fill", ui.Box { w: .Fixed(fill_w), h: .Fill, style: v.style(ui.Style { bg: .Some(if on_break { l.ok } else { l.fg }), radius: 99.0 }) })
+            v.decorative()
+        }
+        v.row("actions", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            btn_icon(mut v, "start", if running { .Pause } else { .Play }, focus_action(timer), l, .Primary, .Sm, true, Msg.App(.Focus(.Toggle)))
+            btn_icon(mut v, "skip", .Skip, "Skip", l, .Default, .Sm, true, Msg.App(.Focus(.Skip)))
+            v.space()
+            icon_btn(mut v, "reset", .Refresh, 14.0, l, if timer.is_pristine() { .Off } else { .Ready }, Msg.App(.Focus(.Reset)))
+            v.describe(0, "Reset the timer")
+        }
+        v.text("today", focus_today_text(s.app.focus_today()), v.style(type_of(l.muted, 12.0, .Regular)))
+        v.col("spec", ui.Box { gap: 2.0, pad: ui.Insets { top: 10.0 } }) { mut v =>
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 100000.0, 1.0), fill: l.border })
+            v.text("label", "Your rhythm", v.style(type_of(l.muted, 11.5, .Regular)))
+            focus_stepper(mut v, "focus-minutes", "Focus", "min", spec.focus_minutes, 5, mint.model.FOCUS_MINUTES_RANGE, l) { n => mint.model.FocusSpec { focus_minutes: n, ..spec } }
+            focus_stepper(mut v, "short-break", "Short break", "min", spec.short_break_minutes, 1, mint.model.SHORT_BREAK_RANGE, l) { n => mint.model.FocusSpec { short_break_minutes: n, ..spec } }
+            focus_stepper(mut v, "long-break", "Long break", "min", spec.long_break_minutes, 5, mint.model.LONG_BREAK_RANGE, l) { n => mint.model.FocusSpec { long_break_minutes: n, ..spec } }
+            focus_stepper(mut v, "rounds", "Long break after", "blocks", spec.rounds, 1, mint.model.ROUNDS_RANGE, l) { n => mint.model.FocusSpec { rounds: n, ..spec } }
+            check_row(mut v, "autostart", "Start the next block on its own", spec.auto_start, l, Msg.App(.SetFocusSpec(mint.model.FocusSpec { auto_start: !spec.auto_start, ..spec })))
+            check_row(mut v, "sound", "Chime when a block ends", spec.sound, l, Msg.App(.SetFocusSpec(mint.model.FocusSpec { sound: !spec.sound, ..spec })))
+        }
+    }
+}
+
+/// One number of the rhythm with − and + (`Stepper`): blocks and long breaks move in fives, short
+/// breaks and rounds by one, within `range`.
+priv fn focus_stepper(mut v: ui.View<Msg>, key: str, label: str, unit: str, value: u32, step: u32, range: (u32, u32), l: Look, with: |u32| -> mint.model.FocusSpec) {
+    let (lo, hi) = range
+    let less = if value <= lo { lo } else { std.num.max(lo, value - std.num.min(value, step)) }
+    let more = std.num.min(hi, value + step)
+    let less_msg = Msg.App(.SetFocusSpec(with(less)))
+    let more_msg = Msg.App(.SetFocusSpec(with(more)))
+    v.row(key, ui.Box { h: .Fixed(28.0), align: .Center, gap: 4.0 }) { mut v =>
+        v.text("label", label, v.style(type_of(l.fg, 12.5, .Regular)))
+        v.space()
+        icon_btn(mut v, "less", .Minus, 12.0, l, if value <= lo { .Off } else { .Ready }, less_msg)
+        v.describe(0, "Less ${std.text.ascii_lower_str(label)}")
+        v.row("value", ui.Box { w: .Fixed(58.0), justify: .Center }) { mut v =>
+            v.text("text", "$value $unit", v.style(type_of(l.fg, 12.5, .Regular)))
+        }
+        icon_btn(mut v, "more", .Plus, 12.0, l, if value >= hi { .Off } else { .Ready }, more_msg)
+        v.describe(0, "More ${std.text.ascii_lower_str(label)}")
+    }
+}
+
+/// A checkbox and its label; a click anywhere on the row toggles it.
+pub fn check_row(mut v: ui.View<Msg>, key: str, label: str, on: bool, l: Look, move msg: Msg) {
+    v.row(key, ui.Box { h: .Fixed(26.0), align: .Center, gap: 8.0, pad: ui.Insets { left: 4.0 } }) { mut v =>
+        v.on_click(msg)
+        v.describe(if on { ui.CHECKED } else { 0 }, label)
+        let box_st = v.style(ui.Style { bg: .Some(if on { l.fg } else { l.surface }), border_w: 1.0, border: .Some(if on { l.fg } else { l.muted }), radius: 3.0 })
+        v.row("box", ui.Box { w: .Fixed(13.0), h: .Fixed(13.0), align: .Center, justify: .Center, style: box_st }) { mut v =>
+            if on {
+                icon(mut v, "check", .Check, 10.0, l.bg)
+            }
+        }
+        v.text("label", label, v.style(type_of(l.fg, 12.5, .Regular)))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The window loop's part
+// ---------------------------------------------------------------------------------------------
+
+/// Tells the timer the time zone, starts its ticks when a phase runs with none due (after a
+/// restart), and announces the phase ends `update` queued: a chime, and a notification when mint
+/// is not the frontmost app.
+pub fn focus_turn<W: std.Copy + std.Eq + std.Storable>(mut r: ui.app.Runner<W, Msg>, w: W, mut s: Screen) needs { SystemSys, ui.desktop.Host, ui.WindowHost, std.sys.Clock } {
+    let offset = (try std.sys.Clock.zone_offset(std.sys.Clock.wall())).ok() ?? s.app.focus.zone_offset
+    if offset != s.app.focus.zone_offset {
+        let _ = r.send(mut s, w, Msg.App(.Focus(.Zone(offset))), update)
+    }
+    if s.app.focus_needs_tick() {
+        s.app.now = std.sys.Clock.wall()
+        let _ = r.send(mut s, w, Msg.App(.Focus(.Tick)), update)
+    }
+    let alerts = s.app.take_focus_alerts()
+    if alerts.is_empty() {
+        return
+    }
+    let active = SystemSys.active() == 1
+    for a in alerts {
+        if a.chime {
+            let _ = SystemSys.play(chime_wav().view_of())
+        }
+        if !active {
+            // Without a bundle or permission there is no notification; the toast still tells.
+            let _ = try ui.desktop.notify(ui.desktop.Notification { title: a.title.clone(), body: a.body.clone() })
+        }
+    }
+}
+
+/// The chime's sample rate.
+pub const CHIME_RATE: u32 = 22050
+
+/// A soft two-note bell as a WAV file (`chime()` in `lib/focusTimer.ts`): sine notes at 660 and
+/// 880 Hz, 180 ms apart, each rising to a gain of 0.16 in 20 ms and falling away by 0.7 s.
+/// Synthesized, so no sound file ships with the app.
+pub fn chime_wav() -> Vec<u8> {
+    let rate = CHIME_RATE.to_f64()
+    let start: f64 = 0.02
+    let notes: [(f64, f64); 2] = [(660.0, start), (880.0, start + 0.18)]
+    let total = ((start + 0.18 + 0.75) * rate).to_u64()
+    let samples: Vec<i16> = []
+    for i in 0..total {
+        let t = i.to_f64() / rate
+        let sum: f64 = 0.0
+        for n in notes {
+            sum += chime_gain(t - n.1) * std.f64.sin(2.0 * std.f64.PI * n.0 * (t - n.1))
+        }
+        samples.push((std.num.clamp(sum, -1.0, 1.0) * 32767.0).round().to_i16())
+    }
+    wav_of(samples, CHIME_RATE)
+}
+
+/// One note's gain `t` seconds after it starts: exponential ramps, silent outside 0 to 0.75 s.
+priv fn chime_gain(t: f64) -> f64 {
+    if t < 0.0 || t >= 0.75 {
+        return 0.0
+    }
+    let floor = 0.0001
+    let peak = 0.16
+    if t < 0.02 {
+        return floor * std.f64.pow(peak / floor, t / 0.02)
+    }
+    if t < 0.7 {
+        return peak * std.f64.pow(floor / peak, (t - 0.02) / 0.68)
+    }
+    floor
+}
+
+/// 16-bit mono PCM `samples` as a WAV file.
+priv fn wav_of(samples: [i16], rate: u32) -> Vec<u8> {
+    let data_len = (samples.len() * 2).to_u32()
+    let b = std.bytes.Bytes.with_capacity(44 + data_len.to_u64())
+    b.push_str("RIFF")
+    b.push_u32_le(36 + data_len)
+    b.push_str("WAVEfmt ")
+    b.push_u32_le(16)
+    b.push_u16_le(1)
+    b.push_u16_le(1)
+    b.push_u32_le(rate)
+    b.push_u32_le(rate * 2)
+    b.push_u16_le(2)
+    b.push_u16_le(16)
+    b.push_str("data")
+    b.push_u32_le(data_len)
+    for x in samples {
+        b.push_u16_le(x.to_u16())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}

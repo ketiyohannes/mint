@@ -1,110 +1,191 @@
 namespace mint.ui
 
-// Settings: which tutor answers (Claude or the offline Demo), the Anthropic API key and model,
-// the study depth, the appearance and the data folder.
+// Settings (`SettingsView.tsx`): the agent harness with its model and key, how the tutor answers,
+// the appearance (14 palettes and System, fonts, text size), the default trusted domains, where
+// lessons show, the study depth, the data folder, importing from the desktop app, and the keyboard
+// shortcuts. Every change goes through `mint.app.update`; only choices still being made (a domain
+// being typed, an open model list) stay on screen in `SettingsLocal`.
+//
+// Keys, under `root/main/settings`: `top/back`; then `page/center/inner/...`: `harness/provider-<claude|
+// codex|demo>`, `test/run`, `test/result`, `claude-card` or `codex-card` with `model/{row/select,
+// row/refresh,options/o<i>,options/custom,custom/input,custom/use,hint}` and (Claude) `key/edit/{input,
+// save,remove}`; `tutor/tutor-<teach|coach>`; `appearance-head/reset`; `appearance/theme/groups/
+// {system/theme-system,system/status,light/r<row>/theme-<id>,dark/r<row>/theme-<id>}`,
+// `appearance/font/r<row>/font-<id>`, `appearance/mono/r<row>/mono-font-<id>`,
+// `appearance/size/tabs/font-size-<id>`, `appearance/sample`; `domains/head/{hint,toggle}`,
+// `domains/list/r<row>/d<i>/remove`, `domains/add/{input,add}`, `domains/error`; `study/lessons/tabs/
+// lessons-in-<dock|tab>`, `study/depth/tabs/depth-<id>`, `study/depth-hint`, `study/data/{path,open}`,
+// `study/import/run`; `shortcuts-head`, `shortcuts/r<row>/<group>/...`.
 
-/// The Claude models Settings offers, the default first.
-pub fn claude_models() -> Vec<(str, str)> {
-    [
-        (mint.agent.DEFAULT_MODEL, "Claude Opus 5.6 (default)"),
-        ("claude-sonnet-5-6", "Claude Sonnet 5.6"),
-        ("claude-haiku-5-5", "Claude Haiku 5.5"),
-    ]
+/// The page's content width: the original's 760-point column less its padding.
+pub const SETTINGS_WIDTH: f32 = 696.0
+/// The content width inside a settings card (20 points of padding and a 1 point border each side).
+pub const SETTINGS_CARD_INNER: f32 = 654.0
+/// Width of a row label (`.settings-row-label`).
+priv const ROW_LABEL: f32 = 120.0
+
+/// Face slots holding each font for the font cards, which are set in their own font: text fonts
+/// from `PREVIEW_FACE_FIRST`, code fonts from `PREVIEW_MONO_FIRST`.
+pub const PREVIEW_FACE_FIRST: u8 = 32
+pub const PREVIEW_MONO_FIRST: u8 = 40
+
+/// The sections Settings can be opened at (`route.section`).
+@derive(std.Eq, Copy, Show)
+pub enum SettingsSection {
+    Appearance,
+    Shortcuts,
 }
 
-/// The model in use: the saved id, or the default when none is saved.
+/// A model id being typed for a provider ("Custom model id…").
+@derive(std.Eq)
+pub struct CustomModel {
+    pub provider: mint.model.Provider,
+    pub draft: str,
+}
+
+/// Choices in progress on the Settings page.
+@derive(std.Eq)
+pub struct SettingsLocal {
+    /// The trusted domain list, folded by default.
+    pub domains_shown: bool,
+    /// The domain being typed into the add field.
+    pub domain_draft: str,
+    /// Why the typed domain was not added.
+    pub domain_error: Option<str> = .None,
+    /// Providers whose model list was asked for in this run; each is asked once, then on Refresh.
+    pub listed: Vec<mint.model.Provider> = [],
+    /// The provider whose model list is open.
+    pub models_open: Option<mint.model.Provider> = .None,
+    pub custom: Option<CustomModel> = .None,
+    /// The section to bring to the top on the next turn.
+    pub scroll_to: Option<SettingsSection> = .None,
+    /// The data folder waits to be opened in Finder.
+    pub open_folder: bool = false,
+}
+
+@derive(std.Eq)
+pub enum SettingsViewMsg {
+    ToggleDomains,
+    SetDomainDraft(str),
+    /// Adds the typed domain, or says why not.
+    AddDomain,
+    /// Opens Settings with `section` at the top (the theme popover's "All appearance settings…",
+    /// and the shortcut for this list).
+    OpenAt(SettingsSection),
+    /// The page was scrolled to the section asked for.
+    Scrolled,
+    /// macOS switched between light and dark.
+    SystemDark(bool),
+    /// Asks the provider for its models (once per run, then each Refresh).
+    ListModels(mint.model.Provider),
+    /// Opens or closes a provider's model list.
+    ToggleModels(mint.model.Provider),
+    /// A listed model; the harness default is saved as blank.
+    PickModel { provider: mint.model.Provider, id: str },
+    /// "Custom model id…": a field for an id of the learner's own.
+    CustomModel(mint.model.Provider),
+    SetCustomDraft(str),
+    /// Saves the typed id.
+    UseCustom,
+    OpenDataFolder,
+    /// Finder was asked to show the data folder.
+    FolderOpened,
+}
+
+priv fn update_settings_view(mut s: Screen, move m: SettingsViewMsg) {
+    match move m {
+        .ToggleDomains => s.settings.domains_shown = !s.settings.domains_shown,
+        .SetDomainDraft(text) => {
+            s.settings.domain_draft = text
+            s.settings.domain_error = .None
+        },
+        .AddDomain => add_domain(mut s),
+        .OpenAt(section) => {
+            s.local.settings_open = true
+            s.settings.scroll_to = .Some(section)
+        },
+        .Scrolled => s.settings.scroll_to = .None,
+        .SystemDark(dark) => s.system_dark = dark,
+        .ListModels(provider) => {
+            if !s.settings.listed.contains(provider) {
+                s.settings.listed.push(provider)
+            }
+            settings_app(mut s, .Models(.Refresh(provider)))
+        },
+        .ToggleModels(provider) => {
+            s.settings.models_open = if s.settings.models_open == .Some(provider) { .None } else { .Some(provider) }
+        },
+        .PickModel { provider, id } => {
+            s.settings.models_open = .None
+            s.settings.custom = .None
+            settings_app(mut s, model_msg(provider, id))
+        },
+        .CustomModel(provider) => {
+            s.settings.models_open = .None
+            s.settings.custom = .Some(CustomModel { provider, draft: s.app.settings.model_for(provider) })
+        },
+        .SetCustomDraft(text) => {
+            if s.settings.custom is .Some(c) {
+                s.settings.custom = .Some(CustomModel { provider: c.provider, draft: text })
+            }
+        },
+        .UseCustom => {
+            if std.mem.replace(mut s.settings.custom, .None) is .Some(c) {
+                settings_app(mut s, model_msg(c.provider, c.draft))
+            }
+        },
+        .OpenDataFolder => s.settings.open_folder = true,
+        .FolderOpened => s.settings.open_folder = false,
+    }
+}
+
+/// Hands `m` to the app. Settings' own changes start no timers and raise no toasts (the domain is
+/// checked here first), so nothing they ask of the window is lost.
+priv fn settings_app(mut s: Screen, move m: mint.app.Msg) {
+    let cmds: ui.Cmds<Msg> = ui.Cmds.new()
+    app_update(mut s, move m, mut cmds)
+}
+
+priv fn model_msg(provider: mint.model.Provider, id: str) -> mint.app.Msg {
+    if provider == .Codex { .SetCodexModel(id.trim()) } else { .SetModel(id.trim()) }
+}
+
+/// Why `text` cannot join `domains`, or the domain it adds (`addDomain`).
+pub fn check_domain(text: str, domains: [str]) -> std.Result<str, str> {
+    let clean = mint.model.normalize_domain(text)
+    if clean.is_empty() {
+        return .Err("Enter a domain like ocw.mit.edu.")
+    }
+    if domains.any({ d => d == clean }) {
+        return .Err("$clean is already in the list.")
+    }
+    .Ok(clean)
+}
+
+priv fn add_domain(mut s: Screen) {
+    match check_domain(s.settings.domain_draft, s.app.settings.trusted_domains) {
+        .Ok(clean) => {
+            settings_app(mut s, .AddTrustedDomain(clean))
+            s.settings.domain_draft = ""
+            s.settings.domain_error = .None
+            s.settings.domains_shown = true
+        },
+        .Err(why) => s.settings.domain_error = .Some(why),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Choices
+// ---------------------------------------------------------------------------------------------
+
+/// The Claude model in use: the saved id, or the default when none is saved.
 pub fn current_model(settings: mint.model.Settings) -> str {
     if settings.claude_model.is_empty() { mint.agent.DEFAULT_MODEL } else { settings.claude_model.clone() }
 }
 
-priv fn section_title(mut v: ui.View<Msg>, key: str, text: str, l: Look) {
-    v.text(key, text, v.style(ink(l.text, 14.5, ui.FACE_SEMIBOLD)))
-}
-
-pub fn settings(s: Screen, f: Frame, mut v: ui.View<Msg>) {
-    let l = f.look
-    let st = s.app.settings.clone()
-    v.scroll("settings", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.all(32.0) }) { mut v =>
-        v.col("page", ui.Box { w: .Fixed(600.0), gap: 22.0 }) { mut v =>
-            v.row("head", ui.Box { align: .Center }) { mut v =>
-                v.text("title", "Settings", v.style(ink(l.text, 22.0, ui.FACE_SEMIBOLD)))
-                v.space()
-                ui.kit.button(mut v, "done", "Done", button(.Secondary, .Ready), l.kit(), Msg.CloseSettings)
-            }
-
-            v.col("provider", ui.Box { gap: 8.0 }) { mut v =>
-                section_title(mut v, "title", "Tutor", l)
-                provider_choice(mut v, "claude", "Claude", "Uses your Anthropic API key.", st.provider == .Claude, mint.model.Provider.Claude, l)
-                provider_choice(mut v, "demo", "Demo (offline)", "Scripted answers to explore the app. Not a model.", st.provider == .Demo, mint.model.Provider.Demo, l)
-                v.row("test", ui.Box { gap: 10.0, align: .Center }) { mut v =>
-                    ui.kit.button(mut v, "run", if s.app.checking_provider { "Testing…" } else { "Test connection" }, button(.Secondary, press_if_not(s.app.checking_provider)), l.kit(), Msg.App(.TestProvider))
-                    if s.app.provider_check is .Some(c) {
-                        v.text("result", c.message, v.style(ink(if c.ok { l.good } else { l.bad }, 12.5, ui.FACE_REGULAR)))
-                    }
-                }
-            }
-
-            v.col("key", ui.Box { gap: 8.0 }) { mut v =>
-                section_title(mut v, "title", "Anthropic API key", l)
-                v.text("status", if s.app.has_key { "A key is saved in your Keychain." } else { "No key saved." }, v.style(l.small()))
-                v.row("edit", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    let shown = masked(s.local.key_draft)
-                    let draft = s.local.key_draft.clone()
-                    v.field("input", "sk-ant-…", shown, ui.FieldSpec {}) { move t => Msg.SetKeyDraft(unmask(draft, t)) }
-                    ui.kit.button(mut v, "save", "Save", button(.Primary, press_if_not(s.local.key_draft.trim().is_empty())), l.kit(), Msg.App(.SaveKey(s.local.key_draft.clone())))
-                    if s.app.has_key {
-                        ui.kit.button(mut v, "remove", "Remove", button(.Secondary, .Ready), l.kit(), Msg.App(.RemoveKey))
-                    }
-                }
-            }
-
-            v.col("model", ui.Box { gap: 6.0 }) { mut v =>
-                section_title(mut v, "title", "Model", l)
-                let current = current_model(st)
-                let models = claude_models()
-                for i in 0..models.len() {
-                    let (id, label) = models[i].clone()
-                    let value = if id == mint.agent.DEFAULT_MODEL { "" } else { id.clone() }
-                    ui.kit.radio_row(mut v, "m$i", label, current == id, Msg.App(.SetModel(value)), l.kit())
-                }
-                v.row("custom", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-                    let known = models.any({ m => m.0 == current })
-                    let draft = s.local.model_draft.clone() ?? (if known { "" } else { current.clone() })
-                    v.field("input", "Custom model id", draft, ui.FieldSpec {}) { move t => Msg.SetModelDraft(t) }
-                    ui.kit.button(mut v, "use", "Use", button(.Secondary, press_if_not(draft.trim().is_empty())), l.kit(), Msg.App(.SetModel(draft.clone())))
-                }
-            }
-
-            v.col("depth", ui.Box { gap: 8.0 }) { mut v =>
-                section_title(mut v, "title", "Study depth", l)
-                let pick: u64 = match st.study_depth {
-                    .Quick => 0,
-                    .Standard => 1,
-                    .Thorough => 2,
-                }
-                ui.kit.segments(mut v, "choice", [mint.learning.depth_label(.Quick), mint.learning.depth_label(.Standard), mint.learning.depth_label(.Thorough)], pick, 360.0, l.kit()) { i => Msg.App(.SetStudyDepth(depth_at(i))) }
-                v.text("hint", mint.learning.depth_hint(st.study_depth), v.style(l.small()))
-            }
-
-            v.col("theme", ui.Box { gap: 8.0 }) { mut v =>
-                section_title(mut v, "title", "Appearance", l)
-                let pick: u64 = if st.theme == .System { 0 } else if st.theme.is_dark_palette() { 2 } else { 1 }
-                ui.kit.segments(mut v, "choice", ["System", "Light", "Dark"], pick, 300.0, l.kit()) { i => Msg.App(.SetTheme(theme_at(i))) }
-            }
-
-            v.col("data", ui.Box { gap: 6.0 }) { mut v =>
-                section_title(mut v, "title", "Data folder", l)
-                v.text("path", s.data_dir, v.style(ink(l.muted, 12.5, ui.FACE_MONO)))
-            }
-        }
-    }
-}
-
-priv fn provider_choice(mut v: ui.View<Msg>, key: str, label: str, detail: str, selected: bool, provider: mint.model.Provider, l: Look) {
-    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
-        ui.kit.radio_row(mut v, "pick", label, selected, Msg.App(.SetProvider(provider)), l.kit())
-        v.text("detail", detail, v.style(ui.Style { pad: ui.Insets { left: 28.0 }, ..l.small() }))
-    }
+/// The Claude models known without asking: ids and labels, the default first.
+pub fn claude_models() -> Vec<(str, str)> {
+    mint.agent.claude_models().map { m => (m.id.clone(), m.label.clone()) }
 }
 
 pub fn depth_at(i: u64) -> mint.model.StudyDepth {
@@ -115,6 +196,7 @@ pub fn depth_at(i: u64) -> mint.model.StudyDepth {
     }
 }
 
+/// System, Light or Dark: the three choices of the theme popover's first rows.
 pub fn theme_at(i: u64) -> mint.model.ThemePref {
     match i {
         0 => .System,
@@ -123,22 +205,832 @@ pub fn theme_at(i: u64) -> mint.model.ThemePref {
     }
 }
 
-/// The trusted domain list, folded by default, and the domain being typed into its add field.
-@derive(std.Eq)
-pub struct SettingsLocal {
-    pub domains_shown: bool,
-    pub domain_draft: str,
-}
-
-@derive(std.Eq)
-pub enum SettingsViewMsg {
-    ToggleDomains,
-    SetDomainDraft(str),
-}
-
-priv fn update_settings_view(mut s: Screen, move m: SettingsViewMsg) {
-    match move m {
-        .ToggleDomains => s.settings.domains_shown = !s.settings.domains_shown,
-        .SetDomainDraft(text) => s.settings.domain_draft = text,
+/// The models `provider` offered, as `update` keeps them.
+pub fn models_of(s: Screen, provider: mint.model.Provider) -> Vec<mint.model.ModelOption> {
+    match provider {
+        .Claude => s.app.models.claude.clone(),
+        .Codex => s.app.models.codex.clone(),
+        .Demo => s.app.models.demo.clone(),
     }
+}
+
+/// Whether model `m` is the choice `selected`; the default stands for a blank choice.
+pub fn model_is_selected(m: mint.model.ModelOption, selected: str) -> bool {
+    if selected.is_empty() { m.is_default == .Some(true) } else { m.id == selected }
+}
+
+/// Whether a provider's list is on its way: asked for, empty, and not failed.
+pub fn models_loading(s: Screen, provider: mint.model.Provider) -> bool {
+    s.settings.listed.contains(provider) && models_of(s, provider).is_empty() && s.app.models.error.is_none()
+}
+
+/// What the closed model picker shows.
+pub fn model_select_label(s: Screen, provider: mint.model.Provider) -> str {
+    let models = models_of(s, provider)
+    let selected = s.app.settings.model_for(provider)
+    if s.settings.custom is .Some(c) && c.provider == provider {
+        return "Custom model id…"
+    }
+    for m in models {
+        if model_is_selected(m, selected) {
+            return if m.description.is_empty() { m.label.clone() } else { "${m.label} · ${m.description}" }
+        }
+    }
+    if !selected.is_empty() {
+        return "Custom model id…"
+    }
+    if models_loading(s, provider) { "Loading models…" } else { "Harness default" }
+}
+
+/// The custom id field's text for `provider`, if the field shows: while typing one, or while the
+/// saved id is not in the list.
+pub fn custom_model_draft(s: Screen, provider: mint.model.Provider) -> Option<str> {
+    if s.settings.custom is .Some(c) && c.provider == provider {
+        return .Some(c.draft.clone())
+    }
+    let selected = s.app.settings.model_for(provider)
+    if selected.is_empty() || models_of(s, provider).any({ m => m.id == selected }) {
+        return .None
+    }
+    .Some(selected.clone())
+}
+
+/// "Follows your system (currently Dark)." while System is chosen.
+pub fn system_theme_note(theme: mint.model.ThemePref, system_dark: bool) -> str {
+    if theme == .System { "Follows your system (currently ${if system_dark { "Dark" } else { "Light" }})." } else { "Follows your system." }
+}
+
+/// The hint under the lesson place.
+pub fn lesson_view_hint(view: mint.model.LessonView) -> str {
+    match view {
+        .Dock => "The open lesson’s brief, reading and checks float at the top of whichever chat you’re in. Drag its bar to move it anywhere over the chat, and fold it to one line with ${mint.app.ShortcutId.FoldLesson.label()}.",
+        .Tab => "The open lesson’s brief, reading and checks show in the Study tab beside whichever chat you’re in.",
+    }
+}
+
+/// The checks a lesson has at `depth`, after its reading.
+priv fn depth_checks(depth: mint.model.StudyDepth) -> Vec<mint.model.Phase> {
+    match depth {
+        .Quick => [.Explain],
+        .Standard => [.Explain, .Apply],
+        .Thorough => [.Explain, .Apply, .Distinguish],
+    }
+}
+
+/// The hint under the study depth: what it asks, the steps of a lesson and when a topic is mastered.
+pub fn depth_hint_text(depth: mint.model.StudyDepth) -> str {
+    let checks = depth_checks(depth)
+    let steps: Vec<str> = ["Brief", "Read"]
+    for c in checks {
+        steps.push(mint.learning.phase_label(c))
+    }
+    steps.push("Wrap up")
+    let those = if checks.len() == 1 { "that check" } else { "those ${checks.len()} checks" }
+    "${mint.learning.depth_hint(depth)} A lesson is: ${std.text.join(steps, " → ")}. A topic is mastered once it passes $those. An open lesson changes at once, keeping any step you have already opened."
+}
+
+// ---------------------------------------------------------------------------------------------
+// The page
+// ---------------------------------------------------------------------------------------------
+
+pub fn settings(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    let l = f.look
+    v.col("settings", ui.Box { h: .Fill }) { mut v =>
+        settings_top(s, l, mut v)
+        v.scroll("page", ui.Box { h: .Fill }) { mut v =>
+            v.row("center", ui.Box { justify: .Center, pad: ui.Insets { left: 32.0, right: 32.0 } }) { mut v =>
+                v.col("inner", ui.Box { w: .Fixed(SETTINGS_WIDTH), pad: ui.Insets { top: 28.0, bottom: 80.0 } }) { mut v =>
+                    v.text("title", "Settings", v.style(type_of(l.fg, 20.0, .Semibold)))
+                    harness_section(s, l, mut v)
+                    tutor_section(s, l, mut v)
+                    appearance_section(s, l, mut v)
+                    domains_section(s, l, mut v)
+                    study_section(s, l, mut v)
+                    shortcuts_section(l, mut v)
+                }
+            }
+        }
+    }
+}
+
+/// The page's bar (`.topbar`): back, then the crumb.
+priv fn settings_top(s: Screen, l: Look, mut v: ui.View<Msg>) {
+    let left = if s.app.prefs.sidebar_hidden { LEAD_INSET } else { 18.0 }
+    v.row("top", ui.Box { h: .Fixed(HEAD_HEIGHT), align: .Center, gap: 10.0, pad: ui.Insets { left, right: 18.0 }, style: v.style(ui.Style { bg: .Some(l.bg) }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 100000.0, 1.0), fill: l.border, pin_y: .End })
+        icon_btn(mut v, "back", .Back, 15.0, l, .Ready, Msg.CloseSettings)
+        v.describe(0, "Back (Esc)")
+        v.text("crumb", "Settings", v.style(type_of(l.fg, 13.0, .Semibold)))
+    }
+}
+
+/// A section heading (`.section-title`), 24 points under what is above it.
+priv fn section_title(mut v: ui.View<Msg>, key: str, text: str, l: Look) {
+    v.row(key, ui.Box { pad: ui.Insets { top: 24.0, bottom: 10.0 } }) { mut v =>
+        v.text("text", text, v.style(type_of(l.fg, 15.0, .Semibold)))
+    }
+}
+
+/// A card (`.card`): `surface`, a border, 18 by 20 points of padding.
+priv fn card_style(l: Look) -> ui.Style {
+    ui.Style { bg: .Some(l.surface), border_w: 1.0, border: .Some(l.border), radius: RADIUS, pad: ui.Insets { left: 20.0, right: 20.0, top: 18.0, bottom: 18.0 } }
+}
+
+priv fn hint(mut v: ui.View<Msg>, key: str, text: str, l: Look) {
+    v.text(key, text, v.style(type_of(l.muted, 12.5, .Regular)))
+}
+
+/// One choice of a radio group (`.radio-card`). Arrow keys on any card move the choice through
+/// the group: `prev` and `next` are the neighbours of the current choice.
+priv fn radio_card(mut v: ui.View<Msg>, key: str, title: str, desc: str, on: bool, w: f32, l: Look, move pick: Msg, move prev: Msg, move next: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(if on { ui.Color.over_srgb(l.surface, l.primary_soft, l.primary_soft.a) } else { l.surface }),
+        border_w: 1.0,
+        border: .Some(if on { l.fg } else { l.border }),
+        hover_border: .Some(if on { l.fg } else { l.border_strong }),
+        radius: RADIUS,
+    })
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fill, gap: 4.0, pad: ui.Insets.xy(14.0, 12.0), style: st }) { mut v =>
+        v.on_click(pick)
+        v.describe(if on { ui.CHECKED } else { 0 }, title)
+        v.on_key(.Left, ui.Mods {}, prev.clone())
+        v.on_key(.Up, ui.Mods {}, prev)
+        v.on_key(.Right, ui.Mods {}, next.clone())
+        v.on_key(.Down, ui.Mods {}, next)
+        v.text("title", title, v.style(type_of(l.fg, 13.0, .Semibold)))
+        v.text("desc", desc, v.style(type_of(l.muted, 12.5, .Regular)))
+    }
+}
+
+/// The neighbour `step` (±1) of item `at` among `n`, wrapping.
+priv fn wrap_step(at: u64, n: u64, step: i64) -> u64 {
+    ((at.to_i64() + step + n.to_i64()) % n.to_i64()).to_u64()
+}
+
+priv fn harness_section(s: Screen, l: Look, mut v: ui.View<Msg>) {
+    let provider = s.app.settings.provider
+    section_title(mut v, "harness-title", "Agent harness", l)
+    let ids: [mint.model.Provider; 3] = [.Claude, .Codex, .Demo]
+    let titles = ["Claude Agent SDK", "Codex app-server", "Demo (offline)"]
+    let descs = ["Uses your Claude login or an Anthropic API key.", "Uses your local codex CLI and its login.", "Scripted answers to explore the app. Not a model."]
+    let keys = ["provider-claude", "provider-codex", "provider-demo"]
+    let at = if provider == .Claude { 0u64 } else if provider == .Codex { 1 } else { 2 }
+    v.row("harness", ui.Box { gap: 10.0 }) { mut v =>
+        for i in 0..3u64 {
+            let prev = Msg.App(.SetProvider(ids[wrap_step(at, 3, -1)]))
+            let next = Msg.App(.SetProvider(ids[wrap_step(at, 3, 1)]))
+            radio_card(mut v, keys[i], titles[i], descs[i], i == at, (SETTINGS_WIDTH - 20.0) / 3.0, l, Msg.App(.SetProvider(ids[i])), prev, next)
+        }
+    }
+    v.row("test", ui.Box { gap: 8.0, align: .Center, pad: ui.Insets { top: 12.0 } }) { mut v =>
+        if s.app.checking_provider {
+            let st = v.style(btn_style(l, .Default, .Md, false))
+            v.row("run", ui.Box { w: .Hug, h: .Fixed(34.0), align: .Center, gap: 6.0, style: st }) { mut v =>
+                spinner(mut v, "spinner", 12.0, l.muted)
+                v.text("label", "Test connection", v.style(type_of(l.fg, 13.0, .Medium)))
+            }
+        } else {
+            btn_icon(mut v, "run", .Shield, "Test connection", l, .Default, .Md, true, Msg.App(.TestProvider))
+        }
+        if s.app.provider_check is .Some(c) {
+            let mark = if c.ok { "✓" } else { "✕" }
+            v.text("result", "$mark ${c.message}", v.style(type_of(if c.ok { l.ok } else { l.danger }, 12.5, .Regular)))
+        }
+    }
+    if provider == .Claude {
+        v.col("claude-card", ui.Box { gap: 16.0, style: v.style(card_style(l)) }) { mut v =>
+            model_select(s, .Claude, l, mut v)
+            key_field(s, l, mut v)
+        }
+    } else if provider == .Codex {
+        v.col("codex-card", ui.Box { gap: 6.0, style: v.style(card_style(l)) }) { mut v =>
+            model_select(s, .Codex, l, mut v)
+            hint(mut v, "cli", "Requires the codex CLI to be installed and logged in (codex login).", l)
+        }
+    }
+}
+
+/// The model picker (`ModelSelect`): the list the harness offers, Refresh, and a custom id.
+priv fn model_select(s: Screen, provider: mint.model.Provider, l: Look, mut v: ui.View<Msg>) {
+    let models = models_of(s, provider)
+    let selected = s.app.settings.model_for(provider)
+    let open = s.settings.models_open == .Some(provider)
+    let loading = models_loading(s, provider)
+    v.col("model", ui.Box { gap: 6.0, pad: ui.Insets { top: if provider == .Claude { 0.0 } else { 0.0 } } }) { mut v =>
+        v.text("label", "Model", v.style(type_of(l.fg, 13.0, .Semibold)))
+        v.row("row", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let field = input_style(l, .Md)
+            let st = v.style(ui.Style { hover_bg: .Some(l.surface_2), ..field })
+            v.row("select", ui.Box { h: .Fixed(34.0), align: .Center, gap: 8.0, style: st }) { mut v =>
+                v.on_click(Msg.SettingsView(.ToggleModels(provider)))
+                v.describe(if open { ui.EXPANDED } else { 0 }, "Model")
+                line_text(mut v, "value", model_select_label(s, provider), type_of(l.fg, 13.0, .Regular), SETTINGS_CARD_INNER - 120.0)
+                v.space()
+                icon(mut v, "caret", .Caret, 12.0, l.muted)
+            }
+            let refresh = v.style(btn_style(l, .Default, .Md, true))
+            v.row("refresh", ui.Box { w: .Fixed(32.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: refresh }) { mut v =>
+                v.on_click(Msg.SettingsView(.ListModels(provider)))
+                v.describe(0, "Refresh models")
+                if loading {
+                    spinner(mut v, "spinner", 11.0, l.muted)
+                } else {
+                    icon(mut v, "icon", .Refresh, 14.0, l.fg)
+                }
+            }
+        }
+        if open {
+            let list = v.style(ui.Style { bg: .Some(l.surface), border_w: 1.0, border: .Some(l.border_strong), radius: RADIUS, pad: ui.Insets.all(4.0) })
+            v.col("options", ui.Box { gap: 2.0, style: list }) { mut v =>
+                if models.is_empty() {
+                    v.row("empty", ui.Box { h: .Fixed(30.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                        v.text("text", if loading { "Loading models…" } else { "Harness default" }, v.style(type_of(l.muted, 13.0, .Regular)))
+                    }
+                }
+                for i in 0..models.len() {
+                    let m = models[i].clone()
+                    let on = model_is_selected(m, selected)
+                    let id = if m.is_default == .Some(true) { "" } else { m.id.clone() }
+                    let label = if m.description.is_empty() { m.label.clone() } else { "${m.label} · ${m.description}" }
+                    option_row(mut v, "o$i", label, on, l, Msg.SettingsView(.PickModel { provider, id }))
+                }
+                option_row(mut v, "custom", "Custom model id…", false, l, Msg.SettingsView(.CustomModel(provider)))
+            }
+        }
+        if custom_model_draft(s, provider) is .Some(draft) {
+            v.row("custom", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                text_input(mut v, "input", "Model id, e.g. claude-opus-5", draft, l, .Md) { move t => Msg.SettingsView(.SetCustomDraft(t)) }
+                v.on_key(.Enter, ui.Mods {}, Msg.SettingsView(.UseCustom))
+                btn(mut v, "use", "Use", l, .Default, .Md, s.settings.custom.is_some(), Msg.SettingsView(.UseCustom))
+            }
+        }
+        let error = s.app.models.error.clone() ?? ""
+        hint(mut v, "hint", if !error.is_empty() && models.is_empty() { "Could not list models: $error" } else { "Applies to every class. Each harness remembers its own model." }, l)
+    }
+}
+
+/// A row of an open list: a check on the chosen one.
+priv fn option_row(mut v: ui.View<Msg>, key: str, label: str, on: bool, l: Look, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.surface_3), radius: RADIUS_SM })
+    v.row(key, ui.Box { h: .Fixed(30.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+        v.on_click(msg)
+        v.describe(if on { ui.CHECKED } else { 0 }, label)
+        v.row("mark", ui.Box { w: .Fixed(14.0), justify: .Center }) { mut v =>
+            if on {
+                icon(mut v, "check", .Check, 12.0, l.fg)
+            }
+        }
+        line_text(mut v, "label", label, type_of(l.fg, 13.0, .Regular), SETTINGS_CARD_INNER - 60.0)
+    }
+}
+
+/// The Anthropic API key, typed into a masked field.
+priv fn key_field(s: Screen, l: Look, mut v: ui.View<Msg>) {
+    let draft = s.local.key_draft.clone()
+    let blank = draft.trim().is_empty()
+    v.col("key", ui.Box { gap: 6.0 }) { mut v =>
+        v.text("label", "Anthropic API key (optional)", v.style(type_of(l.fg, 13.0, .Semibold)))
+        v.row("edit", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let placeholder = if s.app.has_key { "•••••••• saved" } else { "sk-ant-…" }
+            let kept = draft.clone()
+            text_input(mut v, "input", placeholder, masked(draft), l, .Md) { move t => Msg.SetKeyDraft(unmask(kept, t)) }
+            if !blank {
+                v.on_key(.Enter, ui.Mods {}, Msg.App(.SaveKey(draft.clone())))
+            }
+            btn(mut v, "save", "Save", l, .Default, .Md, !blank, Msg.App(.SaveKey(draft.clone())))
+            if s.app.has_key {
+                btn(mut v, "remove", "Remove", l, .Ghost, .Md, true, Msg.App(.RemoveKey))
+            }
+        }
+        hint(mut v, "hint", "Without a key, mint uses the Claude login on this machine. Keys are encrypted with your system keychain.", l)
+    }
+}
+
+priv fn tutor_section(s: Screen, l: Look, mut v: ui.View<Msg>) {
+    let style = s.app.settings.tutor_style
+    section_title(mut v, "tutor-title", "How the tutor answers", l)
+    let other: mint.model.TutorStyle = if style == .Teach { .Coach } else { .Teach }
+    v.row("tutor", ui.Box { gap: 10.0 }) { mut v =>
+        let w = (SETTINGS_WIDTH - 10.0) / 2.0
+        radio_card(mut v, "tutor-teach", "Teach", "Explains every question in depth, in its own words, with your materials as the reference.", style == .Teach, w, l, Msg.App(.SetTutorStyle(.Teach)), Msg.App(.SetTutorStyle(other)), Msg.App(.SetTutorStyle(other)))
+        radio_card(mut v, "tutor-coach", "Coach", "Least help first: a pointer, then a guiding question, a hint, and the full explanation when you ask.", style == .Coach, w, l, Msg.App(.SetTutorStyle(.Coach)), Msg.App(.SetTutorStyle(other)), Msg.App(.SetTutorStyle(other)))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Appearance
+// ---------------------------------------------------------------------------------------------
+
+priv fn appearance_section(s: Screen, l: Look, mut v: ui.View<Msg>) {
+    let st = s.app.settings
+    v.row("appearance-head", ui.Box { align: .Center, gap: 12.0, pad: ui.Insets { top: 24.0, bottom: 10.0 } }) { mut v =>
+        v.text("text", "Appearance", v.style(type_of(l.fg, 15.0, .Semibold)))
+        v.space()
+        btn_icon(mut v, "reset", .Rotate, "Reset to defaults", l, .Ghost, .Sm, !st.appearance_is_default(), Msg.App(.ResetAppearance))
+    }
+    v.col("appearance", ui.Box { gap: 12.0, style: v.style(card_style(l)) }) { mut v =>
+        v.col("theme", ui.Box { gap: 8.0 }) { mut v =>
+            group_label(mut v, "Theme", l)
+            theme_groups(s, l, mut v)
+        }
+        v.col("font", ui.Box { gap: 8.0 }) { mut v =>
+            group_label(mut v, "Font", l)
+            let fonts = mint.model.FontId.all()
+            card_grid(mut v, fonts.len(), 4) { mut v, i, w =>
+                let id = fonts[i]
+                let (name, note) = font_label(id)
+                font_card(mut v, "font-${font_key(id)}", "Aa", name, note, PREVIEW_FACE_FIRST + i.to_u8(), 18.0, st.font == id, w, l, Msg.App(.SetFont(id)))
+            }
+        }
+        v.col("mono", ui.Box { gap: 8.0 }) { mut v =>
+            group_label(mut v, "Code font", l)
+            let fonts = mint.model.MonoFontId.all()
+            card_grid(mut v, fonts.len(), 4) { mut v, i, w =>
+                let id = fonts[i]
+                let (name, note) = mono_font_label(id)
+                font_card(mut v, "mono-font-${mono_key(id)}", "fn(x)", name, note, PREVIEW_MONO_FIRST + i.to_u8(), 14.0, st.mono_font == id, w, l, Msg.App(.SetMonoFont(id)))
+            }
+        }
+        v.row("size", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.row("label", ui.Box { w: .Fixed(ROW_LABEL) }) { mut v =>
+                v.text("text", "Text size", v.style(type_of(l.fg, 13.0, .Regular)))
+            }
+            let sizes = mint.model.FontSize.all()
+            let items: Vec<TabItem> = []
+            for z in sizes {
+                items.push(TabItem { key: "font-size-${size_key(z)}", label: font_size_label(z), icon: .None, state: if st.font_size == z { .Active } else { .Plain } })
+            }
+            tab_track(mut v, "tabs", items, l, .Full) { i => Msg.App(.SetFontSize(sizes[i])) }
+        }
+        hint(mut v, "size-hint", "Scales reading, chat, and notes prose.", l)
+        appearance_sample(st.font_size, l, mut v)
+    }
+}
+
+priv fn group_label(mut v: ui.View<Msg>, text: str, l: Look) {
+    v.text("label", text, v.style(type_of(l.fg_2, 12.0, .Medium)))
+}
+
+/// The settings key of a text font, as the Electron app spells its id.
+pub fn font_key(f: mint.model.FontId) -> str {
+    match f {
+        .Geist => "geist",
+        .Inter => "inter",
+        .Atkinson => "atkinson",
+        .Newsreader => "newsreader",
+        .Literata => "literata",
+        .System => "system",
+    }
+}
+
+pub fn mono_key(f: mint.model.MonoFontId) -> str {
+    match f {
+        .GeistMono => "geist-mono",
+        .JetbrainsMono => "jetbrains-mono",
+        .FiraCode => "fira-code",
+        .SystemMono => "system-mono",
+    }
+}
+
+pub fn size_key(z: mint.model.FontSize) -> str {
+    match z {
+        .Sm => "sm",
+        .Md => "md",
+        .Lg => "lg",
+        .Xl => "xl",
+    }
+}
+
+/// The id of a theme preference, as the Electron app spells it.
+pub fn theme_key(t: mint.model.ThemePref) -> str {
+    match t {
+        .System => "system",
+        .Light => "light",
+        .Paper => "paper",
+        .Sepia => "sepia",
+        .Mint => "mint",
+        .Slate => "slate",
+        .Rose => "rose",
+        .Sand => "sand",
+        .Dark => "dark",
+        .Midnight => "midnight",
+        .Espresso => "espresso",
+        .Nord => "nord",
+        .Forest => "forest",
+        .Dusk => "dusk",
+        .Plum => "plum",
+    }
+}
+
+/// `n` cards in rows of `per_row` across the card's width; `body` draws card `i` at width `w`.
+@inline
+priv fn card_grid(mut v: ui.View<Msg>, n: u64, per_row: u64, body: |mut ui.View<Msg>, u64, f32| -> ()) {
+    let gap: f32 = 8.0
+    let w = ((SETTINGS_CARD_INNER - gap * (per_row - 1).to_f32()) / per_row.to_f32()).floor()
+    let rows = (n + per_row - 1) / per_row
+    for r in 0..rows {
+        v.row("r$r", ui.Box { gap }) { mut v =>
+            for k in 0..per_row {
+                let i = r * per_row + k
+                if i < n {
+                    body(mut v, i, w)
+                }
+            }
+        }
+    }
+}
+
+/// System, then the light and the dark palettes (`.theme-groups`). Arrow keys move through all 15.
+priv fn theme_groups(s: Screen, l: Look, mut v: ui.View<Msg>) {
+    let theme = s.app.settings.theme
+    let all: Vec<mint.model.ThemePref> = [.System]
+    for t in mint.model.ThemePref.palettes() {
+        all.push(t)
+    }
+    let at = all.find_index({ t => t == theme }) ?? 0
+    let prev = all[wrap_step(at, all.len(), -1)]
+    let next = all[wrap_step(at, all.len(), 1)]
+    v.col("groups", ui.Box { gap: 12.0 }) { mut v =>
+        v.row("system", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            swatch(mut v, .System, theme == .System, 112.0, l, prev, next)
+            hint(mut v, "status", system_theme_note(theme, s.system_dark), l)
+        }
+        let groups = [("light", "Light", false), ("dark", "Dark", true)]
+        for g in groups {
+            v.text("${g.0}-label", std.text.upper(g.1), v.style(type_of(l.muted, 11.0, .Semibold)))
+            let picks = mint.model.ThemePref.palettes().filter({ t => t.is_dark_palette() == g.2 })
+            v.col(g.0, ui.Box { gap: 8.0 }) { mut v =>
+                card_grid(mut v, picks.len(), 6) { mut v, i, w =>
+                    let t = picks[i]
+                    swatch(mut v, t, theme == t, w, l, prev, next)
+                }
+            }
+        }
+    }
+}
+
+/// A theme swatch (`.theme-swatch`): a small window in the palette's colours and its name.
+priv fn swatch(mut v: ui.View<Msg>, t: mint.model.ThemePref, on: bool, w: f32, l: Look, prev: mint.model.ThemePref, next: mint.model.ThemePref) {
+    let st = v.style(ui.Style {
+        bg: .Some(l.surface),
+        hover_bg: .Some(l.surface_2),
+        border_w: if on { 2.0 } else { 1.0 },
+        border: .Some(if on { l.primary } else { l.border }),
+        hover_border: .Some(if on { l.primary } else { l.border_strong }),
+        radius: 9.0,
+    })
+    let pad: f32 = if on { 5.0 } else { 6.0 }
+    v.col("theme-${theme_key(t)}", ui.Box { w: .Fixed(w), h: .Fill, gap: 6.0, pad: ui.Insets.all(pad), style: st }) { mut v =>
+        v.on_click(Msg.App(.SetTheme(t)))
+        v.describe(if on { ui.CHECKED } else { 0 }, palette_label(t))
+        v.on_key(.Left, ui.Mods {}, Msg.App(.SetTheme(prev)))
+        v.on_key(.Up, ui.Mods {}, Msg.App(.SetTheme(prev)))
+        v.on_key(.Right, ui.Mods {}, Msg.App(.SetTheme(next)))
+        v.on_key(.Down, ui.Mods {}, Msg.App(.SetTheme(next)))
+        swatch_preview(mut v, t, w - 14.0)
+        v.row("foot", ui.Box { align: .Center, gap: 4.0, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+            line_text(mut v, "name", palette_label(t), type_of(l.fg, 11.5, .Medium), w - 34.0)
+            if on {
+                v.space()
+                icon(mut v, "check", .Check, 11.0, l.primary)
+            }
+        }
+    }
+}
+
+/// The preview of a swatch, `w` points wide and 36 high: a sidebar strip and a card with a line of
+/// text and an accent dot; System shows the light and dark backgrounds side by side.
+priv fn swatch_preview(mut v: ui.View<Msg>, t: mint.model.ThemePref, w: f32) {
+    let frame = v.style(ui.Style { radius: 5.0, border_w: 1.0, border: .Some(ui.Color.srgb(128, 128, 128, 0.22)), clip_children: true })
+    v.row("preview", ui.Box { w: .Fixed(w), h: .Fixed(36.0), style: frame }) { mut v =>
+        if t == .System {
+            let halves = [palette_of(.Light), palette_of(.Dark)]
+            for i in 0..2u64 {
+                let p = halves[i].clone()
+                v.col("half$i", ui.Box { h: .Fill, justify: .End, pad: ui.Insets.all(5.0), style: v.style(ui.Style { bg: .Some(p.bg) }) }) { mut v =>
+                    v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(p.fg), radius: 3.5 }) })
+                }
+            }
+        } else {
+            let p = palette_of(t)
+            let inner = w - 2.0
+            let side = (inner * 0.26).floor()
+            v.rect("side", ui.Box { w: .Fixed(side), h: .Fill, style: v.style(ui.Style { bg: .Some(p.bg_sidebar) }) })
+            v.col("main", ui.Box { h: .Fill, pad: ui.Insets.all(6.0), style: v.style(ui.Style { bg: .Some(p.bg) }) }) { mut v =>
+                v.col("card", ui.Box { h: .Fill, justify: .SpaceBetween, pad: ui.Insets.xy(5.0, 4.0), style: v.style(ui.Style { bg: .Some(p.surface), radius: 3.0 }) }) { mut v =>
+                    let line_w = ((inner - side - 12.0 - 10.0) * 0.72).floor()
+                    v.rect("line", ui.Box { w: .Fixed(line_w), h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(p.fg), radius: 2.0, opacity: 0.78 }) })
+                    v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: v.style(ui.Style { bg: .Some(p.accent), radius: 3.5 }) })
+                }
+            }
+        }
+    }
+    v.decorative()
+}
+
+/// A font card (`.font-card`), set in the font it names.
+priv fn font_card(mut v: ui.View<Msg>, key: str, sample: str, name: str, note: str, face: u8, sample_size: f32, on: bool, w: f32, l: Look, move msg: Msg) {
+    let st = v.style(ui.Style {
+        bg: .Some(l.surface),
+        hover_bg: .Some(l.surface_2),
+        border_w: if on { 2.0 } else { 1.0 },
+        border: .Some(if on { l.primary } else { l.border }),
+        hover_border: .Some(if on { l.primary } else { l.border_strong }),
+        radius: 9.0,
+    })
+    let pad = if on { ui.Insets.xy(10.0, 8.0) } else { ui.Insets.xy(11.0, 9.0) }
+    v.col(key, ui.Box { w: .Fixed(w), h: .Fill, gap: 2.0, pad, style: st }) { mut v =>
+        v.on_click(msg)
+        v.describe(if on { ui.CHECKED } else { 0 }, name)
+        v.text("sample", sample, v.style(ink(l.fg, sample_size, face)))
+        v.text("name", name, v.style(ink(l.fg, 12.0, face)))
+        v.text("note", note, v.style(ink(l.muted, 11.0, face)))
+    }
+}
+
+/// The live sample (`.appearance-sample`): prose at the text size, and a line of code.
+priv fn appearance_sample(size: mint.model.FontSize, l: Look, mut v: ui.View<Msg>) {
+    let k = size.scale()
+    let st = v.style(ui.Style { bg: .Some(l.surface_2), border_w: 1.0, border: .Some(l.border), radius: 9.0 })
+    v.col("sample", ui.Box { gap: 6.0, pad: ui.Insets.xy(14.0, 12.0), style: st }) { mut v =>
+        v.text("prose", "Every idea is easier to hold once you see the problem it answered. Read a short passage, test your intuition, and keep what clicks.", v.style(type_of(l.fg, 14.0 * k, .Regular)))
+        let code = 12.5 * k
+        v.row("code", ui.Box { w: .Hug }) { mut v =>
+            let parts: [(str, ui.Color); 9] = [
+                ("function", l.code_keyword),
+                (" ", l.fg_2),
+                ("halve", l.code_name),
+                ("(n) { ", l.fg_2),
+                ("return", l.code_keyword),
+                (" n * ", l.fg_2),
+                ("0.5", l.code_number),
+                (" } ", l.fg_2),
+                ("// keeps code crisp", l.muted),
+            ]
+            for i in 0..parts.len() {
+                v.text("t$i", parts[i].0, v.style(code_type_of(parts[i].1, code)))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Trusted domains, study and data, shortcuts
+// ---------------------------------------------------------------------------------------------
+
+priv fn domains_section(s: Screen, l: Look, mut v: ui.View<Msg>) {
+    let domains = s.app.settings.trusted_domains.clone()
+    let shown = s.settings.domains_shown
+    section_title(mut v, "domains-title", "Default trusted domains", l)
+    v.col("domains", ui.Box { gap: 12.0, style: v.style(card_style(l)) }) { mut v =>
+        v.col("head", ui.Box { gap: 10.0 }) { mut v =>
+            hint(mut v, "hint", "New classes start with this list when building a curriculum from public sources. Each class keeps its own copy.", l)
+            btn(mut v, "toggle", "${if shown { "Hide" } else { "Show" }} ${domains.len()} domains", l, .Ghost, .Sm, true, Msg.SettingsView(.ToggleDomains))
+        }
+        if shown {
+            domain_chips(domains, l, mut v)
+        }
+        v.row("add", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            text_input(mut v, "input", "Add a domain, e.g. ocw.mit.edu", s.settings.domain_draft, l, .Md) { move t => Msg.SettingsView(.SetDomainDraft(t)) }
+            v.on_key(.Enter, ui.Mods {}, Msg.SettingsView(.AddDomain))
+            btn(mut v, "add", "Add", l, .Default, .Md, !s.settings.domain_draft.trim().is_empty(), Msg.SettingsView(.AddDomain))
+        }
+        if s.settings.domain_error is .Some(why) {
+            v.text("error", why, v.style(type_of(l.warn, 12.5, .Regular)))
+        }
+    }
+}
+
+/// The domains as chips (`.chips`), filled into rows as wide as the card.
+priv fn domain_chips(domains: [str], l: Look, mut v: ui.View<Msg>) {
+    let font = ui.Font.sized(12.5, FACE_SANS)
+    let gap: f32 = 6.0
+    let rows: Vec<Vec<u64>> = []
+    let row: Vec<u64> = []
+    let used: f32 = 0.0
+    for i in 0..domains.len() {
+        // 10 points before the name, 4 after it, then the 18-point remove button and the inner gap.
+        let w = v.measure_text(domains[i], font) + 10.0 + 4.0 + 4.0 + 18.0
+        if !row.is_empty() && used + gap + w > SETTINGS_CARD_INNER {
+            rows.push(std.mem.replace(mut row, []))
+            used = 0.0
+        }
+        used = if row.is_empty() { w } else { used + gap + w }
+        row.push(i)
+    }
+    if !row.is_empty() {
+        rows.push(row)
+    }
+    v.col("list", ui.Box { gap }) { mut v =>
+        for r in 0..rows.len() {
+            v.row("r$r", ui.Box { gap, w: .Hug }) { mut v =>
+                for i in rows[r] {
+                    let d = domains[i].clone()
+                    let chip = v.style(ui.Style { bg: .Some(l.surface_3), radius: 99.0 })
+                    v.row("d$i", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 4.0, pad: ui.Insets { left: 10.0, right: 4.0 }, style: chip }) { mut v =>
+                        v.text("name", d, v.style(type_of(l.fg, 12.5, .Regular)))
+                        icon_btn_sized(mut v, "remove", .X, 12.0, 18.0, l, .Ready, Msg.App(.RemoveTrustedDomain(d.clone())))
+                        v.describe(0, "Remove $d")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A row with a 120-point label (`.settings-row-label`).
+@inline
+priv fn labelled_row(mut v: ui.View<Msg>, key: str, label: str, l: Look, body: |mut ui.View<Msg>| -> ()) {
+    v.row(key, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed(ROW_LABEL) }) { mut v =>
+            v.text("text", label, v.style(type_of(l.fg, 13.0, .Regular)))
+        }
+        body(mut v)
+    }
+}
+
+priv fn study_section(s: Screen, l: Look, mut v: ui.View<Msg>) {
+    let st = s.app.settings
+    section_title(mut v, "study-title", "Study and data", l)
+    v.col("study", ui.Box { gap: 12.0, style: v.style(card_style(l)) }) { mut v =>
+        labelled_row(mut v, "lessons", "Lessons", l) { mut v =>
+            let views: [mint.model.LessonView; 2] = [.Dock, .Tab]
+            let items: Vec<TabItem> = [
+                TabItem { key: "lessons-in-dock", label: "Over the chat", icon: .None, state: if st.lesson_view == .Dock { .Active } else { .Plain } },
+                TabItem { key: "lessons-in-tab", label: "Study tab", icon: .None, state: if st.lesson_view == .Tab { .Active } else { .Plain } },
+            ]
+            tab_track(mut v, "tabs", items, l, .Full) { i => Msg.App(.SetLessonView(views[i])) }
+        }
+        hint(mut v, "lessons-hint", lesson_view_hint(st.lesson_view), l)
+        labelled_row(mut v, "depth", "Study depth", l) { mut v =>
+            let depths: [mint.model.StudyDepth; 3] = [.Quick, .Standard, .Thorough]
+            let items: Vec<TabItem> = []
+            for d in depths {
+                items.push(TabItem { key: "depth-${depth_key(d)}", label: mint.learning.depth_label(d), icon: .None, state: if st.study_depth == d { .Active } else { .Plain } })
+            }
+            tab_track(mut v, "tabs", items, l, .Full) { i => Msg.App(.SetStudyDepth(depth_at(i))) }
+        }
+        hint(mut v, "depth-hint", depth_hint_text(st.study_depth), l)
+        labelled_row(mut v, "data", "Data folder", l) { mut v =>
+            line_text(mut v, "path", s.data_dir, code_type_of(l.fg, 12.5), SETTINGS_CARD_INNER - ROW_LABEL - 8.0 - 90.0)
+            v.space()
+            btn_icon(mut v, "open", .Folder, "Open", l, .Default, .Sm, !s.settings.open_folder, Msg.SettingsView(.OpenDataFolder))
+        }
+        hint(mut v, "data-hint", "Every class is a plain folder: MISSION.md, CURRICULUM.md, GLOSSARY.md, learning-records/, notes/ and your sources. It is yours.", l)
+        labelled_row(mut v, "import", "Desktop app", l) { mut v =>
+            let can = s.app.electron_dir.is_some() && !s.app.importing_electron
+            if s.app.importing_electron {
+                let busy = v.style(btn_style(l, .Default, .Sm, false))
+                v.row("run", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, style: busy }) { mut v =>
+                    spinner(mut v, "spinner", 11.0, l.muted)
+                    v.text("label", "Importing…", v.style(type_of(l.fg, 13.0, .Medium)))
+                }
+            } else {
+                btn_icon(mut v, "run", .Upload, "Import from mint", l, .Default, .Sm, can, Msg.App(.ImportElectron))
+            }
+        }
+        hint(mut v, "import-hint", if s.app.electron_dir.is_some() { "Copies the classes and settings of the desktop mint app into this folder. Type your API key again after." } else { "The desktop mint app's data folder was not found." }, l)
+    }
+}
+
+pub fn depth_key(d: mint.model.StudyDepth) -> str {
+    match d {
+        .Quick => "quick",
+        .Standard => "standard",
+        .Thorough => "thorough",
+    }
+}
+
+/// The keyboard shortcuts (`.card.shortcuts`), two groups to a row.
+priv fn shortcuts_section(l: Look, mut v: ui.View<Msg>) {
+    section_title(mut v, "shortcuts-head", "Keyboard shortcuts", l)
+    let groups = mint.app.shortcut_groups()
+    let col_w = ((SETTINGS_CARD_INNER - 32.0) / 2.0).floor()
+    v.col("shortcuts", ui.Box { gap: 18.0, style: v.style(card_style(l)) }) { mut v =>
+        let rows = (groups.len() + 1) / 2
+        for r in 0..rows {
+            v.row("r$r", ui.Box { gap: 32.0, align: .Start }) { mut v =>
+                for k in 0..2u64 {
+                    let i = r * 2 + k
+                    if i < groups.len() {
+                        shortcut_group(mut v, "g$i", groups[i], col_w, l)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn shortcut_group(mut v: ui.View<Msg>, key: str, g: mint.app.ShortcutGroup, w: f32, l: Look) {
+    v.col(key, ui.Box { w: .Fixed(w), gap: 6.0 }) { mut v =>
+        v.row("title", ui.Box { pad: ui.Insets { top: 2.0, bottom: 4.0 } }) { mut v =>
+            v.text("text", g.title, v.style(type_of(l.muted, 11.5, .Regular)))
+        }
+        for i in 0..g.rows.len() {
+            let row = g.rows[i].clone()
+            v.row("s$i", ui.Box { gap: 12.0, align: .Start }) { mut v =>
+                v.col("label", ui.Box { w: .Fill }) { mut v =>
+                    v.text("text", row.label, v.style(type_of(l.fg, 13.0, .Regular)))
+                }
+                kbd(mut v, "keys", row.keys, l)
+            }
+        }
+    }
+}
+
+/// A key or key combination (`.kbd`).
+priv fn kbd(mut v: ui.View<Msg>, key: str, text: str, l: Look) {
+    let st = v.style(ui.Style { bg: .Some(l.surface), border_w: 1.0, border: .Some(l.border_strong), radius: 5.0, shadow_dy: 1.0, shadow_blur: 0.0, shadow_alpha: if l.dark { 0.6 } else { 0.12 } })
+    v.row(key, ui.Box { w: .Hug, pad: ui.Insets { left: 5.0, right: 5.0, top: 1.0, bottom: 2.0 }, style: st }) { mut v =>
+        v.text("text", text, v.style(code_type_of(l.fg, 11.0)))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The window loop's part
+// ---------------------------------------------------------------------------------------------
+
+/// What Settings needs from outside the frame: each provider's model list asked for once while its
+/// picker shows, the data folder opened in Finder, and the page scrolled to the section it was
+/// opened at.
+pub fn settings_turn<W: std.Copy + std.Eq + std.Storable>(mut r: ui.app.Runner<W, Msg>, w: W, mut s: Screen) needs { SystemSys, ui.WindowHost } {
+    if models_wanted(s) is .Some(provider) {
+        let _ = r.send(mut s, w, Msg.SettingsView(.ListModels(provider)), update)
+    }
+    if s.settings.open_folder {
+        let _ = SystemSys.open_folder(std.bytes.of_str(s.data_dir).view_of())
+        let _ = r.send(mut s, w, Msg.SettingsView(.FolderOpened), update)
+    }
+    if s.local.settings_open && s.settings.scroll_to is .Some(section) {
+        if r.find_slot(w) is .Some(ix) {
+            let leased = r.take_slot(ix)
+            if move leased is .Some(lw) {
+                let _ = scroll_settings_to(mut lw.session.scene, section, r.now_ns())
+                r.restore_slot(ix, move lw)
+            }
+        }
+        r.invalidate(w)
+        let _ = r.send(mut s, w, Msg.SettingsView(.Scrolled), update)
+    }
+}
+
+/// The provider whose model picker shows and whose list was not asked for in this run.
+pub fn models_wanted(s: Screen) -> Option<mint.model.Provider> {
+    let provider = s.app.settings.provider
+    if !s.local.settings_open || provider == .Demo || s.settings.listed.contains(provider) {
+        return .None
+    }
+    .Some(provider)
+}
+
+/// The key path of a section's heading on the page.
+pub fn section_heading(section: SettingsSection) -> ui.Id {
+    let page = ui.key("root").child("main").child("settings").child("page")
+    page.child("center").child("inner").child(if section == .Appearance { "appearance-head" } else { "shortcuts-head" })
+}
+
+/// Scrolls the Settings page in `scene` so `section`'s heading sits 16 points under its top, as
+/// far as the page goes. True when it moved.
+pub fn scroll_settings_to(mut scene: ui.Scene<Msg>, section: SettingsSection, now_ns: u64) -> bool {
+    // The heading's row starts 24 points above its text.
+    scroll_settings_page(mut scene, section_heading(section), 24.0 - 16.0, now_ns)
+}
+
+/// Scrolls the Settings page in `scene` so `target`'s top, moved down by `below`, meets the
+/// page's top, as far as the page goes. True when it moved.
+pub fn scroll_settings_page(mut scene: ui.Scene<Msg>, target: ui.Id, below: f32, now_ns: u64) -> bool {
+    let page = ui.key("root").child("main").child("settings").child("page")
+    let .Some(view) = scene.rect_of(page) else {
+        return false
+    }
+    let .Some(inner) = scene.rect_of(page.child("center")) else {
+        return false
+    }
+    let .Some(head) = scene.rect_of(target) else {
+        return false
+    }
+    let most = std.num.max(0.0, inner.h - view.h)
+    scene.eph.scroll_by(page, head.y + below - view.y, most, now_ns)
+}
+
+/// Fills the face slots the font cards are set in: each text font at weight 500 from
+/// `PREVIEW_FACE_FIRST`, each code font from `PREVIEW_MONO_FIRST`. `mint.main` calls it once.
+pub fn install_preview_fonts<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, dir: str) needs { ui.WindowHost } {
+    fill_faces(mut r, preview_fills(dir))
+}
+
+/// What fills each preview slot.
+pub fn preview_fills(dir: str) -> Vec<FaceFill> {
+    let out: Vec<FaceFill> = []
+    let fonts = mint.model.FontId.all()
+    for i in 0..fonts.len() {
+        let face = PREVIEW_FACE_FIRST + i.to_u8()
+        out.push(if font_stem(fonts[i]) is .Some(stem) { FaceFill { face, spec: "$dir/$stem-500.ttf", weight: 0 } } else { FaceFill { face, spec: SYSTEM_SANS, weight: 1 } })
+    }
+    let monos = mint.model.MonoFontId.all()
+    for i in 0..monos.len() {
+        let face = PREVIEW_MONO_FIRST + i.to_u8()
+        out.push(if mono_stem(monos[i]) is .Some(stem) { FaceFill { face, spec: "$dir/$stem-500.ttf", weight: 0 } } else { FaceFill { face, spec: SYSTEM_MONO, weight: 1 } })
+    }
+    out
 }
