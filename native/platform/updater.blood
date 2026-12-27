@@ -1,3 +1,712 @@
 namespace mint.platform
 
-// Download, check and install of app updates. Owned by U12.
+// Download, check and install of app updates: the port of the macOS half of `src/main/updater.ts`.
+//
+// The release feed is a YAML file in electron-updater's shape (`version`, `files` with `url`,
+// `sha512`, `size`, and optional `releaseNotes`), published with each release. mint downloads the
+// zip of its architecture itself, checks its SHA-512, unpacks it next to the user data, checks the
+// new bundle's version and signature, and a small script swaps the bundle after mint quits. A copy
+// run from a disk image or straight from Downloads installs into Applications; one mint may not
+// write asks for an administrator's password.
+//
+// Public API:
+//   Feed       `feed_url(env)`, `check_feed(url, current, arch)`, `parse_feed`, `release_notes`,
+//              `compare_versions`, `pick_zip`, `asset_url`.
+//   Download   `download_update(url, sha512, size, cancel, on_percent)`: the verified zip bytes.
+//   Install    `stage_update(zip, dir, version)`, `plan_install(bundle, app_dirs, home)`,
+//              `swap_on_exit(plan, staged, relaunch)`, `bundle_of(exe)`.
+
+/// This build's version; `package.blood` has the same (a test keeps them together).
+pub const NATIVE_VERSION: str = "0.1.0"
+/// Where releases are published.
+pub const RELEASES_OWNER: str = "ketiyohannes"
+pub const RELEASES_REPO: str = "mint"
+/// The feed of the native app, an asset of every release beside the zips.
+pub const FEED_FILE: str = "latest-native-mac.yml"
+/// A feed of another address, to try an update end to end before releasing it.
+pub const FEED_ENV: str = "MINT_UPDATE_FEED"
+/// macOS download: give up when no data arrives for this long.
+pub const DOWNLOAD_STALL_MS: u64 = 60_000
+/// The longest zip mint takes.
+pub const MAX_ZIP_BYTES: u64 = 1024 * 1024 * 1024
+/// The longest release notes shown, in characters.
+pub const NOTES_MAX: u64 = 2000
+
+pub const CHECKSUM_MISMATCH: str = "The download did not match the release checksum."
+pub const DOWNLOAD_STALLED: str = "The download stopped receiving data. Check your connection and try again."
+pub const NO_MAC_BUILD: str = "This release has no build for this Mac."
+pub const NOT_A_BUNDLE: str = "mint is not running from an app bundle, so it cannot update itself."
+pub const UPDATE_STOPPED: str = "The update was stopped."
+
+/// Why an update step failed, in words for the learner.
+@derive(std.Eq, Show)
+pub struct UpdateError {
+    pub message: str,
+}
+
+priv fn update_error(message: str) -> UpdateError {
+    UpdateError { message: message.clone() }
+}
+
+/// One file of a release.
+@derive(std.Eq, Show)
+pub struct FeedFile {
+    pub url: str,
+    /// Base64 SHA-512 of the file.
+    pub sha512: str,
+    pub size: u64 = 0,
+}
+
+/// What the feed says about the newest release.
+@derive(std.Eq, Show)
+pub struct FeedRelease {
+    pub version: str,
+    pub files: Vec<FeedFile> = [],
+    pub notes: Option<str> = .None,
+}
+
+/// What a check found.
+@derive(std.Eq, Show)
+pub enum FeedCheck {
+    Current,
+    /// A newer version, with the zip of this Mac's architecture and where to fetch it.
+    Available { version: str, notes: Option<str>, url: str, sha512: str, size: u64 },
+}
+
+// ---------------------------------------------------------------------------------------------
+// The feed
+// ---------------------------------------------------------------------------------------------
+
+/// The feed to read: `MINT_UPDATE_FEED` when set, else the latest GitHub release's.
+pub fn feed_url(env: Option<str>) -> str {
+    let chosen = (env ?? "").trim()
+    if !chosen.is_empty() {
+        return chosen
+    }
+    "https://github.com/$RELEASES_OWNER/$RELEASES_REPO/releases/latest/download/$FEED_FILE"
+}
+
+/// Whether `url` is the GitHub feed rather than one chosen with `MINT_UPDATE_FEED`.
+priv fn is_github_feed(url: str) -> bool {
+    url == feed_url(.None)
+}
+
+/// Reads the feed at `url` and compares its version with `current`.
+pub fn check_feed(url: str, current: str, arch: str) -> FeedCheck needs { http.Client } fails { UpdateError } {
+    let opts = mint.sources.FetchOptions { max_bytes: 1024 * 1024, accept: "text/yaml,text/plain,*/*" }
+    let fetched = mint.sources.safe_fetch(url, opts) catch {
+        mint.sources.ImportError { message } => fail update_error(friendly_error(message)),
+    }
+    let text = std.text.from_utf8_lossy(fetched.bytes.view_of())
+    let .Some(release) = parse_feed(text) else {
+        fail update_error("The update feed could not be read.")
+    }
+    if compare_versions(release.version, current) <= 0 {
+        return .Current
+    }
+    let .Some(zip) = pick_zip(release.files, arch) else {
+        fail update_error(NO_MAC_BUILD)
+    }
+    let custom: Option<str> = if is_github_feed(url) { .None } else { .Some(url.clone()) }
+    .Available { version: release.version.clone(), notes: release.notes.clone(), url: asset_url(zip.url, release.version, custom), sha512: zip.sha512.clone(), size: zip.size }
+}
+
+/// The release in a feed, or `None` when it names no version. Reads the YAML electron-builder
+/// writes: top-level `key: value` lines, the `files` list of maps, and `releaseNotes` as a plain,
+/// quoted or block (`|`, `>`) scalar.
+pub fn parse_feed(text: str) -> Option<FeedRelease> {
+    let lines = text.replace("\r\n", "\n").split("\n")
+    let version = ""
+    let files: Vec<FeedFile> = []
+    let notes: Option<str> = .None
+    let in_files = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1
+        if line.trim().is_empty() || line.trim().starts_with("#") {
+            continue
+        }
+        let indent = updater_indent(line)
+        let body = line.trim()
+        if indent == 0 {
+            in_files = false
+            let .Some((key, value)) = updater_pair(body) else {
+                continue
+            }
+            if key == "version" {
+                version = updater_unquote(value)
+            } else if key == "files" {
+                in_files = true
+            } else if key == "releaseNotes" {
+                if value == "|" || value == "|-" || value == "|+" || value == ">" || value == ">-" || value == ">+" {
+                    let block: Vec<str> = []
+                    let base: Option<u64> = .None
+                    while i < lines.len() && (lines[i].trim().is_empty() || updater_indent(lines[i]) > 0) {
+                        let l = lines[i].clone()
+                        i += 1
+                        if l.trim().is_empty() {
+                            block.push("")
+                            continue
+                        }
+                        let at = base ?? updater_indent(l)
+                        base = .Some(at)
+                        block.push(l[std.num.min(at, updater_indent(l))..l.len()].clone())
+                    }
+                    let end = block.len()
+                    while end > 0 && block[end - 1].is_empty() {
+                        end -= 1
+                    }
+                    let kept: Vec<str> = []
+                    for k in 0..end {
+                        kept.push(block[k].clone())
+                    }
+                    let joined = std.text.join(kept, if value.starts_with(">") { " " } else { "\n" })
+                    if !joined.trim().is_empty() {
+                        notes = .Some(joined)
+                    }
+                } else if !value.is_empty() {
+                    notes = .Some(updater_unquote(value))
+                }
+            }
+            continue
+        }
+        if !in_files {
+            continue
+        }
+        let item = if body.starts_with("- ") { body[2..body.len()].trim() } else { body.clone() }
+        if body.starts_with("- ") {
+            files.push(FeedFile { url: "", sha512: "" })
+        }
+        if files.is_empty() {
+            continue
+        }
+        let .Some((key, value)) = updater_pair(item) else {
+            continue
+        }
+        let last = files.len() - 1
+        if key == "url" {
+            files[last].url = updater_unquote(value)
+        } else if key == "sha512" {
+            files[last].sha512 = updater_unquote(value)
+        } else if key == "size" {
+            files[last].size = std.num.parse_u64(updater_unquote(value)) ?? 0
+        }
+    }
+    if version.is_empty() {
+        return .None
+    }
+    files.retain { f => !f.url.is_empty() && !f.sha512.is_empty() }
+    .Some(FeedRelease { version, files, notes: notes.and_then({ move n => release_notes(n) }) })
+}
+
+priv fn updater_indent(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' {
+        n += 1
+    }
+    n
+}
+
+/// `key: value` split at the first `: ` (or a trailing `:`).
+priv fn updater_pair(body: str) -> Option<(str, str)> {
+    if body.ends_with(":") {
+        return .Some((body[0..body.len() - 1].trim(), ""))
+    }
+    let at = body.find(": ") ?? body.len()
+    if at == body.len() {
+        return .None
+    }
+    .Some((body[0..at].trim(), body[at + 2..body.len()].trim()))
+}
+
+/// A scalar without its quotes.
+priv fn updater_unquote(value: str) -> str {
+    let v = value.trim()
+    if v.len() >= 2 && v.starts_with("'") && v.ends_with("'") {
+        return v[1..v.len() - 1].clone().replace("''", "'")
+    }
+    if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") {
+        return v[1..v.len() - 1].clone().replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\")
+    }
+    v
+}
+
+/// The release's notes as plain text, shown in Settings (releases write them as HTML).
+pub fn release_notes(html: str) -> Option<str> {
+    let text = ""
+    let i: u64 = 0
+    while i < html.len() {
+        let b = html.byte(i)
+        if b == '<' {
+            let close = html.find_from(">", i) ?? html.len()
+            if close < html.len() {
+                text.push(updater_tag(html[i + 1..close].clone()))
+                i = close + 1
+                continue
+            }
+        }
+        if b == '&' {
+            let end = html.find_from(";", i) ?? html.len()
+            if end < html.len() && end - i <= 8 {
+                let name = std.text.ascii_lower_str(html[i + 1..end].clone())
+                if updater_entity(name) is .Some(ch) {
+                    text.push(ch)
+                    i = end + 1
+                    continue
+                }
+            }
+        }
+        let next = i + updater_char_len(b)
+        text.push(html[i..std.num.min(next, html.len())].clone())
+        i = next
+    }
+    // Spaces before a line break go, and blank lines fold to one.
+    let lines = text.split("\n").map({ l => std.text.trim_end(l.replace("\t", " ")) })
+    let folded = std.text.join(lines, "\n")
+    while folded.contains("\n\n\n") {
+        folded = folded.replace("\n\n\n", "\n\n")
+    }
+    let out = folded.trim()
+    if out.is_empty() {
+        return .None
+    }
+    let n: u64 = 0
+    for _ in out.chars() {
+        n += 1
+    }
+    if n <= NOTES_MAX {
+        return .Some(out)
+    }
+    let kept = ""
+    let k: u64 = 0
+    for c in out.chars() {
+        if k >= NOTES_MAX {
+            break
+        }
+        std.text.push_scalar(mut kept, c)
+        k += 1
+    }
+    .Some("${std.text.trim_end(kept)}…")
+}
+
+/// What a tag becomes: a line break after a block or at `<br>`, a bullet at `<li…>`, else nothing.
+priv fn updater_tag(inner: str) -> str {
+    let t = std.text.ascii_lower_str(inner)
+    let blocks: [str; 12] = ["/p", "/div", "/h1", "/h2", "/h3", "/h4", "/h5", "/h6", "/li", "/ul", "/ol", "/pre"]
+    for b in blocks {
+        if t == b {
+            return "\n"
+        }
+    }
+    if t.starts_with("br") && t[2..t.len()].clone().replace(" ", "").replace("/", "").is_empty() {
+        return "\n"
+    }
+    if t.starts_with("li") {
+        return "• "
+    }
+    ""
+}
+
+priv fn updater_entity(name: str) -> Option<str> {
+    match name {
+        "amp" => .Some("&"),
+        "lt" => .Some("<"),
+        "gt" => .Some(">"),
+        "quot" => .Some("\""),
+        "apos" => .Some("'"),
+        "nbsp" => .Some(" "),
+        "#39" => .Some("'"),
+        _ => .None,
+    }
+}
+
+/// The length of the UTF-8 sequence that starts with byte `b`.
+priv fn updater_char_len(b: u8) -> u64 {
+    if b < 0x80 { 1 } else if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { 1 }
+}
+
+/// What the learner is told when a check fails.
+pub fn friendly_error(raw: str) -> str {
+    let r = std.text.ascii_lower_str(raw)
+    if r.contains("could not reach") || r.contains("could not find") || r.contains("timed out") {
+        return "Could not reach GitHub to check for updates."
+    }
+    if r.contains("answered http 403") || r.contains("answered http 404") || r.contains("rate limit") {
+        return "GitHub did not answer the update check. Try again later."
+    }
+    let parts = raw.split("\n")
+    let first = if parts.is_empty() { "" } else { parts[0].trim() }
+    if first.len() > 200 { "${mint.learning.clip(first, 200)}" } else { first }
+}
+
+/// How version `a` compares with `b` under semantic versioning: negative, zero or positive.
+/// A pre-release (`0.2.0-alpha.3`) comes before its release.
+pub fn compare_versions(a: str, b: str) -> i64 {
+    let (a_core, a_pre) = updater_split_pre(updater_bare_version(a))
+    let (b_core, b_pre) = updater_split_pre(updater_bare_version(b))
+    let a_parts = a_core.split(".")
+    let b_parts = b_core.split(".")
+    for i in 0..3 {
+        let x = if i < a_parts.len() { std.num.parse_u64(a_parts[i]) ?? 0 } else { 0 }
+        let y = if i < b_parts.len() { std.num.parse_u64(b_parts[i]) ?? 0 } else { 0 }
+        if x != y {
+            return if x < y { -1 } else { 1 }
+        }
+    }
+    if a_pre.is_empty() || b_pre.is_empty() {
+        return if a_pre.is_empty() && b_pre.is_empty() { 0 } else if a_pre.is_empty() { 1 } else { -1 }
+    }
+    let a_ids = a_pre.split(".")
+    let b_ids = b_pre.split(".")
+    let n = std.num.min(a_ids.len(), b_ids.len())
+    for i in 0..n {
+        let x = a_ids[i].clone()
+        let y = b_ids[i].clone()
+        if x == y {
+            continue
+        }
+        let xn: Option<u64> = try std.num.parse_u64(x)
+        let yn: Option<u64> = try std.num.parse_u64(y)
+        if xn is .Some(p) && yn is .Some(q) {
+            return if p < q { -1 } else { 1 }
+        }
+        // Numeric identifiers sort before alphanumeric ones.
+        if xn.is_some() {
+            return -1
+        }
+        if yn.is_some() {
+            return 1
+        }
+        return if x < y { -1 } else { 1 }
+    }
+    if a_ids.len() == b_ids.len() { 0 } else if a_ids.len() < b_ids.len() { -1 } else { 1 }
+}
+
+/// `v1.2.3` as `1.2.3`.
+priv fn updater_bare_version(v: str) -> str {
+    let t = v.trim()
+    if t.starts_with("v") { t[1..t.len()].clone() } else { t }
+}
+
+priv fn updater_split_pre(v: str) -> (str, str) {
+    let core_end = v.find("+") ?? v.len()
+    let core = v[0..core_end].clone()
+    let at = core.find("-") ?? core.len()
+    if at == core.len() { (core, "") } else { (core[0..at].clone(), core[at + 1..core.len()].clone()) }
+}
+
+/// The zip for architecture `arch` (`arm64` or `x64`): the one named for it, or the only zip of a
+/// release that names none, on Apple silicon.
+pub fn pick_zip(files: [FeedFile], arch: str) -> Option<FeedFile> {
+    let zips: Vec<FeedFile> = []
+    for f in files {
+        if f.url.ends_with(".zip") {
+            zips.push(f.clone())
+        }
+    }
+    for f in zips {
+        if f.url.contains("-$arch.") {
+            return .Some(f.clone())
+        }
+    }
+    if zips.len() == 1 && arch == "arm64" { .Some(zips[0].clone()) } else { .None }
+}
+
+/// Where to fetch a feed file: an absolute address as it is, else beside a chosen feed, else in the
+/// GitHub release of `version`.
+pub fn asset_url(file_url: str, version: str, custom_feed: Option<str>) -> str {
+    let lower = std.text.ascii_lower_str(file_url)
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return file_url.clone()
+    }
+    if custom_feed is .Some(feed) {
+        let base = if (try mint.sources.parse_url(feed)).ok() is .Some(u) { u } else { return file_url.clone() }
+        if (try mint.sources.resolve_url(base, file_url)).ok() is .Some(u) {
+            return u.href()
+        }
+        return file_url.clone()
+    }
+    let name = ""
+    std.enc.push_percent(mut name, file_url, .Component)
+    "https://github.com/$RELEASES_OWNER/$RELEASES_REPO/releases/download/v$version/$name"
+}
+
+/// The machine's architecture as release files name it.
+pub fn mac_arch() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/uname")
+    std.sys.arg(mut cmd, "-m")
+    let out = (try std.sys.Process.run_status(cmd)).ok()
+    let machine = if out is .Some(o) { o.stdout.trim() } else { "" }
+    if machine == "x86_64" { "x64" } else { "arm64" }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The download
+// ---------------------------------------------------------------------------------------------
+
+/// Downloads the zip at `url` and checks it against `sha512` (base64), calling `on_percent` as the
+/// whole percent received changes. A connection that goes quiet for `DOWNLOAD_STALL_MS` is
+/// dropped, so the download fails instead of sitting at a percentage forever.
+pub fn download_update(url: str, sha512: str, size: u64, cancel: std.tasks.CancelSource, on_percent: (u64) -> ()) -> Vec<u8> needs { http.Client } fails { UpdateError } {
+    let current = url.clone()
+    let hops: u64 = 0
+    loop {
+        if cancel.is_cancelled() {
+            fail update_error(UPDATE_STOPPED)
+        }
+        let req = http.ClientRequest.get(current)
+            .with_timeout(http.ClientTimeout { connect_ms: 20_000, headers_ms: 30_000, total_ms: 0, idle_ms: DOWNLOAD_STALL_MS })
+            .with_max_response_bytes(MAX_ZIP_BYTES)
+        let opened = http.Client.open(req) catch {
+            e => fail update_error(updater_client_failure(e)),
+        }
+        let (status, headers, body) = opened.into_parts()
+        if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+            http.Client.close_body_quiet(move body)
+            let .Some(location) = headers.get("location") else {
+                fail update_error("Download failed (HTTP $status).")
+            }
+            if hops >= 5 {
+                fail update_error("Download failed (too many redirects).")
+            }
+            hops += 1
+            current = updater_follow(current, location)
+            continue
+        }
+        if status < 200 || status > 299 {
+            http.Client.close_body_quiet(move body)
+            fail update_error("Download failed (HTTP $status).")
+        }
+        let declared = std.num.parse_u64((headers.get("content-length") ?? "").trim()) ?? 0
+        let total = if declared > 0 { declared } else { size }
+        let read = try updater_read(mut body, total, cancel, on_percent)
+        http.Client.close_body_quiet(move body)
+        let bytes = read?
+        if !checksum_matches(bytes.view_of(), sha512) {
+            fail update_error(CHECKSUM_MISMATCH)
+        }
+        return bytes
+    }
+}
+
+/// Whether `bytes` hash to `sha512`, the base64 SHA-512 the feed gives.
+pub fn checksum_matches(bytes: [u8], sha512: str) -> bool {
+    let h = std.crypto.Sha512.new()
+    h.update(bytes)
+    let digest = h.finish()
+    std.enc.base64_str(digest[0..64], .Standard) == sha512.trim()
+}
+
+priv fn updater_read(mut body: http.BodyHandle, total: u64, cancel: std.tasks.CancelSource, on_percent: (u64) -> ()) -> Vec<u8> needs { http.Client } fails { UpdateError } {
+    let out: Vec<u8> = []
+    let shown: u64 = 0
+    on_percent(0)
+    loop {
+        if cancel.is_cancelled() {
+            fail update_error(UPDATE_STOPPED)
+        }
+        let chunk = http.Client.read_body(mut body, 256 * 1024) catch {
+            e => fail update_error(updater_client_failure(e)),
+        }
+        if out.len() + chunk.data.len() > MAX_ZIP_BYTES {
+            fail update_error("The download is larger than an update can be.")
+        }
+        out.append_copy(chunk.data)
+        if total > 0 {
+            let percent = std.num.min(100, out.len() * 100 / total)
+            if percent != shown {
+                shown = percent
+                on_percent(percent)
+            }
+        }
+        if chunk.done {
+            return out
+        }
+    }
+}
+
+/// The address a redirect from `from` to `location` leads to.
+priv fn updater_follow(from: str, location: str) -> str {
+    let base = if (try mint.sources.parse_url(from)).ok() is .Some(u) { u } else { return location.clone() }
+    if (try mint.sources.resolve_url(base, location)).ok() is .Some(u) { u.href() } else { location.clone() }
+}
+
+priv fn updater_client_failure(e: http.ClientError) -> str {
+    match e {
+        .Request { method: _, url: _, kind } => match kind {
+            .Timeout { .. } => DOWNLOAD_STALLED,
+            .Cancelled => UPDATE_STOPPED,
+            .Dns { .. } | .Connect { .. } | .Tls { .. } | .Transport { .. } => "Could not reach GitHub to download the update.",
+            _ => "The download failed. Try again.",
+        },
+        .Response { method: _, url: _, status: _, headers: _, body: _, kind } => {
+            if kind is .BodyTooLarge { .. } { "The download is larger than an update can be." } else { "The download failed. Try again." }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Installing
+// ---------------------------------------------------------------------------------------------
+
+/// Where the new bundle goes, and whether that needs an administrator.
+@derive(std.Eq, Show)
+pub struct InstallPlan {
+    pub target: str,
+    pub admin: bool,
+}
+
+/// The app bundle the binary at `exe` runs from (`…/mint.app/Contents/MacOS/mint` gives
+/// `…/mint.app`), or `None` for a binary outside one, as a development build is.
+pub fn bundle_of(exe: str) -> Option<str> {
+    let macos = std.path.parent(exe) ?? ""
+    if !macos.ends_with("/Contents/MacOS") {
+        return .None
+    }
+    let contents = std.path.parent(macos) ?? ""
+    let bundle = std.path.parent(contents) ?? ""
+    if bundle.ends_with(".app") { .Some(bundle) } else { .None }
+}
+
+/// Writes the zip under `dir`, unpacks it there and checks the new bundle: its version must be
+/// `version`, and its signature intact. Returns the new bundle.
+pub fn stage_update(zip: [u8], dir: str, version: str) -> str needs { std.sys.Process } fails { UpdateError } {
+    let unpack = std.sys.command("/bin/sh")
+    std.sys.arg(mut unpack, "-c")
+    std.sys.arg(mut unpack, STAGE_SCRIPT)
+    std.sys.arg(mut unpack, "mint-update")
+    std.sys.arg(mut unpack, dir)
+    let child = std.sys.spawn_stdin(unpack) catch {
+        _ => fail update_error("The update could not be unpacked."),
+    }
+    let wrote = try child.write_all(zip)
+    let out = std.sys.PipeChild.close(move child) catch {
+        _ => fail update_error("The update could not be unpacked."),
+    }
+    if wrote.is_err() || !(out.status is .Code { code: 0 }) {
+        fail update_error("The update could not be unpacked.")
+    }
+    let bundle = "$dir/unpacked/mint.app"
+    let plist = updater_cmd("/usr/bin/plutil", ["-extract", "CFBundleShortVersionString", "raw", "-o", "-", "$bundle/Contents/Info.plist"])
+    let found = (std.sys.Process.run_status(plist) catch { _ => fail update_error("The update could not be checked.") }).stdout.trim()
+    if found != version {
+        fail update_error("The download is version $found, expected $version.")
+    }
+    // Ad-hoc signed: this checks the bundle is intact, not who made it (the checksum covers that).
+    let signed = std.sys.Process.run_status(updater_cmd("/usr/bin/codesign", ["--verify", "--deep", "--strict", bundle.clone()])) catch {
+        _ => fail update_error("The update could not be checked."),
+    }
+    if !(signed.status is .Code { code: 0 }) {
+        let lines = signed.stderr.split("\n")
+        let first = if lines.is_empty() { "" } else { lines[0].trim() }
+        fail update_error(if first.is_empty() { "The update's signature is broken." } else { first })
+    }
+    // Gatekeeper would question a bundle that keeps the download's quarantine at its first launch.
+    if (try std.sys.Process.run_status(updater_cmd("/usr/bin/xattr", ["-dr", "com.apple.quarantine", bundle.clone()]))) is .Err(_) {
+        fail update_error("The update could not be checked.")
+    }
+    bundle
+}
+
+/// Empties `dir`, writes the zip from stdin into it and unpacks it with `ditto`, as the Finder does.
+priv const STAGE_SCRIPT: str = r#"dir="$1"; rm -rf "$dir" && mkdir -p "$dir" && cat > "$dir/update.zip" && /usr/bin/ditto -x -k "$dir/update.zip" "$dir/unpacked" && rm -f "$dir/update.zip""#
+
+priv fn updater_cmd(program: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd
+}
+
+priv fn updater_test(flag: str, path: str) -> bool needs { std.sys.Process } {
+    let args: Vec<str> = [flag.clone(), path.clone()]
+    let out = (try std.sys.Process.run_status(updater_cmd("/bin/test", args.view_of()))).ok()
+    out is .Some(o) && o.status is .Code { code: 0 }
+}
+
+/// Where the new bundle goes. An installed copy is replaced where it is. One run from a disk image
+/// (read-only) or straight from Downloads (App Translocation runs it from a random read-only path)
+/// has nothing to replace, so the update installs into the first of `app_dirs` mint may write
+/// (`/Applications`, then `~/Applications`), and opens that copy.
+pub fn plan_install(bundle: str, app_dirs: [str], home: str) -> InstallPlan needs { std.sys.Process } {
+    let translocated = bundle.contains("/AppTranslocation/")
+    let parent = std.path.parent(bundle) ?? "/"
+    if !translocated && updater_test("-w", bundle) && updater_test("-w", parent) {
+        return InstallPlan { target: bundle.clone(), admin: false }
+    }
+    if !translocated && !bundle.starts_with("/Volumes/") {
+        return InstallPlan { target: bundle.clone(), admin: true }
+    }
+    for dir in app_dirs {
+        if !home.is_empty() && dir.starts_with(home) {
+            // A folder that cannot be made cannot take the app.
+            if (try std.sys.Process.run_status(updater_cmd("/bin/mkdir", ["-p", dir.clone()]))) is .Err(_) {
+                continue
+            }
+        }
+        let target = "$dir/mint.app"
+        if updater_test("-w", dir) && (!updater_test("-e", target) || updater_test("-w", target)) {
+            return InstallPlan { target, admin: false }
+        }
+    }
+    let first = if app_dirs.is_empty() { "/Applications" } else { app_dirs[0].clone() }
+    InstallPlan { target: "$first/mint.app", admin: true }
+}
+
+/// Starts the script that puts `staged` in place of `plan.target` once mint has exited, and opens
+/// the new copy when `relaunch`. The script runs detached from mint; a failed swap puts the old
+/// bundle back. `false` when it could not be started.
+pub fn swap_on_exit(plan: InstallPlan, staged: str, relaunch: bool) -> bool needs { std.sys.Process } {
+    let pid = "${std.sys.Process.pid()}"
+    let flag = if relaunch { "1" } else { "0" }
+    let args: Vec<str> = ["-c", LAUNCH_DETACHED, "mint-launch"]
+    if plan.admin {
+        for a in [MAC_ADMIN_SWAP_SCRIPT, "mint-update", pid, plan.target.clone(), staged.clone(), flag, MAC_SWAP_SCRIPT] {
+            args.push(a.clone())
+        }
+    } else {
+        for a in [MAC_SWAP_SCRIPT, "mint-update", pid, plan.target.clone(), staged.clone(), flag] {
+            args.push(a.clone())
+        }
+    }
+    let out = (try std.sys.Process.run_status(updater_cmd("/bin/sh", args.view_of()))).ok()
+    out is .Some(o) && o.status is .Code { code: 0 }
+}
+
+/// Runs `/bin/sh -c <script> <args…>` in the background, cut off from mint, and returns at once.
+priv const LAUNCH_DETACHED: str = r#"nohup /bin/sh -c "$@" >/dev/null 2>&1 </dev/null &"#
+
+/// Puts the new app bundle in place once mint has exited, then relaunches it. $1 pid to wait for,
+/// $2 where the app goes, $3 the verified new bundle, $4 relaunch (1/0).
+priv const MAC_SWAP_SCRIPT: str = r#"
+pid="$1"; target="$2"; staged="$3"; relaunch="$4"
+i=0
+while kill -0 "$pid" 2>/dev/null; do
+  i=$((i + 1)); [ "$i" -gt 600 ] && exit 1
+  sleep 0.2
+done
+if [ -e "$target" ]; then
+  backup="$target.previous-$$"
+  if mv "$target" "$backup"; then
+    if mv "$staged" "$target"; then rm -rf "$backup"; else mv "$backup" "$target"; fi
+  fi
+else
+  mkdir -p "$(dirname "$target")" && mv "$staged" "$target"
+fi
+[ "$relaunch" = 1 ] && open -n "$target"
+exit 0
+"#
+
+/// The same swap where mint may not write: macOS asks for an administrator's password, the swap
+/// runs as root, and mint relaunches as the learner. $5 is `MAC_SWAP_SCRIPT`.
+priv const MAC_ADMIN_SWAP_SCRIPT: str = r#"
+pid="$1"; target="$2"; staged="$3"; relaunch="$4"; swap="$5"
+/usr/bin/osascript \
+  -e 'on run argv' \
+  -e 'do shell script "/bin/sh -c " & quoted form of item 1 of argv & " mint-update " & quoted form of item 2 of argv & " " & quoted form of item 3 of argv & " " & quoted form of item 4 of argv & " 0" with prompt "mint needs an administrator to install its update." with administrator privileges' \
+  -e 'end run' "$swap" "$pid" "$target" "$staged"
+[ "$relaunch" = 1 ] && open -n "$target"
+exit 0
+"#

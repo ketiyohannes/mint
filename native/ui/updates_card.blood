@@ -1,3 +1,104 @@
 namespace mint.ui
 
-// The update notice. Owned by U12.
+// The Updates card at the end of Settings (`UpdatesCard` in SettingsView.tsx): the version, what
+// the updater is doing, the one button that moves it on, the release notes and the download bar.
+// Also the window loop's part of the updater: the quiet check timer and the restart.
+
+/// The status line under the version, as the original words each state.
+pub fn updates_status_text(u: mint.app.UpdatesState, now: std.time.Timestamp) -> str {
+    match u.status {
+        .Disabled { reason } => reason.clone(),
+        .Idle => "mint checks for new versions in the background.",
+        .Checking => "Checking for updates…",
+        .Current { checked_at } => "You have the latest version. Checked ${note_time_ago(checked_at, now)}.",
+        .Available { version, .. } => "mint $version is available.",
+        .Downloading { version, percent } => "Downloading mint $version… ${updates_percent(percent)}%",
+        .Ready { version, .. } => "mint $version is ready. It installs when you restart, or the next time mint quits.",
+        .Error { message } => message.clone(),
+    }
+}
+
+/// The release notes of the version on offer or downloaded, when it has any.
+pub fn updates_notes(u: mint.app.UpdatesState) -> Option<str> {
+    match u.status {
+        .Available { notes, .. } => notes.clone(),
+        .Ready { notes, .. } => notes.clone(),
+        _ => .None,
+    }
+}
+
+/// A download percent as a whole number.
+pub fn updates_percent(percent: f64) -> u64 {
+    std.num.min(100.0, std.num.max(0.0, percent)).round().to_u64()
+}
+
+pub fn updates_card(s: Screen, l: Look, mut v: ui.View<Msg>) {
+    let u = s.app.updates
+    let notes = updates_notes(u)
+    section_title(mut v, "updates-title", "Updates", l)
+    v.col("updates", ui.Box { gap: 12.0, style: v.style(settings_card_style(l)) }) { mut v =>
+        labelled_row(mut v, "version", "Version", l) { mut v =>
+            v.text("app-version", u.current_version, v.style(code_type_of(l.fg, 12.5)))
+        }
+        v.row("state", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.col("text", ui.Box { w: .Fill }) { mut v =>
+                v.text("update-status", updates_status_text(u, s.app.now), v.style(type_of(l.muted, 12.5, .Regular)))
+            }
+            if notes.is_some() {
+                btn(mut v, "update-notes-toggle", "What's new", l, .Ghost, .Sm, true, Msg.App(.Updates(.ToggleNotes)))
+                v.describe(if u.notes_shown { ui.EXPANDED } else { 0 }, "What's new")
+            }
+            updates_action(u, l, mut v)
+        }
+        if u.notes_shown && notes is .Some(text) {
+            let box = v.style(ui.Style { bg: .Some(l.surface_2), radius: RADIUS_SM })
+            v.scroll("update-notes", ui.Box { h: .Hug, max_h: 220.0, pad: ui.Insets.xy(12.0, 10.0), style: box }) { mut v =>
+                v.text("text", text, v.style(type_of(l.fg_2, 12.5, .Regular)))
+            }
+        }
+        if u.status is .Downloading { percent, .. } {
+            updates_bar(updates_percent(percent), SETTINGS_CARD_INNER, l, mut v)
+        }
+    }
+}
+
+/// The button that moves the updater on from its state, if any.
+priv fn updates_action(u: mint.app.UpdatesState, l: Look, mut v: ui.View<Msg>) {
+    match u.status {
+        .Idle | .Current { .. } | .Error { .. } => btn_icon(mut v, "update-check", .Refresh, "Check for updates", l, .Default, .Sm, true, Msg.App(.Updates(.Check))),
+        .Checking => {
+            let busy = v.style(btn_style(l, .Default, .Sm, false))
+            v.row("update-checking", ui.Box { w: .Hug, h: .Fixed(BtnSize.Sm.height()), align: .Center, gap: 6.0, style: busy }) { mut v =>
+                spinner(mut v, "spinner", 11.0, l.muted)
+                v.text("label", "Checking", v.style(type_of(btn_ink(l, .Default), 13.0, .Medium)))
+            }
+        },
+        .Available { .. } => btn_icon(mut v, "update-download", .Update, "Download and install", l, .Primary, .Sm, true, Msg.App(.Updates(.Download))),
+        .Ready { .. } => btn_icon(mut v, "update-install", .Update, "Restart to update", l, .Primary, .Sm, true, Msg.App(.Updates(.Install))),
+        _ => {},
+    }
+}
+
+/// The download bar (`.progress-bar`): a 6-point track with the done part filled.
+priv fn updates_bar(percent: u64, w: f32, l: Look, mut v: ui.View<Msg>) {
+    let track = v.style(ui.Style { bg: .Some(l.surface_3), radius: 99.0, clip_children: true })
+    v.row("update-progress", ui.Box { w: .Fixed(w), h: .Fixed(6.0), style: track }) { mut v =>
+        let done = (w * percent.to_f32() / 100.0).floor()
+        v.rect("done", ui.Box { w: .Fixed(done), h: .Fill, style: v.style(ui.Style { bg: .Some(l.fg_2), radius: 99.0 }) })
+    }
+    v.decorative()
+}
+
+/// The window loop's part of the updater: sends the quiet check when it is due, and swaps in the
+/// downloaded version when the learner asked to restart. True when the window loop should quit.
+pub fn updates_turn<W: std.Copy + std.Eq + std.Storable>(mut r: ui.app.Runner<W, Msg>, w: W, mut s: Screen) -> bool needs { ui.WindowHost, std.sys.Process, std.sys.Clock } {
+    if mint.app.updates_due(s.app.updates, std.sys.Clock.wall()) {
+        let _ = r.send(mut s, w, Msg.App(.Updates(.Tick)), update)
+    }
+    if !s.app.updates.install_now {
+        return false
+    }
+    let quit = mint.app.install_update(mut s.app)
+    r.invalidate(w)
+    quit
+}

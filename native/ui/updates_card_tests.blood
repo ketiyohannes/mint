@@ -1,0 +1,149 @@
+namespace mint.ui
+
+// The updater as the learner sees it: the sidebar's update row (`UpdateRow` in Sidebar.tsx) and
+// the Updates card at the end of Settings (`UpdatesCard`), in each state, with a frame of each
+// into `out/shots`.
+
+priv fn updates_view_row(more: [str]) -> Vec<str> {
+    at(["root", "main", "sidebar", "update-row"], more)
+}
+
+priv fn updates_view_card(more: [str]) -> Vec<str> {
+    at(["root", "main", "settings", "page", "center", "inner", "updates"], more)
+}
+
+/// Puts the updater in `status` and draws.
+priv fn updates_view_set(mut r: Rig, move status: mint.model.UpdateState) {
+    r.screen.app.updates.status = status
+    redraw(mut r)
+}
+
+test "the update row shows a found version, the download and the restart, and nothing else" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = rig()
+        for st in [mint.model.UpdateState.Disabled { reason: "x" }, .Idle, .Checking, .Current { checked_at: NOW }, .Error { message: "offline" }] {
+            updates_view_set(mut r, st.clone())
+            assert !shows(r, updates_view_row([]))
+            assert update_row_height(r.screen) == 0.0
+        }
+        updates_view_set(mut r, .Available { version: "0.2.0", notes: .None })
+        expect_shown(r, updates_view_row(["icon"]))
+        expect_shown(r, updates_view_row(["note"]))
+        assert update_row_height(r.screen) == 30.0
+        // The row sits above Settings, and the class list makes room for it.
+        let row = r.scene.rect_of(id_of(updates_view_row([]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let settings = r.scene.rect_of(id_of(["root", "main", "sidebar", "settings"])) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert row.h == 30.0 && row.y + row.h <= settings.y
+        let classes = r.scene.rect_of(id_of(["root", "main", "sidebar", "classes"])) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert classes.y + classes.h <= row.y
+
+        updates_view_set(mut r, .Downloading { version: "0.2.0", percent: 41.6 })
+        expect_shown(r, updates_view_row(["spinner"]))
+        expect_shown(r, updates_view_row(["note"]))
+        assert !shows(r, updates_view_row(["icon"]))
+
+        // Ready: a press asks to restart into the new version.
+        r.screen.app.updates.staged = .Some("/data/updates/unpacked/mint.app")
+        updates_view_set(mut r, .Ready { version: "0.2.0", notes: .None })
+        expect_shown(r, updates_view_row(["icon"]))
+        assert !shows(r, updates_view_row(["note"]))
+        click(mut r, updates_view_row([]))
+        assert r.screen.app.updates.install_now
+    }
+}
+
+test "the updates card words each state and offers the one next step" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = rig()
+        send(mut r, .OpenSettings)
+        expect_shown(r, updates_view_card(["version", "app-version"]))
+        expect_shown(r, updates_view_card(["state", "text", "update-status"]))
+        // In tests the updater is off and says so, with nothing to press.
+        assert updates_status_text(r.screen.app.updates, now()) == mint.app.UPDATES_OFF_IN_TESTS
+        assert !shows(r, updates_view_card(["state", "update-check"]))
+
+        updates_view_set(mut r, .Idle)
+        assert updates_status_text(r.screen.app.updates, now()) == "mint checks for new versions in the background."
+        expect_shown(r, updates_view_card(["state", "update-check"]))
+
+        updates_view_set(mut r, .Checking)
+        assert updates_status_text(r.screen.app.updates, now()) == "Checking for updates…"
+        expect_shown(r, updates_view_card(["state", "update-checking", "spinner"]))
+        assert !shows(r, updates_view_card(["state", "update-check"]))
+
+        updates_view_set(mut r, .Current { checked_at: "2026-12-26T08:55:00.000Z" })
+        assert updates_status_text(r.screen.app.updates, now()) == "You have the latest version. Checked 5 min ago."
+        expect_shown(r, updates_view_card(["state", "update-check"]))
+
+        updates_view_set(mut r, .Available { version: "0.2.0", notes: .Some("Windows remember their place") })
+        assert updates_status_text(r.screen.app.updates, now()) == "mint 0.2.0 is available."
+        expect_shown(r, updates_view_card(["state", "update-download"]))
+        assert !shows(r, updates_view_card(["update-notes"]))
+        press(mut r, updates_view_card(["state", "update-notes-toggle"]))
+        expect_shown(r, updates_view_card(["update-notes", "text"]))
+
+        updates_view_set(mut r, .Downloading { version: "0.2.0", percent: 50.0 })
+        assert updates_status_text(r.screen.app.updates, now()) == "Downloading mint 0.2.0… 50%"
+        expect_shown(r, updates_view_card(["update-progress", "done"]))
+        let done = r.scene.rect_of(id_of(updates_view_card(["update-progress", "done"]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert done.w == (SETTINGS_CARD_INNER / 2.0).floor()
+        assert !shows(r, updates_view_card(["update-notes"]))
+
+        updates_view_set(mut r, .Ready { version: "0.2.0", notes: .None })
+        assert updates_status_text(r.screen.app.updates, now()) == "mint 0.2.0 is ready. It installs when you restart, or the next time mint quits."
+        expect_shown(r, updates_view_card(["state", "update-install"]))
+        assert !shows(r, updates_view_card(["state", "update-notes-toggle"]))
+
+        updates_view_set(mut r, .Error { message: "Could not reach GitHub." })
+        assert updates_status_text(r.screen.app.updates, now()) == "Could not reach GitHub."
+        expect_shown(r, updates_view_card(["state", "update-check"]))
+    }
+}
+
+@derive(std.Eq, Copy)
+priv enum UpdatesShotWin {
+    Tall,
+}
+
+priv fn updates_view_shell(s: Screen, mut sh: ui.app.Shell<UpdatesShotWin, Msg>) {
+    sh.window_with(UpdatesShotWin.Tall, "mint", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(1440.0, 3200.0), min: .None },
+        theme: look_for(s.app.settings.theme, s.system_dark).kit(),
+        capacity: 16384,
+    })
+}
+
+/// Draws `s` in a window tall enough for the whole Settings page and saves it as
+/// `out/shots/<name>.png`.
+priv fn updates_view_shoot(mut s: Screen, name: str) -> str needs { ui.WindowHost } {
+    let runner = ui.app.Runner.open_headless<UpdatesShotWin, Msg>(.Scale1x)
+    runner.set_idle_wait_ms(0)
+    fill_faces(mut runner, face_fills(FONTS, s.app.settings.font, s.app.settings.mono_font))
+    for _ in 0..4 {
+        let _ = runner.next(mut s, updates_view_shell, { _w, st, mut v => draw(st, mut v) }, update)
+    }
+    let path = "$SHOTS/$name.png"
+    let ok = false
+    let _ = runner.with_window(UpdatesShotWin.Tall, { mut sh => ok = sh.screenshot(path) })
+    runner.close()
+    assert ok
+    path
+}
+
+test "the updates card and the update row draw in mint's colours" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        let r = rig()
+        r.screen.app.updates.status = .Available { version: "0.2.0", notes: .Some("Faster\n• Windows remember their place") }
+        r.screen.app.updates.notes_shown = true
+        send(mut r, .OpenSettings)
+        let card = updates_view_shoot(mut r.screen, "settings-updates")
+        send(mut r, .CloseSettings)
+        r.screen.app.updates.status = .Downloading { version: "0.2.0", percent: 41.0 }
+        let row = shoot(mut r.screen, "sidebar-update-row")
+        for path in [card, row] {
+            let bytes = provide { std.sys.SystemFs } { std.sys.Fs.read(path)? }
+            assert kit_red_pixels(bytes.view_of(), [ui.Rect.new(0.0, 0.0, 1440.0, 920.0)]) == 0
+        }
+    }
+}

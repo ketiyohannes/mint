@@ -1,0 +1,157 @@
+namespace mint.platform
+
+// The updater's rules: the release notes of `tests/unit/updater.test.ts`, then the feed, versions,
+// the zip for this Mac, and the download with its checksum, against `http.Client.Stub`.
+
+/// SHA-512 of "abc", base64, from FIPS 180-2's test vectors.
+priv const UPDATER_ABC_SHA512: str = "3a81oZNherrMQXNJriBBMRLm+k6JqX6iCp7u5ktV05ohkpkqJ0/BqDa6PCOj/uu9RU1EI2Q86A4qmslPpUyknw=="
+priv const UPDATER_FEED: str = "https://updates.example/mint/latest-native-mac.yml"
+priv const UPDATER_ZIP: str = "https://updates.example/mint/mint-0.2.0-arm64.zip"
+
+priv fn updater_headers(pairs: Vec<(str, str)>) -> http.ClientHeaders {
+    let h = http.ClientHeaders.new()
+    for (k, v) in pairs {
+        h.append(k, v) ?? ()
+    }
+    h
+}
+
+priv fn updater_answer(url: str, status: u16, headers: Vec<(str, str)>, move body: Vec<u8>) needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.add_route(http.StubRoute.any(http.StubMatch.Url { url: url.clone() }, http.StubReply.Ok { status, headers: updater_headers(headers), body }))
+}
+
+priv fn updater_feed_text(version: str) -> str {
+    "version: $version\nfiles:\n  - url: mint-$version-x64.zip\n    sha512: xxxx\n    size: 10\n  - url: mint-$version-arm64.zip\n    sha512: $UPDATER_ABC_SHA512\n    size: 3\npath: mint-$version-arm64.zip\nsha512: $UPDATER_ABC_SHA512\nreleaseDate: '2026-12-20T10:00:00.000Z'\nreleaseNotes: |\n  <h2>Faster</h2><ul><li>Windows remember their place</li></ul>\n"
+}
+
+test "release notes sent as HTML show as plain text" {
+    let notes = release_notes("<h2>What&#39;s new</h2><ul><li>Drag the lesson anywhere</li><li>A focus timer &amp; breaks</li></ul><p>Thanks!<br/>— mint</p>")
+    assert notes == .Some("What's new\n• Drag the lesson anywhere\n• A focus timer & breaks\n\nThanks!\n— mint")
+}
+
+test "empty notes show nothing, and long ones are capped" {
+    assert release_notes("") is .None
+    assert release_notes("<p> </p>") is .None
+    let long = release_notes(std.text.repeat("x", 3000)) ?? ""
+    assert std.text.char_count(long) == 2001
+    assert long.ends_with("…")
+}
+
+test "the feed gives the version, the files and the notes" {
+    let release = parse_feed(updater_feed_text("0.2.0")) ?? FeedRelease { version: "" }
+    assert release.version == "0.2.0"
+    assert release.files.len() == 2
+    assert release.files[1] == FeedFile { url: "mint-0.2.0-arm64.zip", sha512: UPDATER_ABC_SHA512, size: 3 }
+    assert release.notes == .Some("Faster\n• Windows remember their place")
+    assert parse_feed("files:\n  - url: a.zip\n") is .None
+    let quoted = parse_feed("version: '1.0.0'\nreleaseNotes: \"<p>One</p>\"\n") ?? FeedRelease { version: "" }
+    assert quoted.version == "1.0.0" && quoted.notes == .Some("One")
+}
+
+test "versions compare as semver, a pre-release before its release" {
+    assert compare_versions("0.2.0", "0.1.9") > 0
+    assert compare_versions("0.1.0", "0.1.0") == 0
+    assert compare_versions("v1.10.0", "1.9.3") > 0
+    assert compare_versions("1.0.0-beta.2", "1.0.0") < 0
+    assert compare_versions("1.0.0-beta.10", "1.0.0-beta.2") > 0
+}
+
+test "the zip for this Mac's architecture is picked" {
+    let files: Vec<FeedFile> = [
+        FeedFile { url: "mint-1.0.0-x64.zip", sha512: "a" },
+        FeedFile { url: "mint-1.0.0-arm64.zip", sha512: "b" },
+        FeedFile { url: "mint-1.0.0.dmg", sha512: "c" },
+    ]
+    assert pick_zip(files, "arm64").map({ move f => f.sha512 }) == .Some("b")
+    assert pick_zip(files, "x64").map({ move f => f.sha512 }) == .Some("a")
+    let only: Vec<FeedFile> = [FeedFile { url: "mint-1.0.0.zip", sha512: "d" }]
+    assert pick_zip(only, "arm64").is_some()
+    assert pick_zip(only, "x64").is_none()
+}
+
+test "files are fetched from the release, or beside a chosen feed" {
+    assert asset_url("mint-1.0.0-arm64.zip", "1.0.0", .None) == "https://github.com/ketiyohannes/mint/releases/download/v1.0.0/mint-1.0.0-arm64.zip"
+    assert asset_url("mint 1.zip", "1.0.0", .None) == "https://github.com/ketiyohannes/mint/releases/download/v1.0.0/mint%201.zip"
+    assert asset_url("mint-1.0.0-arm64.zip", "1.0.0", .Some(UPDATER_FEED)) == "https://updates.example/mint/mint-1.0.0-arm64.zip"
+    assert asset_url("https://cdn.example/m.zip", "1.0.0", .None) == "https://cdn.example/m.zip"
+    assert feed_url(.None) == "https://github.com/ketiyohannes/mint/releases/latest/download/latest-native-mac.yml"
+    assert feed_url(.Some("  ")) == feed_url(.None)
+    assert feed_url(.Some(UPDATER_FEED)) == UPDATER_FEED
+}
+
+test "only a binary inside an app bundle updates itself" {
+    assert bundle_of("/Applications/mint.app/Contents/MacOS/mint") == .Some("/Applications/mint.app")
+    assert bundle_of("/Users/me/code/mint/native/out/mint") is .None
+    assert bundle_of("/tmp/Contents/MacOS/mint") is .None
+}
+
+test "the version the updater compares is the package's" {
+    let text = provide { std.sys.SystemFs } { std.text.from_utf8_lossy((std.sys.Fs.read("package.blood")?).view_of()) }
+    assert text.contains("version: \"$NATIVE_VERSION\"")
+}
+
+test "a check finds a newer release, or says this one is current" {
+    provide { http.Client.Stub(.empty()) } {
+        updater_answer(UPDATER_FEED, 200, [("content-type", "text/yaml")], std.bytes.of_str(updater_feed_text("0.2.0")))
+        let found = check_feed(UPDATER_FEED, "0.1.0", "arm64")?
+        assert found == FeedCheck.Available { version: "0.2.0", notes: .Some("Faster\n• Windows remember their place"), url: UPDATER_ZIP, sha512: UPDATER_ABC_SHA512, size: 3 }
+        assert check_feed(UPDATER_FEED, "0.2.0", "arm64")? == FeedCheck.Current
+        assert check_feed(UPDATER_FEED, "0.3.0-beta.1", "arm64")? == FeedCheck.Current
+    }
+}
+
+test "a feed that is missing or unreadable fails in words" {
+    provide { http.Client.Stub(.empty()) } {
+        updater_answer(UPDATER_FEED, 200, [("content-type", "text/yaml")], std.bytes.of_str("nothing: here\n"))
+        let unreadable = try check_feed(UPDATER_FEED, "0.1.0", "arm64")
+        assert unreadable is .Err(UpdateError { message: "The update feed could not be read." })
+        let missing = try check_feed("https://updates.example/none.yml", "0.1.0", "arm64")
+        assert missing is .Err(_)
+    }
+}
+
+test "the download is checked against the release checksum" {
+    provide { http.Client.Stub(.empty()) } {
+        updater_answer(UPDATER_ZIP, 200, [("content-length", "3")], std.bytes.of_str("abc"))
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let percents: Vec<u64> = []
+        let bytes = download_update(UPDATER_ZIP, UPDATER_ABC_SHA512, 3, cancel) { p => percents.push(p) }?
+        assert bytes == std.bytes.of_str("abc")
+        assert !percents.is_empty() && percents[0] == 0 && percents[percents.len() - 1] == 100
+    }
+}
+
+test "a download with a bad checksum is refused" {
+    provide { http.Client.Stub(.empty()) } {
+        updater_answer(UPDATER_ZIP, 200, [("content-length", "3")], std.bytes.of_str("abd"))
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let got = try download_update(UPDATER_ZIP, UPDATER_ABC_SHA512, 3, cancel) { _ => () }
+        assert got is .Err(e) && e.message == CHECKSUM_MISMATCH
+    }
+}
+
+test "the download follows a redirect, and reports a failed answer" {
+    provide { http.Client.Stub(.empty()) } {
+        let moved = "https://github.example/release/mint.zip"
+        updater_answer(moved, 302, [("location", UPDATER_ZIP)], [])
+        updater_answer(UPDATER_ZIP, 200, [], std.bytes.of_str("abc"))
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        let bytes = download_update(moved, UPDATER_ABC_SHA512, 3, cancel) { _ => () }?
+        assert bytes.len() == 3
+        updater_answer("https://github.example/none.zip", 404, [], std.bytes.of_str("Not found"))
+        let gone = try download_update("https://github.example/none.zip", UPDATER_ABC_SHA512, 3, cancel) { _ => () }
+        assert gone is .Err(UpdateError { message: "Download failed (HTTP 404)." })
+        cancel.cancel()
+        let stopped = try download_update(UPDATER_ZIP, UPDATER_ABC_SHA512, 3, cancel) { _ => () }
+        assert stopped is .Err(e) && e.message == UPDATE_STOPPED
+    }
+}
+
+test "the checksum is the base64 SHA-512 of the bytes" {
+    assert checksum_matches(std.bytes.of_str("abc").view_of(), UPDATER_ABC_SHA512)
+    assert checksum_matches(std.bytes.of_str("abc").view_of(), "  $UPDATER_ABC_SHA512\n")
+    assert !checksum_matches(std.bytes.of_str("abc ").view_of(), UPDATER_ABC_SHA512)
+}
