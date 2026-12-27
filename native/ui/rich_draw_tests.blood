@@ -1,0 +1,223 @@
+namespace mint.ui
+
+// Tutor text laid out and drawn headless. Without a window, text measures at 0.6 of its size per
+// character, so positions here are exact: at 13.5 points one character is 8.1 points wide.
+
+priv const CHAR_W: f32 = 8.1
+
+/// A window showing one piece of tutor text at a width, selectable as block "msg/1".
+priv struct Page {
+    screen: Screen,
+    text: str,
+    width: f32,
+    streaming: bool,
+    /// Messages for the app, in the order they came.
+    sent: Vec<mint.app.Msg>,
+}
+
+priv fn page(text: str, width: f32) -> Page {
+    let now = std.time.Timestamp { ns: 0 }
+    let s = Screen.new(mint.app.State.new(now), false, "/data")
+    s.app.settings.theme = .Light
+    Page { screen: s, text: text.clone(), width, streaming: false, sent: [] }
+}
+
+priv fn draw_page(p: Page, mut v: ui.View<Msg>) {
+    let f = frame_of(p.screen)
+    v.col("root", ui.Box { pad: ui.Insets.all(0.0) }) { mut v =>
+        let o = RichOpts.selectable(p.width, "msg/1", p.screen.text)
+        let _ = rich_text_in(mut v, "t", p.text, f, RichOpts { streaming: p.streaming, ..o })
+    }
+}
+
+priv fn on_page(mut p: Page, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move m {
+        .App(a) => p.sent.push(a),
+        other => update(mut p.screen, move other, mut c),
+    }
+    c
+}
+
+priv fn scene_of(p: Page) -> ui.Scene<Msg> {
+    let scene = ui.Scene.open<Msg>(8192, 900.0, 2000.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(p, mut sh, ui.OutlineText {}, draw_page)
+    scene
+}
+
+priv fn redraw_page(mut scene: ui.Scene<Msg>, p: Page) {
+    scene.invalidate()
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(p, mut sh, ui.OutlineText {}, draw_page)
+}
+
+priv fn text_id() -> ui.Id {
+    ui.key("root").child("t")
+}
+
+/// The laid-out blocks of `text` at `width`, as the page draws them.
+priv fn flow_of(text: str, width: f32) -> Vec<FlowBlock> {
+    let p = page(text, width)
+    let v = ui.View.new<Msg>(4096, 900.0, 2000.0)
+    lay_out(mut v, parse(text), frame_of(p.screen), RichOpts.at(width))
+}
+
+test "bold, code and plain words share one line, each in its own face" {
+    let flow = flow_of("A **bold** and `code` word", 600.0)
+    assert flow.len() == 1
+    assert flow[0].lines.len() == 1
+    let pieces = flow[0].lines[0].pieces
+    let words: Vec<str> = []
+    for p in pieces {
+        if p.kind == KIND_WORD { words.push(p.text.clone()) }
+    }
+    assert words == ["A", "bold", "and", "code", "word"]
+    assert pieces[2].font.face == ui.FACE_SEMIBOLD && std.f32.abs(pieces[2].x - 2.0 * CHAR_W) < 0.01
+    assert pieces[6].font.face == ui.FACE_MONO && pieces[6].ink.code
+    assert pieces[8].font.face == ui.FACE_REGULAR
+    let scene = scene_of(page("A **bold** and `code` word", 600.0))
+    let .Some(r) = scene.rect_of(text_id()) else { assert false; return }
+    // One body line: 13.5 points at a line height of 1.7.
+    assert r.h > 22.0 && r.h < 24.0
+}
+
+test "words wrap at the width and a word wider than the line breaks inside" {
+    let flow = flow_of("aaaa bbbb cccc", 9.0 * CHAR_W + 1.0)
+    assert flow[0].lines.len() == 2
+    assert flow[0].lines[1].pieces[0].kind == KIND_SPACE || flow[0].lines[1].pieces[0].text == "cccc"
+    let long = flow_of("abcdefghij", 4.0 * CHAR_W + 1.0)
+    assert long[0].lines.len() == 3
+    assert long[0].lines[2].pieces[0].text == "ij" && long[0].lines[2].pieces[0].start == 8
+}
+
+test "a cite sits between the two words it was written between, and opens its source" {
+    let p = page("Look at [[cite:s1|p. 2|the quote]] here.", 600.0)
+    let scene = scene_of(p)
+    let line = text_id().index(0).index(0)
+    let .Some(chip) = scene.rect_of(line.child("chip4").child("c")) else { assert false; return }
+    let .Some(row) = scene.rect_of(line) else { assert false; return }
+    // "Look at " is eight characters; the chip starts there, on the same line, and "here." follows it.
+    assert chip.x > 8.0 * CHAR_W && chip.x < 8.0 * CHAR_W + 4.0
+    assert chip.y >= row.y && chip.y + chip.h <= row.y + row.h
+    let flow = flow_of("Look at [[cite:s1|p. 2|the quote]] here.", 600.0)
+    let after = flow[0].lines[0].pieces[6]
+    assert after.text == "here." && after.x >= chip.x + chip.w
+    scene.input_with(mut p, .Activate { id: line.child("chip4").child("c") }, draw_page, on_page)
+    assert p.sent == [.OpenSource { source_id: "s1", section: .Some("p. 2") }]
+}
+
+test "offers say what they run and diagram chips ask the diagram" {
+    let p = page("Try [[offer:code|loops]] or [[highlight:axis]].", 600.0)
+    let scene = scene_of(p)
+    let line = text_id().index(0).index(0)
+    scene.input_with(mut p, .Activate { id: line.child("chip2").child("c") }, draw_page, on_page)
+    assert p.sent == [.RunCommand { command: .Code, arg: "loops" }]
+    let q = page("Try [[offer:code|loops]] or [[highlight:axis]].", 600.0)
+    let scene2 = scene_of(q)
+    scene2.input_with(mut q, .Activate { id: line.child("chip6").child("c") }, draw_page, on_page)
+    assert q.screen.text.diagram == .Some(.Highlight("axis")) && q.screen.text.diagram_seq == 1
+}
+
+test "inline and display formulas are typeset, and TeX that does not parse shows as code" {
+    let flow = flow_of("so $$x^2 + 1$$ grows", 600.0)
+    let m = flow[0].lines[0].pieces[2]
+    assert m.kind == KIND_MATH
+    let .Some(formula) = m.formula else { assert false; return }
+    assert formula.width > 0.0 && formula.b.items.len() >= 3
+    let bad = flow_of("so $$\\frac{1}{$$ grows", 600.0)
+    let b = bad[0].lines[0].pieces[2]
+    assert b.kind == KIND_WORD && b.ink.code && b.text == "$$\\frac{1}{$$"
+    let display = flow_of("$$$$\\frac{a}{b}$$$$", 600.0)
+    assert display[0].h > 30.0
+    assert typeset_math("\\sum_{i=1}^{n} i", true, 16.0).is_some()
+}
+
+test "dragging across words selects their characters in the block and Cmd+C copies them" {
+    let p = page("Hello world again", 600.0)
+    let scene = scene_of(p)
+    let .Some(r) = scene.rect_of(text_id()) else { assert false; return }
+    // Down on the left half of "w" (offset 6), drag to the right half of "d" (offset 11).
+    scene.input_with(mut p, .Down { x: r.x + 6.0 * CHAR_W + 1.0, y: r.y + 5.0 }, draw_page, on_page)
+    assert p.screen.text.dragging
+    redraw_page(mut scene, p)
+    scene.input_with(mut p, .Move { x: r.x + 11.0 * CHAR_W - 1.0, y: r.y + 6.0 }, draw_page, on_page)
+    redraw_page(mut scene, p)
+    scene.input_with(mut p, .Up { x: r.x + 11.0 * CHAR_W - 1.0, y: r.y + 6.0 }, draw_page, on_page)
+    assert !p.screen.text.dragging
+    let want = mint.model.TextRange { block_id: "msg/1", start: 6, end: 11 }
+    assert p.screen.text.selection == .Some(want.clone())
+    assert selection_quote(rich_block_text(p.text), want) == "world"
+    redraw_page(mut scene, p)
+    scene.input_with(mut p, .Focus { id: text_id() }, draw_page, on_page)
+    scene.input_with(mut p, .Key { key: .Char { ch: 'c' }, mods: ui.Mods { cmd: true } }, draw_page, on_page)
+    assert p.screen.text.clip == "world" && p.screen.text.clip_seq == 1
+}
+
+test "selection offsets run on across paragraphs, double click takes a word and a plain click clears" {
+    let p = page("First one.\n\nSecond **bold** part.", 600.0)
+    let scene = scene_of(p)
+    let flow = flow_of(p.text, 600.0)
+    assert rich_block_text(p.text) == "First one.\nSecond bold part."
+    assert flow[1].text_start == 11
+    let .Some(r) = scene.rect_of(text_id()) else { assert false; return }
+    let y2 = r.y + flow[1].y + 5.0
+    scene.input_with(mut p, .Down { x: r.x + 7.0 * CHAR_W + 2.0, y: y2 }, draw_page, on_page)
+    scene.input_with(mut p, .Up { x: r.x + 7.0 * CHAR_W + 2.0, y: y2 }, draw_page, on_page)
+    redraw_page(mut scene, p)
+    scene.input_with(mut p, .Down { x: r.x + 7.0 * CHAR_W + 2.0, y: y2 }, draw_page, on_page)
+    let want = mint.model.TextRange { block_id: "msg/1", start: 18, end: 22 }
+    assert p.screen.text.selection == .Some(want.clone())
+    assert selection_quote(rich_block_text(p.text), want) == "bold"
+    assert hit_offset(flow, 0.0, -5.0) == 0
+    assert hit_offset(flow, 2000.0, flow[1].y + 3.0) == 28
+}
+
+test "a selection is highlighted where it is and the streaming caret follows the last word" {
+    let flow = flow_of("Hello world", 600.0)
+    let line = flow[0].lines[0]
+    let .Some((x0, x1)) = let_select(line.pieces[2], 6, 9) else { assert false; return }
+    assert std.f32.abs(x0 - 6.0 * CHAR_W) < 0.01 && std.f32.abs(x1 - 9.0 * CHAR_W) < 0.01
+    let p = page("Thinking about it", 600.0)
+    let v = ui.View.new<Msg>(4096, 900.0, 2000.0)
+    let streamed = lay_out(mut v, parse(p.text), frame_of(p.screen), RichOpts { width: 600.0, streaming: true })
+    let pieces = streamed[0].lines[0].pieces
+    assert pieces[pieces.len() - 1].kind == KIND_CARET
+    assert rich_block_text(p.text) == "Thinking about it"
+}
+
+test "code blocks are coloured and copied with their button, tables and grids take their rows" {
+    let p = page("Run:\n\n```python\ndef f(x):\n    return x\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n```array\n[1, 2, 3]\n```", 600.0)
+    let scene = scene_of(p)
+    let copy = text_id().index(1).child("bar").child("copy")
+    assert scene.rect_of(copy) is .Some(_)
+    scene.input_with(mut p, .Activate { id: copy }, draw_page, on_page)
+    assert p.screen.text.clip == "def f(x):\n    return x"
+    assert p.screen.text.copied == .Some("def f(x):\n    return x")
+    let rows = highlight_lines("def f(x):\n    return x", "python")
+    assert rows[0][0] == TokSpan { start: 0, end: 3, tok: .Keyword }
+    assert rows[1].any({ s => s.tok == .Keyword })
+    let flow = flow_of(p.text, 600.0)
+    assert flow.len() == 4
+    assert flow[2].h > 2.0 * 22.0 && flow[3].h == 51.0
+}
+
+test "a link opens through the system and only web addresses are taken" {
+    let p = page("See [the docs](https://example.org/a) now.", 600.0)
+    let scene = scene_of(p)
+    let line = text_id().index(0).index(0)
+    scene.input_with(mut p, .Activate { id: line.child("link2") }, draw_page, on_page)
+    assert p.screen.text.open == "https://example.org/a" && p.screen.text.open_seq == 1
+    update_text(mut p.screen, .OpenLink("file:///etc/passwd"))
+    assert p.screen.text.open_seq == 1
+}
+
+test "the twelve-language table colours languages the syntax package lacks" {
+    let go = highlight_lines("func main() { return nil } // done", "go")
+    assert go[0][0] == TokSpan { start: 0, end: 4, tok: .Keyword }
+    assert go[0].any({ s => s.tok == .Atom }) && go[0][go[0].len() - 1].tok == .Comment
+    let lua = highlight_lines("--[[ a\nb ]] local x = 1", "lua")
+    assert lua[0][0].tok == .Comment && lua[1][0].tok == .Comment
+    assert lua[1].any({ s => s.tok == .Keyword })
+    assert language_from_name("C++") == .Some("cpp") && language_from_name("golang") == .Some("go") && language_from_name("klingon") == .None
+    assert indent_size("python") == 4 && indent_size("ruby") == 2 && indent_size("plain") == 2
+}

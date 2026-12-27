@@ -1,6 +1,39 @@
 namespace mint.ui
 
-// The multi-line text box. Owned by U1b.
+// Text on screen that is not the app's data: the selection in rendered tutor and source text, the
+// clipboard and links it hands to the system, and the multi-line text boxes and code editors,
+// which are AppKit text views hosted in the window (`platform/darwin/textview_darwin.m`).
+//
+// Public API:
+//   Selection   rich_text_in(.., RichOpts.selectable(width, block_id, s.text)) makes text
+//               selectable; `s.text.selection` is the selected `TextRange` (block + character
+//               offsets into `rich_block_text`), `selection_quote(text, range)` its words.
+//               Cmd+C and the code blocks' Copy button go through `s.text.clip`.
+//   Text box    text_box(mut v, s.text, f, TextSpec { key, slot, .. }, w, min_h, max_h) draws a
+//               box that grows with its text up to `max_h`. `slot` is SLOT_TEXT_FIRST plus the
+//               box's index on screen; a box drawn again with the same slot is the same view,
+//               text, caret and undo history included. Its text is `text_value(s.text, key)`;
+//               owners replace it with `set_text(mut s.text, key, text)` and put the caret in it
+//               with `focus_box(mut s.text, key)`. Enter (with `submit_on_enter`; Shift+Enter
+//               breaks the line), Cmd+Enter, Escape and Up at the start send the spec's `on_*`
+//               messages; `on_change` follows every edit.
+//   Code editor code_editor(mut v, s.text, f, CodeEditorSpec { .. }, w) in `code_editor.blood`.
+//   Window loop text_turn(scene, handle, mut s, draw) once a turn per window, after its surfaces
+//               are placed: it syncs the views and returns messages to send. It needs `TextHost`.
+
+/// A point in rendered text: a block and a character offset into its text.
+@derive(std.Eq, Show)
+pub struct TextPoint {
+    pub block_id: str,
+    pub at: u64,
+}
+
+/// A request for the diagram on screen, from a `[[highlight:...]]` or `[[set:...]]` chip.
+@derive(std.Eq, Show)
+pub enum DiagramCmd {
+    Highlight(str),
+    Set { param: str, value: str },
+}
 
 /// Which text field has the keyboard, by key, and the text selected in a rendered block. The
 /// selection is what the selection bar acts on, in the same terms as an anchor.
@@ -8,6 +41,39 @@ namespace mint.ui
 pub struct TextLocal {
     pub focused: Option<str>,
     pub selection: Option<mint.model.TextRange>,
+    /// Where the pointer went down to select, while it is held, and after for Shift-click.
+    pub anchor: Option<TextPoint> = .None,
+    pub dragging: bool = false,
+    /// Text to put on the clipboard; `clip_seq` counts requests so each is written once.
+    pub clip: str = "",
+    pub clip_seq: u64 = 0,
+    /// The code whose Copy button reads "Copied" for a moment.
+    pub copied: Option<str> = .None,
+    /// A link to open in the system browser; `open_seq` counts requests.
+    pub open: str = "",
+    pub open_seq: u64 = 0,
+    /// The last diagram request; `diagram_seq` counts them.
+    pub diagram: Option<DiagramCmd> = .None,
+    pub diagram_seq: u64 = 0,
+    /// Text boxes and code editors: what the view holds, by key.
+    pub values: Map<str, str> = Map.new(),
+    /// Text an owner put in a box, by key, with a count so the view takes each change once.
+    pub sets: Map<str, TextSet> = Map.new(),
+    /// The height each box's text needs, by key.
+    pub heights: Map<str, f32> = Map.new(),
+    /// The specs of the boxes on screen, by slot, as their owners last drew them.
+    pub specs: Map<u32, TextSpec> = Map.new(),
+    /// A box an owner wants the caret in (`focus_box`), counted so it is given once.
+    pub focus_want: str = "",
+    pub focus_seq: u64 = 0,
+    pub focus_done: u64 = 0,
+}
+
+/// Text an owner put in a box, and how many times one was put there.
+@derive(std.Eq, Show)
+pub struct TextSet {
+    pub text: str,
+    pub seq: u64,
 }
 
 @derive(std.Eq)
@@ -16,6 +82,25 @@ pub enum TextMsg {
     Blur,
     Select(mint.model.TextRange),
     ClearSelection,
+    /// The pointer went down in selectable text; `extend` (Shift) keeps the old anchor.
+    Press { block_id: str, at: u64, extend: bool },
+    /// The held pointer moved over selectable text.
+    DragTo { block_id: str, at: u64 },
+    Release,
+    /// Puts text on the clipboard.
+    Copy(str),
+    /// A code block's Copy button.
+    CopyCode(str),
+    /// The "Copied" moment is over.
+    CopiedDone,
+    OpenLink(str),
+    Diagram(DiagramCmd),
+    /// A box's view changed its text.
+    Edited { key: str, text: str },
+    /// A box's text needs this height.
+    Height { key: str, h: f32 },
+    /// The boxes on screen and what their owners want from them.
+    Mount(Vec<TextSpec>),
 }
 
 priv fn update_text(mut s: Screen, move m: TextMsg) {
@@ -24,6 +109,483 @@ priv fn update_text(mut s: Screen, move m: TextMsg) {
         .Blur => s.text.focused = .None,
         // A range with no width is a caret: nothing is selected.
         .Select(r) => s.text.selection = if r.end > r.start { .Some(r) } else { .None },
-        .ClearSelection => s.text.selection = .None,
+        .ClearSelection => {
+            s.text.selection = .None
+            s.text.anchor = .None
+            s.text.dragging = false
+        },
+        .Press { block_id, at, extend } => {
+            let keep = extend && s.text.anchor is .Some(a) && a.block_id == block_id
+            if keep {
+                drag_to(mut s.text, block_id, at)
+            } else {
+                s.text.anchor = .Some(TextPoint { block_id, at })
+                s.text.selection = .None
+            }
+            s.text.dragging = true
+        },
+        .DragTo { block_id, at } => drag_to(mut s.text, block_id, at),
+        .Release => s.text.dragging = false,
+        .Copy(text) => put_clip(mut s.text, text),
+        .CopyCode(code) => {
+            put_clip(mut s.text, code.clone())
+            s.text.copied = .Some(code)
+        },
+        .CopiedDone => s.text.copied = .None,
+        .OpenLink(url) => {
+            let safe = safe_url(url)
+            if !safe.is_empty() {
+                s.text.open = safe
+                s.text.open_seq += 1
+            }
+        },
+        .Diagram(cmd) => {
+            s.text.diagram = .Some(cmd)
+            s.text.diagram_seq += 1
+        },
+        .Edited { key, text } => s.text.values.insert(key, text),
+        .Height { key, h } => s.text.heights.insert(key, h),
+        .Mount(specs) => {
+            s.text.specs = Map.new()
+            for spec in move specs {
+                s.text.specs.insert(spec.slot, spec)
+            }
+        },
     }
+}
+
+/// Extends the selection from the anchor to `at`, when both are in the same block.
+priv fn drag_to(mut t: TextLocal, block_id: str, at: u64) {
+    let .Some(a) = t.anchor.clone() else {
+        return
+    }
+    if a.block_id != block_id {
+        return
+    }
+    let start = std.num.min(a.at, at)
+    let end = std.num.max(a.at, at)
+    t.selection = if end > start { .Some(mint.model.TextRange { block_id: block_id.clone(), start, end }) } else { .None }
+}
+
+priv fn put_clip(mut t: TextLocal, text: str) {
+    if text.is_empty() {
+        return
+    }
+    t.clip = text.clone()
+    t.clip_seq += 1
+}
+
+/// The words a range covers in a block's text (`rich_block_text`), by character offsets.
+pub fn selection_quote(block_text: str, r: mint.model.TextRange) -> str {
+    char_slice(block_text, r.start, r.end)
+}
+
+/// Characters `start..end` of `s`.
+pub fn char_slice(s: str, start: u64, end: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in s.chars() {
+        if n >= end {
+            break
+        }
+        if n >= start {
+            std.text.push_scalar(mut out, c)
+        }
+        n += 1
+    }
+    out
+}
+
+/// What a box holds: what its view last reported, else what its owner last put there.
+pub fn text_value(t: TextLocal, key: str) -> str {
+    if t.values.get_cloned(key) is .Some(v) {
+        return v
+    }
+    if t.sets.get_cloned(key) is .Some(set) {
+        return set.text
+    }
+    ""
+}
+
+/// Puts `text` in the box `key`, replacing what the learner typed (after sending, or a reset).
+pub fn set_text(mut t: TextLocal, key: str, text: str) {
+    let seq = if t.sets.get_view(key) is .Some(set) { set.seq + 1 } else { 1 }
+    t.sets.insert(key.clone(), TextSet { text: text.clone(), seq })
+    t.values.insert(key.clone(), text.clone())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Text boxes and code editors
+// ---------------------------------------------------------------------------------------------
+
+/// What an owner wants from one hosted text view. The `on_*` lists hold at most one message each,
+/// sent when that key is pressed in the view (a list, as a message cannot hold itself directly).
+@derive(std.Eq)
+pub struct TextSpec {
+    pub key: str,
+    /// `SLOT_TEXT_FIRST` plus the box's index on screen, or `SLOT_CODE_EDITOR`.
+    pub slot: u32,
+    /// A code editor: monospaced, coloured, Tab indents.
+    pub code: bool = false,
+    /// The code's language id (`highlight.blood`).
+    pub language: str = "plain",
+    pub placeholder: str = "",
+    pub font_size: f32 = 13.5,
+    /// Enter sends `on_submit`, Shift+Enter breaks the line; otherwise Enter breaks the line.
+    pub submit_on_enter: bool = false,
+    pub read_only: bool = false,
+    pub on_submit: Vec<Msg> = [],
+    /// Cmd+Enter: run the code, or send the answer it is part of.
+    pub on_run: Vec<Msg> = [],
+    pub on_escape: Vec<Msg> = [],
+    /// Up with the caret at the very start (the composer edits the last message).
+    pub on_up: Vec<Msg> = [],
+    /// Sent after each change, once `text_value` has the new text.
+    pub on_change: Vec<Msg> = [],
+}
+
+/// Asks for the caret in box `key` (a block the learner just added, or the composer after a send).
+pub fn focus_box(mut t: TextLocal, key: str) {
+    t.focus_want = key.clone()
+    t.focus_seq += 1
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hosted views: the AppKit side and the turn that keeps it in step
+// ---------------------------------------------------------------------------------------------
+
+/// What `TextHost.poll` reports, as bits. Keep in step with `EV_*` in `textview_darwin.m`.
+pub const TEXT_EV_CHANGED: u32 = 1
+pub const TEXT_EV_SUBMIT: u32 = 2
+pub const TEXT_EV_RUN: u32 = 4
+pub const TEXT_EV_ESCAPE: u32 = 8
+pub const TEXT_EV_UP: u32 = 16
+pub const TEXT_EV_FOCUS: u32 = 32
+pub const TEXT_EV_BLUR: u32 = 64
+
+/// Key codes and modifiers `TextHost.key` presses, for the tests.
+pub const TEXT_KEY_RETURN: u32 = 36
+pub const TEXT_KEY_TAB: u32 = 48
+pub const TEXT_KEY_ESCAPE: u32 = 53
+pub const TEXT_KEY_UP: u32 = 126
+pub const TEXT_MOD_SHIFT: u32 = 1
+pub const TEXT_MOD_CMD: u32 = 2
+
+priv const FLAG_CODE: u32 = 1
+priv const FLAG_SUBMIT_ON_ENTER: u32 = 2
+priv const FLAG_READ_ONLY: u32 = 4
+
+/// How long a code block's Copy button reads "Copied".
+priv const COPIED_MS: u64 = 1400
+
+/// Code is drawn at mint's code size with a 1.55 line height.
+pub const CODE_EDITOR_SIZE: f32 = 12.5
+pub const CODE_EDITOR_LINE: f32 = 19.4
+
+/// The AppKit text views of `platform/darwin/textview_darwin.m`. They live in the window's slots,
+/// so like `NativeHost` this is main-thread only. The last group drives a view as a learner
+/// would, for the tests.
+@target(os: "macos")
+pub extern service TextHost {
+    fn mount(handle: u64, slot: u32, flags: u32, font_size: f32, indent: u32, inset_x: f32, inset_y: f32, colors: [f32]) -> i32 = "mint_text_mount"
+    fn set(handle: u64, slot: u32, seq: u64, text: [u8]) -> i32 = "mint_text_set"
+    fn get(handle: u64, slot: u32, mut out: [u8], mut len: u64) -> i32 = "mint_text_get"
+    fn poll(handle: u64, slot: u32) -> u32 = "mint_text_poll"
+    fn height(handle: u64, slot: u32) -> f32 = "mint_text_height"
+    fn colour(handle: u64, slot: u32, runs: [u32]) -> i32 = "mint_text_colour"
+    fn colour_at(handle: u64, slot: u32, at: u64) -> u32 = "mint_text_colour_at"
+    fn focus(handle: u64, slot: u32) -> i32 = "mint_text_focus"
+    fn use_pasteboard(name: [u8]) -> i32 = "mint_text_use_pasteboard"
+    fn clip(seq: u64, text: [u8]) -> u64 = "mint_text_clip"
+    fn clipboard(mut out: [u8], mut len: u64) -> i32 = "mint_text_clipboard"
+    fn open(seq: u64, url: [u8]) -> i32 = "mint_text_open"
+    fn type_text(handle: u64, slot: u32, text: [u8]) -> i32 = "mint_text_type"
+    fn compose(handle: u64, slot: u32, marked: [u8], commit: [u8]) -> i32 = "mint_text_compose"
+    fn key(handle: u64, slot: u32, key: u32, mods: u32) -> i32 = "mint_text_key"
+    fn select(handle: u64, slot: u32, start: u64, len: u64) -> i32 = "mint_text_select"
+    fn undo(handle: u64, slot: u32) -> i32 = "mint_text_undo"
+}
+
+/// The height box `key` is drawn at: what its text needs, from `min_h` up to `max_h`. Past that the
+/// view scrolls inside itself.
+priv fn box_height(t: TextLocal, key: str, min_h: f32, max_h: f32) -> f32 {
+    let need = t.heights.get_cloned(key) ?? min_h
+    std.num.max(min_h, std.num.min(need, max_h))
+}
+
+/// Draws one hosted text box, `w` wide, growing from `min_h` to `max_h` with its text. Returns the
+/// height drawn. The view itself is AppKit's, placed over the slot; Blood draws the frame, the
+/// placeholder, and carries the spec for `text_turn` as the box's click message.
+pub fn text_box(mut v: ui.View<Msg>, t: TextLocal, f: Frame, spec: TextSpec, w: ui.Sizing, min_h: f32, max_h: f32) -> f32 {
+    let l = f.look
+    let h = box_height(t, spec.key, min_h, max_h)
+    let focused = t.focused is .Some(k) && k == spec.key
+    let frame = ui.Style {
+        bg: .Some(if spec.code { l.code_bg } else { l.surface }),
+        border_w: 1.0,
+        border: .Some(if focused { l.accent } else { l.border }),
+        radius: 8.0,
+        clip_children: true,
+    }
+    v.stack(spec.key, ui.Box { w, h: .Fixed(h), style: v.style(frame) }) { mut v =>
+        if spec.placeholder.len() > 0 && text_value(t, spec.key).is_empty() {
+            let (ix, iy) = insets(spec.code)
+            // AppKit starts a line 5 points in from the inset (the line fragment padding).
+            let font = if spec.code { ui.FACE_MONO } else { ui.FACE_REGULAR }
+            let _ = v.paint_text(spec.placeholder, ui.PaintText { at: ui.Rect.new(ix + 5.0, iy, 4000.0, spec.font_size * 1.4), color: l.muted, font: ui.Font.sized(spec.font_size, font) })
+        }
+        v.surface("view", spec.slot, .Fill, .Fill)
+    }
+    // The view sits over the box and takes its clicks, so this never fires from the pointer: it is
+    // how `text_turn` reads the spec of the box under a slot.
+    v.on_click(Msg.Text(.Mount([spec.clone()])))
+    h
+}
+
+/// Text inset inside the view, x then y.
+priv fn insets(code: bool) -> (f32, f32) {
+    if code { (8.0, 10.0) } else { (8.0, 9.0) }
+}
+
+/// Whether `slot` holds a text box or a code editor.
+priv fn is_text_slot(slot: u32) -> bool {
+    let first = mint.platform.SLOT_TEXT_FIRST
+    slot == mint.platform.SLOT_CODE_EDITOR || (slot >= first && slot < first + mint.platform.SLOT_BLOCK)
+}
+
+/// One window's text views, once a turn after its surfaces are placed: mounts the views its last
+/// frame drew (`scene`), puts owners' text in, colours code, writes the clipboard and opens links.
+/// The boxes' specs go into `s.text.specs` directly (they change nothing drawn); what does change
+/// the screen comes back as messages for the window loop to send: `Edited`, `Height`, `Focus`,
+/// `Blur`, `CopiedDone`, and each spec's `on_*` messages for the keys pressed.
+/// `draw` is the window's draw: the specs are read from the frame it makes.
+pub fn text_turn(scene: ui.Scene<Msg>, handle: u64, mut s: Screen, draw: |Screen, mut ui.View<Msg>| -> () from { draw }) -> Vec<Msg> needs { TextHost } {
+    let out: Vec<Msg> = []
+    let shown: Vec<u32> = []
+    for p in scene.surfaces() {
+        if p.visible && is_text_slot(p.slot_id) {
+            shown.push(p.slot_id)
+        }
+    }
+    let events: Map<u32, u32> = Map.new()
+    let any = false
+    for slot in shown {
+        let e = TextHost.poll(handle, slot)
+        events.insert(slot, e)
+        any = any || e != 0
+    }
+    let same = shown.len() == s.text.specs.len() && all_known(shown.view_of(), s.text.specs)
+    if any || !same || scene.surfaces_changed() {
+        read_specs(scene.vp(), mut s, draw)
+    }
+    let look = look_for(s.app.settings.theme, s.system_dark)
+    let colors = view_colors(look)
+    let specs: Vec<TextSpec> = []
+    for slot in shown {
+        if s.text.specs.get_cloned(slot) is .Some(spec) {
+            specs.push(spec)
+        }
+    }
+    for spec in specs {
+        sync_box(handle, mut s, spec, events.get_cloned(spec.slot) ?? 0, colors.view_of(), look, mut out)
+    }
+    if s.text.focus_seq > s.text.focus_done {
+        s.text.focus_done = s.text.focus_seq
+        for spec in s.text.specs.values() {
+            if spec.key == s.text.focus_want {
+                let _ = TextHost.focus(handle, spec.slot)
+            }
+        }
+    }
+    system_turn(s.text, COPIED_MS, mut out)
+    out
+}
+
+priv fn all_known(shown: [u32], specs: Map<u32, TextSpec>) -> bool {
+    for slot in shown {
+        if !specs.contains(slot) {
+            return false
+        }
+    }
+    true
+}
+
+/// Draws the window into a scratch scene and asks the control over each text slot for its spec.
+/// The scratch scene keeps this off the live one, whose frame the runner owns.
+priv fn read_specs(size: ui.Size, mut s: Screen, draw: |Screen, mut ui.View<Msg>| -> () from { draw }) {
+    s.text.specs = Map.new()
+    let scratch = ui.Scene.open<Msg>(16384, size.w, size.h)
+    let sh = ui.FakeShell {}
+    let _ = scratch.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let points: Vec<(f32, f32)> = []
+    for p in scratch.surfaces() {
+        if !p.visible || !is_text_slot(p.slot_id) {
+            continue
+        }
+        let r = p.rect
+        points.push((r.x + r.w / 2.0, r.y + r.h / 2.0))
+    }
+    for (x, y) in points {
+        if scratch.pick(.Control, x, y) is .Some(pick) {
+            scratch.dispatch_pick_with(mut s, pick, draw, { mut st, move m, move sink =>
+                if m is .Text(.Mount(list)) {
+                    for spec in list {
+                        st.text.specs.insert(spec.slot, spec.clone())
+                    }
+                }
+                sink
+            })
+        }
+    }
+}
+
+/// One box: configure the view, put an owner's text in, then report what happened in it.
+priv fn sync_box(handle: u64, mut s: Screen, spec: TextSpec, events: u32, colors: [f32], look: Look, mut out: Vec<Msg>) needs { TextHost } {
+    let flags: u32 = (if spec.code { FLAG_CODE } else { 0 }) | (if spec.submit_on_enter { FLAG_SUBMIT_ON_ENTER } else { 0 }) | (if spec.read_only { FLAG_READ_ONLY } else { 0 })
+    let indent = indent_size(spec.language).to_u32()
+    let (ix, iy) = insets(spec.code)
+    let made = TextHost.mount(handle, spec.slot, flags, spec.font_size, indent, ix, iy, colors)
+    if made < 0 {
+        return
+    }
+    let set_seq = if s.text.sets.get_view(spec.key) is .Some(set) { set.seq } else { 0 }
+    let recolour = made == 1
+    if made == 1 {
+        // A new view (first shown, or its window reopened) starts with what the box last held.
+        let _ = TextHost.set(handle, spec.slot, set_seq, std.bytes.of_str(text_value(s.text, spec.key)).view_of())
+    } else if set_seq > 0 && s.text.sets.get_view(spec.key) is .Some(set) {
+        recolour = recolour || TextHost.set(handle, spec.slot, set_seq, std.bytes.of_str(set.text).view_of()) == 1
+    }
+    if (events & TEXT_EV_CHANGED) != 0 {
+        if read_view(handle, spec.slot) is .Some(text) {
+            s.text.values.insert(spec.key.clone(), text.clone())
+            out.push(Msg.Text(.Edited { key: spec.key.clone(), text }))
+            for m in spec.on_change {
+                out.push(m.clone())
+            }
+        }
+        recolour = true
+    }
+    if spec.code && recolour {
+        let runs = colour_runs(text_value(s.text, spec.key), spec.language, look)
+        let _ = TextHost.colour(handle, spec.slot, runs.view_of())
+    }
+    let h = TextHost.height(handle, spec.slot)
+    let had = s.text.heights.get_cloned(spec.key) ?? -1.0
+    if h > 0.0 && std.f32.abs(h - had) > 0.5 {
+        out.push(Msg.Text(.Height { key: spec.key.clone(), h }))
+    }
+    if (events & TEXT_EV_FOCUS) != 0 {
+        out.push(Msg.Text(.Focus(spec.key.clone())))
+    }
+    if (events & TEXT_EV_BLUR) != 0 && s.text.focused is .Some(k) && k == spec.key {
+        out.push(Msg.Text(.Blur))
+    }
+    if (events & TEXT_EV_SUBMIT) != 0 {
+        for m in spec.on_submit { out.push(m.clone()) }
+    }
+    if (events & TEXT_EV_RUN) != 0 {
+        let run = if spec.on_run.is_empty() { spec.on_submit.clone() } else { spec.on_run.clone() }
+        for m in move run { out.push(m) }
+    }
+    if (events & TEXT_EV_ESCAPE) != 0 {
+        for m in spec.on_escape { out.push(m.clone()) }
+    }
+    if (events & TEXT_EV_UP) != 0 {
+        for m in spec.on_up { out.push(m.clone()) }
+    }
+}
+
+/// The view's text, or `None` when there is no view.
+priv fn read_view(handle: u64, slot: u32) -> Option<str> needs { TextHost } {
+    provide { std.mem.Arena } {
+        let cap: u64 = 4096
+        loop {
+            let buf: [u8] = std.slice.new<u8>(cap, 0u8)
+            let len: u64 = 0
+            let rc = TextHost.get(handle, slot, mut buf, mut len)
+            if rc < 0 {
+                return .None
+            }
+            if rc == 1 {
+                return .Some(std.text.from_utf8_lossy(buf[0u64..len]))
+            }
+            cap = len
+        }
+    }
+}
+
+/// The clipboard and the link to open: each request once, as the shim counts them.
+/// `copied_ms` is how long a Copy button reads "Copied".
+priv fn system_turn(t: TextLocal, copied_ms: u64, mut out: Vec<Msg>) needs { TextHost } {
+    if t.clip_seq > 0 {
+        let age = TextHost.clip(t.clip_seq, std.bytes.of_str(t.clip).view_of())
+        if t.copied is .Some(_) && age >= copied_ms {
+            out.push(Msg.Text(.CopiedDone))
+        }
+    }
+    if t.open_seq > 0 {
+        let _ = TextHost.open(t.open_seq, std.bytes.of_str(t.open).view_of())
+    }
+}
+
+/// Text, caret and selection colours for a view, as sRGB floats.
+priv fn view_colors(l: Look) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for c in [l.text, l.text, l.accent.with_alpha(0.25)] {
+        out.push(ui.linear_to_srgb_u8(c.r).to_f32() / 255.0)
+        out.push(ui.linear_to_srgb_u8(c.g).to_f32() / 255.0)
+        out.push(ui.linear_to_srgb_u8(c.b).to_f32() / 255.0)
+        out.push(c.a)
+    }
+    out
+}
+
+/// `c` packed 0xRRGGBBAA in sRGB, as the shim takes colours.
+priv fn packed_srgb(c: ui.Color) -> u32 {
+    let r = ui.linear_to_srgb_u8(c.r).to_u32()
+    let g = ui.linear_to_srgb_u8(c.g).to_u32()
+    let b = ui.linear_to_srgb_u8(c.b).to_u32()
+    let a = (std.num.max(0.0, std.num.min(c.a, 1.0)) * 255.0 + 0.5).to_u32()
+    (r << 24) | (g << 16) | (b << 8) | a
+}
+
+/// The colour runs of `code` for the shim: (start, length, colour) in UTF-16 units, which is how
+/// AppKit counts. The lexer counts bytes, so each line maps one to the other.
+priv fn colour_runs(code: str, language: str, l: Look) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let spans = highlight_lines(code, language)
+    let base: u64 = 0
+    let row: u64 = 0
+    for line in code.split("\n") {
+        // UTF-16 offset of each byte offset that starts a character, and of the end.
+        let at: Vec<u64> = []
+        let u: u64 = 0
+        for c in line.chars() {
+            let code_point: u32 = c
+            let bytes: u64 = if code_point < 0x80 { 1 } else if code_point < 0x800 { 2 } else if code_point < 0x10000 { 3 } else { 4 }
+            for _ in 0..bytes {
+                at.push(u)
+            }
+            u += if code_point >= 0x10000 { 2 } else { 1 }
+        }
+        at.push(u)
+        if row < spans.len() {
+            for sp in spans[row] {
+                if sp.tok == .Plain || sp.end <= sp.start || sp.end > at.len() - 1 {
+                    continue
+                }
+                let start = at[sp.start]
+                let end = at[sp.end]
+                if end > start {
+                    out.push((base + start).to_u32())
+                    out.push((end - start).to_u32())
+                    out.push(packed_srgb(tok_color(sp.tok, l)))
+                }
+            }
+        }
+        base += u + 1
+        row += 1
+    }
+    out
 }
