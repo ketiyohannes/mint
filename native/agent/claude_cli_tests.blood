@@ -1,0 +1,320 @@
+namespace mint.agent
+
+// The `claude` CLI runtime against the fake CLI in `agent/fixtures/fake_claude.py`. Each job
+// starts its own CLI.
+
+priv const FAKE_CLAUDE: str = "agent/fixtures/fake_claude.py"
+priv const FAKE_CLAUDE_LOGGED_OUT: str = "agent/fixtures/fake_claude_logged_out.sh"
+
+priv fn fake_claude() -> ClaudeCliConfig {
+    ClaudeCliConfig { binary: FAKE_CLAUDE, client_version: "0.1.0" }
+}
+
+priv fn cli_request(prompt: str) -> JobRequest {
+    JobRequest { purpose: "test", system: [SystemBlock { text: "You are a tutor.", cache: true }], prompt: prompt.clone(), stream: true, demo: "" }
+}
+
+priv struct CliOutcome {
+    outcome: std.Result<JobResult, AgentError>,
+    events: Vec<StreamEvent>,
+    tool_inputs: Vec<str>,
+}
+
+/// Runs `request` on the CLI as `config` says; tool calls are answered with a fixed text.
+priv fn cli_go(config: ClaudeCliConfig, request: JobRequest) -> CliOutcome needs { std.sys.Process } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let events: Vec<StreamEvent> = []
+    let tool_inputs: Vec<str> = []
+    let outcome = provide { Runtime.ClaudeCli(config) } {
+        try Runtime.run(request, cancel, { move e => events.push(move e) }) { call =>
+            tool_inputs.push("${call.name} ${call.input}")
+            ToolOutput { content: "Section one says hi." }
+        }
+    }
+    CliOutcome { outcome, events, tool_inputs }
+}
+
+/// The JSON the fake CLI answers for an ECHO prompt.
+priv fn cli_echo(request: JobRequest) -> str needs { std.sys.Process } {
+    let run = cli_go(fake_claude(), request)
+    match run.outcome {
+        .Ok(r) => r.text.clone(),
+        .Err(e) => "error: ${e.message}",
+    }
+}
+
+/// The argument after `flag` in the echoed argv, or "(absent)".
+priv fn echoed_flag(echo: str, flag: str) -> str fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(echo)
+    let argv = std.json.Cursor.new(bytes).field("argv")?
+    let found = false
+    loop {
+        let .Some(a) = argv.next_elem()? else { break }
+        let arg = a.as_str()?
+        if found {
+            return arg
+        }
+        found = arg == flag
+    }
+    if found { "(last)" } else { "(absent)" }
+}
+
+priv fn echoed_has(echo: str, flag: str) -> bool fails { std.json.Bad } {
+    echoed_flag(echo, flag)? != "(absent)"
+}
+
+test "a turn streams its text and returns the result" {
+    provide { std.sys.Host } {
+        let run = cli_go(fake_claude(), cli_request("hi"))
+        assert run.outcome is .Ok(r) && r == JobResult { text: "Hello, there", stop: .EndTurn }
+        // The subagent's text is not the answer and is not shown.
+        assert run.events == [.Delta("Hello"), .Delta(", there")]
+    }
+}
+
+test "a job that does not stream gets no partial messages and sends no deltas" {
+    provide { std.sys.Host } {
+        let request = cli_request("hi")
+        request.stream = false
+        let run = cli_go(fake_claude(), request)
+        assert run.outcome is .Ok(r) && r.text == "Hello, there"
+        assert run.events.is_empty()
+    }
+}
+
+test "the CLI runs without the user's settings, sessions or tools, as mint's client" {
+    provide { std.sys.Host } {
+        let request = cli_request("ECHO")
+        request.effort = .High
+        let echo = cli_echo(request)
+        let bytes = std.bytes.of_str(echo)
+        let root = std.json.Cursor.new(bytes)
+        let argv: Vec<str> = []
+        let list = root.field("argv")?
+        loop {
+            let .Some(a) = list.next_elem()? else { break }
+            argv.push(a.as_str()?)
+        }
+        assert argv[0..12] == ["-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json", "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence", "--permission-mode", "dontAsk"]
+        assert echoed_flag(echo, "--tools")? == ""
+        assert !echoed_has(echo, "--allowedTools")? && !echoed_has(echo, "--mcp-config")? && !echoed_has(echo, "--model")?
+        assert echoed_flag(echo, "--max-turns")? == "4"
+        assert echoed_flag(echo, "--effort")? == "high"
+        assert echoed_has(echo, "--include-partial-messages")?
+        let system = echoed_flag(echo, "--system-prompt")?
+        assert system.starts_with("You are a tutor.\n\n# Tool policy\n- You have no file, shell, or web tools on this turn.")
+        assert root.field("app")?.as_str()? == "mint/0.1.0"
+        assert std.text.from_utf8_slice(root.field("initialize")?.raw()?)? == r#"{"subtype":"initialize","hooks":{"PreToolUse":[{"hookCallbackIds":["mint_guard"]}]}}"#
+        assert std.text.from_utf8_slice(root.field("user")?.raw()?)? == r#"{"type":"user","message":{"role":"user","content":"ECHO"},"parent_tool_use_id":null,"session_id":""}"#
+    }
+}
+
+test "a job's tools, web access and schema shape the CLI's tool list" {
+    provide { std.sys.Host } {
+        let request = cli_request("ECHO")
+        request.tools = [read_section_tool()]
+        request.web = .Some(WebAccess { allowed_domains: ["openstax.org"] })
+        request.schema = .Some(r#"{"type":"object"}"#)
+        request.max_turns = .Some(24)
+        let config = fake_claude()
+        config.model = " claude-sonnet-5-6 "
+        let run = cli_go(config, request)
+        let .Ok(result) = run.outcome else {
+            assert false
+            return
+        }
+        let echo = result.text
+        assert echoed_flag(echo, "--tools")? == "WebSearch,WebFetch"
+        assert echoed_flag(echo, "--allowedTools")? == "WebSearch,WebFetch,mcp__mint__read_section,StructuredOutput"
+        assert echoed_flag(echo, "--json-schema")? == r#"{"type":"object"}"#
+        assert echoed_flag(echo, "--mcp-config")? == r#"{"mcpServers":{"mint":{"type":"sdk","name":"mint"}}}"#
+        assert echoed_flag(echo, "--max-turns")? == "24"
+        assert echoed_flag(echo, "--model")? == "claude-sonnet-5-6"
+        // With tools of its own the job's system text is sent as it is.
+        assert echoed_flag(echo, "--system-prompt")? == "You are a tutor."
+        let bytes = std.bytes.of_str(echo)
+        let root = std.json.Cursor.new(bytes)
+        assert std.text.from_utf8_slice(root.field("initialize")?.raw()?)? == r#"{"subtype":"initialize","hooks":{"PreToolUse":[{"hookCallbackIds":["mint_guard"]}]},"sdkMcpServers":["mint"]}"#
+        assert std.text.from_utf8_slice(root.field("tools")?.raw()?)? == r#"{"jsonrpc":"2.0","id":104,"result":{"tools":[{"name":"read_section","description":"Reads a section.","inputSchema":{"type":"object","properties":{"section":{"type":"string"}},"required":["section"]}}]}}"#
+    }
+}
+
+test "the job's tools are served to the CLI and answered by the caller" {
+    provide { std.sys.Host } {
+        let request = cli_request("TOOL")
+        request.tools = [read_section_tool()]
+        let run = cli_go(fake_claude(), request)
+        assert run.outcome is .Ok(r) && r.text == "Section says: Section one says hi. (error: False)"
+        assert run.tool_inputs == [r#"read_section {"section":"s1"}"#]
+        // The text before the tool call is dropped once the final message starts.
+        assert run.events == [.Delta("Looking."), .Reset, .Delta("Section says: Section one says hi. (error: False)")]
+    }
+}
+
+test "the guard holds web tools to the allowed domains and refuses every other tool" {
+    provide { std.sys.Host } {
+        let request = cli_request("GUARD")
+        request.tools = [read_section_tool()]
+        request.web = .Some(WebAccess { allowed_domains: ["openstax.org", "khanacademy.org"] })
+        let run = cli_go(fake_claude(), request)
+        let .Ok(result) = run.outcome else {
+            assert false
+            return
+        }
+        let want = std.text.join([
+            r#"[{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"query":"cells","allowed_domains":["openstax.org","khanacademy.org"]}}}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Only these trusted domains may be fetched: openstax.org, khanacademy.org."}}"#,
+            r#"{}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"The Bash tool is not available in mint."}}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"No structured answer is expected for this turn."}}"#,
+            r#"{}"#,
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"The mcp__mint__delete_all tool is not available in mint."}}"#,
+            r#"{"behavior":"deny","message":"mint does not grant permissions."}]"#,
+        ], ",")
+        assert result.text == want
+    }
+}
+
+test "without web access the guard refuses web search and every fetch" {
+    provide { std.sys.Host } {
+        let run = cli_go(fake_claude(), cli_request("GUARD"))
+        let .Ok(result) = run.outcome else {
+            assert false
+            return
+        }
+        assert result.text.starts_with(r#"[{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Web search is disabled for this turn."}},{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Only these trusted domains may be fetched: none."}},{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Only these trusted domains may be fetched: none."}}"#)
+    }
+}
+
+test "a fetch is allowed on an allowed domain and its subdomains only" {
+    let domains: Vec<str> = ["openstax.org", "www.khanacademy.org"]
+    assert fetch_allowed("https://openstax.org/books", domains)
+    assert fetch_allowed("https://www.openstax.org/books", domains)
+    assert fetch_allowed("http://cnx.openstax.org:8080/a", domains)
+    assert fetch_allowed("https://khanacademy.org/x", domains)
+    assert !fetch_allowed("https://evilopenstax.org/", domains)
+    assert !fetch_allowed("https://openstax.org.evil.example/", domains)
+    assert !fetch_allowed("https://evil.example@openstax.org/", domains)
+    assert !fetch_allowed("not a url", domains)
+}
+
+test "a structured job returns the CLI's structured output, or JSON read from its text" {
+    provide { std.sys.Host } {
+        let request = cli_request("STRUCTURED")
+        request.schema = .Some(r#"{"type":"object"}"#)
+        let run = cli_go(fake_claude(), request)
+        assert run.outcome is .Ok(r) && r.text == r#"{"a":"b"}"#
+        request.prompt = "FENCED"
+        let fenced = cli_go(fake_claude(), request)
+        assert fenced.outcome is .Ok(r) && r.text == r#"{"a":"c"}"#
+        request.prompt = "hi"
+        let prose = cli_go(fake_claude(), request)
+        assert prose.outcome is .Err(e) && e == AgentError { kind: .InvalidOutput, message: INVALID_OUTPUT_MESSAGE }
+    }
+}
+
+test "failed turns map to the learner's messages" {
+    provide { std.sys.Host } {
+        let turns = cli_go(fake_claude(), cli_request("MAXTURNS"))
+        assert turns.outcome is .Err(e) && e == AgentError { kind: .Failed, message: "The tutor used too many tool calls. Please try again." }
+        let login = cli_go(fake_claude(), cli_request("NOTLOGGED"))
+        assert login.outcome is .Err(e) && e == AgentError { kind: .Auth, message: CLAUDE_CLI_AUTH_MESSAGE }
+        let failed = cli_go(fake_claude(), cli_request("FAIL"))
+        assert failed.outcome is .Err(e) && e == AgentError { kind: .Failed, message: "Something broke" }
+    }
+}
+
+test "a signed-out CLI fails the job with the sign-in message before sending the prompt" {
+    provide { std.sys.Host } {
+        let run = cli_go(ClaudeCliConfig { binary: FAKE_CLAUDE_LOGGED_OUT }, cli_request("hi"))
+        assert run.outcome is .Err(e) && e == AgentError { kind: .Auth, message: CLAUDE_CLI_AUTH_MESSAGE }
+        assert run.events.is_empty()
+    }
+}
+
+test "a CLI that crashes mid-turn reports its last error line" {
+    provide { std.sys.Host } {
+        let run = cli_go(fake_claude(), cli_request("CRASH"))
+        assert run.outcome is .Err(e) && e == AgentError { kind: .Unavailable, message: "The Claude agent stopped unexpectedly: process exited with code 3\nfatal: boom" }
+    }
+}
+
+test "a missing CLI fails the job, the check and the model list as not startable" {
+    provide { std.sys.Host } {
+        let config = ClaudeCliConfig { binary: "agent/fixtures/no_such_claude" }
+        let run = cli_go(config, cli_request("hi"))
+        assert run.outcome is .Err(e) && e == AgentError { kind: .Unavailable, message: CLAUDE_CLI_START_MESSAGE }
+        provide { Runtime.ClaudeCli(config) } {
+            assert Runtime.check() == ProviderCheck { ok: false, message: CLAUDE_CLI_START_MESSAGE }
+            assert (try Runtime.list_models()) is .Err(e) && e.message == CLAUDE_CLI_START_MESSAGE
+        }
+    }
+}
+
+test "stopping a turn interrupts it in the CLI and ends the job at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let marker = "${std.sys.temp_dir()}/mint-fake-claude-interrupt"
+        let _ = try std.sys.Fs.remove(marker)
+        let cancel = std.tasks.CancelSource.new()
+        let (stopped, took_ms) = provide { Runtime.ClaudeCli(fake_claude()) } {
+            scope {
+                let stopper = fork { stop_after(cancel, 300) }
+                let began = std.sys.Clock.now()
+                let stopped = try Runtime.run(cli_request("HANG $marker"), cancel, { move _e => () }) { call => ToolOutput.unknown(call) }
+                let took_ms = (std.sys.Clock.now() - began) / 1_000_000
+                std.tasks.Task.join_ok(move stopper)
+                (stopped, took_ms)
+            }
+        }
+        std.tasks.CancelSource.close(move cancel)
+        assert stopped is .Err(e) && e == AgentError { kind: .Aborted, message: "Stopped." }
+        assert took_ms < STOP_WITHIN_MS
+        assert std.sys.Fs.read_text(marker)? == "interrupted"
+        std.sys.Fs.remove(marker)?
+        let after = cli_go(fake_claude(), cli_request("hi"))
+        assert after.outcome is .Ok(r) && r.text == "Hello, there"
+    }
+}
+
+test "a job stopped before it starts never starts the CLI" {
+    provide { std.sys.Process.Test } {
+        let cancel = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel)
+        cancel.cancel()
+        let outcome = provide { Runtime.ClaudeCli(fake_claude()) } {
+            try Runtime.run(cli_request("hi"), cancel, { move _e => () }) { call => ToolOutput.unknown(call) }
+        }
+        assert outcome is .Err(e) && e.kind == .Aborted
+    }
+}
+
+test "the check names the signed-in account, or asks to sign in" {
+    provide { std.sys.Host } {
+        provide { Runtime.ClaudeCli(fake_claude()) } {
+            assert Runtime.check() == ProviderCheck { ok: true, message: "Claude Code ready as learner@example.com via Claude Pro login." }
+        }
+        provide { Runtime.ClaudeCli(ClaudeCliConfig { binary: FAKE_CLAUDE_LOGGED_OUT }) } {
+            assert Runtime.check() == ProviderCheck { ok: false, message: CLAUDE_CLI_LOGIN_MESSAGE }
+        }
+    }
+}
+
+test "the model list is the CLI's, with its default marked" {
+    provide { std.sys.Host } {
+        provide { Runtime.ClaudeCli(fake_claude()) } {
+            let models = Runtime.list_models()?
+            assert models == [
+                mint.model.ModelOption { id: "default", label: "Default (recommended)", description: "Opus 5.6 · For complex work", is_default: .Some(true) },
+                mint.model.ModelOption { id: "sonnet", label: "Sonnet 5.6", description: "Most efficient for simpler tasks", is_default: .Some(false) },
+                mint.model.ModelOption { id: "haiku", label: "haiku", description: "Fastest", is_default: .Some(false) },
+            ]
+        }
+    }
+}
+
+test "the model setting default is left to the CLI" {
+    let config = ClaudeCliConfig { model: "default" }
+    assert !claude_args(config, .None).contains("--model")
+    assert claude_args(config, .None)[12..14] == ["--tools", ""]
+}

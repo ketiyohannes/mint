@@ -1,6 +1,7 @@
 namespace mint.app
 
-// The Codex runtime's place in the model worker, and the model lists of the pickers. Owned by U10.
+// The Codex runtime's and the `claude` login's place in the model worker, and the model lists of
+// the pickers. Owned by U10.
 
 /// How mint names its version to Codex; matches `version` in `package.blood`.
 priv const CLIENT_VERSION: str = "0.1.0"
@@ -43,7 +44,18 @@ priv fn list_models(provider: mint.model.Provider) -> Msg needs { http.Client, u
         .Demo => provide { mint.agent.Runtime.Demo } { try mint.agent.Runtime.list_models() },
         .Claude => {
             let config = live_config("")
-            provide { mint.agent.Runtime.Live(config) } { try mint.agent.Runtime.list_models() }
+            match claude_route(config.api_key, std.sys.allows_native_spawn()) {
+                .Api => provide { mint.agent.Runtime.Live(config) } { try mint.agent.Runtime.list_models() },
+                .Cli => {
+                    let from_cli = provide { mint.agent.Runtime.ClaudeCli(claude_cli_config("")) } { try mint.agent.Runtime.list_models() }
+                    // Without the CLI there is no account to ask: the known models are offered.
+                    let known: std.Result<Vec<mint.model.ModelOption>, mint.agent.AgentError> = .Ok(mint.agent.claude_models())
+                    match move from_cli {
+                        .Err(e) if e.message == mint.agent.CLAUDE_CLI_START_MESSAGE => known,
+                        other => other,
+                    }
+                },
+            }
         },
         .Codex => {
             if !std.sys.allows_native_spawn() {
@@ -84,4 +96,58 @@ priv fn run_codex(job: ModelJob, cancel: std.tasks.CancelSource, emit: (move Msg
         return .JobFailed { job_id: job.id.clone(), error: mint.agent.AgentError { kind: .Unavailable, message: CODEX_NO_SPAWN_MESSAGE } }
     }
     provide { mint.agent.Runtime.Codex(codex_config(job.model)) } { run_on_runtime(job, cancel, emit) }
+}
+
+/// Where Claude jobs run: the Messages API with the saved key, else the local `claude` login.
+@derive(std.Eq, Copy, Show)
+priv enum ClaudeRoute {
+    Api,
+    Cli,
+}
+
+/// A saved key always wins. Without one the `claude` CLI is tried, where processes can start;
+/// otherwise the API runtime reports the missing key.
+priv fn claude_route(api_key: str, can_spawn: bool) -> ClaudeRoute {
+    if api_key.trim().is_empty() && can_spawn { .Cli } else { .Api }
+}
+
+priv fn claude_cli_config(model: str) -> mint.agent.ClaudeCliConfig {
+    mint.agent.ClaudeCliConfig { model: model.trim(), client_version: CLIENT_VERSION }
+}
+
+/// Whether Claude can answer with `model`, through the key or the `claude` login. With neither
+/// key nor CLI the learner is asked for a key.
+pub fn check_claude(model: str) -> mint.agent.ProviderCheck needs { http.Client, ui.desktop.CredentialHost, std.sys.Process } {
+    let config = live_config(model)
+    match claude_route(config.api_key, std.sys.allows_native_spawn()) {
+        .Api => provide { mint.agent.Runtime.Live(config) } { mint.agent.Runtime.check() },
+        .Cli => {
+            let check = provide { mint.agent.Runtime.ClaudeCli(claude_cli_config(model)) } { mint.agent.Runtime.check() }
+            without_cli(check)
+        },
+    }
+}
+
+/// A CLI that could not be started means there is neither key nor login: ask for the key.
+priv fn without_cli(check: mint.agent.ProviderCheck) -> mint.agent.ProviderCheck {
+    if !check.ok && check.message == mint.agent.CLAUDE_CLI_START_MESSAGE {
+        return mint.agent.ProviderCheck { ok: false, message: mint.agent.AUTH_MESSAGE }
+    }
+    check.clone()
+}
+
+/// Runs a Claude `job` through the key or the `claude` login, ending it with exactly one
+/// `JobDone` or `JobFailed` as `run_job` does.
+pub fn run_claude(job: ModelJob, cancel: std.tasks.CancelSource, emit: (move Msg) -> ()) -> Msg needs { http.Client, ui.desktop.CredentialHost, std.sys.Process } {
+    let config = live_config(job.model)
+    match claude_route(config.api_key, std.sys.allows_native_spawn()) {
+        .Api => provide { mint.agent.Runtime.Live(config) } { run_on_runtime(job, cancel, emit) },
+        .Cli => {
+            let msg = provide { mint.agent.Runtime.ClaudeCli(claude_cli_config(job.model)) } { run_on_runtime(job, cancel, emit) }
+            if msg is .JobFailed { error, .. } && error.message == mint.agent.CLAUDE_CLI_START_MESSAGE {
+                return .JobFailed { job_id: job.id.clone(), error: mint.agent.AgentError { kind: .Auth, message: mint.agent.AUTH_MESSAGE } }
+            }
+            msg
+        },
+    }
 }

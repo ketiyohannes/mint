@@ -1,0 +1,811 @@
+namespace mint.agent
+
+// The `claude` CLI as a child process, driven the way the Agent SDK drives it: `-p` with JSON
+// lines both ways (Claude Code 2.1.358). It is the runtime for a machine that has a `claude`
+// login but no API key. Each job starts the CLI without the user's settings, hooks, MCP servers or
+// saved session, offers only the web tools the job allows and the job's own tools (served by mint
+// as an SDK MCP server), and asks mint about every tool call through a PreToolUse hook.
+
+pub const CLAUDE_CLI_LOGIN_MESSAGE: str = "Claude is installed but not signed in. Add an Anthropic API key, or run `claude` in a terminal and log in."
+pub const CLAUDE_CLI_AUTH_MESSAGE: str = "Claude could not authenticate. Add an Anthropic API key in Settings, or run `claude` in a terminal and log in."
+pub const CLAUDE_CLI_START_MESSAGE: str = "The Claude agent could not be started on this machine."
+priv const CLI_INIT_TIMEOUT_NS: u64 = 30_000_000_000
+/// How long the CLI gets to end a turn it was asked to interrupt.
+priv const CLI_GOODBYE_NS: u64 = 1_000_000_000
+priv const CLI_STOP_GRACE_NS: u64 = 300_000_000
+priv const CLI_POLL_NS: u64 = 50_000_000
+priv const CLI_INIT_ID: str = "mint-init"
+priv const CLI_INTERRUPT_ID: str = "mint-interrupt"
+priv const CLI_MCP_SERVER: str = "mint"
+priv const CLI_GUARD_HOOK: str = "mint_guard"
+/// The tool the CLI adds for `--json-schema` answers.
+priv const STRUCTURED_OUTPUT_TOOL: str = "StructuredOutput"
+
+/// Where and how the CLI runs. Not secret: the CLI keeps its own sign-in.
+@derive(std.Eq, Show)
+pub struct ClaudeCliConfig {
+    /// The `claude` binary. Blank looks on `PATH`, then in `~/.local/bin`, `~/.claude/local`,
+    /// `/opt/homebrew/bin`, `/usr/local/bin` and `~/.npm-global/bin`.
+    pub binary: str = "",
+    /// A Claude model id or CLI alias; blank or "default" is the CLI's default.
+    pub model: str = "",
+    /// mint's version, reported to the CLI as the client app.
+    pub client_version: str = "0.0.0",
+    /// The CLI's working directory. Claude Code reads instructions from it, so it is empty.
+    pub cwd: str = "/var/empty",
+    /// A turn that has waited this long on the CLI is interrupted.
+    pub turn_timeout_ms: u64 = 1_800_000,
+}
+
+/// Runs jobs through the local `claude` login. Time limits count the time spent waiting on the
+/// CLI with nothing arriving (see `RpcClient.waited_ns`).
+pub layer Runtime.ClaudeCli(config: ClaudeCliConfig): Runtime needs { std.sys.Process } {
+    fn run(
+        request: JobRequest,
+        cancel: std.tasks.CancelSource,
+        on_event: (move StreamEvent) -> (),
+        on_tool: (ToolCall) -> ToolOutput,
+    ) -> JobResult fails { AgentError } {
+        cli_run(config, request, cancel, on_event, on_tool)?
+    }
+
+    fn check() -> ProviderCheck {
+        cli_check(config)
+    }
+
+    fn list_models() -> Vec<mint.model.ModelOption> fails { AgentError } {
+        cli_models(config)?
+    }
+}
+
+/// The command that starts the CLI with `args`: `sh` finds the binary as `ClaudeCliConfig.binary`
+/// says, names mint as the client app, moves to the working directory and becomes `claude`. A
+/// binary that cannot be found exits 127.
+pub fn claude_command(config: ClaudeCliConfig, args: Vec<str>) -> std.sys.Command {
+    let script = std.text.join([
+        r#"want="$1"; app="$2"; workdir="$3"; shift 3"#,
+        r#"bin="""#,
+        r#"if [ -n "$want" ]; then"#,
+        r#"  case "$want" in */*) bin="$want" ;; *) bin=$(command -v -- "$want" 2>/dev/null || true) ;; esac"#,
+        r#"else"#,
+        r#"  IFS=:"#,
+        r#"  for d in $PATH; do if [ -n "$d" ] && [ -f "$d/claude" ] && [ -x "$d/claude" ]; then bin="$d/claude"; break; fi; done"#,
+        r#"  unset IFS"#,
+        r#"  if [ -z "$bin" ]; then"#,
+        r#"    for d in "$HOME/.local/bin" "$HOME/.claude/local" /opt/homebrew/bin /usr/local/bin "$HOME/.npm-global/bin"; do if [ -f "$d/claude" ] && [ -x "$d/claude" ]; then bin="$d/claude"; break; fi; done"#,
+        r#"  fi"#,
+        r#"fi"#,
+        r#"if [ -z "$bin" ] || [ ! -f "$bin" ] || [ ! -x "$bin" ]; then exit 127; fi"#,
+        r#"case "$bin" in /*) ;; *) bin="$PWD/$bin" ;; esac"#,
+        r#"PATH="$PATH:${bin%/*}:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin""#,
+        r#"CLAUDE_AGENT_SDK_CLIENT_APP="$app""#,
+        r#"export PATH CLAUDE_AGENT_SDK_CLIENT_APP"#,
+        r#"cd "$workdir" 2>/dev/null || cd /"#,
+        r#"exec "$bin" "$@""#,
+    ], "\n")
+    let version = config.client_version.trim()
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", script, "claude", config.binary.trim(), "mint/${if version.is_empty() { "0.0.0" } else { version.clone() }}", config.cwd.clone()]
+    for arg in args {
+        cmd.args.push(arg.clone())
+    }
+    cmd
+}
+
+/// The built-in tools `request` may use: the web tools when it has allowed domains.
+priv fn cli_builtin_tools(request: JobRequest) -> Vec<str> {
+    if web_domains(request.web).is_empty() { [] } else { ["WebSearch", "WebFetch"] }
+}
+
+/// The CLI's arguments. A session with no job only answers control requests, so it gets no tools.
+pub fn claude_args(config: ClaudeCliConfig, request: Option<JobRequest>) -> Vec<str> {
+    let args: Vec<str> = [
+        "-p", "--output-format", "stream-json", "--verbose", "--input-format", "stream-json",
+        "--setting-sources", "", "--strict-mcp-config", "--no-session-persistence",
+        "--permission-mode", "dontAsk",
+    ]
+    let model = config.model.trim()
+    if !model.is_empty() && model != "default" {
+        args.push("--model")
+        args.push(model.clone())
+    }
+    let .Some(job) = request else {
+        args.push("--tools")
+        args.push("")
+        return args
+    }
+    let builtins = cli_builtin_tools(job)
+    let allowed = builtins.clone()
+    for tool in job.tools {
+        allowed.push("mcp__${CLI_MCP_SERVER}__${tool.name}")
+    }
+    args.push("--tools")
+    args.push(std.text.join(builtins, ","))
+    if job.schema is .Some(schema) {
+        allowed.push(STRUCTURED_OUTPUT_TOOL.clone())
+        args.push("--json-schema")
+        args.push(schema.clone())
+    }
+    if !allowed.is_empty() {
+        args.push("--allowedTools")
+        args.push(std.text.join(allowed, ","))
+    }
+    if !job.tools.is_empty() {
+        args.push("--mcp-config")
+        args.push("{\"mcpServers\":{\"$CLI_MCP_SERVER\":{\"type\":\"sdk\",\"name\":\"$CLI_MCP_SERVER\"}}}")
+    }
+    args.push("--max-turns")
+    args.push("${turn_limit(job)}")
+    args.push("--effort")
+    args.push(effort_name(job.effort))
+    args.push("--system-prompt")
+    args.push(cli_system_text(job))
+    if job.stream {
+        args.push("--include-partial-messages")
+    }
+    args
+}
+
+/// The job's system text. Without tools of its own the job gets a tool policy, so that the model
+/// does not try to read files or write tool-call tags into its answer.
+pub fn cli_system_text(request: JobRequest) -> str {
+    let parts: Vec<str> = []
+    for block in request.system {
+        parts.push(block.text.trim())
+    }
+    let text = std.text.join(parts, "\n\n").trim()
+    if !request.tools.is_empty() {
+        return text
+    }
+    let rule = if web_domains(request.web).is_empty() {
+        "You have no file, shell, or web tools on this turn. Never try to read files, run commands, or write raw tool-call tags (such as <invoke>). Answer directly from the information given in this conversation."
+    } else {
+        "File and shell tools are disabled on this turn; use only web tools and the information in this conversation. Never try to read local files, run shell commands, or write raw tool-call tags (such as <invoke>)."
+    }
+    "$text\n\n# Tool policy\n- $rule"
+}
+
+/// The `initialize` control request: the guard hook on every tool call, and mint's MCP server
+/// when the job has tools. A session with no job asks for nothing.
+priv fn cli_initialize(request: Option<JobRequest>) -> str {
+    let body = "{\"subtype\":\"initialize\""
+    if request is .Some(job) {
+        body.push(",\"hooks\":{\"PreToolUse\":[{\"hookCallbackIds\":[\"$CLI_GUARD_HOOK\"]}]}")
+        if !job.tools.is_empty() {
+            body.push(",\"sdkMcpServers\":[\"$CLI_MCP_SERVER\"]")
+        }
+    }
+    body.push("}")
+    "{\"type\":\"control_request\",\"request_id\":\"$CLI_INIT_ID\",\"request\":$body}"
+}
+
+priv fn cli_user_line(prompt: str) -> str {
+    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":${std.json.encode(prompt)}},\"parent_tool_use_id\":null,\"session_id\":\"\"}"
+}
+
+priv fn cli_reply(request_id: str, answer: std.Result<str, str>) -> str {
+    let id = std.json.encode(request_id)
+    match answer {
+        .Ok(body) => "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":$id,\"response\":$body}}",
+        .Err(message) => "{\"type\":\"control_response\",\"response\":{\"subtype\":\"error\",\"request_id\":$id,\"error\":${std.json.encode(message)}}}",
+    }
+}
+
+/// The end of a turn, from the CLI's `result` message.
+@derive(std.Eq, Show)
+priv struct CliResult {
+    subtype: str,
+    is_error: bool,
+    text: str,
+    /// `structured_output` as JSON text, or empty.
+    structured: str,
+    errors: Vec<str>,
+}
+
+/// What the CLI has said so far in one session.
+priv struct CliSession {
+    /// The `initialize` response as JSON text, or the CLI's error.
+    init: Option<std.Result<str, str>> = .None,
+    /// Control responses waiting to be sent.
+    outbox: Vec<str> = [],
+    /// Stream events waiting to be passed on.
+    events: Vec<StreamEvent> = [],
+    /// Text streamed since the current assistant message began.
+    streamed: str = "",
+    /// The text of the last top-level assistant message.
+    last_text: str = "",
+    result: Option<CliResult> = .None,
+}
+
+/// A request for sessions that run no job: it allows no tools.
+priv fn cli_no_job() -> JobRequest {
+    JobRequest { purpose: "check", system: [], prompt: "", demo: "" }
+}
+
+/// Starts the CLI and completes `initialize`, answering the CLI's requests meanwhile.
+priv fn cli_start(
+    config: ClaudeCliConfig,
+    request: Option<JobRequest>,
+    mut session: CliSession,
+    cancel: std.tasks.CancelSource,
+    on_tool: (ToolCall) -> ToolOutput,
+) -> RpcClient needs { std.sys.Process } fails { AgentError } {
+    let rpc = try { RpcClient.start(claude_command(config, claude_args(config, request)))? } catch {
+        _ => fail AgentError { kind: .Unavailable, message: CLAUDE_CLI_START_MESSAGE },
+    }
+    let job = request ?? cli_no_job()
+    rpc.send(cli_initialize(request))
+    let started = rpc.waited_ns()
+    loop {
+        if session.init.is_some() {
+            break
+        }
+        let failure: Option<AgentError> = if cancel.is_cancelled() {
+            .Some(aborted())
+        } else if rpc.waited_ns() - started >= CLI_INIT_TIMEOUT_NS {
+            .Some(AgentError { kind: .Unavailable, message: "The Claude agent did not start in time." })
+        } else if !rpc.alive() {
+            .Some(cli_exit_error(rpc))
+        } else {
+            .None
+        }
+        if failure is .Some(e) {
+            let error = e.clone()
+            RpcClient.shutdown(move rpc, CLI_STOP_GRACE_NS)
+            fail error
+        }
+        rpc.pump(CLI_POLL_NS) { m => cli_on_message(mut session, m, job, on_tool) }
+        cli_send_outbox(mut rpc, mut session)
+    }
+    if session.init is .Some(.Err(message)) {
+        let error = cli_failure(message, rpc.stderr())
+        RpcClient.shutdown(move rpc, CLI_STOP_GRACE_NS)
+        fail error
+    }
+    rpc
+}
+
+priv fn cli_send_outbox(mut rpc: RpcClient, mut session: CliSession) {
+    for line in std.mem.take(mut session.outbox) {
+        rpc.send(line)
+    }
+}
+
+/// The `initialize` response's JSON text.
+priv fn cli_init_text(session: CliSession) -> str {
+    match session.init {
+        .Some(.Ok(text)) => text.clone(),
+        _ => "{}",
+    }
+}
+
+/// Why the CLI went away: not found, signed out, or a crash with its last stderr lines.
+priv fn cli_exit_error(rpc: RpcClient) -> AgentError {
+    match rpc.exit_error() {
+        .Some(.Process { message, code }) => {
+            if code == .Some(SHELL_NOT_FOUND) {
+                return AgentError { kind: .Unavailable, message: CLAUDE_CLI_START_MESSAGE }
+            }
+            if is_cli_auth_failure(message) {
+                return AgentError { kind: .Auth, message: CLAUDE_CLI_AUTH_MESSAGE }
+            }
+            AgentError { kind: .Unavailable, message: "The Claude agent stopped unexpectedly: $message" }
+        },
+        _ => AgentError { kind: .Unavailable, message: "The Claude agent stopped unexpectedly." },
+    }
+}
+
+/// Whether the CLI's text says it is not signed in.
+priv fn is_cli_auth_failure(text: str) -> bool {
+    let t = std.text.lower(text)
+    t.contains("api key") || t.contains("apikey") || t.contains("/login") || t.contains("log in") || t.contains("not logged") ||
+        t.contains("unauthorized") || t.contains("unauthorised") || t.contains("401") || t.contains("authentication") || t.contains("credit balance")
+}
+
+/// What the learner reads for a turn that failed with `message`.
+priv fn cli_failure(message: str, stderr: Vec<str>) -> AgentError {
+    let detail = "$message ${std.text.join(stderr, " ")}"
+    if is_cli_auth_failure(detail) {
+        return AgentError { kind: .Auth, message: CLAUDE_CLI_AUTH_MESSAGE }
+    }
+    let lower = std.text.lower(detail)
+    if lower.contains("structured_output") || lower.contains("structured output") {
+        return invalid_output()
+    }
+    let shown = message.trim()
+    AgentError { kind: .Failed, message: if shown.is_empty() { "The Claude agent failed." } else { clip(shown, MAX_ERROR_BYTES) } }
+}
+
+/// Handles one line from the CLI.
+priv fn cli_on_message(mut session: CliSession, m: RpcMessage, request: JobRequest, on_tool: (ToolCall) -> ToolOutput) -> RpcAnswer {
+    if m is .Other(line) {
+        match try cli_line(mut session, line, request, on_tool) {
+            .Ok(_) => {},
+            // A line mint cannot read is one it has no use for.
+            .Err(_) => {},
+        }
+    }
+    .Unhandled
+}
+
+priv fn cli_line(mut session: CliSession, line: str, request: JobRequest, on_tool: (ToolCall) -> ToolOutput) fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(line)
+    let root = std.json.Cursor.new(bytes)
+    let kind = root.str_or("type", "")?
+    if kind == "control_response" {
+        let response = root.field("response")?
+        if response.str_or("request_id", "")? != CLI_INIT_ID {
+            return
+        }
+        if response.str_or("subtype", "")? == "success" {
+            let body = match response.opt_field("response")? {
+                .Some(r) => std.text.from_utf8_lossy(r.raw()?),
+                .None => "{}",
+            }
+            session.init = .Some(.Ok(body))
+        } else {
+            session.init = .Some(.Err(response.str_or("error", "The Claude agent could not start.")?))
+        }
+    } else if kind == "control_request" {
+        let id = root.str_or("request_id", "")?
+        let req = root.field("request")?
+        let subtype = req.str_or("subtype", "")?
+        let answer: std.Result<str, str> = if subtype == "hook_callback" {
+            .Ok(cli_guard(req.field("input")?, request)?)
+        } else if subtype == "mcp_message" {
+            .Ok(cli_mcp(req.field("message")?, request, on_tool)?)
+        } else if subtype == "can_use_tool" {
+            .Ok(r#"{"behavior":"deny","message":"mint does not grant permissions."}"#)
+        } else {
+            .Err("mint does not handle $subtype.")
+        }
+        session.outbox.push(cli_reply(id, answer))
+    } else if kind == "stream_event" {
+        if !is_top_level(root)? {
+            return
+        }
+        let event = root.field("event")?
+        let event_kind = event.str_or("type", "")?
+        if event_kind == "message_start" {
+            // A new assistant message: the answer is the last one, so what was shown is dropped.
+            if !session.streamed.is_empty() {
+                session.streamed = ""
+                session.events.push(.Reset)
+            }
+        } else if event_kind == "content_block_delta" {
+            let delta = event.field("delta")?
+            if delta.str_or("type", "")? == "text_delta" {
+                let piece = delta.str_or("text", "")?
+                if !piece.is_empty() {
+                    session.streamed.push(piece)
+                    session.events.push(.Delta(piece))
+                }
+            }
+        }
+    } else if kind == "assistant" {
+        if !is_top_level(root)? {
+            return
+        }
+        let blocks = root.field("message")?.field("content")?
+        let text = ""
+        if blocks.kind()? == .Array {
+            let list = blocks
+            loop {
+                let .Some(block) = list.next_elem()? else { break }
+                if block.str_or("type", "")? == "text" {
+                    text.push(block.str_or("text", "")?)
+                }
+            }
+        }
+        if !text.is_empty() {
+            session.last_text = text
+        }
+    } else if kind == "result" {
+        let structured = match present_field(root, "structured_output")? {
+            .Some(s) => std.text.from_utf8_lossy(s.raw()?),
+            .None => "",
+        }
+        let errors: Vec<str> = []
+        if root.opt_field("errors")? is .Some(list) && list.kind()? == .Array {
+            let items = list
+            loop {
+                let .Some(item) = items.next_elem()? else { break }
+                if item.kind()? == .Str {
+                    errors.push(item.as_str()?)
+                }
+            }
+        }
+        session.result = .Some(CliResult {
+            subtype: root.str_or("subtype", "")?,
+            is_error: root.bool_or("is_error", false)?,
+            text: root.str_or("result", "")?,
+            structured,
+            errors,
+        })
+    }
+}
+
+/// The field `key` of `c` when it is there and not null.
+priv fn present_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let .Some(f) = c.opt_field(key)? else { return .None }
+    if f.kind()? == .Null { .None } else { .Some(f) }
+}
+
+/// The field `key` of `c` when it is an object.
+priv fn object_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let .Some(f) = c.opt_field(key)? else { return .None }
+    if f.kind()? == .Object { .Some(f) } else { .None }
+}
+
+/// Whether a message is the main agent's, not a subagent's.
+priv fn is_top_level(root: std.json.Cursor) -> bool fails { std.json.Bad } {
+    match root.opt_field("parent_tool_use_id")? {
+        .Some(p) => p.kind()? == .Null,
+        .None => true,
+    }
+}
+
+@derive(std.Json)
+priv struct CliHookDecision {
+    @std.Json(rename: "hookEventName") hook_event_name: str = "PreToolUse",
+    @std.Json(rename: "permissionDecision") permission_decision: str,
+    @std.Json(rename: "permissionDecisionReason", omit_empty: true) reason: str = "",
+    @std.Json(rename: "updatedInput", raw: true, omit_empty: true) updated_input: str = "",
+}
+
+@derive(std.Json)
+priv struct CliHookOutput {
+    @std.Json(rename: "hookSpecificOutput") output: CliHookDecision,
+}
+
+@derive(std.Json)
+priv struct CliSearchInput {
+    query: str,
+    allowed_domains: Vec<str>,
+}
+
+priv fn cli_deny(reason: str) -> str {
+    std.json.encode(CliHookOutput { output: CliHookDecision { permission_decision: "deny", reason: reason.clone() } })
+}
+
+/// The PreToolUse hook: the job's own tools and its answer tool pass, web search is held to the
+/// allowed domains, web fetch to URLs on them, and every other tool is refused.
+priv fn cli_guard(input: std.json.Cursor, request: JobRequest) -> str fails { std.json.Bad } {
+    if input.str_or("hook_event_name", "")? != "PreToolUse" {
+        return "{}"
+    }
+    let name = input.str_or("tool_name", "")?
+    let domains = web_domains(request.web)
+    if name == "WebSearch" {
+        if domains.is_empty() {
+            return cli_deny("Web search is disabled for this turn.")
+        }
+        let query = match object_field(input, "tool_input")? {
+            .Some(t) => t.str_or("query", "")?,
+            .None => "",
+        }
+        let updated = std.json.encode(CliSearchInput { query, allowed_domains: domains })
+        return std.json.encode(CliHookOutput { output: CliHookDecision { permission_decision: "allow", updated_input: updated } })
+    }
+    if name == "WebFetch" {
+        let url = match object_field(input, "tool_input")? {
+            .Some(t) => t.str_or("url", "")?,
+            .None => "",
+        }
+        if domains.is_empty() || !fetch_allowed(url, domains) {
+            let listed = if domains.is_empty() { "none" } else { std.text.join(domains, ", ") }
+            return cli_deny("Only these trusted domains may be fetched: $listed.")
+        }
+        return "{}"
+    }
+    if name == STRUCTURED_OUTPUT_TOOL {
+        return if request.schema.is_some() { "{}" } else { cli_deny("No structured answer is expected for this turn.") }
+    }
+    let prefix = "mcp__${CLI_MCP_SERVER}__"
+    if name.starts_with(prefix) {
+        let tool = name[prefix.len()..name.len()].clone()
+        if request.tools.find_index({ t => t.name == tool }).is_some() {
+            return "{}"
+        }
+    }
+    cli_deny("The $name tool is not available in mint.")
+}
+
+/// Whether `url` is on one of `domains` or a subdomain of one.
+pub fn fetch_allowed(url: str, domains: Vec<str>) -> bool {
+    let host = mint.model.normalize_domain(url)
+    if host.is_empty() {
+        return false
+    }
+    for d in domains {
+        let domain = mint.model.normalize_domain(d)
+        if !domain.is_empty() && (host == domain || host.ends_with(".$domain")) {
+            return true
+        }
+    }
+    false
+}
+
+@derive(std.Json)
+priv struct McpToolInfo {
+    name: str,
+    description: str,
+    @std.Json(rename: "inputSchema", raw: true) input_schema: str,
+}
+
+@derive(std.Json)
+priv struct McpToolList {
+    tools: Vec<McpToolInfo>,
+}
+
+@derive(std.Json)
+priv struct McpText {
+    @std.Json(rename: "type") kind: str = "text",
+    text: str,
+}
+
+@derive(std.Json)
+priv struct McpCallResult {
+    content: Vec<McpText>,
+    @std.Json(rename: "isError") is_error: bool,
+}
+
+/// Answers one message to mint's MCP server, which serves the job's tools.
+priv fn cli_mcp(message: std.json.Cursor, request: JobRequest, on_tool: (ToolCall) -> ToolOutput) -> str fails { std.json.Bad } {
+    let method = message.str_or("method", "")?
+    let id: Option<str> = match present_field(message, "id")? {
+        .Some(i) => .Some(std.text.from_utf8_lossy(i.raw()?)),
+        .None => .None,
+    }
+    let .Some(rpc_id) = id else {
+        // A notification wants no answer, but the control request does.
+        return r#"{"mcp_response":{"jsonrpc":"2.0","result":{},"id":0}}"#
+    }
+    let params = object_field(message, "params")?
+    let outcome: std.Result<str, str> = if method == "initialize" {
+        let version = match params {
+            .Some(p) => p.str_or("protocolVersion", "2025-06-18")?,
+            .None => "2025-06-18",
+        }
+        .Ok("{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"$CLI_MCP_SERVER\",\"version\":\"1.0.0\"}}")
+    } else if method == "tools/list" {
+        let tools: Vec<McpToolInfo> = []
+        for tool in request.tools {
+            tools.push(McpToolInfo { name: tool.name.clone(), description: tool.description.clone(), input_schema: tool.input_schema.clone() })
+        }
+        .Ok(std.json.encode(McpToolList { tools }))
+    } else if method == "tools/call" {
+        let (name, input) = match params {
+            .Some(p) => {
+                let arguments = match object_field(p, "arguments")? {
+                    .Some(a) => std.text.from_utf8_lossy(a.raw()?),
+                    .None => "{}",
+                }
+                (p.str_or("name", "")?, arguments)
+            },
+            .None => ("", "{}"),
+        }
+        let call = ToolCall { id: "mcp-$rpc_id", name: name.clone(), input }
+        let output = if request.tools.find_index({ t => t.name == name }).is_some() { on_tool(call) } else { ToolOutput.unknown(call) }
+        .Ok(std.json.encode(McpCallResult { content: [McpText { text: output.content.clone() }], is_error: output.is_error }))
+    } else if method == "ping" {
+        .Ok("{}")
+    } else {
+        .Err("Method not found: $method")
+    }
+    let reply = match outcome {
+        .Ok(result) => "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,\"result\":$result}",
+        .Err(text) => "{\"jsonrpc\":\"2.0\",\"id\":$rpc_id,\"error\":{\"code\":$RPC_METHOD_NOT_FOUND,\"message\":${std.json.encode(text)}}}",
+    }
+    "{\"mcp_response\":$reply}"
+}
+
+/// Runs one job to its result.
+priv fn cli_run(
+    config: ClaudeCliConfig,
+    request: JobRequest,
+    cancel: std.tasks.CancelSource,
+    on_event: (move StreamEvent) -> (),
+    on_tool: (ToolCall) -> ToolOutput,
+) -> JobResult needs { std.sys.Process } fails { AgentError } {
+    stop_if_cancelled(cancel)?
+    let session = CliSession {}
+    let rpc = cli_start(config, .Some(request.clone()), mut session, cancel, on_tool)?
+    let outcome = try cli_turn(mut rpc, mut session, config, request, cancel, on_event, on_tool)
+    let grace = if cancel.is_cancelled() { CLI_STOP_GRACE_NS } else { KILL_GRACE_NS }
+    RpcClient.shutdown(move rpc, grace)
+    let result = match move outcome {
+        .Ok(r) => r,
+        .Err(e) => fail e,
+    }
+    cli_finish(request, result, session)?
+}
+
+/// Sends the prompt and follows the turn to its result, a stop, the time limit or the CLI's exit.
+priv fn cli_turn(
+    mut rpc: RpcClient,
+    mut session: CliSession,
+    config: ClaudeCliConfig,
+    request: JobRequest,
+    cancel: std.tasks.CancelSource,
+    on_event: (move StreamEvent) -> (),
+    on_tool: (ToolCall) -> ToolOutput,
+) -> CliResult fails { AgentError } {
+    // Fail fast with the login hint rather than waiting for the model call to be refused.
+    if !cli_signed_in(cli_init_text(session)) {
+        fail AgentError { kind: .Auth, message: CLAUDE_CLI_AUTH_MESSAGE }
+    }
+    rpc.send(cli_user_line(request.prompt))
+    let started = rpc.waited_ns()
+    let limit_ns = config.turn_timeout_ms * 1_000_000
+    loop {
+        cli_flush_events(mut session, request, on_event)
+        if session.result is .Some(r) {
+            return r.clone()
+        }
+        if cancel.is_cancelled() {
+            cli_interrupt(mut rpc, mut session, request, on_tool)
+            fail aborted()
+        }
+        if rpc.waited_ns() - started >= limit_ns {
+            cli_interrupt(mut rpc, mut session, request, on_tool)
+            fail AgentError { kind: .Unavailable, message: TIMEOUT_MESSAGE }
+        }
+        if !rpc.alive() {
+            fail cli_exit_error(rpc)
+        }
+        rpc.pump(CLI_POLL_NS) { m => cli_on_message(mut session, m, request, on_tool) }
+        cli_send_outbox(mut rpc, mut session)
+    }
+}
+
+/// Asks the CLI to stop the turn and gives it a moment to end it; it is shut down next anyway.
+priv fn cli_interrupt(mut rpc: RpcClient, mut session: CliSession, request: JobRequest, on_tool: (ToolCall) -> ToolOutput) {
+    if !rpc.alive() {
+        return
+    }
+    rpc.send("{\"type\":\"control_request\",\"request_id\":\"$CLI_INTERRUPT_ID\",\"request\":{\"subtype\":\"interrupt\"}}")
+    let started = rpc.waited_ns()
+    while session.result.is_none() && rpc.alive() && rpc.waited_ns() - started < CLI_GOODBYE_NS {
+        rpc.pump(CLI_POLL_NS) { m => cli_on_message(mut session, m, request, on_tool) }
+        cli_send_outbox(mut rpc, mut session)
+    }
+}
+
+priv fn cli_flush_events(mut session: CliSession, request: JobRequest, on_event: (move StreamEvent) -> ()) {
+    let events = std.mem.take(mut session.events)
+    if !request.stream {
+        return
+    }
+    for e in events {
+        on_event(e.clone())
+    }
+}
+
+/// The job's result from the CLI's `result` message.
+priv fn cli_finish(request: JobRequest, result: CliResult, session: CliSession) -> JobResult fails { AgentError } {
+    if result.subtype == "error_max_turns" {
+        fail AgentError { kind: .Failed, message: TOO_MANY_TURNS_MESSAGE }
+    }
+    if result.subtype == "error_max_structured_output_retries" {
+        fail invalid_output()
+    }
+    if result.subtype != "success" || result.is_error {
+        let message = if !result.errors.is_empty() { std.text.join(result.errors, "; ") } else if !result.text.is_empty() { result.text.clone() } else { result.subtype.clone() }
+        fail cli_failure(message, [])
+    }
+    let text = if !result.text.is_empty() { result.text.clone() } else if !session.last_text.is_empty() { session.last_text.clone() } else { session.streamed.clone() }
+    if request.schema.is_none() {
+        return JobResult { text, stop: .EndTurn }
+    }
+    if !result.structured.is_empty() && is_json(result.structured) {
+        return JobResult { text: result.structured.clone(), stop: .EndTurn }
+    }
+    match structured_json(text) {
+        .Some(json) => JobResult { text: json, stop: .EndTurn },
+        .None => fail invalid_output(),
+    }
+}
+
+/// The account in an `initialize` response.
+priv struct CliAccount {
+    email: str,
+    subscription: str,
+    api_key_source: str,
+    token_source: str,
+}
+
+priv fn cli_account(init: str) -> CliAccount {
+    let bytes = std.bytes.of_str(init)
+    let read = try {
+        let root = std.json.Cursor.new(bytes)
+        match object_field(root, "account")? {
+            .Some(a) => CliAccount {
+                email: a.str_or("email", "")?,
+                subscription: a.str_or("subscriptionType", "")?,
+                api_key_source: a.str_or("apiKeySource", "")?,
+                token_source: a.str_or("tokenSource", "")?,
+            },
+            .None => CliAccount { email: "", subscription: "", api_key_source: "", token_source: "" },
+        }
+    }
+    match read {
+        .Ok(account) => account,
+        .Err(_) => CliAccount { email: "", subscription: "", api_key_source: "", token_source: "" },
+    }
+}
+
+/// Whether the CLI holds a sign-in. A signed-out CLI still names its API provider, and reports
+/// its token source as "none".
+priv fn cli_signed_in(init: str) -> bool {
+    let a = cli_account(init)
+    !a.email.is_empty() || is_source(a.api_key_source) || is_source(a.token_source)
+}
+
+priv fn is_source(source: str) -> bool {
+    !source.is_empty() && source != "none"
+}
+
+/// Runs `body` on a CLI session that runs no job, and shuts the CLI down.
+priv fn with_idle_cli<T: ?Discard>(config: ClaudeCliConfig, body: (str) -> std.Result<T, AgentError>) -> T needs { std.sys.Process } fails { AgentError } {
+    let cancel = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cancel)
+    let session = CliSession {}
+    let rpc = cli_start(config, .None, mut session, cancel) { call => ToolOutput.unknown(call) }?
+    let outcome = body(cli_init_text(session))
+    RpcClient.shutdown(move rpc, KILL_GRACE_NS)
+    match move outcome {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+}
+
+/// What Settings' Test button shows.
+priv fn cli_check(config: ClaudeCliConfig) -> ProviderCheck needs { std.sys.Process } {
+    let outcome = try with_idle_cli(config) { init => .Ok(cli_account(init)) }
+    match move outcome {
+        .Ok(a) => {
+            if a.email.is_empty() && !is_source(a.api_key_source) && !is_source(a.token_source) {
+                return ProviderCheck { ok: false, message: CLAUDE_CLI_LOGIN_MESSAGE }
+            }
+            let who = if a.email.is_empty() { "" } else { " as ${a.email}" }
+            let how = if is_source(a.api_key_source) { "API key (${a.api_key_source})" } else if !a.subscription.is_empty() { "${a.subscription} login" } else { "local login" }
+            ProviderCheck { ok: true, message: "Claude Code ready$who via $how." }
+        },
+        .Err(e) => ProviderCheck { ok: false, message: e.message },
+    }
+}
+
+/// The models the CLI offers, from its `initialize` response.
+priv fn cli_models(config: ClaudeCliConfig) -> Vec<mint.model.ModelOption> needs { std.sys.Process } fails { AgentError } {
+    with_idle_cli(config) { init => try read_cli_models(init) }?
+}
+
+priv fn read_cli_models(init: str) -> Vec<mint.model.ModelOption> fails { AgentError } {
+    let bytes = std.bytes.of_str(init)
+    let models: Vec<mint.model.ModelOption> = []
+    let read = try {
+        let root = std.json.Cursor.new(bytes)
+        if root.opt_field("models")? is .Some(list) && list.kind()? == .Array {
+            let items = list
+            loop {
+                let .Some(m) = items.next_elem()? else { break }
+                let value = m.str_or("value", "")?
+                if value.is_empty() {
+                    continue
+                }
+                let name = m.str_or("displayName", "")?
+                models.push(mint.model.ModelOption {
+                    id: value.clone(),
+                    label: if name.is_empty() { value.clone() } else { name },
+                    description: m.str_or("description", "")?,
+                    is_default: .Some(value == "default"),
+                })
+            }
+        }
+    }
+    if read is .Err(_) {
+        fail AgentError { kind: .Failed, message: "The Claude agent's model list could not be read." }
+    }
+    models
+}
