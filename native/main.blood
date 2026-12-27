@@ -36,7 +36,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             // `Keychain.Live` keeps the Keychain it was provided with; everything inside sees the
             // in-memory copy.
             provide { Keychain.Live } {
-                provide { ui.desktop.CredentialHost.Memory, mint.sources.PdfKitSys, mint.sources.PdfReader.Native, mint.platform.NativeHost, mint.ui.TextHost, mint.ui.SystemSys, std.os.Libc } { run_window() }
+                provide { ui.desktop.CredentialHost.Memory, mint.sources.PdfKitSys, mint.sources.PdfReader.Native, mint.platform.NativeHost, mint.ui.TextHost, mint.ui.SystemSys, mint.platform.WebHost, std.os.Libc } { run_window() }
             }
         }
     }
@@ -94,7 +94,7 @@ priv fn draw_window(w: Win, s: mint.ui.Screen, mut v: ui.View<mint.ui.Msg>) {
 /// The loop has no wake-up from the workers, so while an answer is due it polls them every
 /// `BUSY_WAIT_MS`; `io_pending` counts IO requests not answered yet.
 priv fn turn(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, p: mint.app.Pipes, mut deltas: u64, mut io_pending: u64) -> bool needs { ui.WindowHost, std.sys.Clock } {
-    let busy = !s.app.jobs.is_empty() || !s.app.streams.is_empty() || io_pending > 0
+    let busy = !s.app.jobs.is_empty() || !s.app.streams.is_empty() || io_pending > 0 || mint.ui.web_busy(s)
     r.set_idle_wait_ms(if busy { BUSY_WAIT_MS } else { IDLE_WAIT_MS })
     s.app.now = std.sys.Clock.wall()
     if !r.next(mut s, shell, { w, st, mut v => draw_window(w, st, mut v) }, mint.ui.update) {
@@ -191,7 +191,7 @@ priv struct Hosted { main: u64, lesson: u64, panel: u64 }
 
 /// Moves the native views of every window to where its last frame drew their slots, and removes
 /// those of a window that closed.
-priv fn host_views(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, mut hosted: Hosted) needs { mint.platform.NativeHost, mint.ui.TextHost, ui.WindowHost } {
+priv fn host_views(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, mut hosted: Hosted) needs { mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, ui.WindowHost } {
     hosted.main = host_window(mut r, mut s, Win.Main, hosted.main)
     hosted.lesson = host_window(mut r, mut s, Win.Lesson, hosted.lesson)
     hosted.panel = host_window(mut r, mut s, Win.Panel, hosted.panel)
@@ -199,7 +199,7 @@ priv fn host_views(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen
 
 /// Places a window's native views where its last frame drew their slots, then syncs the text views
 /// with the screen every turn: typing reaches the state, and box requests reach the views.
-priv fn host_window(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, w: Win, was: u64) -> u64 needs { mint.platform.NativeHost, mint.ui.TextHost, ui.WindowHost } {
+priv fn host_window(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, w: Win, was: u64) -> u64 needs { mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, ui.WindowHost } {
     let handle = r.window_handle(w)
     if was != 0 && was != handle {
         let _ = mint.platform.drop_window(was)
@@ -220,7 +220,11 @@ priv fn host_window(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Scree
             }
             // The chat's box and scroll position catch up before the text views read the screen.
             let moved = w == Win.Main && mint.ui.chat_turn(mut lw.session.scene, mut s)
-            texts = mint.ui.text_turn(lw.session.scene, handle, mut s, { st, mut v => draw_window(w, st, mut v) })
+            // Web views first: they give new code editors their first text before the views are made.
+            texts = mint.ui.web_turn(lw.session.scene, handle, mut s)
+            for m in move mint.ui.text_turn(lw.session.scene, handle, mut s, { st, mut v => draw_window(w, st, mut v) }) {
+                texts.push(m)
+            }
             r.restore_slot(ix, move lw)
             if moved {
                 r.invalidate(w)
@@ -256,7 +260,7 @@ priv fn keychain_refusal(key: str) -> Option<str> needs { Keychain, ui.desktop.C
     .None
 }
 
-priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, http.Client, Keychain, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.desktop.Host, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.ui.SystemSys, std.os.Libc } {
+priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, http.Client, Keychain, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.desktop.Host, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.ui.SystemSys, mint.platform.WebHost, std.os.Libc } {
     let .Some(dir) = data_dir() else {
         return 1
     }
@@ -278,6 +282,7 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
         }
         let s = mint.ui.Screen.new(mint.app.State.new(std.sys.Clock.wall()), mint.ui.system_is_dark(), dir.root)
         s.app.electron_dir = mint.store.electron_data_root()
+        s.expand.sandbox_root = sandbox_dir()
         let p = mint.app.Pipes.new()
         let r = ui.app.Runner.open<Win, mint.ui.Msg>()
         let fonts = fonts_dir()
@@ -319,6 +324,12 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
 priv fn fonts_dir() -> str needs { std.os.Libc } {
     let exe = if (try std.os.self_path()) is .Ok(path) { path } else { "" }
     mint.ui.fonts_dir_for(exe)
+}
+
+/// The diagram sandbox, found from where the running binary is.
+priv fn sandbox_dir() -> str needs { std.os.Libc } {
+    let exe = if (try std.os.self_path()) is .Ok(path) { path } else { "" }
+    mint.platform.sandbox_dir_for(exe)
 }
 
 /// The data folder `DataDir.locate` finds, or `None` after saying why there is none.
