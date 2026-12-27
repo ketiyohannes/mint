@@ -1,0 +1,291 @@
+namespace mint.ui
+
+// The code editor as the original's CodeMirror `basicSetup` behaves: brackets close as they are
+// typed, a line-number gutter, the caret's line and bracket match marked, a find bar on Cmd+F,
+// and the fonts Settings picks. The AppKit views live in unshown windows, driven as a learner would.
+
+priv const CODE_EDITOR_PROSE_KEY: str = "prose"
+priv const CODE_EDITOR_PROSE_SLOT: u32 = 200
+
+priv fn code_editor_screen() -> Screen {
+    let s = Screen.new(mint.app.State.new(std.time.Timestamp { ns: 0 }), false, "/data")
+    s.app.settings.theme = .Light
+    s
+}
+
+/// A code editor and a prose box, as an exercise and the composer under it.
+priv fn code_editor_draw(s: Screen, mut v: ui.View<Msg>) {
+    let f = frame_of(s)
+    v.col("root", ui.Box { w: .Fixed(460.0), gap: 12.0, pad: ui.Insets.all(20.0) }) { mut v =>
+        let _ = code_editor(mut v, s.text, f, CodeEditorSpec { key: "code", language: "python", on_run: [Msg.SetKeyDraft("run")], min_lines: 3, max_lines: 14 }, .Fill)
+        let _ = text_box(mut v, s.text, f, TextSpec { key: CODE_EDITOR_PROSE_KEY, slot: CODE_EDITOR_PROSE_SLOT, on_escape: [Msg.SetKeyDraft("escape")] }, .Fill, 40.0, 120.0)
+    }
+}
+
+/// One turn of the window loop: place the slots, sync the views, apply the text messages and
+/// return the drafts the others set.
+priv fn code_editor_turn(mut s: Screen, handle: u64) -> Vec<str> needs { mint.platform.NativeHost, TextHost } {
+    let scene = ui.Scene.open<Msg>(4096, 900.0, 700.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, code_editor_draw)
+    let placements: Vec<ui.engine.SurfacePlacement> = []
+    for p in scene.surfaces() {
+        placements.push(p)
+    }
+    let _ = mint.platform.place_surfaces(handle, placements.view_of())
+    let out: Vec<str> = []
+    for m in move text_turn(scene, handle, mut s, code_editor_draw) {
+        match move m {
+            .Text(t) => update_text(mut s, move t),
+            .SetKeyDraft(d) => out.push(d),
+            _ => out.push("other"),
+        }
+    }
+    out
+}
+
+/// Opens an unshown window `handle` with the editor mounted and the caret in it.
+priv fn code_editor_open(mut s: Screen, handle: u64) needs { mint.platform.NativeHost, TextHost } {
+    assert mint.platform.NativeHost.offscreen(handle, 900.0, 700.0) == 1
+    let _ = code_editor_turn(mut s, handle)
+    assert TextHost.focus(handle, mint.platform.SLOT_CODE_EDITOR) == 1
+}
+
+priv fn code_editor_type(handle: u64, text: str) needs { TextHost } {
+    assert TextHost.type_text(handle, mint.platform.SLOT_CODE_EDITOR, std.bytes.of_str(text).view_of()) == 1
+}
+
+/// Types `text` one key at a time, as a learner does (one character, one insertion).
+priv fn code_editor_keys(handle: u64, text: str) needs { TextHost } {
+    for c in text.chars() {
+        let one = ""
+        std.text.push_scalar(mut one, c)
+        code_editor_type(handle, one)
+    }
+}
+
+/// The editor's text and its caret (start, length).
+priv fn code_editor_state(handle: u64) -> (str, u64, u64) needs { TextHost } {
+    let slot = mint.platform.SLOT_CODE_EDITOR
+    let start: u64 = 0
+    let len: u64 = 0
+    assert TextHost.selection(handle, slot, mut start, mut len) == 1
+    (read_view(handle, slot) ?? "", start, len)
+}
+
+priv fn code_editor_key(handle: u64, key: u32, mods: u32) needs { TextHost } {
+    assert TextHost.key(handle, mint.platform.SLOT_CODE_EDITOR, key, mods) == 1
+}
+
+test "a typed bracket closes itself with the caret between, and its closer is typed over" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5301
+        let s = code_editor_screen()
+        code_editor_open(mut s, handle)
+        code_editor_type(handle, "(")
+        assert code_editor_state(handle) == ("()", 1, 0)
+        code_editor_type(handle, ")")
+        assert code_editor_state(handle) == ("()", 2, 0)
+        // A closer the editor did not type is typed as it is.
+        code_editor_type(handle, ")")
+        assert code_editor_state(handle) == ("())", 3, 0)
+        let _ = code_editor_turn(mut s, handle)
+        assert text_value(s.text, "code") == "())"
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "brackets nest, wrap a selection, stay single before a word, and Backspace takes a pair" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5302
+        let slot = mint.platform.SLOT_CODE_EDITOR
+        let s = code_editor_screen()
+        code_editor_open(mut s, handle)
+        code_editor_keys(handle, "f([x")
+        assert code_editor_state(handle) == ("f([x])", 4, 0)
+        code_editor_keys(handle, "])")
+        assert code_editor_state(handle) == ("f([x])", 6, 0)
+        // Before a word the bracket is typed alone.
+        assert TextHost.select(handle, slot, 0, 0) == 1
+        code_editor_type(handle, "(")
+        assert code_editor_state(handle) == ("(f([x])", 1, 0)
+        // A selection is wrapped and stays selected inside.
+        assert TextHost.select(handle, slot, 3, 3) == 1
+        code_editor_type(handle, "{")
+        assert code_editor_state(handle) == ("(f({[x]})", 4, 3)
+        // Backspace between a pair takes both; elsewhere one character.
+        assert TextHost.select(handle, slot, 9, 0) == 1
+        code_editor_type(handle, "[")
+        assert code_editor_state(handle) == ("(f({[x]})[]", 10, 0)
+        code_editor_key(handle, TEXT_KEY_DELETE, 0)
+        assert code_editor_state(handle) == ("(f({[x]})", 9, 0)
+        code_editor_key(handle, TEXT_KEY_DELETE, 0)
+        assert code_editor_state(handle) == ("(f({[x]}", 8, 0)
+        // Undo takes the pair back as one edit.
+        assert TextHost.undo(handle, slot) == 1
+        assert TextHost.undo(handle, slot) == 1
+        assert code_editor_state(handle).0 == "(f({[x]})[]"
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "quotes pair outside strings and words, and Enter between braces opens an indented line" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5303
+        let s = code_editor_screen()
+        code_editor_open(mut s, handle)
+        code_editor_keys(handle, "s = \"hi")
+        assert code_editor_state(handle) == ("s = \"hi\"", 7, 0)
+        code_editor_keys(handle, "\" + it's")
+        assert code_editor_state(handle) == ("s = \"hi\" + it's", 15, 0)
+        code_editor_key(handle, TEXT_KEY_RETURN, 0)
+        code_editor_keys(handle, "d = {")
+        code_editor_key(handle, TEXT_KEY_RETURN, 0)
+        assert code_editor_state(handle) == ("s = \"hi\" + it's\nd = {\n    \n}", 26, 0)
+        // A paste goes in as it is: nothing closes.
+        code_editor_type(handle, "f(\"a")
+        assert code_editor_state(handle).0 == "s = \"hi\" + it's\nd = {\n    f(\"a\n}"
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "the gutter numbers every line and marks the caret's, and prose has none" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5304
+        let slot = mint.platform.SLOT_CODE_EDITOR
+        let s = code_editor_screen()
+        code_editor_open(mut s, handle)
+        let g: [u64] = std.slice.new<u64>(3, 0u64)
+        // An empty editor has one line.
+        assert TextHost.gutter(handle, slot, mut g) == 1
+        assert g[0] == 1 && g[1] == 1 && g[2].to_f32() == CODE_GUTTER_MIN
+        code_editor_type(handle, "a = 1\nb = 2\nc = 3\n")
+        assert TextHost.gutter(handle, slot, mut g) == 1
+        // Three lines and the empty one after the last newline, the caret on it.
+        assert g[0] == 4 && g[1] == 4
+        assert TextHost.select(handle, slot, 7, 0) == 1
+        assert TextHost.gutter(handle, slot, mut g) == 1
+        assert g[1] == 2
+        // Ten lines and more: the gutter widens for two digits.
+        code_editor_type(handle, "d\ne\nf\ng\nh\ni\nj")
+        assert TextHost.gutter(handle, slot, mut g) == 1
+        assert g[0] == 10 && g[2].to_f32() > CODE_GUTTER_MIN
+        assert TextHost.gutter(handle, CODE_EDITOR_PROSE_SLOT, mut g) == 0
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("out/shots")? }
+        let _ = code_editor_turn(mut s, handle)
+        assert TextHost.snapshot(handle, slot, std.bytes.of_str("out/shots/code-editor-gutter.png").view_of()) == 1
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "the bracket at the caret is matched with its partner, before the caret first" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5305
+        let slot = mint.platform.SLOT_CODE_EDITOR
+        let s = code_editor_screen()
+        code_editor_open(mut s, handle)
+        code_editor_type(handle, "f(a[1], b) + (]")
+        let m: [u64] = std.slice.new<u64>(2, 0u64)
+        // After `)`: it and the `(` it closes.
+        assert TextHost.select(handle, slot, 10, 0) == 1
+        assert TextHost.brackets(handle, slot, mut m) == 1
+        assert m[0] == 9 && m[1] == 1
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("out/shots")? }
+        assert TextHost.snapshot(handle, slot, std.bytes.of_str("out/shots/code-editor-brackets.png").view_of()) == 1
+        // Before `(` (after `f`): the opener after the caret and its closer.
+        assert TextHost.select(handle, slot, 1, 0) == 1
+        assert TextHost.brackets(handle, slot, mut m) == 1
+        assert m[0] == 1 && m[1] == 9
+        // After `[`, before `1`: the opener before the caret wins.
+        assert TextHost.select(handle, slot, 4, 0) == 1
+        assert TextHost.brackets(handle, slot, mut m) == 1
+        assert m[0] == 3 && m[1] == 5
+        // `(` closed by `]` is not a match.
+        assert TextHost.select(handle, slot, 14, 0) == 1
+        assert TextHost.brackets(handle, slot, mut m) == 2
+        assert m[0] == 13 && m[1] == 14
+        // No bracket beside the caret, or a selection: nothing is marked.
+        assert TextHost.select(handle, slot, 7, 0) == 1
+        assert TextHost.brackets(handle, slot, mut m) == 0
+        assert TextHost.select(handle, slot, 1, 3) == 1
+        assert TextHost.brackets(handle, slot, mut m) == 0
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "Cmd+F opens the find bar over the code, and Escape closes it before it reaches the owner" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5306
+        let slot = mint.platform.SLOT_CODE_EDITOR
+        let s = code_editor_screen()
+        code_editor_open(mut s, handle)
+        code_editor_type(handle, "x = 1")
+        let _ = code_editor_turn(mut s, handle)
+        let before = s.text.heights.get_cloned("code") ?? 0.0
+        assert TextHost.find_shown(handle, slot) == 0
+        code_editor_key(handle, TEXT_KEY_F, TEXT_MOD_CMD)
+        assert TextHost.find_shown(handle, slot) == 1
+        // The bar sits above the code: the box grows by it.
+        let _ = code_editor_turn(mut s, handle)
+        assert (s.text.heights.get_cloned("code") ?? 0.0) > before + 10.0
+        assert TextHost.focus(handle, slot) == 1
+        code_editor_key(handle, TEXT_KEY_ESCAPE, 0)
+        assert TextHost.find_shown(handle, slot) == 0
+        assert code_editor_turn(mut s, handle).is_empty()
+        // Cmd+F typed nothing; with the bar closed Escape is the owner's again.
+        assert read_view(handle, slot) == .Some("x = 1")
+        // Prose has no find bar: Cmd+F leaves it alone.
+        assert TextHost.focus(handle, CODE_EDITOR_PROSE_SLOT) == 1
+        assert TextHost.key(handle, CODE_EDITOR_PROSE_SLOT, TEXT_KEY_F, TEXT_MOD_CMD) == 1
+        assert TextHost.find_shown(handle, CODE_EDITOR_PROSE_SLOT) == 0
+        assert read_view(handle, CODE_EDITOR_PROSE_SLOT) == .Some("")
+        assert TextHost.key(handle, CODE_EDITOR_PROSE_SLOT, TEXT_KEY_ESCAPE, 0) == 1
+        assert code_editor_turn(mut s, handle) == ["escape"]
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+/// The family of the font the view in `slot` draws in.
+priv fn code_editor_family(handle: u64, slot: u32) -> str needs { TextHost, std.mem.Arena } {
+    let buf: [u8] = std.slice.new<u8>(256, 0u8)
+    let len: u64 = 0
+    assert TextHost.font_family(handle, slot, mut buf, mut len) == 1
+    std.text.from_utf8_lossy(buf[0u64..len])
+}
+
+test "text boxes and code editors draw in the fonts Settings picks, and follow a change" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5307
+        let slot = mint.platform.SLOT_CODE_EDITOR
+        let s = code_editor_screen()
+        s.text.fonts = "assets/fonts"
+        s.app.settings.font = .Literata
+        s.app.settings.mono_font = .JetbrainsMono
+        code_editor_open(mut s, handle)
+        assert code_editor_family(handle, slot) == "JetBrains Mono"
+        assert code_editor_family(handle, CODE_EDITOR_PROSE_SLOT) == "Literata"
+        s.app.settings.font = .Inter
+        s.app.settings.mono_font = .FiraCode
+        let _ = code_editor_turn(mut s, handle)
+        // The bundled instance keeps its variable font's default name ("Fira Code Light").
+        assert code_editor_family(handle, slot).starts_with("Fira Code")
+        assert code_editor_family(handle, CODE_EDITOR_PROSE_SLOT) == "Inter"
+        // The system choices draw in the system's faces.
+        s.app.settings.font = .System
+        s.app.settings.mono_font = .SystemMono
+        let _ = code_editor_turn(mut s, handle)
+        let system_mono = code_editor_family(handle, slot)
+        let system_sans = code_editor_family(handle, CODE_EDITOR_PROSE_SLOT)
+        assert !system_mono.starts_with("Fira Code") && system_sans != "Inter" && system_mono != system_sans
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "a text view's font is the file of the face slot its kind draws in" {
+    assert text_view_font("", .Literata, .FiraCode, true) == ""
+    assert text_view_font("/f", .Literata, .FiraCode, true) == "/f/fira-code-400.ttf"
+    assert text_view_font("/f", .Literata, .FiraCode, false) == "/f/literata-400.ttf"
+    assert text_view_font("/f", .System, .SystemMono, true) == "SF Mono"
+    let code = TextSpec { key: "c", slot: 1, code: true }
+    assert insets(code) == (1.0, 10.0)
+}
