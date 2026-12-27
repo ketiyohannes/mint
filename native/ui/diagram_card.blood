@@ -1,7 +1,164 @@
 namespace mint.ui
 
-// The diagram card. Owned by U9.
+// The diagram card (`DiagramWidget.tsx`): a model-written p5 or three.js sketch running in the
+// sandbox's web view, its sliders, its caption, and its parts to click and ask about. The web view
+// itself is fed by `web_turn` (`expand.blood`).
 
+/// The stage's height in the chat: the frame keeps a 4:3 shape, at least 240 points tall
+/// (`.diagram-frame`).
+pub fn diagram_stage_height(width: f32) -> f32 {
+    std.num.max(240.0, (width * 0.75).floor())
+}
+
+/// The diagram card for `explorable_id`, as wide as the chat column, keyed `diagram`.
 pub fn diagram_card(s: Screen, f: Frame, d: mint.app.ClassData, at: CardAt, explorable_id: str, mut v: ui.View<Msg>) {
-    v.rect("diagram-card", ui.Box { w: .Fill })
+    let _ = at
+    let l = f.look
+    let width = chat_width(s, mut v)
+    let inner = width - 28.0
+    let .Some(e) = d.state.explorables.find({ x => x.id == explorable_id }) else {
+        v.col("diagram", ui.Box { w: .Fixed(width), style: v.style(widget_style(l)) }) { mut v =>
+            v.text("deleted", "This diagram was deleted.", v.style(type_of(l.muted, 12.5, .Regular)))
+        }
+        return
+    }
+    let view = diagram_view(s.expand, e)
+    let slot = diagram_slot(d, explorable_id) ?? mint.platform.SLOT_DIAGRAM_FIRST
+    v.col("diagram", ui.Box { w: .Fixed(width), gap: 10.0, style: v.style(widget_style(l)) }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            icon(mut v, "icon", .Diagram, 14.0, l.muted)
+            line_text(mut v, "title", e.spec.title, type_of(l.fg, 13.0, .Semibold), std.num.max(80.0, inner - 90.0))
+            card_badge(mut v, "engine", if e.spec.engine == .Three { "three" } else { "p5" }, l.fg_2, l.surface_3)
+        }
+        let stage = v.style(ui.Style { bg: .Some(ui.Color.srgb(251, 251, 250, 1.0)), border_w: 1.0, border: .Some(l.border), radius: 8.0, clip_children: true })
+        v.stack("stage", ui.Box { w: .Fill, h: .Fixed(diagram_stage_height(inner)), style: stage }) { mut v =>
+            v.surface("view", slot, .Fill, .Fill)
+        }
+        if !e.spec.params.is_empty() {
+            // The labels share one column as wide as the longest (`max-content`, at least 6rem).
+            let label_w: f32 = 96.0
+            for p in e.spec.params {
+                label_w = std.num.max(label_w, v.measure_text(p.label, ui.Font.sized(13.0, FACE_SANS)))
+            }
+            let track_w = std.num.max(40.0, inner - 8.0 - label_w - 56.0 - 24.0)
+            v.col("controls", ui.Box { gap: 8.0, pad: ui.Insets { left: 4.0, right: 4.0, top: 2.0 } }) { mut v =>
+                for i in 0..e.spec.params.len() {
+                    let p = e.spec.params[i].clone()
+                    let value = clamp_param(p, view.params.get_cloned(p.id) ?? p.value) ?? p.value
+                    param_row(mut v, i, e.id, p, value, label_w, track_w, l)
+                }
+            }
+        }
+        if !e.spec.caption.is_empty() {
+            let _ = rich_text_in(mut v, "caption", e.spec.caption, f, RichOpts { width: inner, size: 12.5, color: .Some(l.muted) })
+        }
+        if diagram_status(s, e) is .Some(status) {
+            v.text("status", status, v.style(type_of(l.warn, 12.5, .Regular)))
+        }
+        parts(mut v, e, view.highlight, inner, l)
+    }
+}
+
+/// Decimals a slider step implies, as `String(step)` writes it (0.25 -> 2, 5 -> 0, 1e-7 -> 7).
+pub fn step_decimals(step: f64) -> u64 {
+    if !std.f64.is_finite(step) || step <= 0.0 {
+        return 2
+    }
+    let text = ""
+    std.text.push_f64_shortest(mut text, step)
+    if (try text.find("e-")).ok() is .Some(at) {
+        return std.num.parse_u64(text[at + 2..text.len()]) ?? 2
+    }
+    if (try text.find(".")).ok() is .Some(dot) {
+        // Some writers keep a ".0" that `String` drops.
+        let end = text.len()
+        while end > dot + 1 && text[end - 1..end] == "0" {
+            end -= 1
+        }
+        return std.num.min(6, end - dot - 1)
+    }
+    0
+}
+
+/// A slider's value as its row shows it.
+pub fn param_text(p: mint.model.DiagramParam, value: f64) -> str {
+    std.text.fmt_f64_fixed(value, step_decimals(p.step))
+}
+
+/// The value at `ratio` (0 to 1) of a slider's track, on its step.
+pub fn param_at(p: mint.model.DiagramParam, ratio: f64) -> f64 {
+    let r = std.f64.clamp(ratio, 0.0, 1.0)
+    let raw = p.min + r * (p.max - p.min)
+    let stepped = if p.step > 0.0 { p.min + std.f64.round((raw - p.min) / p.step) * p.step } else { raw }
+    std.f64.clamp(stepped, p.min, p.max)
+}
+
+/// One slider row: its label, the track, the value.
+priv fn param_row(mut v: ui.View<Msg>, i: u64, explorable_id: str, p: mint.model.DiagramParam, value: f64, label_w: f32, w: f32, l: Look) {
+    let span = p.max - p.min
+    let ratio = if span > 0.0 { ((value - p.min) / span).to_f32() } else { 0.0 }
+    let step = if p.step > 0.0 { p.step } else { span / 100.0 }
+    v.row_ix(i, ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        v.row("label", ui.Box { w: .Fixed(label_w) }) { mut v =>
+            v.text("text", p.label, v.style(type_of(l.muted, 13.0, .Regular)))
+        }
+        v.stack("slider", ui.Box { w: .Fixed(w), h: .Fixed(20.0) }) { mut v =>
+            // A range input: the part before the thumb filled in ink, the rest a light track.
+            let x = std.num.max(0.0, std.num.min(w - 16.0, w * ratio - 8.0))
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 7.0, w, 6.0), fill: l.border_strong, radius: 3.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 7.0, x + 8.0, 6.0), fill: l.fg, radius: 3.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, 2.0, 16.0, 16.0), fill: l.fg, radius: 8.0 })
+            let id = explorable_id.clone()
+            let param = p.clone()
+            v.on_drag({ ev =>
+                if ev.kind == .Cancel {
+                    return .None
+                }
+                .Some(Msg.Expand(.SetParam { explorable_id: id.clone(), param: param.id.clone(), value: param_at(param, ev.ratio_x().to_f64()) }))
+            })
+            v.on_key(.Left, ui.Mods {}, Msg.Expand(.SetParam { explorable_id: explorable_id.clone(), param: p.id.clone(), value: value - step }))
+            v.on_key(.Right, ui.Mods {}, Msg.Expand(.SetParam { explorable_id: explorable_id.clone(), param: p.id.clone(), value: value + step }))
+            v.on_key(.Home, ui.Mods {}, Msg.Expand(.SetParam { explorable_id: explorable_id.clone(), param: p.id.clone(), value: p.min }))
+            v.on_key(.End, ui.Mods {}, Msg.Expand(.SetParam { explorable_id: explorable_id.clone(), param: p.id.clone(), value: p.max }))
+        }
+        v.row("value", ui.Box { w: .Fixed(56.0), justify: .End }) { mut v =>
+            v.text("text", param_text(p, value), v.style(type_of(l.fg, 13.0, .Regular)))
+        }
+    }
+}
+
+/// "Parts (click to ask):" and a chip per part, wrapped to `width`.
+priv fn parts(mut v: ui.View<Msg>, e: mint.model.Explorable, highlight: Vec<str>, width: f32, l: Look) {
+    let font = ui.Font.sized(12.5, FACE_SANS)
+    let lead = "Parts (click to ask):"
+    // Lay the chips out in rows first: the toolkit's rows do not wrap.
+    let rows: Vec<Vec<u64>> = [[]]
+    let x = v.measure_text(lead, font) + 8.0
+    for i in 0..e.spec.elements.len() {
+        let chip_w = v.measure_text(e.spec.elements[i].label, font) + 20.0
+        if x + chip_w > width && !rows[rows.len() - 1].is_empty() {
+            rows.push([])
+            x = 0.0
+        }
+        rows[rows.len() - 1].push(i)
+        x += chip_w + 8.0
+    }
+    v.col("parts", ui.Box { gap: 6.0 }) { mut v =>
+        for r in 0..rows.len() {
+            v.row_ix(r, ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                if r == 0 {
+                    v.text("lead", lead, v.style(type_of(l.muted, 12.5, .Regular)))
+                }
+                for i in rows[r] {
+                    let el = e.spec.elements[i].clone()
+                    let on = highlight.contains(el.id)
+                    let chip = v.style(ui.Style { bg: .Some(if on { l.fg } else { l.surface_3 }), radius: 99.0, pad: ui.Insets.xy(10.0, 3.0), ..l.chip() })
+                    v.row_ix(i, ui.Box { w: .Hug, align: .Center, style: chip }) { mut v =>
+                        v.on_click(Msg.Expand(.AskPart { explorable_id: e.id.clone(), element_id: el.id.clone(), label: el.label.clone() }))
+                        v.text("label", el.label, v.style(type_of(if on { l.bg } else { l.fg }, 12.5, .Regular)))
+                    }
+                }
+            }
+        }
+    }
 }

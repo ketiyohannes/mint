@@ -1,0 +1,496 @@
+namespace mint.ui
+
+// The code and diagram cards driven as a learner would, on the journey's rig (`view_tests.blood`):
+// runs, submitting, drafts, the card shown large, sliders, parts, repairs and the tutor's chips;
+// then the window's time limits for the code runner, and the cards' web views live in an unshown
+// window.
+
+priv fn expand_test_exercise() -> mint.model.CodeExercise {
+    mint.model.CodeExercise {
+        title: "Scale a vector",
+        prompt: "Write `scale(v, k)` that returns a new array with every entry of `v` multiplied by `k`.",
+        language: .Javascript,
+        starter: "function scale(v, k) {\n  // return a new array\n  return null\n}\n",
+        tests: "test('scales every entry', () => assertEqual(scale([1, 2], 3), [3, 6]))\ntest('negative k flips the vector', () => assertEqual(scale([1, -2], -1), [-1, 2]))\ntest('does not modify the input', () => { const v = [1, 2]; scale(v, 2); assertEqual(v, [1, 2]) })\n",
+        hint: .Some("Use map to build a new array."),
+    }
+}
+
+priv fn expand_test_spec(code: str) -> mint.model.DiagramSpec {
+    mint.model.DiagramSpec {
+        engine: .P5,
+        title: "Projection",
+        code: code.clone(),
+        elements: [
+            mint.model.DiagramElement { id: "vector", label: "Vector", description: "An arrow from the origin." },
+            mint.model.DiagramElement { id: "projection", label: "Projection", description: "Its shadow on the axis." },
+            mint.model.DiagramElement { id: "origin", label: "Origin", description: "Where every arrow starts." },
+        ],
+        params: [mint.model.DiagramParam { id: "angle", label: "Angle (degrees)", min: 0.0, max: 180.0, step: 1.0, value: 40.0 }],
+        caption: "Drag the slider and click any labeled part to ask about it.",
+    }
+}
+
+priv const EXPAND_TEST_SKETCH: str = "function setup() { createCanvas(mint.width, mint.height) }\nfunction draw() { background(250); mint.region('origin', { circle: [50, 50, 10] }) }"
+
+/// Puts `widget` under a new tutor message of the open chat and returns where it is.
+priv fn expand_test_card(mut r: Rig, widget: mint.model.Widget) -> CardAt {
+    let ci = r.screen.app.open_class_index() ?? 0
+    let thread_id = r.screen.app.open_thread_id.clone() ?? ""
+    let ti = r.screen.app.loaded[ci].state.threads.find_index({ t => t.id == thread_id }) ?? 0
+    let message_id = "msg-u9-${r.screen.app.loaded[ci].state.threads[ti].messages.len()}"
+    r.screen.app.loaded[ci].state.threads[ti].messages.push(mint.model.ThreadMessage { id: message_id.clone(), role: .Tutor, text: "", at: NOW, rung: .None, error: .None, widget: .Some(widget.clone()) })
+    redraw(mut r)
+    CardAt { thread_id, message_id }
+}
+
+/// Adds a diagram to the open class and a card for it to the open chat.
+priv fn expand_test_diagram(mut r: Rig, code: str) -> (CardAt, str) {
+    let ci = r.screen.app.open_class_index() ?? 0
+    let id = "exp-u9-${r.screen.app.loaded[ci].state.explorables.len()}"
+    let class_id = r.screen.app.loaded[ci].meta.id.clone()
+    r.screen.app.loaded[ci].state.explorables.push(mint.model.Explorable { id: id.clone(), class_id, spec: expand_test_spec(code), prompt: "projection", kept: false, repairs: 0, created_at: NOW })
+    let place = expand_test_card(mut r, .Diagram { explorable_id: id.clone() })
+    (place, id)
+}
+
+/// Sends what the cards queued for the window loop, as `web_turn` hands it back.
+priv fn expand_test_flush(mut r: Rig) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let queued = std.mem.replace(mut r.screen.expand.send, [])
+    for m in move queued {
+        send(mut r, move m)
+    }
+}
+
+/// Takes the run the card asked for, as the runner would.
+priv fn expand_test_take_run(mut r: Rig) -> CodeRun {
+    assert r.screen.expand.runs.len() == 1
+    let runs = std.mem.replace(mut r.screen.expand.runs, [])
+    runs[0].clone()
+}
+
+priv fn expand_test_result(passed: u64) -> mint.model.CodeRunResult {
+    let tests: Vec<mint.model.CodeTestResult> = []
+    for i in 0..3 {
+        let message: Option<str> = if i < passed { .None } else { .Some("Expected [3,6], got null") }
+        tests.push(mint.model.CodeTestResult { name: "test $i", pass: i < passed, message })
+    }
+    mint.model.CodeRunResult { ok: true, output: ["scaling [1,2]"], tests, error: .None }
+}
+
+priv fn expand_test_last(r: Rig) -> mint.model.ThreadMessage {
+    let all = chat_messages(r)
+    all[all.len() - 1].clone()
+}
+
+test "a slider shows its value at its step's decimals and moves on its step" {
+    let p = mint.model.DiagramParam { id: "k", label: "k", min: -1.0, max: 1.0, step: 0.25, value: 0.0 }
+    assert step_decimals(0.25) == 2
+    assert step_decimals(5.0) == 0
+    assert step_decimals(0.1) == 1
+    assert step_decimals(0.0000001) == 7
+    assert step_decimals(0.0) == 2
+    assert param_text(p, 0.5) == "0.50"
+    assert param_at(p, 0.0) == -1.0
+    assert param_at(p, 1.0) == 1.0
+    assert param_at(p, 0.6) == 0.25
+    assert param_at(p, 2.0) == 1.0
+    assert clamp_param(p, 9.0) == .Some(1.0)
+    assert clamp_param(p, 0.0 / 0.0) == .None
+}
+
+test "a code card runs its tests, shows the results, keeps unsent code and submits for review" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder()?
+        let r = rig()
+        let _ = planned_course(mut r)
+        let exercise = expand_test_exercise()
+        let place = expand_test_card(mut r, .Code { exercise: exercise.clone(), submission: .None })
+        let card = at(messages_path(), [last_index(r), "card", "code"])
+        expect_shown(r, at(card, ["head", "language"]))
+        expect_shown(r, at(card, ["head", "expand"]))
+        assert !shows(r, at(card, ["hint"]))
+        press(mut r, at(card, ["foot", "hint"]))
+        expect_shown(r, at(card, ["hint"]))
+
+        press(mut r, at(card, ["foot", "run"]))
+        expect_shown(r, at(card, ["foot", "run", "spinner"]))
+        let run = expand_test_take_run(mut r)
+        assert !run.submit && run.code == exercise.starter && run.timeout_ms == RUN_TIMEOUT_MS
+        send(mut r, Msg.Expand(.RunDone { run, result: expand_test_result(1) }))
+        expect_shown(r, at(card, ["output", "summary"]))
+        expect_shown(r, at(card, ["output", "#2", "message"]))
+        expect_shown(r, at(card, ["output", "console"]))
+
+        // Unsent code is kept for the next start; code equal to the starter is not.
+        let mine = "function scale(v, k) {\n  return v.map((x) => x * k)\n}\n"
+        set_text(mut r.screen.text, code_key(place.message_id), mine)
+        send(mut r, Msg.Expand(.CodeEdited(place.clone())))
+        expand_test_flush(mut r)
+        assert r.screen.app.prefs.code_drafts.get_cloned(place.message_id) == .Some(mine.clone())
+
+        press(mut r, at(card, ["foot", "submit"]))
+        let submitted = expand_test_take_run(mut r)
+        assert submitted.submit && submitted.code == mine
+        send(mut r, Msg.Expand(.RunDone { run: submitted, result: expand_test_result(3) }))
+        expand_test_flush(mut r)
+        let last = expand_test_last(r)
+        assert last.role == .Tutor
+        assert last.text.starts_with("All 3 tests pass.")
+        let shown = chat_messages(r).filter({ m => m.id == place.message_id })
+        let .Some(mint.model.Widget.Code { submission: .Some(sub), .. }) = shown[0].widget.clone() else {
+            assert false
+            return
+        }
+        assert sub.code == mine && sub.passed == 3 && sub.total == 3
+        assert r.screen.app.prefs.code_drafts.get_cloned(place.message_id).is_none()
+        expect_shown(r, at(card, ["head", "submitted"]))
+
+        // Reset puts the starter back, which now differs from the submitted code and is kept.
+        press(mut r, at(card, ["foot", "reset"]))
+        assert text_value(r.screen.text, code_key(place.message_id)) == exercise.starter
+        expand_test_flush(mut r)
+        assert r.screen.app.prefs.code_drafts.get_cloned(place.message_id) == .Some(exercise.starter)
+    }
+}
+
+test "an empty editor cannot be submitted, and a run in progress cannot be started twice" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder()?
+        let r = rig()
+        let _ = planned_course(mut r)
+        let place = expand_test_card(mut r, .Code { exercise: expand_test_exercise(), submission: .None })
+        let card = at(messages_path(), [last_index(r), "card", "code"])
+        set_text(mut r.screen.text, code_key(place.message_id), "   ")
+        redraw(mut r)
+        let count = chat_messages(r).len()
+        r.scene.input_with(mut r.screen, .Activate { id: id_of(at(card, ["foot", "submit"])) }, draw, on)
+        assert r.screen.expand.runs.is_empty()
+        send(mut r, Msg.Expand(.Run { at: place.clone(), submit: false }))
+        send(mut r, Msg.Expand(.Run { at: place.clone(), submit: false }))
+        assert r.screen.expand.runs.len() == 1
+        assert chat_messages(r).len() == count
+    }
+}
+
+priv fn expand_test_draw(s: Screen, mut v: ui.View<Msg>) {
+    v.stack("test", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        draw(s, mut v)
+        expand_layer(s, frame_of(s), mut v)
+    }
+}
+
+test "the code card opens large over the app with the same editor, and Escape puts it back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder()?
+        let r = rig()
+        let _ = planned_course(mut r)
+        let place = expand_test_card(mut r, .Code { exercise: expand_test_exercise(), submission: .None })
+        let card = at(messages_path(), [last_index(r), "card", "code"])
+        press(mut r, at(card, ["head", "expand"]))
+        assert r.screen.expand.open == .Some(place.clone())
+        assert r.screen.text.focus_want == code_key(place.message_id)
+        // The chat keeps the card's room, without its editor.
+        expect_shown(r, at(card, ["away"]))
+        assert !shows(r, at(card, ["foot"]))
+        let scene = ui.Scene.open<Msg>(16384, 1280.0, 800.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(r.screen, mut sh, ui.OutlineText {}, expand_test_draw)
+        let window = ["test", "code-window", "center", "window", "code"]
+        assert scene.rect_of(id_of(at(window, ["columns", "main", "foot", "submit"]))) is .Some(_)
+        assert scene.rect_of(id_of(at(window, ["columns", "side", "task", "prompt"]))) is .Some(_)
+        let .Some(editor) = scene.rect_of(id_of(at(window, ["columns", "main", code_key(place.message_id)]))) else {
+            assert false
+            return
+        }
+        assert editor.h > 400.0
+        // One editor slot, now in the window.
+        let slots: Vec<u32> = []
+        for p in scene.surfaces() {
+            slots.push(p.slot_id)
+        }
+        assert slots.filter({ x => x == mint.platform.SLOT_CODE_EDITOR }).len() == 1
+        scene.input_with(mut r.screen, .Key { key: .Escape, mods: ui.Mods {} }, expand_test_draw, on)
+        assert r.screen.expand.open.is_none()
+        redraw(mut r)
+        expect_shown(r, at(card, ["foot", "submit"]))
+        // A submit from the window closes it, as the review arrives in the chat.
+        send(mut r, Msg.Expand(.Open(place.clone())))
+        send(mut r, Msg.Expand(.Run { at: place.clone(), submit: true }))
+        let run = expand_test_take_run(mut r)
+        send(mut r, Msg.Expand(.RunDone { run, result: expand_test_result(2) }))
+        assert r.screen.expand.open.is_none()
+    }
+}
+
+test "a diagram card's sliders, parts and status; a failing sketch is repaired once per version, twice at most" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder()?
+        let r = rig()
+        let _ = planned_course(mut r)
+        let (_, id) = expand_test_diagram(mut r, EXPAND_TEST_SKETCH)
+        let card = at(messages_path(), [last_index(r), "card", "diagram"])
+        expect_shown(r, at(card, ["head", "engine"]))
+        expect_shown(r, at(card, ["stage", "view"]))
+        expect_shown(r, at(card, ["controls", "#0", "slider"]))
+        expect_shown(r, at(card, ["caption"]))
+        assert !shows(r, at(card, ["status"]))
+
+        send(mut r, Msg.Expand(.SetParam { explorable_id: id.clone(), param: "angle", value: 500.0 }))
+        let .Some(e) = explorable_of(r.screen, id) else {
+            assert false
+            return
+        }
+        assert diagram_view(r.screen.expand, e).params.get_cloned("angle") == .Some(180.0)
+        send(mut r, Msg.Expand(.SetParam { explorable_id: id.clone(), param: "nope", value: 1.0 }))
+        assert !diagram_view(r.screen.expand, e).params.contains("nope")
+
+        press(mut r, at(card, ["parts", "#0", "#1"]))
+        assert diagram_view(r.screen.expand, e).highlight == ["projection"]
+        assert r.screen.expand.ask == .Some(mint.model.Anchor.Diagram { explorable_id: id.clone(), element_id: "projection", label: "Projection" })
+        assert r.screen.expand.ask_seq == 1
+
+        // The tutor's chips act on the diagram being asked about.
+        send(mut r, Msg.Text(.Diagram(.Highlight("origin"))))
+        take_directive(mut r.screen)
+        assert diagram_view(r.screen.expand, e).highlight == ["origin"]
+        send(mut r, Msg.Text(.Diagram(.Set { param: "angle", value: "-20" })))
+        take_directive(mut r.screen)
+        assert diagram_view(r.screen.expand, e).params.get_cloned("angle") == .Some(0.0)
+
+        r.hold = true
+        send(mut r, Msg.Expand(.DiagramError { explorable_id: id.clone(), message: "ReferenceError: foo is not defined" }))
+        send(mut r, Msg.Expand(.DiagramError { explorable_id: id.clone(), message: "ReferenceError: foo is not defined" }))
+        assert r.screen.expand.send.filter({ m => m is .App(.Diagrams(.Repair { .. })) }).len() == 1
+        expand_test_flush(mut r)
+        assert mint.app.repairing(r.screen.app, id)
+        expect_shown(r, at(card, ["status"]))
+        assert diagram_status(r.screen, e) == .Some(DIAGRAM_FIXING_MESSAGE)
+        release(mut r)
+        let .Some(fixed) = explorable_of(r.screen, id) else {
+            assert false
+            return
+        }
+        assert fixed.repairs == 1
+        // A repaired diagram starts over: its own values, no status.
+        assert diagram_status(r.screen, fixed).is_none()
+        assert diagram_view(r.screen.expand, fixed).params.get_cloned("angle") == .Some(40.0)
+
+        let ci = r.screen.app.open_class_index() ?? 0
+        let ei = r.screen.app.loaded[ci].state.explorables.find_index({ x => x.id == id }) ?? 0
+        r.screen.app.loaded[ci].state.explorables[ei].repairs = 2
+        send(mut r, Msg.Expand(.DiagramError { explorable_id: id.clone(), message: "boom" }))
+        assert r.screen.expand.send.is_empty()
+        let .Some(spent) = explorable_of(r.screen, id) else {
+            assert false
+            return
+        }
+        assert diagram_status(r.screen, spent) == .Some("The diagram hit an error: boom")
+    }
+}
+
+test "a deleted diagram's card says so" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder()?
+        let r = rig()
+        let _ = planned_course(mut r)
+        let _ = expand_test_card(mut r, .Diagram { explorable_id: "exp-gone" })
+        expect_shown(r, at(messages_path(), [last_index(r), "card", "diagram", "deleted"]))
+    }
+}
+
+priv fn expand_test_at_ms(ms: u64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: (ms * 1_000_000).to_i64() }
+}
+
+priv fn expand_test_queued(id: str, language: mint.model.CodeLanguage, asked_ms: u64, sent_ms: u64) -> CodeRun {
+    CodeRun { id: id.clone(), at: CardAt { thread_id: "t", message_id: "m" }, language, code: "", tests: "", timeout_ms: RUN_TIMEOUT_MS, submit: false, asked_ms, sent_ms }
+}
+
+priv fn expand_test_done(out: Vec<Msg>) -> Vec<(str, str)> {
+    let done: Vec<(str, str)> = []
+    for m in out {
+        if m is .Expand(.RunDone { run, result }) {
+            let error = result.error.clone() ?? ""
+            done.push((run.id.clone(), error.clone()))
+        }
+    }
+    done
+}
+
+test "a run gives up when the runner does not start in 15 s, or does not answer past its limit" {
+    provide { mint.platform.WebHost } {
+        let s = Screen.new(mint.app.State.new(expand_test_at_ms(1_000_000)), false, "/data")
+        // No sandbox folder: the runner never starts.
+        s.expand.runs.push(expand_test_queued("a", .Javascript, 1_000_000, 0))
+        let out: Vec<Msg> = []
+        s.app.now = expand_test_at_ms(1_000_000 + RUNNER_START_MS - 1)
+        runner_turn(mut s, mut out)
+        assert out.is_empty() && s.expand.runs.len() == 1
+        s.app.now = expand_test_at_ms(1_000_000 + RUNNER_START_MS)
+        runner_turn(mut s, mut out)
+        assert expand_test_done(out) == [("a", RUNNER_START_MESSAGE)]
+        assert s.expand.runs.is_empty() && !s.expand.runner_mounted
+
+        // Sent runs: JavaScript gets 3 s past its limit, Python 70 s (its runtime loads first).
+        s.expand.runner_mounted = true
+        s.expand.runs.push(expand_test_queued("js", .Javascript, 2_000_000, 2_000_000))
+        s.expand.runs.push(expand_test_queued("py", .Python, 2_000_000, 2_000_000))
+        let later: Vec<Msg> = []
+        s.app.now = expand_test_at_ms(2_000_000 + RUN_TIMEOUT_MS + RUN_GRACE_JS_MS)
+        runner_turn(mut s, mut later)
+        assert expand_test_done(later) == [("js", RUNNER_SILENT_MESSAGE)]
+        assert s.expand.runs.len() == 1
+        let last: Vec<Msg> = []
+        s.app.now = expand_test_at_ms(2_000_000 + RUN_TIMEOUT_MS + RUN_GRACE_PYTHON_MS)
+        runner_turn(mut s, mut last)
+        assert expand_test_done(last) == [("py", RUNNER_SILENT_MESSAGE)]
+        // A run that finished after the window stopped waiting changes nothing.
+        let card = CodeView { running: false, result: .None, hint: false }
+        assert code_view(s.expand, "m") == card
+    }
+}
+
+/// Turns the window loop for the cards against the unshown window `handle` until `done` holds:
+/// the frame's slots are placed, `web_turn` runs, and what it returns is applied.
+priv fn expand_test_turns(mut r: Rig, handle: u64, ms: u64, done: |Screen| -> bool) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process, mint.platform.NativeHost, mint.platform.WebHost } {
+    let waited: u64 = 0
+    while waited < ms {
+        redraw(mut r)
+        let placements: Vec<ui.engine.SurfacePlacement> = []
+        for p in r.scene.surfaces() {
+            placements.push(p)
+        }
+        let _ = mint.platform.place_surfaces(handle, placements.view_of())
+        let out = web_turn(r.scene, handle, mut r.screen)
+        for m in move out {
+            send(mut r, move m)
+        }
+        if done(r.screen) {
+            return true
+        }
+        let _ = mint.platform.WebHost.spin(20)
+        waited += 20
+    }
+    false
+}
+
+test "live: a diagram card's view loads its sketch and reports a failing one for repair; the code runner answers runs from the card" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, mint.platform.NativeHost, mint.platform.WebHost } {
+        put_folder()?
+        let r = rig()
+        let _ = planned_course(mut r)
+        let handle: u64 = 5901
+        assert mint.platform.NativeHost.offscreen(handle, 1280.0, 9000.0) == 1
+        r.screen.expand.sandbox_root = "../resources/diagram-sandbox"
+        let (_, id) = expand_test_diagram(mut r, EXPAND_TEST_SKETCH)
+        let .Some(e) = explorable_of(r.screen, id) else {
+            assert false
+            return
+        }
+        let ci = r.screen.app.open_class_index() ?? 0
+        let slot = diagram_slot(r.screen.app.loaded[ci], id) ?? 0
+        let key = "$handle/$slot"
+        let spec = std.json.encode(e.spec)
+        assert expand_test_turns(mut r, handle, 20000, { st => st.expand.slots.get_cloned(key) is .Some(w) && w.ready && w.loaded == spec })
+        assert r.screen.expand.last_diagram == .Some(id.clone())
+
+        // A repaired spec is loaded again; this one throws, which asks for a repair.
+        r.hold = true
+        let ei = r.screen.app.loaded[ci].state.explorables.find_index({ x => x.id == id }) ?? 0
+        r.screen.app.loaded[ci].state.explorables[ei].spec.code = "throw new Error('kaboom')"
+        assert expand_test_turns(mut r, handle, 20000, { st => mint.app.repairing(st.app, id) })
+        let .Some(broken) = explorable_of(r.screen, id) else {
+            assert false
+            return
+        }
+        assert diagram_view(r.screen.expand, broken).error.contains("kaboom")
+
+        // The code runner: the starter fails every test; a solution passes them all.
+        let place = expand_test_card(mut r, .Code { exercise: expand_test_exercise(), submission: .None })
+        send(mut r, Msg.Expand(.Run { at: place.clone(), submit: false }))
+        assert expand_test_turns(mut r, handle, 30000, { st => code_view(st.expand, place.message_id).result.is_some() })
+        let .Some(first) = code_view(r.screen.expand, place.message_id).result else {
+            assert false
+            return
+        }
+        assert first.error == .None
+        assert first.tests.len() == 3
+        // `ok` says the code ran; the tests say whether it is right.
+        assert first.ok
+        assert mint.app.passed_tests(first) == 1
+        set_text(mut r.screen.text, code_key(place.message_id), "function scale(v, k) { console.log('scaling', v); return v.map((x) => x * k) }")
+        send(mut r, Msg.Expand(.Run { at: place.clone(), submit: false }))
+        assert expand_test_turns(mut r, handle, 30000, { st => !code_view(st.expand, place.message_id).running })
+        let .Some(second) = code_view(r.screen.expand, place.message_id).result else {
+            assert false
+            return
+        }
+        assert second.ok && mint.app.passed_tests(second) == 3
+        assert second.output.contains("scaling [1,2]")
+
+        // Python, through Pyodide in the same runner.
+        let py = mint.model.CodeExercise {
+            language: .Python,
+            starter: "def scale(v, k):\n    print('scaling', v)\n    return [x * k for x in v]\n",
+            tests: "def test_basic():\n    assert scale([1, 2], 3) == [3, 6], 'scale([1, 2], 3) should be [3, 6]'\n\ndef test_wrong():\n    assert scale([1], 2) == [3], 'one entry'\n",
+            ..expand_test_exercise()
+        }
+        let py_at = expand_test_card(mut r, .Code { exercise: py, submission: .None })
+        send(mut r, Msg.Expand(.Run { at: py_at.clone(), submit: false }))
+        assert expand_test_turns(mut r, handle, 120000, { st => code_view(st.expand, py_at.message_id).result.is_some() })
+        let .Some(third) = code_view(r.screen.expand, py_at.message_id).result else {
+            assert false
+            return
+        }
+        assert third.tests.len() == 2 && mint.app.passed_tests(third) == 1
+        assert third.tests.any({ t => !t.pass && (t.message ?? "").contains("one entry") })
+
+        // A frame that no longer draws the diagram removes its view.
+        r.screen.app.loaded[ci].state.explorables.retain({ x => x.id != id })
+        assert expand_test_turns(mut r, handle, 2000, { st => !st.expand.slots.contains(key) })
+        let _ = mint.platform.WebHost.unmount(mint.platform.RUNNER_HANDLE, mint.platform.RUNNER_SLOT)
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+/// `shoot` with the large card drawn over the window.
+priv fn expand_shoot(mut s: Screen, name: str) -> str needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<ShotWin, Msg>(.Scale1x)
+    r.set_idle_wait_ms(0)
+    fill_faces(mut r, face_fills(FONTS, s.app.settings.font, s.app.settings.mono_font))
+    for _ in 0..4 {
+        let _ = r.next(mut s, shot_shell, { _w, st, mut v => expand_test_draw(st, mut v) }, update)
+    }
+    let path = "$SHOTS/$name.png"
+    let ok = false
+    let _ = r.with_window(ShotWin.Main, { mut sh => ok = sh.screenshot(path) })
+    r.close()
+    assert ok
+    path
+}
+
+test "the code and diagram cards draw beside the Electron shots" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        put_folder()?
+        let r = rig()
+        let _ = planned_course(mut r)
+        // A new chat: the headless runner keeps a chat scrolled to its top.
+        app(mut r, .NewChat)
+        app(mut r, .Send("Show me how a vector projects onto an axis."))
+        let _ = expand_test_diagram(mut r, EXPAND_TEST_SKETCH)
+        let _ = shoot(mut r.screen, "diagram")
+        app(mut r, .NewChat)
+        app(mut r, .Send("Give me a code exercise on eigenvectors."))
+        let place = expand_test_card(mut r, .Code { exercise: expand_test_exercise(), submission: .None })
+        set_text(mut r.screen.text, code_key(place.message_id), expand_test_exercise().starter)
+        send(mut r, Msg.Expand(.ToggleHint(place.message_id.clone())))
+        send(mut r, Msg.Expand(.Run { at: place.clone(), submit: false }))
+        let run = expand_test_take_run(mut r)
+        send(mut r, Msg.Expand(.RunDone { run, result: expand_test_result(1) }))
+        let _ = shoot(mut r.screen, "code")
+        send(mut r, Msg.Expand(.Open(place.clone())))
+        let _ = expand_shoot(mut r.screen, "code-window")
+    }
+}

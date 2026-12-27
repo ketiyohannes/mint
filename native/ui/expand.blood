@@ -1,22 +1,663 @@
 namespace mint.ui
 
-// A card shown large over the window. Owned by U9.
+// The on-screen side of code exercises and diagrams (owned by U9): a code card shown large over the
+// window, its runs in the sandbox's hidden code runner, the sliders, parts and status of each
+// diagram, and `web_turn`, which keeps the sandbox web views in step with what was drawn.
+//
+// Public API:
+//   web_turn(scene, handle, mut s) once a turn per window, after its surfaces are placed: mounts the
+//               diagram views its frame drew, feeds them their spec, sliders and highlight, turns
+//               what they post into messages, drives the code runner and returns messages to send.
+//               It needs `mint.platform.WebHost`, and `s.expand.sandbox_root` set by the window loop.
+//   expand_layer(s, f, mut v) draws the code card shown large, over everything but the toasts.
+//   A click on a diagram part sets `s.expand.ask` (a `Diagram` anchor) and bumps `ask_seq`, for the
+//   side chats to open on it.
 
-/// The card shown large, if any.
+/// How long the code runner may take to load before a run gives up on it (`START_TIMEOUT`).
+pub const RUNNER_START_MS: u64 = 15000
+/// The time limit a run asks the runner for (`runCode`'s `timeoutMs`).
+pub const RUN_TIMEOUT_MS: u64 = 5000
+/// What the window adds to a run's own limit before it stops waiting: Python's first run also
+/// loads its runtime.
+pub const RUN_GRACE_JS_MS: u64 = 3000
+pub const RUN_GRACE_PYTHON_MS: u64 = 70000
+
+pub const RUNNER_START_MESSAGE: str = "The code runner did not start. Run the tests again."
+pub const RUNNER_SILENT_MESSAGE: str = "The code runner did not respond."
+pub const DIAGRAM_FIXING_MESSAGE: str = "The diagram hit an error. Asking the tutor to fix it…"
+
+/// Where one diagram stands on screen.
+@derive(std.Eq, Show)
+pub struct DiagramView {
+    /// `<id>:<repairs>`: a repaired diagram starts over with its own values.
+    pub key: str,
+    pub params: Map<str, f64>,
+    pub highlight: Vec<str>,
+    /// The last error the sketch reported.
+    pub error: str,
+    /// The key a repair was asked for, so one failing version asks once.
+    pub repair_asked: str,
+}
+
+/// Where one code exercise stands on screen, by message id.
+@derive(std.Eq, Show)
+pub struct CodeView {
+    pub running: bool,
+    pub result: Option<mint.model.CodeRunResult>,
+    pub hint: bool,
+}
+
+/// A run waiting for the code runner, or in it.
+@derive(std.Eq, Show)
+pub struct CodeRun {
+    pub id: str,
+    pub at: CardAt,
+    pub language: mint.model.CodeLanguage,
+    pub code: str,
+    pub tests: str,
+    pub timeout_ms: u64,
+    /// Send the code for review with the result once it arrives.
+    pub submit: bool,
+    /// When it was asked for, in ms.
+    pub asked_ms: u64,
+    /// When it went to the runner, in ms; 0 while the runner loads.
+    pub sent_ms: u64,
+}
+
+/// What the window knows of one diagram view, by `web_key`.
+@derive(std.Eq, Show)
+pub struct WebSlot {
+    pub explorable_id: str,
+    pub ready: bool,
+    /// The spec the page runs, as JSON: another one (a repair) is loaded again.
+    pub loaded: str,
+    /// Slider values the page holds, so only changes are sent and its own moves are not echoed.
+    pub sent_params: Map<str, f64>,
+    /// The parts the page emphasises; `None` until the first is sent.
+    pub sent_highlight: Option<Vec<str>>,
+    /// The size the view was drawn at, to tell the page when it changes.
+    pub size: (f32, f32),
+}
+
+/// The cards' state on screen. Kept here, not in a module, because the lesson and panel windows
+/// draw the same screen.
 @derive(std.Eq)
 pub struct ExpandLocal {
+    /// The code card shown large, if any.
     pub open: Option<CardAt>,
+    /// The diagram-sandbox folder (`mint.platform.sandbox_dir_for`), set by the window loop.
+    pub sandbox_root: str = "",
+    pub diagrams: Map<str, DiagramView> = Map.new(),
+    pub codes: Map<str, CodeView> = Map.new(),
+    pub runs: Vec<CodeRun> = [],
+    pub run_count: u64 = 0,
+    pub runner_mounted: bool = false,
+    pub runner_ready: bool = false,
+    pub slots: Map<str, WebSlot> = Map.new(),
+    /// The diagram the tutor's `[[highlight:…]]` and `[[set:…]]` chips act on: the newest shown.
+    pub last_diagram: Option<str> = .None,
+    /// The last `s.text.diagram_seq` acted on.
+    pub diagram_seen: u64 = 0,
+    /// The diagram part the learner last asked about; `ask_seq` counts the asks.
+    pub ask: Option<mint.model.Anchor> = .None,
+    pub ask_seq: u64 = 0,
+    /// Messages for the window loop to send, which `web_turn` hands back: an update has no way to
+    /// send them itself.
+    pub send: Vec<Msg> = [],
 }
 
 @derive(std.Eq)
 pub enum ExpandMsg {
     Open(CardAt),
     Close,
+    /// Opens the card large, or puts it back.
+    Toggle(CardAt),
+    /// Runs the exercise's tests; `submit` sends the code for review once they ran.
+    Run { at: CardAt, submit: bool },
+    /// What a run came back with, from the runner or the window's own time limits.
+    RunDone { run: CodeRun, result: mint.model.CodeRunResult },
+    ToggleHint(str),
+    /// Puts the starter code back.
+    Reset(CardAt),
+    /// The exercise's editor changed.
+    CodeEdited(CardAt),
+    SetParam { explorable_id: str, param: str, value: f64 },
+    /// A part was clicked, on the card or in the diagram: emphasise it and ask about it.
+    AskPart { explorable_id: str, element_id: str, label: str },
+    DiagramError { explorable_id: str, message: str },
 }
 
 priv fn update_expand(mut s: Screen, move m: ExpandMsg) {
     match move m {
-        .Open(at) => s.expand.open = .Some(at),
-        .Close => s.expand.open = .None,
+        .Open(at) => open_card(mut s, at),
+        .Close => close_card(mut s),
+        .Toggle(at) => {
+            if s.expand.open == .Some(at.clone()) {
+                close_card(mut s)
+            } else {
+                open_card(mut s, at)
+            }
+        },
+        .Run { at, submit } => start_run(mut s, at, submit),
+        .RunDone { run, result } => finish_run(mut s, run, result),
+        .ToggleHint(message_id) => {
+            let c = code_view(s.expand, message_id)
+            c.hint = !c.hint
+            s.expand.codes.insert(message_id, c)
+        },
+        .Reset(at) => {
+            let .Some((exercise, submission)) = card_exercise(s, at) else {
+                return
+            }
+            set_text(mut s.text, code_key(at.message_id), exercise.starter)
+            keep_draft(mut s, at, exercise.starter, exercise, submission)
+        },
+        .CodeEdited(at) => {
+            let .Some((exercise, submission)) = card_exercise(s, at) else {
+                return
+            }
+            keep_draft(mut s, at, text_value(s.text, code_key(at.message_id)), exercise, submission)
+        },
+        .SetParam { explorable_id, param, value } => set_param(mut s, explorable_id, param, value),
+        .AskPart { explorable_id, element_id, label } => {
+            let .Some(e) = explorable_of(s, explorable_id) else {
+                return
+            }
+            let view = diagram_view(s.expand, e)
+            view.highlight = [element_id.clone()]
+            s.expand.diagrams.insert(explorable_id.clone(), view)
+            s.expand.ask = .Some(mint.model.Anchor.Diagram { explorable_id, element_id, label })
+            s.expand.ask_seq += 1
+        },
+        .DiagramError { explorable_id, message } => diagram_failed(mut s, explorable_id, message),
+    }
+}
+
+priv fn open_card(mut s: Screen, at: CardAt) {
+    // The editor moves with the card; the caret goes with it, as in the Electron app.
+    focus_box(mut s.text, code_key(at.message_id))
+    s.expand.open = .Some(at.clone())
+}
+
+priv fn close_card(mut s: Screen) {
+    if std.mem.replace(mut s.expand.open, .None) is .Some(at) {
+        focus_box(mut s.text, code_key(at.message_id))
+    }
+}
+
+/// The text box key of an exercise's editor.
+pub fn code_key(message_id: str) -> str {
+    "code/$message_id"
+}
+
+/// The code card's state; a fresh one before its first run.
+pub fn code_view(x: ExpandLocal, message_id: str) -> CodeView {
+    x.codes.get_cloned(message_id) ?? CodeView { running: false, result: .None, hint: false }
+}
+
+/// The exercise under the card at `at`, in the open class.
+pub fn card_exercise(s: Screen, at: CardAt) -> Option<(mint.model.CodeExercise, Option<mint.model.CodeSubmission>)> {
+    let ci = s.app.open_class_index()?
+    let thread = s.app.loaded[ci].state.threads.find({ t => t.id == at.thread_id })?
+    let m = thread.messages.find({ m => m.id == at.message_id })?
+    if m.widget is .Some(mint.model.Widget.Code { exercise, submission }) {
+        return .Some((exercise.clone(), submission.clone()))
+    }
+    .None
+}
+
+/// The code in an exercise's editor: what it holds, else what it starts with.
+pub fn card_code(s: Screen, at: CardAt, exercise: mint.model.CodeExercise, submission: Option<mint.model.CodeSubmission>) -> str {
+    let key = code_key(at.message_id)
+    if s.text.values.contains(key) || s.text.sets.contains(key) {
+        return text_value(s.text, key)
+    }
+    mint.app.code_start(s.app, at.message_id, exercise, submission)
+}
+
+/// Unsent code survives a restart; what was submitted (or the starter) needs no copy.
+priv fn keep_draft(mut s: Screen, at: CardAt, code: str, exercise: mint.model.CodeExercise, submission: Option<mint.model.CodeSubmission>) {
+    let saved = mint.app.code_saved(exercise, submission)
+    let draft = if code == saved { "" } else { code.clone() }
+    s.expand.send.push(Msg.App(.Code(.SetDraft { message_id: at.message_id.clone(), code: draft })))
+}
+
+priv fn start_run(mut s: Screen, at: CardAt, submit: bool) {
+    let .Some((exercise, submission)) = card_exercise(s, at) else {
+        return
+    }
+    let c = code_view(s.expand, at.message_id)
+    if c.running {
+        return
+    }
+    c.running = true
+    s.expand.codes.insert(at.message_id.clone(), c)
+    s.expand.run_count += 1
+    s.expand.runs.push(CodeRun {
+        id: "run${s.expand.run_count}",
+        at: at.clone(),
+        language: exercise.language,
+        code: card_code(s, at, exercise, submission),
+        tests: exercise.tests.clone(),
+        timeout_ms: RUN_TIMEOUT_MS,
+        submit,
+        asked_ms: now_ms(s),
+        sent_ms: 0,
+    })
+}
+
+priv fn finish_run(mut s: Screen, run: CodeRun, result: mint.model.CodeRunResult) {
+    let c = code_view(s.expand, run.at.message_id)
+    c.running = false
+    c.result = .Some(result.clone())
+    s.expand.codes.insert(run.at.message_id.clone(), c)
+    if !run.submit {
+        return
+    }
+    // The review arrives in the chat, which the large card covers.
+    if s.expand.open == .Some(run.at.clone()) {
+        s.expand.open = .None
+    }
+    let answer = mint.model.WidgetAnswer.Code { code: run.code.clone(), result: result.clone(), stream_id: run.id.clone() }
+    s.expand.send.push(Msg.App(.AnswerWidget { thread_id: run.at.thread_id.clone(), message_id: run.at.message_id.clone(), answer }))
+}
+
+/// The wall clock of the last turn, in ms.
+priv fn now_ms(s: Screen) -> u64 {
+    if s.app.now.ns > 0 { (s.app.now.ns / 1_000_000).to_u64() } else { 0 }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Diagrams
+// ---------------------------------------------------------------------------------------------
+
+/// The diagram `explorable_id` of the open class.
+pub fn explorable_of(s: Screen, explorable_id: str) -> Option<mint.model.Explorable> {
+    let ci = s.app.open_class_index()?
+    let e = s.app.loaded[ci].state.explorables.find({ e => e.id == explorable_id })?
+    .Some(e.clone())
+}
+
+/// The diagram's state on screen: what the learner set on this version, else its spec's values.
+pub fn diagram_view(x: ExpandLocal, e: mint.model.Explorable) -> DiagramView {
+    let key = "${e.id}:${e.repairs}"
+    if x.diagrams.get_cloned(e.id) is .Some(view) && view.key == key {
+        return view
+    }
+    let params: Map<str, f64> = Map.new()
+    for p in e.spec.params {
+        params.insert(p.id.clone(), p.value)
+    }
+    DiagramView { key, params, highlight: [], error: "", repair_asked: "" }
+}
+
+/// The line under a diagram: a repair on its way, else the error it hit.
+pub fn diagram_status(s: Screen, e: mint.model.Explorable) -> Option<str> {
+    let view = diagram_view(s.expand, e)
+    if view.error.is_empty() {
+        return .None
+    }
+    let asked = view.repair_asked == view.key && (mint.app.repairing(s.app, e.id) || repair_queued(s, e.id))
+    if asked {
+        return .Some(DIAGRAM_FIXING_MESSAGE)
+    }
+    .Some("The diagram hit an error: ${view.error}")
+}
+
+priv fn repair_queued(s: Screen, explorable_id: str) -> bool {
+    s.expand.send.any { m => m is .App(.Diagrams(.Repair { explorable_id: id, .. })) && id == explorable_id }
+}
+
+/// A slider within its bounds; values that are not numbers are refused.
+pub fn clamp_param(p: mint.model.DiagramParam, value: f64) -> Option<f64> {
+    if !std.f64.is_finite(value) {
+        return .None
+    }
+    .Some(std.f64.min(p.max, std.f64.max(p.min, value)))
+}
+
+priv fn set_param(mut s: Screen, explorable_id: str, param: str, value: f64) {
+    let .Some(e) = explorable_of(s, explorable_id) else {
+        return
+    }
+    let .Some(p) = e.spec.params.find({ p => p.id == param }) else {
+        return
+    }
+    let .Some(v) = clamp_param(p, value) else {
+        return
+    }
+    let view = diagram_view(s.expand, e)
+    view.params.insert(param.clone(), v)
+    s.expand.diagrams.insert(explorable_id.clone(), move view)
+}
+
+/// Repairs a failing diagram once per version, and twice per diagram at most.
+priv fn diagram_failed(mut s: Screen, explorable_id: str, message: str) {
+    let .Some(e) = explorable_of(s, explorable_id) else {
+        return
+    }
+    let view = diagram_view(s.expand, e)
+    view.error = message.clone()
+    let ask = view.repair_asked != view.key && e.repairs < mint.app.MAX_REPAIRS
+    if ask {
+        view.repair_asked = view.key.clone()
+        s.expand.send.push(Msg.App(.Diagrams(.Repair { explorable_id: explorable_id.clone(), error: message.clone() })))
+    }
+    s.expand.diagrams.insert(explorable_id.clone(), move view)
+}
+
+/// The slot of a diagram's view: its place among the class's diagrams, in the diagram block. Past
+/// a hundred diagrams two can share a slot; the newer one is shown.
+pub fn diagram_slot(d: mint.app.ClassData, explorable_id: str) -> Option<u32> {
+    let i = d.state.explorables.find_index({ e => e.id == explorable_id })?
+    .Some(mint.platform.SLOT_DIAGRAM_FIRST + (i % mint.platform.SLOT_BLOCK.to_u64()).to_u32())
+}
+
+priv fn explorable_at_slot(s: Screen, slot: u32) -> Option<mint.model.Explorable> {
+    let ci = s.app.open_class_index()?
+    let k = (slot - mint.platform.SLOT_DIAGRAM_FIRST).to_u64()
+    let block = mint.platform.SLOT_BLOCK.to_u64()
+    let found: Option<mint.model.Explorable> = .None
+    let list = s.app.loaded[ci].state.explorables
+    for i in 0..list.len() {
+        if i % block == k {
+            found = .Some(list[i].clone())
+        }
+    }
+    found
+}
+
+priv fn is_diagram_slot(slot: u32) -> bool {
+    slot >= mint.platform.SLOT_DIAGRAM_FIRST && slot < mint.platform.SLOT_DIAGRAM_FIRST + mint.platform.SLOT_BLOCK
+}
+
+/// The tutor's latest `[[highlight:…]]` or `[[set:…]]` chip, applied once: to the diagram being
+/// asked about, else the newest one shown.
+priv fn take_directive(mut s: Screen) {
+    if s.text.diagram_seq <= s.expand.diagram_seen {
+        return
+    }
+    s.expand.diagram_seen = s.text.diagram_seq
+    let target = if s.expand.ask is .Some(mint.model.Anchor.Diagram { explorable_id, .. }) { Option.Some(explorable_id.clone()) } else { s.expand.last_diagram.clone() }
+    let .Some(id) = target else {
+        return
+    }
+    let .Some(e) = explorable_of(s, id) else {
+        return
+    }
+    match s.text.diagram.clone() {
+        .Some(.Highlight(element_id)) => {
+            let view = diagram_view(s.expand, e)
+            view.highlight = [element_id]
+            s.expand.diagrams.insert(id, view)
+        },
+        .Some(.Set { param, value }) => {
+            if (try std.num.parse_f64(value.trim())) is .Ok(v) {
+                set_param(mut s, id, param, v)
+            }
+        },
+        .None => {},
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The web views, once a turn
+// ---------------------------------------------------------------------------------------------
+
+/// The registry key of a view.
+priv fn web_key(handle: u64, slot: u32) -> str {
+    "$handle/$slot"
+}
+
+/// One window's web views, once a turn after its surfaces are placed: mounts and feeds the diagram
+/// views its frame drew, removes those it no longer draws, drives the shared code runner, and
+/// returns the messages to send (what the pages posted, finished runs, and `s.expand.send`).
+pub fn web_turn(scene: ui.Scene<Msg>, handle: u64, mut s: Screen) -> Vec<Msg> needs { mint.platform.WebHost } {
+    let out: Vec<Msg> = []
+    take_directive(mut s)
+    seed_editors(mut s)
+    let drawn: Vec<u32> = []
+    for p in scene.surfaces() {
+        if is_diagram_slot(p.slot_id) && !drawn.contains(p.slot_id) {
+            drawn.push(p.slot_id)
+            diagram_turn(handle, p.slot_id, (p.rect.w, p.rect.h), mut s, mut out)
+        }
+    }
+    drop_undrawn(handle, drawn, mut s)
+    runner_turn(mut s, mut out)
+    let queued = std.mem.replace(mut s.expand.send, [])
+    for m in move queued {
+        out.push(m)
+    }
+    out
+}
+
+/// Whether runs wait on the runner, so the window loop turns quickly to fetch them.
+pub fn web_busy(s: Screen) -> bool {
+    !s.expand.runs.is_empty() || !s.expand.send.is_empty()
+}
+
+/// Gives every exercise editor of the open chat its first code before its view is made.
+priv fn seed_editors(mut s: Screen) {
+    let .Some(thread) = s.app.open_thread() else {
+        return
+    }
+    for m in thread.messages {
+        if m.widget is .Some(mint.model.Widget.Code { exercise, submission }) {
+            let key = code_key(m.id)
+            if !s.text.sets.contains(key) && !s.text.values.contains(key) {
+                set_text(mut s.text, key, mint.app.code_start(s.app, m.id, exercise, submission))
+            }
+        }
+    }
+}
+
+priv fn diagram_turn(handle: u64, slot: u32, size: (f32, f32), mut s: Screen, mut out: Vec<Msg>) needs { mint.platform.WebHost } {
+    let .Some(e) = explorable_at_slot(s, slot) else {
+        return
+    }
+    let root = s.expand.sandbox_root.clone()
+    if root.is_empty() {
+        return
+    }
+    let key = web_key(handle, slot)
+    if s.expand.slots.get_cloned(key) is .Some(known) && known.explorable_id != e.id {
+        let _ = mint.platform.WebHost.unmount(handle, slot)
+        let _ = s.expand.slots.remove(key)
+    }
+    let made = mint.platform.WebHost.mount(handle, slot, mint.platform.WEB_SANDBOX, std.bytes.of_str(root).view_of(), std.bytes.of_str(mint.platform.SANDBOX_PAGE).view_of())
+    if made < 0 {
+        return
+    }
+    if made == 1 || !s.expand.slots.contains(key) {
+        s.expand.slots.insert(key.clone(), WebSlot { explorable_id: e.id.clone(), ready: false, loaded: "", sent_params: Map.new(), sent_highlight: .None, size })
+        s.expand.last_diagram = .Some(e.id.clone())
+    }
+    let w = s.expand.slots.get_cloned(key) ?? WebSlot { explorable_id: e.id.clone(), ready: false, loaded: "", sent_params: Map.new(), sent_highlight: .None, size }
+    while mint.platform.web_message(handle, slot) is .Some(text) {
+        let .Some(msg) = mint.platform.sandbox_message(text) else {
+            continue
+        }
+        match msg {
+            // Also after the page reloads (its process ended): load it all again.
+            .Ready => {
+                w.ready = true
+                w.loaded = ""
+            },
+            .Loaded { .. } => {},
+            .Hover { .. } => {},
+            .ElementClick { id, label } => {
+                // The spec's own label is preferred over the one the page reports.
+                let shown = if e.spec.elements.find({ x => x.id == id }) is .Some(el) { el.label.clone() } else { label }
+                out.push(Msg.Expand(.AskPart { explorable_id: e.id.clone(), element_id: id, label: shown }))
+            },
+            .Error { message, .. } => out.push(Msg.Expand(.DiagramError { explorable_id: e.id.clone(), message })),
+            .ParamChanged { id, value } => {
+                if e.spec.params.find({ p => p.id == id }) is .Some(p) && clamp_param(p, value) is .Some(v) {
+                    // The page already has it: it is not sent back.
+                    w.sent_params.insert(id.clone(), v)
+                    out.push(Msg.Expand(.SetParam { explorable_id: e.id.clone(), param: id, value: v }))
+                }
+            },
+        }
+    }
+    if w.ready {
+        feed_diagram(handle, slot, e, diagram_view(s.expand, e), size, mut w)
+    }
+    s.expand.slots.insert(key, w)
+}
+
+/// Sends the page what changed since the last turn: the spec, sliders, highlight and size.
+priv fn feed_diagram(handle: u64, slot: u32, e: mint.model.Explorable, view: DiagramView, size: (f32, f32), mut w: WebSlot) needs { mint.platform.WebHost } {
+    let spec = std.json.encode(e.spec)
+    if w.loaded != spec {
+        web_send(handle, slot, mint.platform.load_message(e.spec))
+        w.loaded = spec
+        w.sent_params = Map.new()
+        for p in e.spec.params {
+            w.sent_params.insert(p.id.clone(), p.value)
+        }
+        w.sent_highlight = .None
+    }
+    for p in e.spec.params {
+        let v = view.params.get_cloned(p.id) ?? p.value
+        if w.sent_params.get_cloned(p.id) != .Some(v) {
+            web_send(handle, slot, mint.platform.param_message(p.id, v))
+            w.sent_params.insert(p.id.clone(), v)
+        }
+    }
+    if w.sent_highlight != .Some(view.highlight.clone()) {
+        web_send(handle, slot, mint.platform.highlight_message(view.highlight))
+        w.sent_highlight = .Some(view.highlight.clone())
+    }
+    if w.size != size {
+        web_send(handle, slot, mint.platform.resize_message())
+        w.size = size
+    }
+}
+
+priv fn web_send(handle: u64, slot: u32, json: str) needs { mint.platform.WebHost } {
+    let _ = mint.platform.WebHost.send(handle, slot, std.bytes.of_str(json).view_of())
+}
+
+/// Removes this window's diagram views that its frame no longer draws.
+priv fn drop_undrawn(handle: u64, drawn: Vec<u32>, mut s: Screen) needs { mint.platform.WebHost } {
+    let prefix = "$handle/"
+    let gone: Vec<str> = []
+    for key in s.expand.slots.keys() {
+        if !key.starts_with(prefix) {
+            continue
+        }
+        let slot = (std.num.parse_u64(key[prefix.len()..key.len()]) ?? 0).to_u32()
+        if !drawn.contains(slot) {
+            gone.push(key.clone())
+            let _ = mint.platform.WebHost.unmount(handle, slot)
+        }
+    }
+    for key in gone {
+        let _ = s.expand.slots.remove(key)
+    }
+}
+
+/// The shared code runner: a web view of no window, made when the first run is asked for.
+priv fn runner_turn(mut s: Screen, mut out: Vec<Msg>) needs { mint.platform.WebHost } {
+    let h = mint.platform.RUNNER_HANDLE
+    let slot = mint.platform.RUNNER_SLOT
+    if s.expand.runner_mounted {
+        while mint.platform.web_message(h, slot) is .Some(text) {
+            match mint.platform.runner_message(text) {
+                .Some(.Ready) => s.expand.runner_ready = true,
+                .Some(.Result { id, result }) => {
+                    if s.expand.runs.find_index({ r => r.id == id }) is .Some(i) && (try s.expand.runs.remove(i)).ok() is .Some(run) {
+                        out.push(Msg.Expand(.RunDone { run, result }))
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+    if s.expand.runs.is_empty() {
+        return
+    }
+    if !s.expand.runner_mounted && !s.expand.sandbox_root.is_empty() {
+        let rc = mint.platform.WebHost.mount(h, slot, mint.platform.WEB_RUNNER, std.bytes.of_str(s.expand.sandbox_root).view_of(), std.bytes.of_str(mint.platform.RUNNER_PAGE).view_of())
+        if rc >= 0 {
+            s.expand.runner_mounted = true
+            s.expand.runner_ready = false
+        }
+    }
+    let now = now_ms(s)
+    let waiting = std.mem.replace(mut s.expand.runs, [])
+    let drop_runner = false
+    for run in move waiting {
+        if run.sent_ms == 0 {
+            if s.expand.runner_ready && mint.platform.WebHost.send(h, slot, std.bytes.of_str(mint.platform.run_message(run.id, run.language, run.code, run.tests, run.timeout_ms)).view_of()) >= 0 {
+                run.sent_ms = std.num.max(now, 1)
+                s.expand.runs.push(run)
+            } else if now > run.asked_ms && now - run.asked_ms >= RUNNER_START_MS {
+                // The next run starts a fresh runner.
+                drop_runner = true
+                out.push(Msg.Expand(.RunDone { run, result: run_failed(RUNNER_START_MESSAGE) }))
+            } else {
+                s.expand.runs.push(run)
+            }
+        } else {
+            let grace = if run.language == .Python { RUN_GRACE_PYTHON_MS } else { RUN_GRACE_JS_MS }
+            if now > run.sent_ms && now - run.sent_ms >= run.timeout_ms + grace {
+                out.push(Msg.Expand(.RunDone { run, result: run_failed(RUNNER_SILENT_MESSAGE) }))
+            } else {
+                s.expand.runs.push(run)
+            }
+        }
+    }
+    if drop_runner {
+        let _ = mint.platform.WebHost.unmount(h, slot)
+        s.expand.runner_mounted = false
+        s.expand.runner_ready = false
+    }
+}
+
+priv fn run_failed(message: str) -> mint.model.CodeRunResult {
+    mint.model.CodeRunResult { ok: false, output: [], tests: [], error: .Some(message.clone()) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The card shown large
+// ---------------------------------------------------------------------------------------------
+
+/// The code card in a window over the app (`Expandable`): the task on the left, the code and its
+/// results on the right. Escape, the collapse button or a click beside it puts it back.
+pub fn expand_layer(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    let .Some(at) = s.expand.open.clone() else {
+        return
+    }
+    let .Some((exercise, submission)) = card_exercise(s, at) else {
+        return
+    }
+    let l = f.look
+    let vp = v.vp()
+    let scrim = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0, 0, 0, 0.36)) })
+    v.stack("code-window", ui.Box { w: .Fill, h: .Fill, style: scrim }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(Msg.Expand(.Close))
+        v.decorative()
+        let win_w = std.num.min(vp.w - 56.0, 1240.0)
+        let win_h = std.num.max(vp.h - 66.0, 200.0)
+        v.row("center", ui.Box { w: .Fill, h: .Fill, justify: .Center, pad: ui.Insets { left: 28.0, right: 28.0, top: 38.0, bottom: 28.0 } }) { mut v =>
+            let card = v.style(l.large_shadow(ui.Style {
+                overlay: true,
+                blocks_input: true,
+                bg: .Some(l.surface),
+                border_w: 1.0,
+                border: .Some(l.border_strong),
+                radius: 12.0,
+                clip_children: true,
+            }))
+            v.col("window", ui.Box { w: .Fixed(win_w), h: .Fixed(win_h), style: card }) { mut v =>
+                v.describe_dialog()
+                v.key(.Escape, ui.Mods {}, Msg.Expand(.Close))
+                code_large(s, f, at, exercise, submission, ui.Size { w: win_w - 2.0, h: win_h - 2.0 }, mut v)
+            }
+        }
     }
 }
