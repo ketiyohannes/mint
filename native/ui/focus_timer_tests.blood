@@ -1,0 +1,235 @@
+namespace mint.ui
+
+// The focus timer's button and popover drawn headless on their own and pressed through the
+// scene's input, with the window's helpers from `view_tests.blood` (`rig`, `drain`, `id_of`, `at`).
+
+/// The button, and the popover while it is open, as the pane head and the menu layer draw them.
+priv fn focus_test_draw(s: Screen, mut v: ui.View<Msg>) {
+    let f = frame_of(s)
+    v.stack("t", ui.Box { h: .Fill }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(HEAD_HEIGHT), align: .Center, justify: .End, pad: ui.Insets { right: 120.0 } }) { mut v =>
+            focus_timer(s, f, mut v)
+        }
+        if s.overlay.menu == .Some(FOCUS_MENU) {
+            focus_menu(s, f, mut v)
+        }
+    }
+}
+
+priv fn focus_test_on(mut s: Screen, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move m, mut c)
+    c
+}
+
+priv fn focus_redraw(mut r: Rig) {
+    r.scene.invalidate()
+    let sh = ui.FakeShell {}
+    let _ = r.scene.step_with(r.screen, mut sh, ui.OutlineText {}, focus_test_draw)
+}
+
+/// A booted window showing only the timer, at 09:00:00 UTC.
+priv fn focus_rig() -> Rig needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let r = rig()
+    focus_redraw(mut r)
+    r
+}
+
+priv fn focus_press(mut r: Rig, path: [str]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let id = id_of(path)
+    assert r.scene.rect_of(id) is .Some(_)
+    r.scene.input_with(mut r.screen, .Activate { id }, focus_test_draw, focus_test_on)
+    drain(mut r)
+    focus_redraw(mut r)
+}
+
+priv fn focus_panel(more: [str]) -> Vec<str> {
+    at(["t", "focus", "frame", "panel"], more)
+}
+
+/// What the pill says, read with the popover closed (its backdrop hides the rest of the window
+/// from a screen reader), then the popover opened again from the pill.
+priv fn focus_pill_said(mut r: Rig) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    update(mut r.screen, Msg.Overlay(.CloseMenu), mut ui.Cmds.new())
+    focus_redraw(mut r)
+    let said = focus_said(r, ["t", "head", "focus-timer"])
+    focus_press(mut r, ["t", "head", "focus-timer"])
+    assert r.screen.overlay.menu == .Some(FOCUS_MENU)
+    said
+}
+
+priv fn focus_said(r: Rig, path: [str]) -> str {
+    r.scene.a11y.speak(id_of(path))
+}
+
+/// Moves the window's clock on by `ms`.
+priv fn focus_later(mut r: Rig, ms: i64) {
+    r.screen.app.now = std.time.Timestamp { ns: r.screen.app.now.ns + ms * 1_000_000 }
+    focus_redraw(mut r)
+}
+
+test "the timer button opens its popover, starts a block and counts down in a pill" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = focus_rig()
+        assert focus_said(r, ["t", "head", "focus-timer"]) == "button, Focus timer"
+        assert !shows(r, ["t", "head", "focus-timer", "time"])
+        focus_press(mut r, ["t", "head", "focus-timer"])
+        assert r.screen.overlay.menu == .Some(FOCUS_MENU)
+        assert focus_said(r, focus_panel(["head", "phase"])) == "FOCUS, text"
+        assert focus_said(r, focus_panel(["clock", "time"])) == "25:00, text"
+        assert focus_said(r, focus_panel(["actions", "start"])) == "Start focus, button"
+        // Nothing to reset yet.
+        assert focus_said(r, focus_panel(["actions", "reset"])) == "group, Reset the timer"
+        assert focus_said(r, focus_panel(["head", "rounds"])) == "group, 0 of 4 focus blocks done this cycle"
+        for i in 0..4u64 {
+            expect_shown(r, focus_panel(["head", "rounds", "d$i"]))
+        }
+        assert !shows(r, focus_panel(["head", "rounds", "d4"]))
+
+        focus_press(mut r, focus_panel(["actions", "start"]))
+        assert r.screen.app.prefs.focus_state.is_running()
+        assert focus_said(r, focus_panel(["actions", "start"])) == "Pause, button"
+        expect_shown(r, ["t", "head", "focus-timer", "time"])
+        assert focus_pill_said(mut r) == "button, Focus: 25:00 left"
+        focus_later(mut r, 61_000)
+        assert focus_pill_said(mut r) == "button, Focus: 23:59 left"
+        let bar = r.scene.rect_of(id_of(focus_panel(["bar"]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let fill = r.scene.rect_of(id_of(focus_panel(["bar", "fill"]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert fill.w > 0.0 && fill.w < bar.w * 0.1
+
+        // Paused, the pill keeps the time.
+        focus_press(mut r, focus_panel(["actions", "start"]))
+        assert !r.screen.app.prefs.focus_state.is_running()
+        focus_later(mut r, 600_000)
+        assert focus_pill_said(mut r) == "button, Focus paused at 23:59"
+        assert focus_said(r, focus_panel(["actions", "start"])) == "Resume, button"
+
+        // Skip goes to the break, which waits.
+        focus_press(mut r, focus_panel(["actions", "skip"]))
+        assert r.screen.app.prefs.focus_state.phase == .Short
+        assert focus_pill_said(mut r) == "button, Short break ready to start"
+        expect_shown(r, ["t", "head", "focus-timer", "time"])
+        assert focus_said(r, focus_panel(["actions", "start"])) == "Start break, button"
+        focus_press(mut r, focus_panel(["actions", "reset"]))
+        assert r.screen.app.prefs.focus_state.is_pristine()
+        assert !shows(r, ["t", "head", "focus-timer", "time"])
+
+        // A click outside, the button included, closes it.
+        focus_press(mut r, ["t", "focus", "backdrop"])
+        assert r.screen.overlay.menu.is_none()
+        assert !shows(r, focus_panel([]))
+    }
+}
+
+test "the rhythm steps within its bounds and its checks toggle" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = focus_rig()
+        focus_press(mut r, ["t", "head", "focus-timer"])
+        focus_press(mut r, focus_panel(["spec", "focus-minutes", "more"]))
+        assert r.screen.app.settings.focus.focus_minutes == 30
+        assert focus_said(r, focus_panel(["spec", "focus-minutes", "value", "text"])) == "30 min, text"
+        assert focus_said(r, focus_panel(["clock", "time"])) == "30:00, text"
+        focus_press(mut r, focus_panel(["spec", "short-break", "less"]))
+        assert r.screen.app.settings.focus.short_break_minutes == 4
+        focus_press(mut r, focus_panel(["spec", "long-break", "more"]))
+        assert r.screen.app.settings.focus.long_break_minutes == 20
+        for _ in 0..2u64 {
+            focus_press(mut r, focus_panel(["spec", "rounds", "less"]))
+        }
+        assert r.screen.app.settings.focus.rounds == 2
+        // At its lowest, less is off.
+        assert focus_said(r, focus_panel(["spec", "rounds", "less"])) == "group, Less long break after"
+        r.scene.input_with(mut r.screen, .Activate { id: id_of(focus_panel(["spec", "rounds", "less"])) }, focus_test_draw, focus_test_on)
+        assert r.screen.app.settings.focus.rounds == 2
+        assert focus_said(r, focus_panel(["spec", "rounds", "value", "text"])) == "2 blocks, text"
+        assert !shows(r, focus_panel(["head", "rounds", "d2"]))
+
+        assert !focus_said(r, focus_panel(["spec", "autostart"])).ends_with(", checked")
+        focus_press(mut r, focus_panel(["spec", "autostart"]))
+        assert r.screen.app.settings.focus.auto_start
+        assert focus_said(r, focus_panel(["spec", "autostart"])).ends_with(", checked")
+        assert focus_said(r, focus_panel(["spec", "sound"])).ends_with(", checked")
+        focus_press(mut r, focus_panel(["spec", "sound"]))
+        assert !r.screen.app.settings.focus.sound
+    }
+}
+
+test "the popover sits right-aligned under the button" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = focus_rig()
+        focus_press(mut r, ["t", "head", "focus-timer"])
+        let panel = r.scene.rect_of(id_of(focus_panel([]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert panel.w == FOCUS_MENU_WIDTH
+        assert panel.y == 43.0
+        assert panel.x == focus_menu_x(r.screen, 1280.0)
+    }
+}
+
+test "what the timer button says in each state" {
+    let spec = mint.model.FocusSpec {}
+    let idle = mint.model.FocusState.idle()
+    assert focus_label(idle, spec, 0).is_none()
+    assert focus_title(idle, spec, 0) == "Focus timer"
+    assert focus_action(idle) == "Start focus"
+    let running = idle.start(spec, 1_000)
+    assert focus_label(running, spec, 61_000) == .Some("24:00")
+    assert focus_title(running, spec, 61_000) == "Focus: 24:00 left"
+    assert focus_action(running) == "Pause"
+    let paused = running.pause(spec, 61_000)
+    assert focus_label(paused, spec, 999_000) == .Some("24:00")
+    assert focus_title(paused, spec, 999_000) == "Focus paused at 24:00"
+    assert focus_action(paused) == "Resume"
+    let on_break = idle.advance(spec, 0, false)
+    assert focus_label(on_break, spec, 0) == .Some("Break")
+    assert focus_title(on_break, spec, 0) == "Short break ready to start"
+    assert focus_action(on_break) == "Start break"
+    assert focus_today_text(mint.model.FocusToday { day: "2026-12-27", blocks: 1, minutes: 25 }) == "Today: 1 block · 25 min focused"
+    assert focus_today_text(mint.model.FocusToday { day: "2026-12-27", blocks: 3, minutes: 75 }) == "Today: 3 blocks · 75 min focused"
+}
+
+priv fn focus_le32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+test "the chime is a short 16-bit mono WAV of two soft notes" {
+    let wav = chime_wav()
+    assert wav.len() > 44
+    assert std.text.from_utf8_lossy(wav[0u64..4u64]) == "RIFF"
+    assert std.text.from_utf8_lossy(wav[8u64..16u64]) == "WAVEfmt "
+    assert std.text.from_utf8_lossy(wav[36u64..40u64]) == "data"
+    assert focus_le32(wav, 4) == (wav.len() - 8).to_u32()
+    assert focus_le32(wav, 24) == CHIME_RATE
+    assert focus_le32(wav, 40) == (wav.len() - 44).to_u32()
+    let samples = (wav.len() - 44) / 2
+    // 20 ms before the first note, 180 ms to the second, and its 0.75 s.
+    assert samples == (0.95 * CHIME_RATE.to_f64()).to_u64()
+    let peak: u32 = 0
+    for i in 0..samples {
+        let raw = wav[44 + 2 * i].to_u32() | (wav[45 + 2 * i].to_u32() << 8)
+        let mag = if raw >= 32768 { 65536 - raw } else { raw }
+        peak = std.num.max(peak, mag)
+    }
+    // Two notes at a gain of 0.16 each overlap to at most 0.32 of full scale.
+    assert peak > 4000
+    assert peak < 11000
+    // It starts and ends in silence.
+    assert wav[44] == 0 && wav[45] == 0
+    let last = 44 + 2 * (samples - 1)
+    assert wav[last].to_u32() | (wav[last + 1].to_u32() << 8) < 16 || wav[last + 1] == 255
+}
+
+test "the window shows the timer in the chat's head, and its popover opens over the chat" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = chat_rig()?
+        let head: Vec<str> = ["root", "main", "workspace", "chat", "head"]
+        expect_shown(r, at(head, ["focus-timer"]))
+        let timer = r.scene.rect_of(id_of(at(head, ["focus-timer"]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let swap = r.scene.rect_of(id_of(at(head, ["swap"]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert timer.x + timer.w <= swap.x
+        click(mut r, at(head, ["focus-timer"]))
+        assert r.screen.overlay.menu == .Some(FOCUS_MENU)
+        let panel: Vec<str> = ["root", FOCUS_MENU, "frame", "panel"]
+        expect_shown(r, at(panel, ["actions", "start"]))
+        click(mut r, at(panel, ["actions", "start"]))
+        assert r.screen.app.prefs.focus_state.is_running()
+    }
+}

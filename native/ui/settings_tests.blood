@@ -1,0 +1,440 @@
+namespace mint.ui
+
+// Settings drawn headless in the whole window and driven through the scene's input, with the
+// window's own helpers from `view_tests.blood` (`rig`, `send`, `press`, `at`).
+
+priv fn settings_page(more: [str]) -> Vec<str> {
+    at(["root", "main", "settings", "page", "center", "inner"], more)
+}
+
+/// A window with Settings open.
+priv fn settings_rig() -> Rig needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let r = rig()
+    press(mut r, ["root", "main", "sidebar", "settings"])
+    assert r.screen.local.settings_open
+    r
+}
+
+/// Presses the control at `path` and leaves what it asked for unrun.
+priv fn settings_tap(mut r: Rig, path: [str]) {
+    let id = id_of(path)
+    assert r.scene.rect_of(id) is .Some(_)
+    r.scene.input_with(mut r.screen, .Activate { id }, draw, on)
+    redraw(mut r)
+}
+
+priv fn settings_model(move id: str, move label: str, is_default: bool) -> mint.model.ModelOption {
+    mint.model.ModelOption { id, label, description: "", is_default: if is_default { .Some(true) } else { .None } }
+}
+
+/// The path of a palette's swatch: its group, then its row of six.
+priv fn settings_swatch(t: mint.model.ThemePref) -> Vec<str> {
+    if t == .System {
+        return settings_page(["appearance", "theme", "groups", "system", "theme-system"])
+    }
+    let picks = mint.model.ThemePref.palettes().filter({ p => p.is_dark_palette() == t.is_dark_palette() })
+    let i = picks.find_index({ p => p == t }) ?? 0
+    settings_page(["appearance", "theme", "groups", if t.is_dark_palette() { "dark" } else { "light" }, "r${i / 6}", "theme-${theme_key(t)}"])
+}
+
+/// What a screen reader reads for the text at `path`, as `Access.speak` reads it: ASCII, with
+/// any other byte as `?`.
+priv fn settings_text_of(r: Rig, path: [str]) -> str {
+    let said = r.scene.a11y.speak(id_of(path))
+    if said.ends_with(", text") { said[0..said.len() - 6].clone() } else { said }
+}
+
+/// `text` as `Access.speak` reads it.
+priv fn settings_said(text: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        out.push_char(std.text.Char(if b < 128u8 { b.to_u32() } else { 63u32 }))
+    }
+    out
+}
+
+priv fn settings_checked(r: Rig, path: [str]) -> bool {
+    r.scene.a11y.speak(id_of(path)).ends_with(", checked")
+}
+
+/// Steps the scene without marking it changed: the number of frames it presented.
+priv fn settings_presented(mut r: Rig) -> u64 {
+    let sh = ui.FakeShell {}
+    let _ = r.scene.step_with(r.screen, mut sh, ui.OutlineText {}, draw)
+    sh.presented
+}
+
+test "settings shows every section, tests the harness and saves a key typed into its masked field" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = settings_rig()
+        expect_shown(r, ["root", "main", "settings", "top", "back"])
+        for p in ["harness", "test", "claude-card", "tutor", "appearance-head", "appearance", "domains", "study", "shortcuts-head", "shortcuts"] {
+            expect_shown(r, settings_page([p.clone()]))
+        }
+        expect_shown(r, settings_page(["harness", "provider-claude"]))
+        expect_shown(r, settings_page(["harness", "provider-codex"]))
+        expect_shown(r, settings_page(["claude-card", "model", "row", "select"]))
+        expect_shown(r, settings_page(["claude-card", "key", "edit", "input"]))
+        assert !shows(r, settings_page(["codex-card"]))
+
+        send(mut r, .SetKeyDraft(unmask(r.screen.local.key_draft, "sk-ant-test")))
+        press(mut r, settings_page(["claude-card", "key", "edit", "save"]))
+        assert r.screen.app.has_key
+        assert r.screen.local.key_draft == ""
+        assert r.screen.app.toasts.any { t => t.text == mint.app.KEY_SAVED_MESSAGE }
+        press(mut r, settings_page(["claude-card", "key", "edit", "remove"]))
+        assert !r.screen.app.has_key
+
+        press(mut r, settings_page(["harness", "provider-demo"]))
+        assert r.screen.app.settings.provider == .Demo
+        assert !shows(r, settings_page(["claude-card"]))
+        press(mut r, settings_page(["test", "run"]))
+        assert r.screen.app.provider_check.clone().map({ move c => c.ok }) == .Some(true)
+        assert settings_text_of(r, settings_page(["test", "result"])).starts_with(settings_said("✓ "))
+
+        press(mut r, settings_page(["tutor", "tutor-coach"]))
+        assert r.screen.app.settings.tutor_style == .Coach
+        press(mut r, ["root", "main", "settings", "top", "back"])
+        assert !r.screen.local.settings_open
+    }
+}
+
+test "each harness shows its own model list, asked for once, and saves the model picked" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = settings_rig()
+        r.hold = true
+        // Claude's picker shows, so its list is wanted, once.
+        assert models_wanted(r.screen) == .Some(.Claude)
+        send(mut r, .SettingsView(.ListModels(.Claude)))
+        assert r.held.len() == 1
+        assert r.held[0] is .ListModels(.Claude)
+        assert models_wanted(r.screen).is_none()
+        assert models_loading(r.screen, .Claude)
+        assert settings_text_of(r, settings_page(["claude-card", "model", "row", "select", "value"])) == settings_said("Loading models…")
+
+        let claude: Vec<mint.model.ModelOption> = [settings_model("claude-opus-5-6", "Opus 5.6", true), settings_model("claude-sonnet-5-6", "Sonnet 5.6", false)]
+        app(mut r, .Models(.Listed { provider: .Claude, models: claude }))
+        assert settings_text_of(r, settings_page(["claude-card", "model", "row", "select", "value"])) == "Opus 5.6"
+        press(mut r, settings_page(["claude-card", "model", "row", "select"]))
+        expect_shown(r, settings_page(["claude-card", "model", "options", "o0"]))
+        expect_shown(r, settings_page(["claude-card", "model", "options", "o1"]))
+        assert !shows(r, settings_page(["claude-card", "model", "options", "o2"]))
+        press(mut r, settings_page(["claude-card", "model", "options", "o1"]))
+        assert r.screen.app.settings.claude_model == "claude-sonnet-5-6"
+        assert !shows(r, settings_page(["claude-card", "model", "options"]))
+        assert settings_text_of(r, settings_page(["claude-card", "model", "row", "select", "value"])) == "Sonnet 5.6"
+
+        // The harness default is saved as no choice at all.
+        press(mut r, settings_page(["claude-card", "model", "row", "select"]))
+        press(mut r, settings_page(["claude-card", "model", "options", "o0"]))
+        assert r.screen.app.settings.claude_model == ""
+
+        // An id of the learner's own.
+        press(mut r, settings_page(["claude-card", "model", "row", "select"]))
+        press(mut r, settings_page(["claude-card", "model", "options", "custom"]))
+        send(mut r, .SettingsView(.SetCustomDraft("claude-custom-1 ")))
+        press(mut r, settings_page(["claude-card", "model", "custom", "use"]))
+        assert r.screen.app.settings.claude_model == "claude-custom-1"
+        assert custom_model_draft(r.screen, .Claude) == .Some("claude-custom-1")
+
+        // Codex has a list of its own; Claude's choice stays.
+        press(mut r, settings_page(["harness", "provider-codex"]))
+        assert models_wanted(r.screen) == .Some(.Codex)
+        send(mut r, .SettingsView(.ListModels(.Codex)))
+        assert r.held.len() == 2
+        assert r.held[1] is .ListModels(.Codex)
+        app(mut r, .Models(.Listed { provider: .Codex, models: [settings_model("gpt-5.4-codex", "GPT-5.4 Codex", true)] }))
+        press(mut r, settings_page(["codex-card", "model", "row", "select"]))
+        expect_shown(r, settings_page(["codex-card", "model", "options", "o0"]))
+        assert !shows(r, settings_page(["codex-card", "model", "options", "o1"]))
+        assert r.screen.settings.models_open == .Some(.Codex)
+        press(mut r, settings_page(["codex-card", "model", "options", "o0"]))
+        assert r.screen.app.settings.codex_model == ""
+        assert r.screen.app.settings.claude_model == "claude-custom-1"
+
+        // Refresh asks again; a failed list says why.
+        press(mut r, settings_page(["codex-card", "model", "row", "refresh"]))
+        assert r.held.len() == 3
+        app(mut r, .Models(.ListFailed { provider: .Codex, message: "codex is not installed" }))
+        app(mut r, .Models(.Listed { provider: .Codex, models: [] }))
+        app(mut r, .Models(.ListFailed { provider: .Codex, message: "codex is not installed" }))
+        assert settings_text_of(r, settings_page(["codex-card", "model", "hint"])) == "Could not list models: codex is not installed"
+
+        // Demo has no model to pick and asks for none.
+        press(mut r, settings_page(["harness", "provider-demo"]))
+        assert models_wanted(r.screen).is_none()
+    }
+}
+
+test "a theme change repaints the window, and System follows macOS" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = settings_rig()
+        for t in mint.model.ThemePref.palettes() {
+            expect_shown(r, settings_swatch(t))
+        }
+        assert mint.model.ThemePref.palettes().len() == 14
+        assert settings_checked(r, settings_swatch(.Light))
+        // Nothing changed, nothing is painted; picking Nord paints the window in it.
+        assert settings_presented(mut r) == 0
+        r.scene.input_with(mut r.screen, .Activate { id: id_of(settings_swatch(.Nord)) }, draw, on)
+        assert r.screen.app.settings.theme == .Nord
+        assert frame_of(r.screen).look.bg == palette_of(.Nord).bg
+        assert settings_presented(mut r) == 1
+        assert settings_checked(r, settings_swatch(.Nord))
+        assert !settings_checked(r, settings_swatch(.Light))
+        assert settings_presented(mut r) == 0
+
+        press(mut r, settings_swatch(.System))
+        assert r.screen.app.settings.theme == .System
+        send(mut r, .SettingsView(.SystemDark(false)))
+        assert !frame_of(r.screen).look.dark
+        assert settings_text_of(r, settings_page(["appearance", "theme", "groups", "system", "status"])) == "Follows your system (currently Light)."
+        send(mut r, .SettingsView(.SystemDark(true)))
+        assert frame_of(r.screen).look.dark
+        assert settings_text_of(r, settings_page(["appearance", "theme", "groups", "system", "status"])) == "Follows your system (currently Dark)."
+        press(mut r, settings_swatch(.Sepia))
+        assert settings_text_of(r, settings_page(["appearance", "theme", "groups", "system", "status"])) == "Follows your system."
+    }
+}
+
+test "fonts, text size and reset to defaults" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = settings_rig()
+        assert r.screen.app.settings.appearance_is_default()
+        // Nothing to reset: the button is off.
+        settings_tap(mut r, settings_page(["appearance-head", "reset"]))
+        assert r.screen.app.settings.appearance_is_default()
+
+        press(mut r, settings_swatch(.Dusk))
+        press(mut r, settings_page(["appearance", "font", "r1", "font-${font_key(mint.model.FontId.all()[4])}"]))
+        press(mut r, settings_page(["appearance", "mono", "r0", "mono-font-fira-code"]))
+        press(mut r, settings_page(["appearance", "size", "tabs", "font-size-lg"]))
+        assert r.screen.app.settings.theme == .Dusk
+        assert r.screen.app.settings.font == mint.model.FontId.all()[4]
+        assert r.screen.app.settings.mono_font == .FiraCode
+        assert r.screen.app.settings.font_size == .Lg
+        assert !r.screen.app.settings.appearance_is_default()
+        // The sample is set at the text size.
+        let prose = r.scene.rect_of(id_of(settings_page(["appearance", "sample", "prose"]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        press(mut r, settings_page(["appearance", "size", "tabs", "font-size-sm"]))
+        let smaller = r.scene.rect_of(id_of(settings_page(["appearance", "sample", "prose"]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert smaller.h < prose.h
+
+        press(mut r, settings_page(["appearance-head", "reset"]))
+        assert r.screen.app.settings.appearance_is_default()
+        assert r.screen.app.settings.theme == .Light
+    }
+}
+
+test "a trusted domain is checked before it is added, and can be removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = settings_rig()
+        let n = r.screen.app.settings.trusted_domains.len()
+        assert n > 0
+        assert !shows(r, settings_page(["domains", "list"]))
+        assert r.scene.a11y.speak(id_of(settings_page(["domains", "head", "toggle"]))) == "Show $n domains, button"
+
+        send(mut r, .SettingsView(.SetDomainDraft("   ")))
+        send(mut r, .SettingsView(.AddDomain))
+        assert settings_text_of(r, settings_page(["domains", "error"])) == "Enter a domain like ocw.mit.edu."
+        send(mut r, .SettingsView(.SetDomainDraft("not a domain")))
+        assert !shows(r, settings_page(["domains", "error"]))
+        press(mut r, settings_page(["domains", "add", "add"]))
+        assert settings_text_of(r, settings_page(["domains", "error"])) == "Enter a domain like ocw.mit.edu."
+
+        let first = r.screen.app.settings.trusted_domains[0].clone()
+        send(mut r, .SettingsView(.SetDomainDraft("https://$first/some/page")))
+        press(mut r, settings_page(["domains", "add", "add"]))
+        assert settings_text_of(r, settings_page(["domains", "error"])) == "$first is already in the list."
+        assert r.screen.app.settings.trusted_domains.len() == n
+
+        send(mut r, .SettingsView(.SetDomainDraft("https://www.Example-Course.org/notes")))
+        press(mut r, settings_page(["domains", "add", "add"]))
+        assert !shows(r, settings_page(["domains", "error"]))
+        assert r.screen.settings.domain_draft == ""
+        assert r.screen.app.settings.trusted_domains.len() == n + 1
+        assert r.screen.app.settings.trusted_domains.contains("example-course.org")
+        // The list opens to show it, every chip fitting the card.
+        expect_shown(r, settings_page(["domains", "list"]))
+        let card = r.scene.rect_of(id_of(settings_page(["domains"]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let at_end = n
+        let chip_row = domain_chip_row(r, at_end)
+        let chip = r.scene.rect_of(id_of(settings_page(["domains", "list", "r$chip_row", "d$at_end"]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert chip.w > 0.0
+        assert chip.x + chip.w <= card.x + card.w - 20.0
+        press(mut r, settings_page(["domains", "list", "r$chip_row", "d$at_end", "remove"]))
+        assert r.screen.app.settings.trusted_domains.len() == n
+        assert !r.screen.app.settings.trusted_domains.contains("example-course.org")
+        press(mut r, settings_page(["domains", "head", "toggle"]))
+        assert !shows(r, settings_page(["domains", "list"]))
+    }
+}
+
+/// The row of chips domain `i` sits in.
+priv fn domain_chip_row(r: Rig, i: u64) -> u64 {
+    for row in 0..64u64 {
+        if shows(r, settings_page(["domains", "list", "r$row", "d$i"])) {
+            return row
+        }
+    }
+    999
+}
+
+test "check_domain cleans a domain and names a duplicate" {
+    assert check_domain("ArXiv.org/abs/1", ["mit.edu"]) == .Ok("arxiv.org")
+    assert check_domain("", ["mit.edu"]) == .Err("Enter a domain like ocw.mit.edu.")
+    assert check_domain("https://mit.edu", ["mit.edu"]) == .Err("mit.edu is already in the list.")
+}
+
+test "the import button sends ImportElectron, and is off without the desktop app" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = settings_rig()
+        r.screen.app.electron_dir = .None
+        redraw(mut r)
+        assert settings_text_of(r, settings_page(["study", "import-hint"])) == settings_said("The desktop mint app's data folder was not found.")
+        settings_tap(mut r, settings_page(["study", "import", "run"]))
+        assert !r.screen.app.importing_electron
+        assert !r.screen.app.outbox.any({ q => q is .Io(.ImportElectron(_)) })
+
+        r.screen.app.electron_dir = .Some("/electron/mint")
+        redraw(mut r)
+        settings_tap(mut r, settings_page(["study", "import", "run"]))
+        assert r.screen.app.importing_electron
+        assert r.screen.app.outbox.any({ q => q is .Io(.ImportElectron(source)) && source == "/electron/mint" })
+        assert settings_text_of(r, settings_page(["study", "import", "run", "label"])) == settings_said("Importing…")
+    }
+}
+
+test "study and data: where lessons show, the study depth and the data folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = settings_rig()
+        press(mut r, settings_page(["study", "lessons", "tabs", "lessons-in-tab"]))
+        assert r.screen.app.settings.lesson_view == .Tab
+        assert settings_text_of(r, settings_page(["study", "lessons-hint"])) == settings_said(lesson_view_hint(.Tab))
+        press(mut r, settings_page(["study", "depth", "tabs", "depth-thorough"]))
+        assert r.screen.app.settings.study_depth == .Thorough
+        assert settings_text_of(r, settings_page(["study", "depth-hint"])) == settings_said(depth_hint_text(.Thorough))
+        assert settings_text_of(r, settings_page(["study", "data", "path"])) == "/data"
+        press(mut r, settings_page(["study", "data", "open"]))
+        assert r.screen.settings.open_folder
+        send(mut r, .SettingsView(.FolderOpened))
+        assert !r.screen.settings.open_folder
+    }
+}
+
+test "the depth hint lists a lesson's steps and its checks" {
+    let quick = depth_hint_text(.Quick)
+    assert quick.contains(" A lesson is: Brief → Read → ")
+    assert quick.contains("→ Wrap up. A topic is mastered once it passes that check. An open lesson changes at once, keeping any step you have already opened.")
+    assert depth_hint_text(.Thorough).contains("passes those 3 checks.")
+    assert depth_hint_text(.Standard).contains("passes those 2 checks.")
+}
+
+test "the shortcuts list shows every group and binding" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = settings_rig()
+        let groups = mint.app.shortcut_groups()
+        assert !groups.is_empty()
+        for i in 0..groups.len() {
+            let g = settings_page(["shortcuts", "r${i / 2}", "g$i"])
+            assert settings_text_of(r, at(g, ["title", "text"])) == settings_said(groups[i].title)
+            for j in 0..groups[i].rows.len() {
+                assert settings_text_of(r, at(g, ["s$j", "label", "text"])) == settings_said(groups[i].rows[j].label)
+                assert settings_text_of(r, at(g, ["s$j", "keys", "text"])) == settings_said(groups[i].rows[j].keys)
+            }
+        }
+    }
+}
+
+test "Settings opens at a section with it at the top of the page" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        let r = Rig { screen: Screen.new(mint.app.State.new(now()), false, "/data"), hold: false, held: [], scene: ui.Scene.open<Msg>(16384, 1280.0, 800.0) }
+        drain(mut r)
+        send(mut r, .SettingsView(.OpenAt(.Appearance)))
+        assert r.screen.local.settings_open
+        assert r.screen.settings.scroll_to == .Some(.Appearance)
+        let page = id_of(["root", "main", "settings", "page"])
+        assert r.scene.eph.scroll_of(page) == 0.0
+        assert scroll_settings_to(mut r.scene, .Appearance, 0)
+        send(mut r, .SettingsView(.Scrolled))
+        assert r.screen.settings.scroll_to.is_none()
+        let view = r.scene.rect_of(page) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        let head = r.scene.rect_of(section_heading(.Appearance)) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert r.scene.eph.scroll_of(page) > 0.0
+        assert std.f32.abs(head.y + 24.0 - view.y - 16.0) < 1.0
+
+        // The shortcuts close the page: it scrolls as far as it goes.
+        assert scroll_settings_to(mut r.scene, .Shortcuts, 0)
+        redraw(mut r)
+        let shortcuts = r.scene.rect_of(section_heading(.Shortcuts)) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+        assert shortcuts.y >= view.y && shortcuts.y < view.y + view.h
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Screenshots, at the original's window size, to set beside the Electron app's `.shots`
+// ---------------------------------------------------------------------------------------------
+
+/// Draws Settings with the page scrolled so the item at `key` under the page's column is at the
+/// top (none: the top of the page), and saves it as `out/shots/<name>.png`.
+priv fn settings_shoot(mut s: Screen, name: str, key: str) needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<ShotWin, Msg>(.Scale1x)
+    r.set_idle_wait_ms(0)
+    fill_faces(mut r, face_fills(FONTS, s.app.settings.font, s.app.settings.mono_font))
+    fill_faces(mut r, preview_fills(FONTS))
+    for _ in 0..2 {
+        let _ = r.next(mut s, shot_shell, { _w, st, mut v => draw(st, mut v) }, update)
+    }
+    if !key.is_empty() {
+        let target = ui.key("root").child("main").child("settings").child("page").child("center").child("inner").child(key)
+        let .Some(ix) = r.find_slot(ShotWin.Main) else {
+            assert false
+            return
+        }
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lw) {
+            assert scroll_settings_page(mut lw.session.scene, target, 0.0, r.now_ns())
+            r.restore_slot(ix, move lw)
+        }
+        r.invalidate(ShotWin.Main)
+    }
+    for _ in 0..3 {
+        let _ = r.next(mut s, shot_shell, { _w, st, mut v => draw(st, mut v) }, update)
+    }
+    let path = "$SHOTS/$name.png"
+    let ok = false
+    let _ = r.with_window(ShotWin.Main, { mut sh => ok = sh.screenshot(path) })
+    r.close()
+    assert ok
+}
+
+test "every Settings section draws headless, in light and dark palettes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        let r = settings_rig()
+        r.screen.app.electron_dir = .Some("/Users/learner/Library/Application Support/mint")
+        app(mut r, .Models(.Listed { provider: .Claude, models: [settings_model("claude-opus-5-6", "Opus 5.6", true), settings_model("claude-sonnet-5-6", "Sonnet 5.6", false)] }))
+        send(mut r, .SettingsView(.ListModels(.Claude)))
+        settings_shoot(mut r.screen, "settings-harness", "")
+        send(mut r, .SettingsView(.ToggleModels(.Claude)))
+        settings_shoot(mut r.screen, "settings-models", "")
+        send(mut r, .SettingsView(.ToggleModels(.Claude)))
+        app(mut r, .SetTheme(.Nord))
+        app(mut r, .SetFont(mint.model.FontId.all()[3]))
+        app(mut r, .SetMonoFont(.JetbrainsMono))
+        app(mut r, .SetFontSize(.Lg))
+        settings_shoot(mut r.screen, "appearance-nord", "appearance")
+        app(mut r, .ResetAppearance)
+        settings_shoot(mut r.screen, "settings-appearance", "appearance-head")
+        send(mut r, .SettingsView(.ToggleDomains))
+        send(mut r, .SettingsView(.SetDomainDraft("arxiv.org")))
+        send(mut r, .SettingsView(.AddDomain))
+        settings_shoot(mut r.screen, "trusted", "domains-title")
+        settings_shoot(mut r.screen, "study-depth", "study-title")
+        settings_shoot(mut r.screen, "shortcuts", "shortcuts-head")
+        for t in [mint.model.ThemePref.Dusk, mint.model.ThemePref.Sepia] {
+            app(mut r, .SetTheme(t))
+            settings_shoot(mut r.screen, "settings-${std.text.lower(palette_label(t))}", "tutor-title")
+        }
+    }
+}

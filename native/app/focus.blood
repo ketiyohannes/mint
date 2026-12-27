@@ -1,22 +1,173 @@
 namespace mint.app
 
-// The focus timer, kept in `State.prefs` so it survives a restart. Owned by U11.
+// The focus timer (`FocusTimer.tsx`, `lib/focusTimer.ts`). The timer itself is a deadline kept in
+// `State.prefs.focus_state`, so it survives a restart; today's tally is `prefs.focus_today`. A
+// block ends on a `Tick`: the window loop starts the first one whenever a block runs and none is
+// due (so a block that ran on while mint was closed ends at start), and each tick schedules the next
+// at the countdown's next whole second. `update` cannot make a sound, so the ends it announces wait
+// in `FocusState.alerts` for the window loop to chime and notify.
 
-@derive(std.Eq, Copy)
+@derive(std.Eq)
 pub enum FocusMsg {
-    Start,
-    Pause,
+    /// Start focus, Start break, Pause or Resume: starts the phase, or pauses it while it runs.
+    Toggle,
+    /// Ends the phase now: the next one starts if this one was running.
+    Skip,
+    /// Back to an idle focus block, and a new cycle.
+    Reset,
+    /// The countdown's second changed, or its deadline came.
+    Tick,
+    /// The learner's time zone, seconds east of UTC, which decides when a day's tally starts.
+    Zone(i64),
 }
 
-@derive(std.Eq, Show, Copy)
-pub struct FocusState {}
+/// The end of a phase, as the window loop announces it.
+@derive(std.Eq, Show)
+pub struct FocusAlert {
+    /// "Focus block done" or "Break over": the notification's title.
+    pub title: str,
+    /// What the toast says.
+    pub body: str,
+    /// Whether to chime (Settings' "Chime when a block ends").
+    pub chime: bool,
+}
+
+@derive(std.Eq, Show)
+pub struct FocusState {
+    /// Seconds east of UTC, set by the window loop.
+    pub zone_offset: i64 = 0,
+    /// A `Tick` is scheduled.
+    pub ticking: bool = false,
+    /// Phase ends not yet announced, oldest first; see `take_focus_alerts`.
+    pub alerts: Vec<FocusAlert> = [],
+}
+
+/// A phase that ended this long before mint noticed ended while it was closed or asleep: no chime,
+/// no notification, and the next phase waits for the learner.
+pub const FOCUS_LATE_MILLIS: i64 = 60_000
+
+/// The time `update` reads, in epoch milliseconds.
+pub fn now_millis(s: State) -> i64 {
+    s.now.ns / 1_000_000
+}
 
 priv fn update_focus(mut s: State, move m: FocusMsg) {
-    let now = s.now.ns / 1_000_000
+    let now = now_millis(s)
     let spec = s.settings.focus
+    let timer = s.prefs.focus_state
     match move m {
-        .Start => s.prefs.focus_state = s.prefs.focus_state.start(spec, now),
-        .Pause => s.prefs.focus_state = s.prefs.focus_state.pause(spec, now),
+        .Toggle => {
+            let next = if timer.is_running() { timer.pause(spec, now) } else { timer.start(spec, now) }
+            set_focus(mut s, next)
+        },
+        .Skip => set_focus(mut s, timer.advance(spec, now, timer.is_running())),
+        .Reset => set_focus(mut s, mint.model.FocusState.idle()),
+        .Tick => {
+            s.focus.ticking = false
+            if timer.ends_at is .Some(end) && now >= end {
+                finish_phase(mut s, end, now)
+            }
+        },
+        .Zone(offset) => s.focus.zone_offset = offset,
     }
+    schedule_tick(mut s)
+}
+
+priv fn set_focus(mut s: State, next: mint.model.FocusState) {
+    if next != s.prefs.focus_state {
+        s.prefs.focus_state = next
+        s.prefs_changed()
+    }
+}
+
+/// While a phase runs and no tick is due, asks for one when the countdown's shown second changes
+/// (a few milliseconds after, so the clock has moved on when it draws).
+priv fn schedule_tick(mut s: State) {
+    let timer = s.prefs.focus_state
+    let .Some(end) = timer.ends_at else {
+        return
+    }
+    if s.focus.ticking {
+        return
+    }
+    s.focus.ticking = true
+    s.after(focus_tick_delay(end, now_millis(s)), .Focus(.Tick))
+}
+
+/// Milliseconds until the countdown to `end` shows its next second, at `now`.
+pub fn focus_tick_delay(end: i64, now: i64) -> i64 {
+    let left = end - now
+    if left <= 0 {
+        return 5
+    }
+    let part = left % 1000
+    (if part == 0 { 1000i64 } else { part }) + 5
+}
+
+/// Whether the window loop must start the ticks: a phase runs and no tick is due. True right after
+/// boot when a block was running at quit.
+pub fn State.focus_needs_tick(s: State) -> bool {
+    s.prefs.focus_state.is_running() && !s.focus.ticking
+}
+
+/// The phase that ran to `end` is over at `now` (`FocusHost`): count a focus block, move on, tell
+/// the learner. A late end only shows the toast and never starts the next phase on its own.
+priv fn finish_phase(mut s: State, end: i64, now: i64) {
+    let spec = s.settings.focus
+    let timer = s.prefs.focus_state
+    let late = now - end > FOCUS_LATE_MILLIS
+    if timer.phase == .Focus {
+        log_focus_block(mut s, spec.focus_minutes)
+    }
+    let next = timer.advance(spec, now, spec.auto_start && !late)
+    set_focus(mut s, next)
+    let text = focus_end_message(timer.phase, next, spec)
+    info(mut s, text)
+    if !late {
+        let title = if timer.phase == .Focus { "Focus block done" } else { "Break over" }
+        s.focus.alerts.push(FocusAlert { title, body: text, chime: spec.sound })
+    }
+}
+
+/// What the toast says when phase `ended` gives way to `next` (`endMessage`).
+pub fn focus_end_message(ended: mint.model.FocusPhase, next: mint.model.FocusState, spec: mint.model.FocusSpec) -> str {
+    let length = "${mint.model.phase_length(spec, next.phase) / 60_000}-minute"
+    if ended == .Focus {
+        if next.phase == .Long {
+            return "${spec.rounds} focus blocks done. Take a $length long break."
+        }
+        return "Focus block done. Take a $length break."
+    }
+    if next.ends_at.is_some() {
+        return "Break over. Focusing for ${spec.focus_minutes} minutes."
+    }
+    "Break over. Start the next focus block when you are ready."
+}
+
+/// The local date at `s.now`, `YYYY-MM-DD`, in the zone the window loop reported.
+pub fn State.focus_day(s: State) -> str {
+    std.time.format_date(std.time.at_offset(s.now, s.focus.zone_offset).date)
+}
+
+/// Today's tally: blocks and minutes focused since local midnight. A tally from another day counts
+/// as none, so the day rolls over without a write.
+pub fn State.focus_today(s: State) -> mint.model.FocusToday {
+    let day = s.focus_day()
+    if s.prefs.focus_today is .Some(t) && t.day == day {
+        return t.clone()
+    }
+    mint.model.FocusToday { day, blocks: 0, minutes: 0 }
+}
+
+/// Adds a finished focus block to today's tally (`logFocusBlock`).
+priv fn log_focus_block(mut s: State, minutes: u32) {
+    let today = s.focus_today()
+    s.prefs.focus_today = .Some(mint.model.FocusToday { day: today.day.clone(), blocks: today.blocks + 1, minutes: today.minutes + minutes })
     s.prefs_changed()
+}
+
+/// The phase ends to announce, oldest first. Only the window loop takes them: it chimes and posts
+/// the notifications.
+pub fn State.take_focus_alerts(mut s: State) -> Vec<FocusAlert> {
+    std.mem.replace(mut s.focus.alerts, [])
 }
