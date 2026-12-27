@@ -17,3 +17,4 @@ NSDictionary *mint_testhost_startup(void);
 int mint_testhost_measured_tree(pid_t *out, int cap);
 void mint_testhost_menu_plan(NSInteger pick);
 NSArray *mint_testhost_menus(void);
+NSDictionary *mint_testhost_guards(Class cls);

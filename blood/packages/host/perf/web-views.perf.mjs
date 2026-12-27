@@ -33,7 +33,7 @@ scenario({
   units: { base: 'MiB', first_view: 'MiB', second_view: 'MiB', third_view: 'MiB' },
   budget: { first_view: 40, second_view: 18, third_view: 18 },
   async run(t) {
-    const app = await t.launch({ args: ['stage', '', 'closed'] })
+    const app = await t.launch({ args: ['stage', '', '', 'closed'] })
     await app.waitFor('the stage', async () => (await app.nodes()).some((n) => n.name === 'One view'))
     // The Split layout has slots for the first two views, so the window's own drawing does not
     // change between readings; the third needs the Pair layout, which draws much the same.

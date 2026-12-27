@@ -21,7 +21,6 @@ static uint64_t g_dropped = 0;
 static int g_wake[2] = { -1, -1 };
 static bool g_woken = false;
 
-static double uptime_ms(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
 
 static bool open_wake(void) {
     if (g_wake[0] >= 0) return true;

@@ -15,7 +15,7 @@ const middle = (f) => ({ x: f.x + f.w / 2, y: f.y + f.h / 2 })
 // The stage with `file` from the fixtures, or `write` written, as tmp/doc.pdf in its home.
 function stage(t, { file = 'book.pdf', write } = {}) {
   return t.launch({
-    args: ['stage', 'tmp/doc.pdf'],
+    args: ['stage', '', 'tmp/doc.pdf'],
     prepare: (home) => {
       const to = path.join(home, 'tmp', 'doc.pdf')
       if (write !== undefined) fs.writeFileSync(to, write)
@@ -367,4 +367,27 @@ test(
     t.equal(await helpers(), [], 'no helper process is left')
   },
   { timeout: 240 }
+)
+
+test(
+  'the hang check leaves a page alone while its Web Inspector is open, and starts its clock again once it closes',
+  async (t) => {
+    const app = await t.launch({ args: ['stage'] })
+    const editor = await app.waitFor('the editor loaded', async () => (await app.slots()).slots.find((s) => s.view === 1 && s.loads >= 1 && !s.hidden))
+    await app.click({ x: editor.web.x + 60, y: editor.web.y + 20 })
+    await app.waitFor('the editor to have the keyboard', async () => (await app.windows()).windows.some((w) => w.blood && w.responder === 'MintWebView'))
+    await app.key('F12')
+    await app.waitFor('the inspector to open', async () => (await app.inspector(1)).shown)
+    // As a page stopped at a breakpoint would, the page answers nothing from here on.
+    await app.page(1, 'setTimeout(() => { for (;;) {} }, 10), 0')
+    await delay(14000)
+    t.equal([await reads(app, 'Ended'), (await app.inspector(1)).shown], ['0', true], 'stuck for 14 s with its inspector open, the page was not ended')
+    await app.key('F12')
+    await app.waitFor('the inspector to close', async () => !(await app.inspector(1)).shown)
+    const closed = Date.now()
+    await app.waitFor('the stuck page to be ended', async () => (await reads(app, 'Ended')) === '1', 30000)
+    const took = Date.now() - closed
+    t.ok(took >= 9000, 'once the inspector closed, the page was ended ' + took + ' ms later, a full hang check after it')
+  },
+  { timeout: 90 }
 )

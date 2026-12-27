@@ -524,6 +524,21 @@ static bool covers(Class cls) {
     return true;
 }
 
+// For a class that may be shown later, such as a WebKit window made only when asked for: which of
+// the guard's hooks on its ancestors still dispatch to the guard for it. It refuses nothing.
+NSDictionary *mint_testhost_guards(Class cls) {
+    NSMutableArray *open = [NSMutableArray array];
+    int checked = 0;
+    for (int i = 0; i < g_hook_n; i++) {
+        Class target = g_hooks[i].target;
+        if (class_isMetaClass(target) || !is_sub(cls, target)) continue;
+        if (target != cls && g_hooks[i].sel == @selector(initWithContentRect:styleMask:backing:defer:)) continue;
+        checked++;
+        if (!is_mine(class_getMethodImplementation(cls, g_hooks[i].sel))) [open addObject:@(sel_getName(g_hooks[i].sel))];
+    }
+    return @{ @"class": @(class_getName(cls)), @"checked": @(checked), @"unguarded": open, @"window": @(is_sub(cls, [NSWindow class])) };
+}
+
 uint64_t mint_testhost_token(void) {
     if (!g_refusal[0] && !atomic_load(&g_installed)) refuse("the guard did not install");
     if (!g_refusal[0] && !atomic_load(&g_watching)) refuse("the watchdog is not running");

@@ -2,6 +2,7 @@
 // through, so one descriptor wakes the window loop for all of them and order is kept across them.
 #pragma once
 #include <stdint.h>
+#include <time.h>
 #import <Foundation/Foundation.h>
 
 // The kinds live.blood reads in an event's head.
@@ -22,3 +23,5 @@ NSData *mint_events_utf8(NSString *s);
 static inline void queue_event(MintEvent *e) { mint_events_queue(e); }
 static inline MintEvent *event_of(uint64_t kind, uint64_t view) { return mint_events_new(kind, view); }
 static inline NSData *utf8(NSString *s) { return mint_events_utf8(s); }
+// Milliseconds on CLOCK_UPTIME_RAW, which stops while the Mac sleeps.
+static inline double uptime_ms(void) { return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e6; }
