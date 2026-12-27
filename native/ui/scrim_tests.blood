@@ -1,0 +1,91 @@
+namespace mint.ui
+
+// The dialog scrims drawn headless and read back: each must darken what lies under it as CSS's
+// `color-mix(in srgb, #000 36%, transparent)` does in the Electron app, which scales every
+// encoded channel by 0.64. The links dialog at (1200, 800) measures 157 in `.shots/links-dialog.png`.
+
+/// The encoded RGB of the pixel at `(x, y)` in the PNG at `path`.
+priv fn scrim_pixel(path: str, x: u64, y: u64) -> (i64, i64, i64) needs { std.sys.Fs } {
+    let .Ok(bytes) = try std.sys.Fs.read(path) else {
+        assert false
+        return (0, 0, 0)
+    }
+    let .Ok(img) = try image.decode(bytes.view_of(), image.Caps.default()) else {
+        assert false
+        return (0, 0, 0)
+    }
+    let i = (y * img.w.to_u64() + x) * 4
+    (img.pixels[i].to_i64(), img.pixels[i + 1].to_i64(), img.pixels[i + 2].to_i64())
+}
+
+/// Whether `dimmed` is `under` with 36% black mixed in sRGB, within `slack` per channel.
+priv fn scrim_dims(under: (i64, i64, i64), dimmed: (i64, i64, i64), slack: i64) -> bool {
+    (dimmed.0 - scrim_css(under.0)).abs() <= slack && (dimmed.1 - scrim_css(under.1)).abs() <= slack && (dimmed.2 - scrim_css(under.2)).abs() <= slack
+}
+
+/// An encoded channel with 36% black mixed in, as CSS rounds it.
+priv fn scrim_css(c: i64) -> i64 {
+    (c.to_f64() * 0.64 + 0.5).floor().to_i64()
+}
+
+/// The links dialog in `theme`, shot without and with it open; the pixel at `(x, y)` of each.
+priv fn scrim_links_pair(theme: mint.model.ThemePref, name: str, x: u64, y: u64) -> ((i64, i64, i64), (i64, i64, i64)) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process, ui.WindowHost } {
+    let r = rig()
+    r.screen.app.settings.theme = theme
+    app(mut r, .SetProvider(.Demo))
+    redraw(mut r)
+    let plain = shoot(mut r.screen, "$name-under")
+    send(mut r, Msg.Overlay(.OpenLinksDialog(true)))
+    let dimmed = shoot(mut r.screen, name)
+    provide { std.sys.SystemFs } { (scrim_pixel(plain, x, y), scrim_pixel(dimmed, x, y)) }
+}
+
+test "the links dialog's scrim is as dark as the original's in the light theme" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        let (under, dimmed) = scrim_links_pair(.Light, "scrim-light", 1200, 800)
+        assert under == (246, 246, 244)
+        // Electron's pixel, from `.shots/links-dialog.png`.
+        assert (dimmed.0 - 157).abs() <= 6 && (dimmed.1 - 157).abs() <= 6 && (dimmed.2 - 156).abs() <= 6
+        assert scrim_dims(under, dimmed, 1)
+    }
+}
+
+test "the links dialog's scrim is as dark as the original's in a dark palette" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        let (under, dimmed) = scrim_links_pair(.Nord, "scrim-nord", 1200, 800)
+        assert under == (36, 41, 51)
+        assert scrim_dims(under, dimmed, 1)
+    }
+}
+
+test "the large code card's scrim darkens the window as the original's does" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost } {
+        provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all(SHOTS)? }
+        put_folder()?
+        let r = rig()
+        let _ = planned_course(mut r)
+        app(mut r, .NewChat)
+        app(mut r, .Send("Give me a code exercise on eigenvectors."))
+        let place = expand_test_card(mut r, .Code { exercise: expand_test_exercise(), submission: .None })
+        let plain = expand_shoot(mut r.screen, "scrim-code-under")
+        send(mut r, Msg.Expand(.Open(place.clone())))
+        let dimmed = expand_shoot(mut r.screen, "scrim-code")
+        // The strip above the card, clear of the window's own buttons.
+        let (under, over) = provide { std.sys.SystemFs } { (scrim_pixel(plain, 700, 20), scrim_pixel(dimmed, 700, 20)) }
+        assert under != over
+        assert scrim_dims(under, over, 2)
+    }
+}
+
+test "the scrim's alpha is solved against the window's background" {
+    // A pure power curve would ask for 1 − 0.64^2.4 ≈ 0.66; the sRGB curve's linear toe asks for
+    // less near black, down to the CSS share itself.
+    let light = scrim_alpha(ui.Color.srgb(246, 246, 244, 1.0), 0.36)
+    assert light > 0.6 && light < 0.66
+    let dark = scrim_alpha(ui.Color.srgb(17, 17, 17, 1.0), 0.36)
+    assert dark > 0.36 && dark < light
+    assert scrim_alpha(ui.Color.srgb(0, 0, 0, 1.0), 0.36) == 0.36
+    assert scrim_color(look_for(.Light, false)).a == light
+}
