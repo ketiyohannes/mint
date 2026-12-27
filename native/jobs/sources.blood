@@ -1,3 +1,161 @@
 namespace mint.jobs
 
-// Trusted search and source proposal jobs. Owned by U4.
+// Trusted search: the model searches the class's trusted domains and proposes public sources;
+// the learner approves each one before it is imported.
+
+/// What the learner sees when the search found nothing code could use.
+pub const NO_PROPOSALS_MESSAGE: str = "No usable sources were found on your trusted domains. Try a different focus, or add domains in the Library."
+
+@derive(std.Json)
+priv struct ProposalOut {
+    title: str,
+    url: str,
+    kind: mint.model.ProposalKind,
+    why: str,
+    covers: str,
+}
+
+@derive(std.Json)
+priv struct ProposalsOut {
+    proposals: Vec<ProposalOut>,
+}
+
+/// A proposal after the code check, ready to be given an id and listed as `Proposed`.
+@derive(std.Eq, Show)
+pub struct FoundSource {
+    pub title: str,
+    /// The address as `URL.href` writes it.
+    pub url: str,
+    pub domain: str,
+    pub kind: mint.model.ProposalKind,
+    pub why: str,
+    pub covers: str,
+    /// Not on the class's trusted list: approving it adds the domain.
+    pub new_domain: bool,
+}
+
+priv fn proposals_schema() -> str {
+    let proposal = object_of([("title", string_type()), ("url", string_type()), ("kind", enum_of(["web", "youtube"])), ("why", string_type()), ("covers", string_type())])
+    object_of([("proposals", array_of(proposal))])
+}
+
+/// The search job. It reads no source text: it only needs to know the class and what the library
+/// already holds, and it may reach only the class's trusted domains.
+pub fn build_propose_sources(ctx: ClassContext, focus: str, existing_urls: Vec<str>) -> mint.agent.JobRequest {
+    let domains = ctx.meta.trusted_domains.clone()
+    let instructions = """
+        ${tutor([.Sources, .Wisdom])}
+
+        Your job now: find high-trust public sources the learner will actually study from, because they did not bring (enough) materials of their own. Only use these trusted domains: ${std.text.join(domains, ", ")}. YouTube is allowed for strong lectures or explainers from reputable channels.
+        Rules:
+        - Search the web, then propose 4 to 8 sources that together cover the mission at the right level. Prefer primary or canonical texts, university course notes, and well-known explainers.
+        - Every URL must be a real page you saw in search results or fetched. Never invent URLs. Use the canonical page URL (no tracking parameters).
+        - For YouTube use the watch URL (https://www.youtube.com/watch?v=...). kind is "youtube" for videos, otherwise "web".
+        - "why" says in one sentence why this source is trustworthy; "covers" says what part of the mission it covers.
+        """
+    let focus_line = if focus.trim().is_empty() { "" } else { "Focus for this search: ${focus}\n" }
+    let existing: Vec<str> = []
+    for u in existing_urls {
+        if !u.is_empty() { existing.push(u.clone()) }
+    }
+    let existing_line = if existing.is_empty() { "" } else { "Already in the library (do not repeat): ${std.text.join(existing, ", ")}\n" }
+    let prompt = "${describe_class(ctx, false, false)}\n\n${focus_line}${existing_line}Propose the sources now."
+    mint.agent.JobRequest {
+        purpose: "propose-sources",
+        system: system_blocks(instructions.trim_end(), no_sources(), prompt),
+        prompt: prompt.clone(),
+        schema: .Some(proposals_schema()),
+        effort: .Medium,
+        web: .Some(mint.agent.WebAccess { allowed_domains: domains }),
+        max_turns: .Some(24),
+        demo: demo_source_proposals(ctx),
+    }
+}
+
+/// The proposals with the code check: only real http(s) addresses, each once and none the class
+/// already has (`seen`), the kind told by the address, and texts cut to size. An address off the
+/// `allowed` list is kept but marked `new_domain`. None left fails `Unusable`.
+pub fn decode_source_proposals(text: str, seen: Vec<str>, allowed: Vec<str>) -> Vec<FoundSource> fails { JobError } {
+    let out = parse<ProposalsOut>(text)?
+    let known = seen.clone()
+    let found: Vec<FoundSource> = []
+    for p in out.proposals {
+        let .Ok(u) = try mint.sources.parse_url(p.url.trim()) else { continue }
+        if u.scheme != "http" && u.scheme != "https" { continue }
+        let href = u.href()
+        if known.contains(href) { continue }
+        known.push(href.clone())
+        let title = take_chars(p.title.trim(), 200)
+        found.push(FoundSource {
+            title: if title.is_empty() { u.host_text() } else { title },
+            url: href.clone(),
+            domain: mint.sources.domain_of(href),
+            kind: if mint.sources.parse_youtube_id(href).is_some() { .Youtube } else { .Web },
+            why: take_chars(p.why.trim(), 400),
+            covers: take_chars(p.covers.trim(), 400),
+            new_domain: !mint.sources.is_domain_allowed(href, allowed),
+        })
+    }
+    if found.is_empty() {
+        fail unusable(NO_PROPOSALS_MESSAGE)
+    }
+    found
+}
+
+/// `encodeURIComponent`: every byte but letters, digits and `-_.!~*'()` percent-encoded.
+priv fn uri_component(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '!' || b == '~' || b == '*' || b == '\'' || b == '(' || b == ')'
+        if plain {
+            out.push_byte(b)
+        } else {
+            out.push("%")
+            out.push_byte("0123456789ABCDEF".byte((b >> 4).to_u64()))
+            out.push_byte("0123456789ABCDEF".byte((b & 15).to_u64()))
+        }
+    }
+    out
+}
+
+/// White space runs as one underscore, as a Wikipedia address writes a title.
+priv fn underscored(s: str) -> str {
+    let out = ""
+    let gap = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_space_byte(b) {
+            gap = true
+        } else {
+            if gap && !out.is_empty() { out.push("_") }
+            gap = false
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// The Demo answer: the class topic's Wikipedia and Britannica pages.
+priv fn demo_source_proposals(ctx: ClassContext) -> str {
+    let topic = if ctx.meta.mission.topic.is_empty() { ctx.meta.title.clone() } else { ctx.meta.mission.topic.clone() }
+    let out = ProposalsOut {
+        proposals: [
+            ProposalOut {
+                title: "$topic (Wikipedia)",
+                url: "https://en.wikipedia.org/wiki/${uri_component(underscored(topic.trim()))}",
+                kind: .Web,
+                why: "Community-reviewed encyclopedia article with references to primary sources.",
+                covers: "Definitions, history and the core ideas at an introductory level.",
+            },
+            ProposalOut {
+                title: "$topic (Britannica)",
+                url: "https://www.britannica.com/search?query=${uri_component(topic)}",
+                kind: .Web,
+                why: "Edited reference work written by subject experts.",
+                covers: "A second, independent overview to compare against.",
+            },
+        ],
+    }
+    std.json.encode(out)
+}
