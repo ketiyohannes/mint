@@ -834,9 +834,11 @@ int32_t mint_text_mount(uint64_t handle, uint32_t slot, uint32_t flags, float fo
         [tv.textStorage addAttributes:tv.typingAttributes range:all];
         tv.textContainerInset = NSMakeSize(inset_x, inset_y);
         tv.textContainer.lineFragmentPadding = (flags & FLAG_FRAMELESS) ? 2.0 : 5.0;
-        tv.automaticQuoteSubstitutionEnabled = !code;
-        tv.automaticDashSubstitutionEnabled = !code;
-        tv.automaticTextReplacementEnabled = !code;
+        // Typed text stays as typed, as in the original's textareas: `print("x")` in the chat stays
+        // code. Only notes (noteview_darwin.m) curl quotes, as Tiptap's Typography does there.
+        tv.automaticQuoteSubstitutionEnabled = NO;
+        tv.automaticDashSubstitutionEnabled = NO;
+        tv.automaticTextReplacementEnabled = NO;
         tv.automaticSpellingCorrectionEnabled = NO;
         tv.continuousSpellCheckingEnabled = !code;
         tv.smartInsertDeleteEnabled = !code;
@@ -1035,6 +1037,18 @@ int32_t mint_text_compose(uint64_t handle, uint32_t slot, const uint8_t *marked,
         [tv insertText:string_of(commit, nc) replacementRange:NSMakeRange(NSNotFound, 0)];
         [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.005]];
         return was && !tv.hasMarkedText ? 1 : 0;
+    }
+}
+
+// Runs AppKit's text checking over the whole view now, as it runs on its own once typing pauses:
+// the automatic substitutions the view has on (quotes, dashes, replacements) are applied here.
+// 1 done, -1 no view.
+int32_t mint_text_check(uint64_t handle, uint32_t slot) {
+    @autoreleasepool {
+        MintTextView *tv = view_in(handle, slot);
+        if (!tv) return -1;
+        [tv checkTextInDocument:nil];
+        return 1;
     }
 }
 
