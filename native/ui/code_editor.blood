@@ -7,7 +7,12 @@ namespace mint.ui
 // bracket at the caret with its match, closes brackets and quotes as they are typed (typing the
 // closer steps over it, Backspace between a pair takes both, Enter between them opens an indented
 // line), and Cmd+F opens a find bar (Cmd+G, Shift+Cmd+G for the next and previous match; Escape
-// closes it before the owner gets an Escape). The view does all of that in `textview_darwin.m`.
+// closes it before the owner gets an Escape). Selecting text marks its other matches. Blocks fold
+// from a marker in a second gutter (Cmd+Alt+[ and ] on the caret's lines, Ctrl+Alt+[ and ] for all),
+// and a completion list offers the language's words and the names the code defines as a name is
+// typed (Ctrl+Space before one), snippets with fields Tab moves through. The view does all of that
+// in `textview_darwin.m`; where folds are and what to offer come from here (`code_folds`,
+// `code_completions`, `code_quiet`), sent with the colours after each change.
 //
 // Public API:
 //   code_editor(mut v, s.text, f, CodeEditorSpec { key, language, .. }, w) -> f32 draws it and
@@ -71,4 +76,930 @@ pub fn code_editor(mut v: ui.View<Msg>, t: TextLocal, f: Frame, e: CodeEditorSpe
     let min_h = code_lines_height(e.min_lines)
     let max_h = code_lines_height(std.num.max(e.min_lines, e.max_lines))
     text_box(mut v, t, f, spec, w, min_h, max_h)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Folding and completion: what each language gives the editor, as the original's grammars do.
+// The view (`textview_darwin.m`) draws the fold markers, hides folded code and runs the completion
+// list; these say where the folds are, what to offer and where to stay quiet.
+// ---------------------------------------------------------------------------------------------
+
+/// One completion the editor offers, as CodeMirror's `Completion`: `kind` picks its icon
+/// (`function`, `class`, `keyword`..), `detail` is the note after the label, and `apply`, when set,
+/// is a snippet typed in place of the label: `${name}` fields, a tab for one indent step.
+@derive(std.Eq, Show)
+pub struct CodeCompletion {
+    pub label: str,
+    pub kind: str = "",
+    pub detail: str = "",
+    pub apply: str = "",
+}
+
+/// Byte kinds `code_editor_byte_kinds` gives.
+priv const CODE_EDITOR_CODE: u8 = 0
+priv const CODE_EDITOR_STR: u8 = 1
+priv const CODE_EDITOR_COMMENT: u8 = 2
+priv const CODE_EDITOR_NONE: u64 = 0xffffffffffffffff
+
+/// What each byte of `code` is, from its colour runs: code, string or comment. A line break is code.
+priv fn code_editor_byte_kinds(code: str, language: str) -> Vec<u8> {
+    let kinds: Vec<u8> = Vec.with_capacity<u8>(code.len())
+    for _ in 0..code.len() {
+        kinds.push(CODE_EDITOR_CODE)
+    }
+    let rows = highlight_lines(code, language)
+    let base: u64 = 0
+    let row: u64 = 0
+    for line in code.split("\n") {
+        if row < rows.len() {
+            for sp in rows[row] {
+                let k = if sp.tok == .Str { CODE_EDITOR_STR } else if sp.tok == .Comment { CODE_EDITOR_COMMENT } else { CODE_EDITOR_CODE }
+                if k != CODE_EDITOR_CODE {
+                    for i in sp.start..std.num.min(sp.end, line.len()) {
+                        kinds[base + i] = k
+                    }
+                }
+            }
+        }
+        base += line.len() + 1
+        row += 1
+    }
+    kinds
+}
+
+/// The UTF-16 offset of each byte offset of `code`, and of its end: the view counts as AppKit does.
+priv fn code_editor_utf16(code: str) -> Vec<u64> {
+    let at: Vec<u64> = Vec.with_capacity<u64>(code.len() + 1)
+    let u: u64 = 0
+    for c in code.chars() {
+        let cp: u32 = c
+        let bytes: u64 = if cp < 0x80 { 1 } else if cp < 0x800 { 2 } else if cp < 0x10000 { 3 } else { 4 }
+        for _ in 0..bytes {
+            at.push(u)
+        }
+        u += if cp >= 0x10000 { 2 } else { 1 }
+    }
+    at.push(u)
+    at
+}
+
+/// The brackets whose blocks fold, as the original's grammars mark them (`foldNodeProp`): blocks,
+/// object and array literals, Rust's argument lists. Python's indented bodies fold as well. The
+/// languages the original colours with a stream mode have no folds.
+priv fn code_editor_fold_openers(language: str) -> str {
+    if language == "python" { return "[{" }
+    if language == "javascript" || language == "typescript" { return "{[" }
+    if language == "rust" { return "{(" }
+    if language == "c" || language == "cpp" || language == "java" || language == "go" { return "{" }
+    ""
+}
+
+priv fn code_editor_has(set: str, b: u8) -> bool {
+    for i in 0..set.len() {
+        if set.byte(i) == b {
+            return true
+        }
+    }
+    false
+}
+
+priv fn code_editor_opener_of(b: u8) -> u8 {
+    if b == '}' { '{' } else if b == ']' { '[' } else if b == ')' { '(' } else { 0 }
+}
+
+/// The line holding byte `pos`, from the lines' start offsets.
+priv fn code_editor_line_at(starts: [u64], pos: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = starts.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if starts[mid] <= pos { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Lines of `code` for the scanners: where each starts and ends (its line break), in bytes.
+priv struct CodeEditorLines {
+    starts: Vec<u64>,
+    ends: Vec<u64>,
+}
+
+priv fn code_editor_lines(code: str) -> CodeEditorLines {
+    let out = CodeEditorLines { starts: [0], ends: [] }
+    for i in 0..code.len() {
+        if code.byte(i) == '\n' {
+            out.ends.push(i)
+            out.starts.push(i + 1)
+        }
+    }
+    out.ends.push(code.len())
+    out
+}
+
+/// The folds found so far, one per line, kept as CodeMirror keeps them: the outermost fold that
+/// starts on the line and ends after it.
+priv struct CodeEditorFolds {
+    from: Vec<u64>,
+    to: Vec<u64>,
+}
+
+priv fn code_editor_offer(mut f: CodeEditorFolds, lines: CodeEditorLines, line: u64, from: u64, to: u64) {
+    if to > lines.ends[line] && from >= lines.starts[line] && from <= lines.ends[line] && from < f.from[line] {
+        f.from[line] = from
+        f.to[line] = to
+    }
+}
+
+/// The ranges a code editor can fold, (from, to) in UTF-16 units, one at most per line, in line
+/// order. Folding hides `from..to`: from after a bracket to its closer, from a Python header's colon
+/// to the end of its body, the inside of a block comment, a long string after its first line.
+pub fn code_folds(code: str, language: str) -> Vec<(u64, u64)> {
+    let openers = code_editor_fold_openers(language)
+    if openers.is_empty() || code.len() > MAX_HIGHLIGHT {
+        return []
+    }
+    let kinds = code_editor_byte_kinds(code, language)
+    let lines = code_editor_lines(code)
+    let n = lines.starts.len()
+    let f = CodeEditorFolds { from: [], to: [] }
+    for _ in 0..n {
+        f.from.push(CODE_EDITOR_NONE)
+        f.to.push(0)
+    }
+    code_editor_bracket_folds(code, kinds, openers, lines, mut f)
+    if language == "python" {
+        code_editor_body_folds(code, kinds, lines, mut f)
+        code_editor_long_string_folds(code, kinds, lines, mut f)
+    } else {
+        code_editor_comment_folds(code, kinds, lines, mut f)
+    }
+    let u = code_editor_utf16(code)
+    let out: Vec<(u64, u64)> = []
+    for i in 0..n {
+        if f.from[i] != CODE_EDITOR_NONE {
+            out.push((u[f.from[i]], u[f.to[i]]))
+        }
+    }
+    out
+}
+
+/// Blocks between brackets: from after the opener to the closer. An opener never closed folds to
+/// the end, as the original's grammar folds an unfinished block.
+priv fn code_editor_bracket_folds(code: str, kinds: [u8], openers: str, lines: CodeEditorLines, mut f: CodeEditorFolds) {
+    let open_at: Vec<u64> = []
+    let open_line: Vec<u64> = []
+    let top: u64 = 0
+    let line: u64 = 0
+    for i in 0..code.len() {
+        let b = code.byte(i)
+        if b == '\n' {
+            line += 1
+            continue
+        }
+        if kinds[i] != CODE_EDITOR_CODE {
+            continue
+        }
+        if code_editor_has(openers, b) {
+            if top < open_at.len() {
+                open_at[top] = i + 1
+                open_line[top] = line
+            } else {
+                open_at.push(i + 1)
+                open_line.push(line)
+            }
+            top += 1
+        } else if code_editor_has(openers, code_editor_opener_of(b)) && top > 0 {
+            top -= 1
+            code_editor_offer(mut f, lines, open_line[top], open_at[top], i)
+        }
+    }
+    while top > 0 {
+        top -= 1
+        code_editor_offer(mut f, lines, open_line[top], open_at[top], code.len())
+    }
+}
+
+/// Block comments over several lines fold inside their `/*` and `*/`.
+priv fn code_editor_comment_folds(code: str, kinds: [u8], lines: CodeEditorLines, mut f: CodeEditorFolds) {
+    let i: u64 = 0
+    while i + 1 < code.len() {
+        let starts_comment = code.byte(i) == '/' && code.byte(i + 1) == '*' && kinds[i] == CODE_EDITOR_COMMENT && (i == 0 || kinds[i - 1] != CODE_EDITOR_COMMENT)
+        if !starts_comment {
+            i += 1
+            continue
+        }
+        let close = code.find_from("*/", i + 2) catch { NotFound { .. } => code.len() }
+        if close < code.len() {
+            code_editor_offer(mut f, lines, code_editor_line_at(lines.starts.view_of(), i), i + 2, close)
+        }
+        i = close + 2
+    }
+}
+
+/// Columns of indent before a line's first character, a tab as four.
+priv fn code_editor_indent(code: str, lines: CodeEditorLines, line: u64) -> u64 {
+    let cols: u64 = 0
+    for i in lines.starts[line]..lines.ends[line] {
+        let b = code.byte(i)
+        if b == ' ' {
+            cols += 1
+        } else if b == '\t' {
+            cols += 4 - cols % 4
+        } else {
+            break
+        }
+    }
+    cols
+}
+
+/// The last byte of code on a line, past spaces and a comment; `CODE_EDITOR_NONE` for none.
+priv fn code_editor_last_code(code: str, kinds: [u8], lines: CodeEditorLines, line: u64) -> u64 {
+    let i = lines.ends[line]
+    while i > lines.starts[line] {
+        i -= 1
+        let b = code.byte(i)
+        if kinds[i] == CODE_EDITOR_CODE && b != ' ' && b != '\t' && b != '\r' {
+            return i
+        }
+    }
+    CODE_EDITOR_NONE
+}
+
+/// The first byte on a line that is not a space, or `CODE_EDITOR_NONE` on a blank line.
+priv fn code_editor_first_char(code: str, lines: CodeEditorLines, line: u64) -> u64 {
+    for i in lines.starts[line]..lines.ends[line] {
+        let b = code.byte(i)
+        if b != ' ' && b != '\t' && b != '\r' {
+            return i
+        }
+    }
+    CODE_EDITOR_NONE
+}
+
+/// Python's bodies: a line that ends in a colon, then the lines indented under it. The fold runs
+/// from after the colon to the end of the body's last line. Blank and comment lines do not end a
+/// body, nor do the inner lines of a long string.
+priv fn code_editor_body_folds(code: str, kinds: [u8], lines: CodeEditorLines, mut f: CodeEditorFolds) {
+    let n = lines.starts.len()
+    for i in 0..n {
+        let colon = code_editor_last_code(code, kinds, lines, i)
+        if colon == CODE_EDITOR_NONE || code.byte(colon) != ':' {
+            continue
+        }
+        let indent = code_editor_indent(code, lines, i)
+        let last = CODE_EDITOR_NONE
+        for j in (i + 1)..n {
+            let first = code_editor_first_char(code, lines, j)
+            if first == CODE_EDITOR_NONE || kinds[first] == CODE_EDITOR_COMMENT {
+                continue
+            }
+            let in_string = kinds[first] == CODE_EDITOR_STR && lines.starts[j] >= 2 && kinds[lines.starts[j] - 2] == CODE_EDITOR_STR
+            if code_editor_indent(code, lines, j) <= indent && !in_string {
+                break
+            }
+            last = j
+        }
+        if last != CODE_EDITOR_NONE {
+            code_editor_offer(mut f, lines, i, colon + 1, lines.ends[last])
+        }
+    }
+}
+
+/// Python's long strings over several lines fold from the end of their first line to their end.
+priv fn code_editor_long_string_folds(code: str, kinds: [u8], lines: CodeEditorLines, mut f: CodeEditorFolds) {
+    let i: u64 = 0
+    while i + 2 < code.len() {
+        let b = code.byte(i)
+        let triple = (b == '"' || b == '\'') && kinds[i] == CODE_EDITOR_STR && code.byte(i + 1) == b && code.byte(i + 2) == b
+        if !triple {
+            i += 1
+            continue
+        }
+        let quotes = if b == '"' { "\"\"\"" } else { "'''" }
+        let close = code.find_from(quotes, i + 3) catch { NotFound { .. } => code.len() }
+        let end = std.num.min(close + 3, code.len())
+        let line = code_editor_line_at(lines.starts.view_of(), i)
+        code_editor_offer(mut f, lines, line, lines.ends[line], end)
+        i = end
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Completion
+// ---------------------------------------------------------------------------------------------
+
+/// Whether the original completes this language from its grammar (Python, JavaScript, TypeScript,
+/// Go): those offer the names the code defines and stay quiet in strings, comments and after a dot.
+/// The others offer a fixed word list anywhere, or nothing.
+pub fn code_grammar_completes(language: str) -> bool {
+    language == "python" || language == "javascript" || language == "typescript" || language == "go"
+}
+
+/// Words before which a name is being defined, where the original offers nothing.
+pub fn code_definition_words(language: str) -> str {
+    if language == "javascript" { return "let const var function class" }
+    if language == "typescript" { return "let const var function class interface type enum namespace" }
+    if language == "go" { return "func type var const package" }
+    ""
+}
+
+/// Where completion stays closed: the strings and comments of a language completed from its
+/// grammar, (from, to) in UTF-16 units.
+pub fn code_quiet(code: str, language: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if !code_grammar_completes(language) || code.len() > MAX_HIGHLIGHT {
+        return out
+    }
+    let kinds = code_editor_byte_kinds(code, language)
+    let u = code_editor_utf16(code)
+    let i: u64 = 0
+    while i < code.len() {
+        if kinds[i] == CODE_EDITOR_CODE {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < code.len() && kinds[i] != CODE_EDITOR_CODE {
+            i += 1
+        }
+        out.push((u[start], u[i]))
+    }
+    out
+}
+
+/// What the editor offers for `code`: the names it defines, then the language's own words.
+pub fn code_completions(code: str, language: str) -> Vec<CodeCompletion> {
+    let out = code_local_names(code, language)
+    code_editor_add(mut out, code_global_completions(language))
+    out
+}
+
+priv fn code_editor_words(kind: str, words: str) -> Vec<CodeCompletion> {
+    let out: Vec<CodeCompletion> = []
+    for w in words.split(" ") {
+        if !w.is_empty() {
+            out.push(CodeCompletion { label: w.clone(), kind: kind.clone() })
+        }
+    }
+    out
+}
+
+priv fn code_editor_add(mut out: Vec<CodeCompletion>, move more: Vec<CodeCompletion>) {
+    for c in move more {
+        out.push(c)
+    }
+}
+
+priv fn code_editor_snippet(label: str, detail: str, apply: str) -> CodeCompletion {
+    CodeCompletion { label: label.clone(), kind: "keyword", detail: detail.clone(), apply: apply.clone() }
+}
+
+/// The words a language's support offers wherever it is typed (`globalCompletion`, the snippets and
+/// keywords of `lang-javascript` and `lang-go`, the legacy modes' `autocomplete` lists).
+pub fn code_global_completions(language: str) -> Vec<CodeCompletion> {
+    let out: Vec<CodeCompletion> = []
+    if language == "python" {
+        code_editor_add(mut out, code_editor_words("constant", "__annotations__ __builtins__ __debug__ __doc__ __import__ __name__ __loader__ __package__ __spec__ False None True"))
+        code_editor_add(mut out, code_editor_words("type", "ArithmeticError AssertionError AttributeError BaseException BlockingIOError BrokenPipeError BufferError BytesWarning ChildProcessError ConnectionAbortedError ConnectionError ConnectionRefusedError ConnectionResetError DeprecationWarning EOFError Ellipsis EncodingWarning EnvironmentError Exception FileExistsError FileNotFoundError FloatingPointError FutureWarning GeneratorExit IOError ImportError ImportWarning IndentationError IndexError InterruptedError IsADirectoryError KeyError KeyboardInterrupt LookupError MemoryError ModuleNotFoundError NameError NotADirectoryError NotImplemented NotImplementedError OSError OverflowError PendingDeprecationWarning PermissionError ProcessLookupError RecursionError ReferenceError ResourceWarning RuntimeError RuntimeWarning StopAsyncIteration StopIteration SyntaxError SyntaxWarning SystemError SystemExit TabError TimeoutError TypeError UnboundLocalError UnicodeDecodeError UnicodeEncodeError UnicodeError UnicodeTranslateError UnicodeWarning UserWarning ValueError Warning ZeroDivisionError"))
+        code_editor_add(mut out, code_editor_words("class", "bool bytearray bytes classmethod complex float frozenset int list map memoryview object range set staticmethod str super tuple type"))
+        code_editor_add(mut out, code_editor_words("function", "abs aiter all anext any ascii bin breakpoint callable chr compile delattr dict dir divmod enumerate eval exec exit filter format getattr globals hasattr hash help hex id input isinstance issubclass iter len license locals max min next oct open ord pow print property quit repr reversed round setattr slice sorted sum vars zip"))
+        out.push(code_editor_snippet("def", "function", "def $${name}($${params}):\n\t$${}"))
+        out.push(code_editor_snippet("for", "loop", "for $${name} in $${collection}:\n\t$${}"))
+        out.push(code_editor_snippet("while", "loop", "while $${}:\n\t$${}"))
+        out.push(code_editor_snippet("try", "/ except block", "try:\n\t$${}\nexcept $${error}:\n\t$${}"))
+        out.push(code_editor_snippet("if", "block", "if $${}:\n\t\n"))
+        out.push(code_editor_snippet("if", "/ else block", "if $${}:\n\t$${}\nelse:\n\t$${}"))
+        out.push(code_editor_snippet("class", "definition", "class $${name}:\n\tdef __init__(self, $${params}):\n\t\t\t$${}"))
+        out.push(code_editor_snippet("import", "statement", "import $${module}"))
+        out.push(code_editor_snippet("from", "import", "from $${module} import $${names}"))
+        return out
+    }
+    if language == "javascript" || language == "typescript" {
+        out.push(code_editor_snippet("function", "definition", "function $${name}($${params}) {\n\t$${}\n}"))
+        out.push(code_editor_snippet("for", "loop", "for (let $${index} = 0; $${index} < $${bound}; $${index}++) {\n\t$${}\n}"))
+        out.push(code_editor_snippet("for", "of loop", "for (let $${name} of $${collection}) {\n\t$${}\n}"))
+        out.push(code_editor_snippet("do", "loop", "do {\n\t$${}\n} while ($${})"))
+        out.push(code_editor_snippet("while", "loop", "while ($${}) {\n\t$${}\n}"))
+        out.push(code_editor_snippet("try", "/ catch block", "try {\n\t$${}\n} catch ($${error}) {\n\t$${}\n}"))
+        out.push(code_editor_snippet("if", "block", "if ($${}) {\n\t$${}\n}"))
+        out.push(code_editor_snippet("if", "/ else block", "if ($${}) {\n\t$${}\n} else {\n\t$${}\n}"))
+        out.push(code_editor_snippet("class", "definition", "class $${name} {\n\tconstructor($${params}) {\n\t\t$${}\n\t}\n}"))
+        out.push(code_editor_snippet("import", "named", "import {$${names}} from \"$${module}\"\n$${}"))
+        out.push(code_editor_snippet("import", "default", "import $${name} from \"$${module}\"\n$${}"))
+        if language == "typescript" {
+            out.push(code_editor_snippet("interface", "definition", "interface $${name} {\n\t$${}\n}"))
+            out.push(code_editor_snippet("type", "definition", "type $${name} = $${type}"))
+            out.push(code_editor_snippet("enum", "definition", "enum $${name} {\n\t$${}\n}"))
+        }
+        code_editor_add(mut out, code_editor_words("keyword", "break case const continue default delete export extends false finally in instanceof let new return static super switch this throw true typeof var yield"))
+        if language == "typescript" {
+            code_editor_add(mut out, code_editor_words("keyword", "declare implements private protected public"))
+        }
+        return out
+    }
+    if language == "go" {
+        out.push(code_editor_snippet("func", "declaration", "func $${name}($${params}) $${type} {\n\t$${}\n}"))
+        out.push(code_editor_snippet("func", "method declaration", "func ($${receiver}) $${name}($${params}) $${type} {\n\t$${}\n}"))
+        out.push(code_editor_snippet("var", "declaration", "var $${name} = $${value}"))
+        out.push(code_editor_snippet("type", "declaration", "type $${name} $${type}"))
+        out.push(code_editor_snippet("const", "declaration", "const $${name} = $${value}"))
+        out.push(code_editor_snippet("type", "alias declaration", "type $${name} = $${type}"))
+        out.push(code_editor_snippet("for", "loop", "for $${init}; $${test}; $${update} {\n\t$${}\n}"))
+        out.push(code_editor_snippet("for", "range", "for $${i} := range $${value} {\n\t$${}\n}"))
+        out.push(code_editor_snippet("select", "statement", "select {\n\t$${}\n}"))
+        out.push(code_editor_snippet("case", "", "case $${}:\n$${}"))
+        out.push(code_editor_snippet("switch", "statement", "switch $${} {\n\t$${}\n}"))
+        out.push(code_editor_snippet("switch", "type statement", "switch $${}.($${type}) {\n\t$${}\n}"))
+        out.push(code_editor_snippet("if", "block", "if $${} {\n\t$${}\n}"))
+        out.push(code_editor_snippet("if", "/ else block", "if $${} {\n\t$${}\n} else {\n\t$${}\n}"))
+        out.push(code_editor_snippet("import", "declaration", "import $${name} \"$${module}\"\n$${}"))
+        code_editor_add(mut out, code_editor_words("keyword", "interface struct chan map package go return break continue goto fallthrough else defer range true false nil"))
+        return out
+    }
+    if language == "csharp" {
+        return code_editor_words("", "abstract as async await base break case catch checked class const continue default delegate do else enum event explicit extern finally fixed for foreach goto if implicit in init interface internal is lock namespace new operator out override params private protected public readonly record ref required return sealed sizeof stackalloc static struct switch this throw try typeof unchecked unsafe using virtual void volatile while add alias ascending descending dynamic from get global group into join let orderby partial remove select set value var yield Action Boolean Byte Char DateTime DateTimeOffset Decimal Double Func Guid Int16 Int32 Int64 Object SByte Single String Task TimeSpan UInt16 UInt32 UInt64 bool byte char decimal double short int long object sbyte float string ushort uint ulong true false null")
+    }
+    if language == "kotlin" {
+        return code_editor_words("", "package as typealias class interface this super val operator var fun for is in This throw return annotation break continue object if else while do try when !in !is as? file import where by get set abstract enum open inner override private public internal protected catch finally out final vararg reified dynamic companion constructor init sealed field property receiver param sparam lateinit data inline noinline tailrec external crossinline const infix suspend actual expect setparam Boolean Byte Character CharSequence Class ClassLoader Cloneable Comparable Compiler Double Exception Float Integer Long Math Number Object Package Pair Process Runtime Runnable SecurityManager Short StackTraceElement StrictMath String StringBuffer System Thread ThreadGroup ThreadLocal Throwable Triple Void Annotation Any BooleanArray ByteArray Char CharArray DeprecationLevel DoubleArray Enum FloatArray Function Int IntArray Lazy LazyThreadSafetyMode LongArray Nothing ShortArray Unit true false null this")
+    }
+    if language == "shell" {
+        return code_editor_words("", "true false if then do else elif while until for in esac fi fin fil done exit set unset export function ab awk bash beep cat cc cd chown chmod chroot clear cp curl cut diff echo find gawk gcc get git grep hg kill killall ln ls make mkdir openssl mv nc nl node npm ping ps restart rm rmdir sed service sh shopt shred source sort sleep ssh start stop su sudo svn tee telnet top touch vi vim wall wc wget who write yes zsh")
+    }
+    if language == "ruby" {
+        return code_editor_words("", "alias and BEGIN begin break case class def defined? do else elsif END end ensure false for if in module next not or redo rescue retry return self super then true undef unless until when while yield nil raise throw catch fail loop callcc caller lambda proc public protected private require load require_relative extend autoload __END__ __FILE__ __LINE__ __dir__")
+    }
+    if language == "r" {
+        return code_editor_words("", "NULL NA Inf NaN NA_integer_ NA_real_ NA_complex_ NA_character_ TRUE FALSE list quote bquote eval return call parse deparse if else repeat while function for in next break")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// The names code defines, as each language's `localCompletionSource` gathers them
+// ---------------------------------------------------------------------------------------------
+
+/// A token of code for the name scanners: an identifier, one punctuation character, or "\n".
+/// Strings and comments are left out.
+priv fn code_editor_tokens(code: str, kinds: [u8], dollar: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < code.len() {
+        let b = code.byte(i)
+        if kinds[i] != CODE_EDITOR_CODE || b == ' ' || b == '\t' || b == '\r' {
+            i += 1
+            continue
+        }
+        if b == '\n' {
+            out.push("\n")
+            i += 1
+            continue
+        }
+        if code_editor_word_byte(b, dollar) {
+            let start = i
+            while i < code.len() && kinds[i] == CODE_EDITOR_CODE && code_editor_word_byte(code.byte(i), dollar) {
+                i += 1
+            }
+            out.push(code[start..i].clone())
+            continue
+        }
+        out.push(code[i..i + 1].clone())
+        i += 1
+    }
+    out
+}
+
+priv fn code_editor_word_byte(b: u8, dollar: bool) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80 || (dollar && b == '$')
+}
+
+/// Whether a token is a name: it starts with a letter, an underscore (or `$`), and is no keyword.
+priv fn code_editor_is_name(t: str, keywords: Vec<str>) -> bool {
+    if t.is_empty() {
+        return false
+    }
+    let b = t.byte(0)
+    let starts = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' || b >= 0x80
+    starts && !keywords.contains(t)
+}
+
+priv fn code_editor_tok(toks: [str], i: u64) -> str {
+    if i < toks.len() { toks[i].clone() } else { "" }
+}
+
+/// The names `code` defines, each with the kind its icon shows. Python, JavaScript, TypeScript and
+/// Go only, as in the original; every name the code defines, wherever the caret is.
+pub fn code_local_names(code: str, language: str) -> Vec<CodeCompletion> {
+    if !code_grammar_completes(language) || code.len() > MAX_HIGHLIGHT {
+        return []
+    }
+    let kinds = code_editor_byte_kinds(code, language)
+    let out: Vec<CodeCompletion> = []
+    if language == "python" {
+        code_editor_python_names(code_editor_tokens(code, kinds.view_of(), false).view_of(), mut out)
+    } else if language == "go" {
+        code_editor_go_names(code_editor_tokens(code, kinds.view_of(), false).view_of(), mut out)
+    } else {
+        code_editor_js_names(code_editor_tokens(code, kinds.view_of(), true).view_of(), language == "typescript", mut out)
+    }
+    out
+}
+
+priv fn code_editor_def(mut out: Vec<CodeCompletion>, name: str, kind: str) {
+    let c = CodeCompletion { label: name.clone(), kind: kind.clone() }
+    if !out.contains(c) {
+        out.push(c)
+    }
+}
+
+/// The index of the bracket closing the one at `open`, or the end.
+priv fn code_editor_close_of(toks: [str], open: u64) -> u64 {
+    let depth: u64 = 0
+    let i = open
+    while i < toks.len() {
+        let t = toks[i].clone()
+        if t == "(" || t == "[" || t == "{" {
+            depth += 1
+        } else if t == ")" || t == "]" || t == "}" {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    toks.len()
+}
+
+priv fn code_editor_python_keywords() -> Vec<str> {
+    "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield".split(" ")
+}
+
+/// Python: functions and classes, assignment targets, loop variables, imports and parameters.
+priv fn code_editor_python_names(toks: [str], mut out: Vec<CodeCompletion>) {
+    let kw = code_editor_python_keywords()
+    let depth: u64 = 0
+    // Whether the next token starts a statement: after a line break or `;` outside brackets.
+    let start = true
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i].clone()
+        let at_start = start && depth == 0
+        start = false
+        if t == "\n" {
+            start = depth == 0
+        } else if t == ";" && depth == 0 {
+            start = true
+        } else if t == "(" || t == "[" || t == "{" {
+            depth += 1
+        } else if (t == ")" || t == "]" || t == "}") && depth > 0 {
+            depth -= 1
+        } else if (t == "def" || t == "class") && code_editor_is_name(code_editor_tok(toks, i + 1), kw) {
+            code_editor_def(mut out, toks[i + 1], if t == "def" { "function" } else { "class" })
+            if t == "def" && code_editor_tok(toks, i + 2) == "(" {
+                code_editor_python_params(toks, i + 2, code_editor_close_of(toks, i + 2), kw, mut out)
+            }
+        } else if t == "lambda" {
+            let j = i + 1
+            while j < toks.len() && toks[j] != ":" && toks[j] != "\n" {
+                j += 1
+            }
+            code_editor_python_params(toks, i, j, kw, mut out)
+        } else if t == "for" && at_start {
+            let j = i + 1
+            while j < toks.len() && toks[j] != "in" && toks[j] != "\n" {
+                if code_editor_is_name(toks[j], kw) {
+                    code_editor_def(mut out, toks[j], "variable")
+                }
+                j += 1
+            }
+        } else if t == "import" {
+            let from = at_start || (i > 0 && code_editor_python_from(toks, i))
+            if from || at_start {
+                let kind = if at_start { "namespace" } else { "variable" }
+                let j = i + 1
+                while j < toks.len() && toks[j] != "\n" && toks[j] != ";" {
+                    let next = code_editor_tok(toks, j + 1)
+                    if code_editor_is_name(toks[j], kw) && next != "as" {
+                        code_editor_def(mut out, toks[j], kind)
+                    }
+                    j += 1
+                }
+            }
+        } else if at_start && code_editor_is_name(t, kw) {
+            code_editor_python_targets(toks, i, kw, mut out)
+        }
+        i += 1
+    }
+}
+
+/// Whether the `import` at `i` ends a `from module import` statement.
+priv fn code_editor_python_from(toks: [str], i: u64) -> bool {
+    let j = i
+    while j > 0 {
+        j -= 1
+        if toks[j] == "\n" {
+            return false
+        }
+        if toks[j] == "from" {
+            return true
+        }
+    }
+    false
+}
+
+/// An assignment's targets: names separated by commas from the statement's start up to `=` or `:`.
+priv fn code_editor_python_targets(toks: [str], at: u64, kw: Vec<str>, mut out: Vec<CodeCompletion>) {
+    let names: Vec<str> = []
+    let i = at
+    while i < toks.len() && code_editor_is_name(toks[i], kw) {
+        names.push(toks[i].clone())
+        if code_editor_tok(toks, i + 1) != "," {
+            break
+        }
+        i += 2
+    }
+    let after = code_editor_tok(toks, i + 1)
+    let assign = after == "=" && code_editor_tok(toks, i + 2) != "="
+    if assign || after == ":" {
+        for n in names {
+            code_editor_def(mut out, n, "variable")
+        }
+    }
+}
+
+/// Parameters between `open` and `close`: names after the opener or a comma, not after `*`, `**`
+/// or `=`, and not annotations.
+priv fn code_editor_python_params(toks: [str], open: u64, close: u64, kw: Vec<str>, mut out: Vec<CodeCompletion>) {
+    let depth: u64 = 0
+    for j in (open + 1)..std.num.min(close, toks.len()) {
+        let t = toks[j].clone()
+        if t == "(" || t == "[" || t == "{" {
+            depth += 1
+        } else if t == ")" || t == "]" || t == "}" {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && code_editor_is_name(t, kw) {
+            let prev = toks[j - 1].clone()
+            if j - 1 == open || prev == "," {
+                code_editor_def(mut out, t, "variable")
+            }
+        }
+    }
+}
+
+priv fn code_editor_js_keywords() -> Vec<str> {
+    "break case catch class const continue debugger default delete do else export extends false finally for function if import in instanceof let new null return super switch this throw true try typeof var void while with yield async await of static get set as from type interface enum namespace undefined".split(" ")
+}
+
+/// JavaScript and TypeScript: declarations (`let`, `const`, `var`, destructuring included),
+/// functions and their parameters, arrow parameters, classes, imports, `catch` bindings, and in
+/// TypeScript types, interfaces, enums and namespaces.
+priv fn code_editor_js_names(toks: [str], typescript: bool, mut out: Vec<CodeCompletion>) {
+    let kw = code_editor_js_keywords()
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i].clone()
+        let next = code_editor_tok(toks, i + 1)
+        if t == "let" || t == "const" || t == "var" {
+            code_editor_js_declarators(toks, i + 1, kw, mut out)
+        } else if t == "function" {
+            let j = if next == "*" { i + 2 } else { i + 1 }
+            if code_editor_is_name(code_editor_tok(toks, j), kw) {
+                code_editor_def(mut out, toks[j], "function")
+                j += 1
+            }
+            if code_editor_tok(toks, j) == "(" {
+                code_editor_js_pattern(toks, j, code_editor_close_of(toks, j), kw, mut out)
+            }
+        } else if t == "class" && code_editor_is_name(next, kw) {
+            code_editor_def(mut out, next, "class")
+        } else if t == "catch" && next == "(" {
+            code_editor_js_pattern(toks, i + 1, code_editor_close_of(toks, i + 1), kw, mut out)
+        } else if t == "import" {
+            code_editor_js_imports(toks, i + 1, kw, mut out)
+        } else if t == "=" && next == ">" && i > 0 {
+            let prev = toks[i - 1].clone()
+            if code_editor_is_name(prev, kw) {
+                code_editor_def(mut out, prev, "variable")
+            } else if prev == ")" {
+                let open = code_editor_open_of(toks, i - 1)
+                code_editor_js_pattern(toks, open, i - 1, kw, mut out)
+            }
+        } else if typescript && code_editor_is_name(next, kw) && (t == "type" || t == "interface" || t == "enum" || t == "namespace") {
+            let kind = if t == "enum" { "constant" } else if t == "namespace" { "namespace" } else { "type" }
+            code_editor_def(mut out, next, kind)
+        }
+        i += 1
+    }
+}
+
+/// The index of the bracket opening the one at `close`, or 0.
+priv fn code_editor_open_of(toks: [str], close: u64) -> u64 {
+    let depth: u64 = 0
+    let i = close + 1
+    while i > 0 {
+        i -= 1
+        let t = toks[i].clone()
+        if t == ")" || t == "]" || t == "}" {
+            depth += 1
+        } else if t == "(" || t == "[" || t == "{" {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+    }
+    0
+}
+
+/// The bindings of a pattern or parameter list between brackets `open` and `close`: names after
+/// an opener, a comma, `...` or a key's colon, leaving out keys and defaults' values.
+priv fn code_editor_js_pattern(toks: [str], open: u64, close: u64, kw: Vec<str>, mut out: Vec<CodeCompletion>) {
+    // The bracket each depth is inside, and whether a default's value is being read there; `d`
+    // is the depth now, entries past it are left from brackets already closed.
+    let brackets: Vec<str> = [toks[open].clone()]
+    let in_value: Vec<bool> = [false]
+    let d: u64 = 0
+    for j in (open + 1)..std.num.min(close, toks.len()) {
+        let t = toks[j].clone()
+        if t == "(" || t == "[" || t == "{" {
+            let value = in_value[d]
+            d += 1
+            if d < brackets.len() {
+                brackets[d] = t.clone()
+                in_value[d] = value
+            } else {
+                brackets.push(t.clone())
+                in_value.push(value)
+            }
+            continue
+        }
+        if t == ")" || t == "]" || t == "}" {
+            if d > 0 {
+                d -= 1
+            }
+            continue
+        }
+        if t == "," {
+            in_value[d] = false
+            continue
+        }
+        if t == "=" {
+            in_value[d] = true
+            continue
+        }
+        if in_value[d] || !code_editor_is_name(t, kw) {
+            continue
+        }
+        let prev = toks[j - 1].clone()
+        let next = code_editor_tok(toks, j + 1)
+        let key = brackets[d] == "{" && next == ":"
+        let typed = prev == ":" && brackets[d] != "{"
+        let bound = prev == "(" || prev == "[" || prev == "{" || prev == "," || prev == "." || (prev == ":" && brackets[d] == "{")
+        if bound && !key && !typed {
+            code_editor_def(mut out, t, "variable")
+        }
+    }
+}
+
+/// The declarators after `let`, `const` or `var` at `at`: names or patterns, each up to its `=`.
+priv fn code_editor_js_declarators(toks: [str], at: u64, kw: Vec<str>, mut out: Vec<CodeCompletion>) {
+    let i = at
+    loop {
+        let t = code_editor_tok(toks, i)
+        if t == "{" || t == "[" {
+            let close = code_editor_close_of(toks, i)
+            code_editor_js_pattern(toks, i, close, kw, mut out)
+            i = close + 1
+        } else if code_editor_is_name(t, kw) {
+            code_editor_def(mut out, t, "variable")
+            i += 1
+        } else {
+            return
+        }
+        // Past the initial value to the next declarator, or the statement's end.
+        let depth: u64 = 0
+        loop {
+            let s = code_editor_tok(toks, i)
+            if s.is_empty() || ((s == ";" || s == "\n" || s == ")") && depth == 0) {
+                return
+            }
+            if s == "(" || s == "[" || s == "{" {
+                depth += 1
+            } else if (s == ")" || s == "]" || s == "}") && depth > 0 {
+                depth -= 1
+            } else if s == "," && depth == 0 {
+                i += 1
+                break
+            } else if (s == "of" || s == "in") && depth == 0 {
+                return
+            }
+            i += 1
+        }
+    }
+}
+
+/// An import's bindings: the default name, `* as name`, and the names in braces (or their `as`).
+priv fn code_editor_js_imports(toks: [str], at: u64, kw: Vec<str>, mut out: Vec<CodeCompletion>) {
+    let i = at
+    while i < toks.len() && toks[i] != "from" && toks[i] != "\n" && toks[i] != ";" {
+        let t = toks[i].clone()
+        let next = code_editor_tok(toks, i + 1)
+        if code_editor_is_name(t, kw) && next != "as" {
+            code_editor_def(mut out, t, "variable")
+        }
+        if t == "as" && code_editor_is_name(next, kw) {
+            code_editor_def(mut out, next, "variable")
+            i += 1
+        }
+        i += 1
+    }
+}
+
+priv fn code_editor_go_keywords() -> Vec<str> {
+    "break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var true false nil".split(" ")
+}
+
+/// Go: functions, parameters and receivers, `var`, `const` and `type` declarations (their lists
+/// too) and named imports. Short declarations (`:=`) are not gathered, as in the original.
+priv fn code_editor_go_names(toks: [str], mut out: Vec<CodeCompletion>) {
+    let kw = code_editor_go_keywords()
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i].clone()
+        if t == "func" {
+            let j = i + 1
+            // The receiver, the name, the parameters and the results, up to the body.
+            while j < toks.len() && toks[j] != "{" && toks[j] != "\n" {
+                if toks[j] == "(" {
+                    let close = code_editor_close_of(toks, j)
+                    code_editor_go_params(toks, j, close, kw, mut out)
+                    j = close
+                } else if code_editor_is_name(toks[j], kw) && code_editor_tok(toks, j + 1) == "(" && toks[j - 1] != "." {
+                    code_editor_def(mut out, toks[j], "function")
+                }
+                j += 1
+            }
+            i = j
+            continue
+        }
+        if t == "var" || t == "const" || t == "type" || t == "import" {
+            let kind = if t == "var" { "var" } else if t == "type" { "type" } else { "constant" }
+            if code_editor_tok(toks, i + 1) == "(" {
+                let close = code_editor_close_of(toks, i + 1)
+                let line_start = true
+                for j in (i + 2)..std.num.min(close, toks.len()) {
+                    if toks[j] == "\n" || toks[j] == ";" {
+                        line_start = true
+                        continue
+                    }
+                    if line_start {
+                        code_editor_go_spec(toks, j, kind, t == "import", kw, mut out)
+                    }
+                    line_start = false
+                }
+                i = close
+            } else {
+                code_editor_go_spec(toks, i + 1, kind, t == "import", kw, mut out)
+            }
+        }
+        i += 1
+    }
+}
+
+/// One spec of a declaration: the names before its type or `=`; an import only when it has one.
+priv fn code_editor_go_spec(toks: [str], at: u64, kind: str, import: bool, kw: Vec<str>, mut out: Vec<CodeCompletion>) {
+    if import {
+        if code_editor_is_name(code_editor_tok(toks, at), kw) {
+            code_editor_def(mut out, toks[at], kind)
+        }
+        return
+    }
+    let i = at
+    while i < toks.len() && code_editor_is_name(toks[i], kw) {
+        code_editor_def(mut out, toks[i], kind)
+        if code_editor_tok(toks, i + 1) != "," {
+            return
+        }
+        i += 2
+    }
+}
+
+/// Parameters between brackets: the names that come before a type (`a, b int`).
+priv fn code_editor_go_params(toks: [str], open: u64, close: u64, kw: Vec<str>, mut out: Vec<CodeCompletion>) {
+    let depth: u64 = 0
+    for j in (open + 1)..std.num.min(close, toks.len()) {
+        let t = toks[j].clone()
+        if t == "(" || t == "[" || t == "{" {
+            depth += 1
+        } else if t == ")" || t == "]" || t == "}" {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && code_editor_is_name(t, kw) {
+            let prev = toks[j - 1].clone()
+            let next = code_editor_tok(toks, j + 1)
+            let named = next == "," || code_editor_is_name(next, kw) || next == "*" || next == "[" || next == "." || next == "..."
+            if (j - 1 == open || prev == ",") && named && next != "." {
+                code_editor_def(mut out, t, "var")
+            }
+        }
+    }
 }

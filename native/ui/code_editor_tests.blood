@@ -158,7 +158,7 @@ test "the gutter numbers every line and marks the caret's, and prose has none" {
         let g: [u64] = std.slice.new<u64>(3, 0u64)
         // An empty editor has one line.
         assert TextHost.gutter(handle, slot, mut g) == 1
-        assert g[0] == 1 && g[1] == 1 && g[2].to_f32() == CODE_GUTTER_MIN
+        assert g[0] == 1 && g[1] == 1 && g[2].to_f32() == CODE_GUTTER_MIN + CODE_FOLD_GUTTER
         code_editor_type(handle, "a = 1\nb = 2\nc = 3\n")
         assert TextHost.gutter(handle, slot, mut g) == 1
         // Three lines and the empty one after the last newline, the caret on it.
@@ -169,7 +169,7 @@ test "the gutter numbers every line and marks the caret's, and prose has none" {
         // Ten lines and more: the gutter widens for two digits.
         code_editor_type(handle, "d\ne\nf\ng\nh\ni\nj")
         assert TextHost.gutter(handle, slot, mut g) == 1
-        assert g[0] == 10 && g[2].to_f32() > CODE_GUTTER_MIN
+        assert g[0] == 10 && g[2].to_f32() > CODE_GUTTER_MIN + CODE_FOLD_GUTTER
         assert TextHost.gutter(handle, CODE_EDITOR_PROSE_SLOT, mut g) == 0
         provide { std.sys.SystemFs } { std.sys.Fs.make_dir_all("out/shots")? }
         let _ = code_editor_turn(mut s, handle)
@@ -311,6 +311,334 @@ test "prose boxes keep quotes and dashes as typed, as a textarea does" {
         assert read_view(handle, CODE_EDITOR_PROSE_SLOT) == .Some("print(\"a\") -- it's 'b' ")
         let _ = code_editor_turn(mut s, handle)
         assert text_value(s.text, CODE_EDITOR_PROSE_KEY) == "print(\"a\") -- it's 'b' "
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "Python folds a body from its colon to its last line, and literals and long strings inside" {
+    let code = "def f(x):\n    y = [\n        1,\n    ]\n\n    return y\nprint(f(1))\n"
+    // `def f(x):` from after the colon to the end of `    return y`; the list from after `[` to `]`.
+    assert code_folds(code, "python") == [(9, 50), (19, 35)]
+    // A long string folds after its first line; a body on its header's line does not fold.
+    assert code_folds("s = \"\"\"one\ntwo\"\"\"\nif x: y\n", "python") == [(10, 17)]
+    // A colon in a comment makes no header.
+    assert code_folds("x = 1  # note:\n    y\n", "python") == []
+}
+
+test "brace languages fold blocks to their closer and block comments inside, stream modes not at all" {
+    let js = "function f(a) {\n  return [\n    a,\n  ]\n}\n/* one\n two */\n"
+    assert code_folds(js, "javascript") == [(15, 38), (26, 36), (42, 52)]
+    // The outermost block that starts on a line folds; one never closed folds to the end.
+    assert code_folds("f({\n  a: 1\n})\nif (x) {\n  y\n", "javascript") == [(3, 11), (22, 27)]
+    assert code_folds("int main() {\n  return 0;\n}\n", "c") == [(12, 25)]
+    assert code_folds("int a[] = {\n1};\n", "c") == [(11, 13)]
+    assert code_folds("def f\n  1\nend\n", "ruby") == []
+    assert code_folds("a {\n}\n", "plain") == []
+    // Brackets in strings and comments do not count.
+    assert code_folds("s = \"{\"\n// {\nx\n", "javascript") == []
+}
+
+test "fold ranges are in UTF-16 units, as the view counts" {
+    // "é" is two bytes and one unit; "😀" four bytes and two units.
+    assert code_folds("é = {\n😀\n}\n", "javascript") == [(5, 9)]
+}
+
+test "completion stays quiet in strings and comments where the original completes from a grammar" {
+    assert code_quiet("x = 'ab' # c\ny", "python") == [(4, 8), (9, 12)]
+    assert code_quiet("x = 'ab'", "ruby") == []
+    assert code_grammar_completes("go") && !code_grammar_completes("rust")
+    assert code_definition_words("typescript").contains("interface")
+    assert code_definition_words("python").is_empty()
+}
+
+priv fn code_editor_labels(cs: Vec<CodeCompletion>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in cs {
+        out.push("${c.label}:${c.kind}")
+    }
+    out
+}
+
+test "Python's names: functions, classes, targets, loop variables, imports and parameters" {
+    let code = "import os, numpy as np\nfrom math import pi, tau as t\nclass Point:\n    def move(self, dx, *rest, dy=0, **kw):\n        total, count = 0, 0\n        for i, j in pairs:\n            print(i)\n    label: str = 'p'\nf = lambda a, b: a\nx == 1\nx.y = 2\n"
+    assert code_editor_labels(code_local_names(code, "python")) == [
+        "os:namespace", "np:namespace", "pi:variable", "t:variable", "Point:class", "move:function", "self:variable",
+        "dx:variable", "dy:variable", "total:variable", "count:variable", "i:variable", "j:variable", "label:variable",
+        "f:variable", "a:variable", "b:variable",
+    ]
+}
+
+test "JavaScript's, TypeScript's and Go's names" {
+    let js = "import React, { useState as useS, useRef } from 'react'\nconst { a, b: c } = obj, [d] = arr\nlet n = f(1, 2)\nfunction go(x, { y }, ...rest) {}\nclass Box {}\nconst add = (p, q = 1) => p + q\nitems.map(v => v)\ntry {} catch (err) {}\nfor (const k of keys) {}\n"
+    assert code_editor_labels(code_local_names(js, "javascript")) == [
+        "React:variable", "useS:variable", "useRef:variable", "a:variable", "c:variable", "d:variable", "n:variable",
+        "go:function", "x:variable", "y:variable", "rest:variable", "Box:class", "add:variable", "p:variable", "q:variable",
+        "v:variable", "err:variable", "k:variable",
+    ]
+    let ts = "type Id = string\ninterface Shape {}\nenum Color { Red }\nfunction area(s: Shape): number {}\n"
+    assert code_editor_labels(code_local_names(ts, "typescript")) == ["Id:type", "Shape:type", "Color:constant", "area:function", "s:variable"]
+    let go = "import f \"fmt\"\nvar (\n    a, b int\n    c = 1\n)\nconst Pi = 3.14\ntype Point struct{}\nfunc (p *Point) Move(dx, dy int) (ok bool) {\n    n := 1\n}\n"
+    assert code_editor_labels(code_local_names(go, "go")) == [
+        "f:constant", "a:var", "b:var", "c:var", "Pi:constant", "Point:type", "p:var", "Move:function", "dx:var", "dy:var", "ok:var",
+    ]
+    assert code_local_names("x = 1", "ruby").is_empty()
+}
+
+test "each language offers the words its support offers in the original" {
+    let py = code_global_completions("python")
+    assert py.contains(CodeCompletion { label: "print", kind: "function" })
+    assert py.contains(CodeCompletion { label: "def", kind: "keyword", detail: "function", apply: "def $${name}($${params}):\n\t$${}" })
+    assert code_global_completions("typescript").contains(CodeCompletion { label: "implements", kind: "keyword" })
+    assert !code_global_completions("javascript").contains(CodeCompletion { label: "implements", kind: "keyword" })
+    assert code_global_completions("shell").contains(CodeCompletion { label: "grep" })
+    assert code_global_completions("rust").is_empty() && code_global_completions("plain").is_empty()
+    // The names come first, then the words.
+    let all = code_completions("value = 1", "python")
+    assert all[0] == CodeCompletion { label: "value", kind: "variable" } && all.len() == py.len() + 1
+}
+
+/// The completion list's entries (label, then detail) and the picked one, or `None` while it is closed.
+priv fn code_editor_list(handle: u64) -> Option<(Vec<str>, u64)> needs { TextHost, std.mem.Arena } {
+    let buf: [u8] = std.slice.new<u8>(65536, 0u8)
+    let len: u64 = 0
+    let picked: u64 = 0
+    if TextHost.completions(handle, mint.platform.SLOT_CODE_EDITOR, mut buf, mut len, mut picked) != 1 {
+        return .None
+    }
+    .Some((std.text.from_utf8_lossy(buf[0u64..len]).split("\n"), picked))
+}
+
+/// Puts the caret at the end and starts a new line, with a turn of the window loop after.
+priv fn code_editor_new_line(mut s: Screen, handle: u64) needs { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+    let text = code_editor_state(handle).0
+    assert TextHost.select(handle, mint.platform.SLOT_CODE_EDITOR, code_editor_utf16(text)[text.len()], 0) == 1
+    code_editor_key(handle, TEXT_KEY_RETURN, 0)
+    let _ = code_editor_turn(mut s, handle)
+}
+
+/// How many line numbers the gutter shows for the whole text.
+priv fn code_editor_lines_shown(handle: u64) -> u64 needs { TextHost, std.mem.Arena } {
+    let g: [u64] = std.slice.new<u64>(3, 0u64)
+    assert TextHost.gutter(handle, mint.platform.SLOT_CODE_EDITOR, mut g) == 1
+    g[0]
+}
+
+priv fn code_editor_shot(handle: u64, name: str) needs { TextHost, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("out/shots")?
+    let path = "out/shots/"
+    path.push(name)
+    assert TextHost.snapshot(handle, mint.platform.SLOT_CODE_EDITOR, std.bytes.of_str(path).view_of()) == 1
+}
+
+test "selecting text marks its other matches, as CodeMirror's selection match highlight" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena, std.sys.SystemFs } {
+        let handle: u64 = 5309
+        let slot = mint.platform.SLOT_CODE_EDITOR
+        let s = code_editor_screen()
+        code_editor_open(mut s, handle)
+        code_editor_type(handle, "x = 1\ny = x + max(x)\n")
+        let m: [u64] = std.slice.new<u64>(16, 0u64)
+        assert TextHost.matches(handle, slot, mut m) == 0
+        assert TextHost.select(handle, slot, 0, 1) == 1
+        // Every other `x`, inside words too; the selected one is not marked.
+        assert TextHost.matches(handle, slot, mut m) == 3
+        assert m[0] == 10 && m[1] == 1 && m[2] == 16 && m[4] == 18
+        code_editor_shot(handle, "code-editor-matches.png")?
+        // A caret marks nothing.
+        assert TextHost.select(handle, slot, 3, 0) == 1
+        assert TextHost.matches(handle, slot, mut m) == 0
+        // Past 100 matches none are marked, nor are a selection's past 200 characters.
+        let many = ""
+        for _ in 0..101 {
+            many.push(" x")
+        }
+        code_editor_type(handle, many)
+        assert TextHost.select(handle, slot, 0, 1) == 1
+        assert TextHost.matches(handle, slot, mut m) == 0
+        assert TextHost.select(handle, slot, 0, 201) == 1
+        assert TextHost.matches(handle, slot, mut m) == 0
+        // Prose marks nothing.
+        assert TextHost.type_text(handle, CODE_EDITOR_PROSE_SLOT, std.bytes.of_str("x x").view_of()) == 1
+        assert TextHost.select(handle, CODE_EDITOR_PROSE_SLOT, 0, 1) == 1
+        assert TextHost.matches(handle, CODE_EDITOR_PROSE_SLOT, mut m) == 0
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "a def block folds from its gutter marker, and the lines shown drop" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena, std.sys.SystemFs } {
+        let handle: u64 = 5310
+        let slot = mint.platform.SLOT_CODE_EDITOR
+        let code = "def f(x):\n    y = x\n    return y\n\nprint(f(1))\n"
+        let s = code_editor_screen()
+        code_editor_open(mut s, handle)
+        code_editor_type(handle, code)
+        let _ = code_editor_turn(mut s, handle)
+        let tall = s.text.heights.get_cloned("code") ?? 0.0
+        // The five lines and the empty one after the last line break.
+        assert code_editor_lines_shown(handle) == 6
+        assert TextHost.marker(handle, slot, 1) == 1 && TextHost.marker(handle, slot, 2) == 0
+        assert TextHost.click_fold(handle, slot, 1) == 1
+        assert TextHost.marker(handle, slot, 1) == 2
+        // The body's two lines are hidden: the gutter numbers 1, 4, 5 and 6.
+        assert code_editor_lines_shown(handle) == 4
+        let _ = code_editor_turn(mut s, handle)
+        assert (s.text.heights.get_cloned("code") ?? 0.0) < tall - 30.0
+        // Folding hides code and changes none.
+        assert read_view(handle, slot) == .Some(code)
+        code_editor_shot(handle, "code-editor-folded.png")?
+        // The placeholder unfolds, as does the marker.
+        assert TextHost.click_placeholder(handle, slot, 9) == 1
+        assert code_editor_lines_shown(handle) == 6
+        assert TextHost.click_fold(handle, slot, 1) == 1
+        assert TextHost.click_fold(handle, slot, 1) == 2
+        assert code_editor_lines_shown(handle) == 6
+        // A line with nothing to fold.
+        assert TextHost.click_fold(handle, slot, 2) == 0
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "Cmd+Alt+[ and ] fold the caret's line, Ctrl+Alt+[ and ] all, and the caret steps over a fold" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena, std.sys.SystemFs } {
+        let handle: u64 = 5311
+        let slot = mint.platform.SLOT_CODE_EDITOR
+        let s = code_editor_screen()
+        code_editor_open(mut s, handle)
+        code_editor_type(handle, "d = {\n    'a': 1,\n}\nif d:\n    print(d)\n")
+        let _ = code_editor_turn(mut s, handle)
+        assert code_editor_lines_shown(handle) == 6
+        assert TextHost.select(handle, slot, 0, 0) == 1
+        code_editor_key(handle, TEXT_KEY_LEFT_BRACKET, TEXT_MOD_CMD | TEXT_MOD_ALT)
+        assert TextHost.marker(handle, slot, 1) == 2 && code_editor_lines_shown(handle) == 4
+        code_editor_key(handle, TEXT_KEY_RIGHT_BRACKET, TEXT_MOD_CMD | TEXT_MOD_ALT)
+        assert TextHost.marker(handle, slot, 1) == 1 && code_editor_lines_shown(handle) == 6
+        code_editor_key(handle, TEXT_KEY_LEFT_BRACKET, TEXT_MOD_CTRL | TEXT_MOD_ALT)
+        assert TextHost.marker(handle, slot, 1) == 2 && TextHost.marker(handle, slot, 4) == 2
+        assert code_editor_lines_shown(handle) == 3
+        code_editor_key(handle, TEXT_KEY_RIGHT_BRACKET, TEXT_MOD_CTRL | TEXT_MOD_ALT)
+        assert code_editor_lines_shown(handle) == 6
+        // The dict folds to its closer, which shows after the placeholder: `d = {…}`. The caret
+        // moved by a key steps over the fold.
+        code_editor_key(handle, TEXT_KEY_LEFT_BRACKET, TEXT_MOD_CMD | TEXT_MOD_ALT)
+        assert TextHost.select(handle, slot, 5, 0) == 1
+        code_editor_key(handle, TEXT_KEY_RIGHT, 0)
+        assert code_editor_state(handle).1 == 18 && TextHost.marker(handle, slot, 1) == 2
+        // Put inside the fold any other way (a find match), the caret opens it.
+        assert TextHost.select(handle, slot, 10, 0) == 1
+        assert TextHost.marker(handle, slot, 1) == 1 && code_editor_lines_shown(handle) == 6
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "typing pri in a Python editor offers print, and Enter takes it" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena, std.sys.SystemFs } {
+        let handle: u64 = 5312
+        let s = code_editor_screen()
+        code_editor_open(mut s, handle)
+        code_editor_keys(handle, "pri")
+        let .Some((list, picked)) = code_editor_list(handle) else {
+            assert false
+            return
+        }
+        assert list[0] == "print" && picked == 0
+        code_editor_shot(handle, "code-editor-completion.png")?
+        code_editor_key(handle, TEXT_KEY_RETURN, 0)
+        assert code_editor_state(handle) == ("print", 5, 0)
+        assert code_editor_list(handle).is_none()
+        // A character that is no part of a name closes the list; a click picks an entry.
+        code_editor_keys(handle, "(le")
+        assert code_editor_list(handle).is_some()
+        code_editor_keys(handle, ")")
+        assert code_editor_list(handle).is_none()
+        assert code_editor_state(handle).0 == "print(le)"
+        code_editor_keys(handle, " + le")
+        let .Some((pick, _)) = code_editor_list(handle) else {
+            assert false
+            return
+        }
+        assert TextHost.click_completion(handle, mint.platform.SLOT_CODE_EDITOR, 0) == 1
+        let want = "print(le) + "
+        want.push(pick[0])
+        assert code_editor_state(handle).0 == want
+        // Prose boxes never complete.
+        assert TextHost.type_text(handle, CODE_EDITOR_PROSE_SLOT, std.bytes.of_str("p").view_of()) == 1
+        let buf: [u8] = std.slice.new<u8>(16, 0u8)
+        let len: u64 = 0
+        let at: u64 = 0
+        assert TextHost.completions(handle, CODE_EDITOR_PROSE_SLOT, mut buf, mut len, mut at) == 0
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "the list offers the names the code defines, moves with Up and Down, and stays quiet where the original does" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena, std.sys.SystemFs } {
+        let handle: u64 = 5313
+        let s = code_editor_screen()
+        code_editor_open(mut s, handle)
+        code_editor_keys(handle, "value = 1\n")
+        let _ = code_editor_turn(mut s, handle)
+        code_editor_keys(handle, "va")
+        let .Some((list, _)) = code_editor_list(handle) else {
+            assert false
+            return
+        }
+        assert list[0] == "value" && list[1] == "vars"
+        code_editor_key(handle, TEXT_KEY_DOWN, 0)
+        assert code_editor_list(handle) == .Some((list.clone(), 1))
+        code_editor_key(handle, TEXT_KEY_UP, 0)
+        code_editor_key(handle, TEXT_KEY_UP, 0)
+        // Up from the first wraps to the last.
+        assert code_editor_list(handle) == .Some((list.clone(), list.len() - 1))
+        code_editor_key(handle, TEXT_KEY_ESCAPE, 0)
+        assert code_editor_list(handle).is_none() && code_editor_state(handle).0 == "value = 1\nva"
+        // In a string, in a comment and after a dot the list stays closed. The window loop takes a
+        // turn between keys, as it does for a learner's.
+        code_editor_keys(handle, "\ns = 'pri")
+        assert code_editor_list(handle).is_none()
+        code_editor_new_line(mut s, handle)
+        code_editor_keys(handle, "# ")
+        let _ = code_editor_turn(mut s, handle)
+        code_editor_keys(handle, "pri")
+        assert code_editor_list(handle).is_none()
+        code_editor_new_line(mut s, handle)
+        code_editor_keys(handle, "x.pri")
+        assert code_editor_list(handle).is_none()
+        // Ctrl+Space opens it before anything is typed, with every entry.
+        code_editor_new_line(mut s, handle)
+        code_editor_key(handle, TEXT_KEY_SPACE, TEXT_MOD_CTRL)
+        let .Some((all, _)) = code_editor_list(handle) else {
+            assert false
+            return
+        }
+        assert all.len() > 100 && all.contains("value")
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "a snippet types its template and Tab moves through its fields" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena, std.sys.SystemFs } {
+        let handle: u64 = 5314
+        let s = code_editor_screen()
+        code_editor_open(mut s, handle)
+        code_editor_keys(handle, "def")
+        let .Some((list, _)) = code_editor_list(handle) else {
+            assert false
+            return
+        }
+        assert list[0] == "def function"
+        code_editor_key(handle, TEXT_KEY_RETURN, 0)
+        // The first field is selected, then the next; the last ends the snippet.
+        assert code_editor_state(handle) == ("def name(params):\n    ", 4, 4)
+        code_editor_shot(handle, "code-editor-snippet.png")?
+        code_editor_key(handle, TEXT_KEY_TAB, 0)
+        assert code_editor_state(handle) == ("def name(params):\n    ", 9, 6)
+        code_editor_keys(handle, "x")
+        code_editor_key(handle, TEXT_KEY_TAB, 0)
+        assert code_editor_state(handle) == ("def name(x):\n    ", 17, 0)
+        // With the snippet over, Tab indents again.
+        code_editor_key(handle, TEXT_KEY_TAB, 0)
+        assert code_editor_state(handle) == ("def name(x):\n        ", 21, 0)
         let _ = mint.platform.drop_window(handle)
     }
 }
