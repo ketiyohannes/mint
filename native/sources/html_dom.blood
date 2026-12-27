@@ -1,0 +1,1355 @@
+namespace mint.sources
+
+// A small, tolerant HTML parser. Pages on the web are rarely well formed, so the tree builder
+// follows the parts of the HTML parsing rules that decide where text ends up: implied html,
+// head and body, paragraphs closed by blocks, list items and table cells closed by their
+// siblings, raw-text elements, and content stray inside a table moved before it. The same
+// builder reads XML (Word's document parts) when told to keep tag names and honour `/>`.
+
+@derive(std.Eq, Show)
+pub enum NodeKind {
+    Element,
+    Text,
+}
+
+@derive(std.Eq, Show)
+pub struct Attr {
+    pub name: str,
+    pub value: str,
+}
+
+@derive(std.Eq, Show)
+pub struct Node {
+    pub kind: NodeKind,
+    /// Lower-case tag name for HTML, the name as written for XML; empty for text.
+    pub tag: str,
+    pub attrs: Vec<Attr> = [],
+    pub text: str = "",
+    pub parent: Option<u64> = .None,
+    pub children: Vec<u64> = [],
+    /// Readability's `contentScore`, present once the node has been initialized.
+    pub score: Option<f64> = .None,
+    /// Readability's `_readabilityDataTable`.
+    pub data_table: bool = false,
+}
+
+/// The parsed tree as an arena: node ids are indexes into `nodes`, and node 0 is the document.
+@derive(std.Eq, Show)
+pub struct Dom {
+    pub nodes: Vec<Node>,
+}
+
+priv const DOCUMENT_NODE: u64 = 0
+priv const HTML_NODE: u64 = 1
+priv const HEAD_NODE: u64 = 2
+priv const BODY_NODE: u64 = 3
+
+// ----- Tree access -----
+
+pub fn Dom.is_element(d: Dom, id: u64) -> bool {
+    d.nodes[id].kind == NodeKind.Element
+}
+
+pub fn Dom.is_text(d: Dom, id: u64) -> bool {
+    d.nodes[id].kind == NodeKind.Text
+}
+
+/// Whether `id` is an element named `tag`.
+pub fn Dom.is(d: Dom, id: u64, tag: str) -> bool {
+    d.nodes[id].kind == NodeKind.Element && d.nodes[id].tag == tag
+}
+
+pub fn Dom.tag_of(d: Dom, id: u64) -> str {
+    d.nodes[id].tag.clone()
+}
+
+pub fn Dom.parent_of(d: Dom, id: u64) -> Option<u64> {
+    d.nodes[id].parent
+}
+
+pub fn Dom.child_ids(d: Dom, id: u64) -> Vec<u64> {
+    d.nodes[id].children.clone()
+}
+
+/// The element children of `id`, in order (`children`).
+pub fn Dom.element_children(d: Dom, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for c in d.nodes[id].children {
+        if d.nodes[c].kind == NodeKind.Element { out.push(c) }
+    }
+    out
+}
+
+pub fn Dom.first_element_child(d: Dom, id: u64) -> Option<u64> {
+    for c in d.nodes[id].children {
+        if d.nodes[c].kind == NodeKind.Element { return .Some(c) }
+    }
+    .None
+}
+
+pub fn Dom.last_child(d: Dom, id: u64) -> Option<u64> {
+    let n = d.nodes[id].children.len()
+    if n == 0 { .None } else { .Some(d.nodes[id].children[n - 1]) }
+}
+
+/// Position of `id` among its parent's children.
+pub fn Dom.index_in_parent(d: Dom, id: u64) -> Option<u64> {
+    let .Some(p) = d.nodes[id].parent else { return .None }
+    let i: u64 = 0
+    while i < d.nodes[p].children.len() {
+        if d.nodes[p].children[i] == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn Dom.next_sibling(d: Dom, id: u64) -> Option<u64> {
+    let .Some(p) = d.nodes[id].parent else { return .None }
+    let .Some(i) = d.index_in_parent(id) else { return .None }
+    if i + 1 < d.nodes[p].children.len() { .Some(d.nodes[p].children[i + 1]) } else { .None }
+}
+
+pub fn Dom.next_element_sibling(d: Dom, id: u64) -> Option<u64> {
+    let .Some(p) = d.nodes[id].parent else { return .None }
+    let .Some(i) = d.index_in_parent(id) else { return .None }
+    let j = i + 1
+    while j < d.nodes[p].children.len() {
+        let c = d.nodes[p].children[j]
+        if d.nodes[c].kind == NodeKind.Element { return .Some(c) }
+        j += 1
+    }
+    .None
+}
+
+/// Every text below `id`, in document order (`textContent`).
+pub fn Dom.text_content(d: Dom, id: u64) -> str {
+    if d.nodes[id].kind == NodeKind.Text { return d.nodes[id].text.clone() }
+    let out = ""
+    d.push_text(id, mut out)
+    out
+}
+
+pub fn Dom.push_text(d: Dom, id: u64, mut out: str) {
+    for c in d.nodes[id].children {
+        if d.nodes[c].kind == NodeKind.Text { out.push(d.nodes[c].text) } else { d.push_text(c, mut out) }
+    }
+}
+
+/// The elements below `id` (not `id` itself) in document order.
+pub fn Dom.descendants(d: Dom, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    d.collect_descendants(id, mut out)
+    out
+}
+
+pub fn Dom.collect_descendants(d: Dom, id: u64, mut out: Vec<u64>) {
+    for c in d.nodes[id].children {
+        if d.nodes[c].kind == NodeKind.Element {
+            out.push(c)
+            d.collect_descendants(c, mut out)
+        }
+    }
+}
+
+/// The elements below `id` named one of `tags`, in document order (`querySelectorAll`).
+pub fn Dom.find_all(d: Dom, id: u64, tags: [str]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for e in d.descendants(id) {
+        if has_name(tags, d.nodes[e].tag) { out.push(e) }
+    }
+    out
+}
+
+/// How many elements below `id` are named `tag` (`getElementsByTagName(tag).length`).
+pub fn Dom.count_tag(d: Dom, id: u64, tag: str) -> u64 {
+    let n: u64 = 0
+    for e in d.descendants(id) {
+        if d.nodes[e].tag == tag { n += 1 }
+    }
+    n
+}
+
+pub fn Dom.first_tag(d: Dom, id: u64, tag: str) -> Option<u64> {
+    for e in d.descendants(id) {
+        if d.nodes[e].tag == tag { return .Some(e) }
+    }
+    .None
+}
+
+pub fn Dom.attr(d: Dom, id: u64, name: str) -> Option<str> {
+    for a in d.nodes[id].attrs {
+        if a.name == name { return .Some(a.value.clone()) }
+    }
+    .None
+}
+
+pub fn Dom.has_attr(d: Dom, id: u64, name: str) -> bool {
+    for a in d.nodes[id].attrs {
+        if a.name == name { return true }
+    }
+    false
+}
+
+pub fn Dom.set_attr(mut d: Dom, id: u64, name: str, value: str) {
+    let i: u64 = 0
+    while i < d.nodes[id].attrs.len() {
+        if d.nodes[id].attrs[i].name == name {
+            d.nodes[id].attrs[i].value = value.clone()
+            return
+        }
+        i += 1
+    }
+    d.nodes[id].attrs.push(Attr { name: name.clone(), value: value.clone() })
+}
+
+/// Whether `id` sits below an element named `tag`.
+pub fn Dom.inside(d: Dom, id: u64, tag: str) -> bool {
+    let at = d.nodes[id].parent
+    while at is .Some(p) {
+        if d.nodes[p].tag == tag && d.nodes[p].kind == NodeKind.Element { return true }
+        at = d.nodes[p].parent
+    }
+    false
+}
+
+/// Whether `id` is `ancestor` or below it.
+pub fn Dom.within(d: Dom, id: u64, ancestor: u64) -> bool {
+    let at: Option<u64> = .Some(id)
+    while at is .Some(p) {
+        if p == ancestor { return true }
+        at = d.nodes[p].parent
+    }
+    false
+}
+
+// ----- Tree changes -----
+
+pub fn Dom.new_element(mut d: Dom, tag: str) -> u64 {
+    d.nodes.push(Node { kind: .Element, tag: tag.clone() })
+    d.nodes.len() - 1
+}
+
+pub fn Dom.new_text(mut d: Dom, text: str) -> u64 {
+    d.nodes.push(Node { kind: .Text, tag: "", text: text.clone() })
+    d.nodes.len() - 1
+}
+
+/// Takes `id` out of its parent; the node and its subtree stay in the arena.
+pub fn Dom.detach(mut d: Dom, id: u64) {
+    let .Some(p) = d.nodes[id].parent else { return }
+    let .Some(i) = d.index_in_parent(id) else { return }
+    if (d.nodes[p].children.try_remove(i)) is .Some(_) {}
+    d.nodes[id].parent = .None
+}
+
+pub fn Dom.append(mut d: Dom, parent: u64, child: u64) {
+    d.detach(child)
+    d.nodes[parent].children.push(child)
+    d.nodes[child].parent = .Some(parent)
+}
+
+/// Puts `child` right before `before` under the same parent.
+pub fn Dom.insert_before(mut d: Dom, child: u64, before: u64) {
+    d.detach(child)
+    let .Some(p) = d.nodes[before].parent else { return }
+    let .Some(i) = d.index_in_parent(before) else { return }
+    if (try d.nodes[p].children.insert(i, child)) is .Ok(_) {
+        d.nodes[child].parent = .Some(p)
+    }
+}
+
+/// Puts `new` where `old` was and takes `old` out (`replaceChild`).
+pub fn Dom.replace(mut d: Dom, old: u64, new: u64) {
+    if d.nodes[old].parent.is_none() { return }
+    d.insert_before(new, old)
+    d.detach(old)
+}
+
+/// Moves every child of `from` to the end of `to`.
+pub fn Dom.move_children(mut d: Dom, from: u64, to: u64) {
+    for c in d.child_ids(from) { d.append(to, c) }
+}
+
+/// Whether `name` is one of `names`.
+priv fn has_name(names: [str], name: str) -> bool {
+    for n in names {
+        if n == name { return true }
+    }
+    false
+}
+
+// ----- Characters -----
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9')
+}
+
+priv fn is_html_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0c
+}
+
+priv fn is_blank(s: str) -> bool {
+    for i in 0..s.len() {
+        if !is_html_space(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn digit_value(b: u8, hex: bool) -> Option<u32> {
+    if b >= '0' && b <= '9' { return .Some((b - '0').to_u32()) }
+    if !hex { return .None }
+    if b >= 'a' && b <= 'f' { return .Some((b - 'a').to_u32() + 10) }
+    if b >= 'A' && b <= 'F' { return .Some((b - 'A').to_u32() + 10) }
+    .None
+}
+
+/// A numeric reference's code point as the HTML rules settle it: the C1 range is read as
+/// Windows-1252, and what is not a character becomes U+FFFD.
+priv fn push_numeric_char(mut out: str, value: u32) {
+    if value >= 0x80 && value <= 0x9f {
+        std.text.push_char(mut out, std.text.windows_1252_char(value.to_u8()))
+        return
+    }
+    if value == 0 || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) {
+        out.push("\u{fffd}")
+        return
+    }
+    out.push(std.text.from_scalar(value))
+}
+
+/// `s` with character references decoded. In an attribute value a reference written without
+/// `;` and followed by a letter, digit or `=` stays as written, as browsers keep it.
+priv fn decode_entities(s: str, in_attr: bool) -> str {
+    if !s.contains("&") { return s.clone() }
+    let out = ""
+    let n = s.len()
+    let i: u64 = 0
+    let run: u64 = 0
+    while i < n {
+        if s.byte(i) != '&' {
+            i += 1
+            continue
+        }
+        out.push(s[run..i])
+        let decoded_to: u64 = 0
+        if i + 1 < n && s.byte(i + 1) == '#' {
+            let j = i + 2
+            let hex = j < n && (s.byte(j) == 'x' || s.byte(j) == 'X')
+            if hex { j += 1 }
+            let start = j
+            let value: u32 = 0
+            while j < n {
+                let .Some(v) = digit_value(s.byte(j), hex) else { break }
+                if value < 0x110000 { value = value * (if hex { 16 } else { 10 }) + v }
+                j += 1
+            }
+            if j > start {
+                if j < n && s.byte(j) == ';' { j += 1 }
+                push_numeric_char(mut out, value)
+                decoded_to = j
+            }
+        } else {
+            let j = i + 1
+            while j < n && is_ascii_alnum(s.byte(j)) { j += 1 }
+            if j > i + 1 && j < n && s.byte(j) == ';' {
+                if named_entity(s[i + 1..j].clone()) is .Some(c) {
+                    out.push(std.text.from_scalar(c))
+                    decoded_to = j + 1
+                }
+            }
+            if decoded_to == 0 {
+                let k = std.num.min(j, i + 7)
+                while k > i + 1 {
+                    let name = s[i + 1..k].clone()
+                    if is_legacy_entity(name) {
+                        let blocked = in_attr && k < n && (is_ascii_alnum(s.byte(k)) || s.byte(k) == '=')
+                        if !blocked {
+                            if named_entity(name) is .Some(c) {
+                                out.push(std.text.from_scalar(c))
+                                decoded_to = k
+                            }
+                        }
+                        break
+                    }
+                    k -= 1
+                }
+            }
+        }
+        if decoded_to == 0 {
+            out.push("&")
+            i += 1
+        } else {
+            i = decoded_to
+        }
+        run = i
+    }
+    out.push(s[run..n])
+    out
+}
+
+// ----- Element classes the tree builder needs -----
+
+priv fn is_void_element(tag: str) -> bool {
+    match tag {
+        "area" | "base" | "basefont" | "bgsound" | "br" | "col" | "embed" | "frame" | "hr" | "img" | "input"
+            | "keygen" | "link" | "meta" | "param" | "source" | "track" | "wbr" => true,
+        _ => false,
+    }
+}
+
+/// Elements whose content is text up to their end tag.
+priv fn is_raw_text_element(tag: str) -> bool {
+    match tag {
+        "script" | "style" | "xmp" | "iframe" | "noembed" | "noframes" | "textarea" | "title" | "plaintext" => true,
+        _ => false,
+    }
+}
+
+/// Elements that belong in the head when they come before the body starts.
+priv fn is_head_element(tag: str) -> bool {
+    match tag {
+        "base" | "basefont" | "bgsound" | "link" | "meta" | "title" | "style" | "script" | "noscript" | "template" => true,
+        _ => false,
+    }
+}
+
+/// Start tags that close an open paragraph.
+priv fn closes_paragraph(tag: str) -> bool {
+    match tag {
+        "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "dir" | "div" | "dl"
+            | "fieldset" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "main" | "menu" | "nav" | "ol"
+            | "p" | "search" | "section" | "summary" | "ul" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre"
+            | "listing" | "form" | "hr" | "plaintext" | "xmp" => true,
+        _ => false,
+    }
+}
+
+priv fn is_heading_tag(tag: str) -> bool {
+    match tag {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => true,
+        _ => false,
+    }
+}
+
+/// The HTML parser's "special" category: an end tag never closes past one of these.
+priv fn is_special_element(tag: str) -> bool {
+    match tag {
+        "address" | "applet" | "area" | "article" | "aside" | "base" | "basefont" | "bgsound" | "blockquote"
+            | "body" | "br" | "button" | "caption" | "center" | "col" | "colgroup" | "dd" | "details" | "dir"
+            | "div" | "dl" | "dt" | "embed" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "frame"
+            | "frameset" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "header" | "hgroup" | "hr" | "html"
+            | "iframe" | "img" | "input" | "keygen" | "li" | "link" | "listing" | "main" | "marquee" | "menu"
+            | "meta" | "nav" | "noembed" | "noframes" | "noscript" | "object" | "ol" | "p" | "param"
+            | "plaintext" | "pre" | "script" | "search" | "section" | "select" | "source" | "style" | "summary"
+            | "table" | "tbody" | "td" | "template" | "textarea" | "tfoot" | "th" | "thead" | "title" | "tr"
+            | "track" | "ul" | "wbr" | "xmp" => true,
+        _ => false,
+    }
+}
+
+/// Elements an element-in-scope search does not look past.
+priv fn is_scope_boundary(tag: str) -> bool {
+    match tag {
+        "applet" | "caption" | "html" | "table" | "td" | "th" | "marquee" | "object" | "template" => true,
+        _ => false,
+    }
+}
+
+priv fn is_table_section(tag: str) -> bool {
+    tag == "tbody" || tag == "thead" || tag == "tfoot"
+}
+
+/// Elements that may sit directly in a table; anything else there is moved before the table.
+priv fn is_table_structure(tag: str) -> bool {
+    match tag {
+        "table" | "tbody" | "thead" | "tfoot" | "tr" => true,
+        _ => false,
+    }
+}
+
+priv fn is_table_content(tag: str) -> bool {
+    match tag {
+        "caption" | "colgroup" | "col" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th" => true,
+        _ => false,
+    }
+}
+
+// ----- Tree builder -----
+
+@derive(std.Eq, Show)
+priv enum Phase {
+    InHead,
+    AfterHead,
+    InBody,
+}
+
+@derive(std.Eq, Show)
+priv struct Builder {
+    pub dom: Dom,
+    pub stack: Vec<u64>,
+    pub phase: Phase,
+    /// No `<!doctype html>`: a table does not close an open paragraph.
+    pub quirks: bool = true,
+    /// A newline right after `<pre>` is not part of its text.
+    pub skip_newline: bool = false,
+    pub xml: bool = false,
+}
+
+priv fn Builder.current(b: Builder) -> u64 {
+    let n = b.stack.len()
+    if n == 0 { DOCUMENT_NODE } else { b.stack[n - 1] }
+}
+
+priv fn Builder.current_is(b: Builder, tag: str) -> bool {
+    b.dom.is(b.current(), tag)
+}
+
+priv fn Builder.pop(mut b: Builder) {
+    // The html element always stays open.
+    if b.stack.len() > 1 { if (b.stack.try_pop()) is .Some(_) {} }
+}
+
+/// Pops elements until one named `tag` has been popped.
+priv fn Builder.pop_until(mut b: Builder, tag: str) {
+    while b.stack.len() > 1 {
+        let top = b.current()
+        b.pop()
+        if b.dom.nodes[top].tag == tag { return }
+    }
+}
+
+/// Whether an element named `tag` is open with no boundary between it and the current node.
+/// `list` and `button` add the boundaries of list-item and button scope.
+priv fn Builder.in_scope(b: Builder, tag: str, list: bool, button: bool) -> bool {
+    let i = b.stack.len()
+    while i > 0 {
+        i -= 1
+        let t = b.dom.nodes[b.stack[i]].tag.clone()
+        if t == tag { return true }
+        if is_scope_boundary(t) { return false }
+        if list && (t == "ol" || t == "ul") { return false }
+        if button && t == "button" { return false }
+    }
+    false
+}
+
+/// Whether an element named `tag` is open below the nearest table.
+priv fn Builder.in_table_scope(b: Builder, tag: str) -> bool {
+    let i = b.stack.len()
+    while i > 0 {
+        i -= 1
+        let t = b.dom.nodes[b.stack[i]].tag.clone()
+        if t == tag { return true }
+        if t == "html" || t == "table" || t == "template" { return false }
+    }
+    false
+}
+
+priv fn Builder.close_paragraph(mut b: Builder) {
+    if b.in_scope("p", false, true) { b.pop_until("p") }
+}
+
+/// The body starts: the head closes and the body becomes the current node.
+priv fn Builder.enter_body(mut b: Builder) {
+    if b.phase == Phase.InBody { return }
+    b.stack = [HTML_NODE, BODY_NODE]
+    b.phase = .InBody
+}
+
+/// Where a new node goes: the current node, or before the table when the current node is a
+/// table part that cannot hold it.
+priv fn Builder.place(mut b: Builder, node: u64, fits_table: bool) {
+    let cur = b.current()
+    let ctag = b.dom.nodes[cur].tag.clone()
+    if !b.xml && !fits_table && is_table_structure(ctag) {
+        let i = b.stack.len()
+        while i > 0 {
+            i -= 1
+            let t = b.stack[i]
+            if b.dom.is(t, "table") {
+                if b.dom.nodes[t].parent.is_some() {
+                    b.dom.insert_before(node, t)
+                    return
+                }
+                break
+            }
+        }
+    }
+    if b.dom.nodes[node].kind == NodeKind.Text {
+        // Adjacent text joins the text node before it, as one text node in the DOM.
+        if b.dom.last_child(cur) is .Some(last) {
+            if b.dom.nodes[last].kind == NodeKind.Text {
+                let more = b.dom.nodes[node].text.clone()
+                b.dom.nodes[last].text.push(more)
+                return
+            }
+        }
+    }
+    b.dom.append(cur, node)
+}
+
+priv fn Builder.add_text(mut b: Builder, text: str) {
+    if text.is_empty() { return }
+    let t = text.clone()
+    if b.skip_newline {
+        b.skip_newline = false
+        if t.starts_with("\r\n") { t = t[2..t.len()].clone() } else if t.starts_with("\n") { t = t[1..t.len()].clone() }
+        if t.is_empty() { return }
+    }
+    if b.xml {
+        let id = b.dom.new_text(t)
+        b.place(id, true)
+        return
+    }
+    let blank = is_blank(t)
+    if b.phase != Phase.InBody {
+        if blank {
+            // White space before the body is kept where it is (the head or the html element).
+            return
+        }
+        b.enter_body()
+    }
+    let id = b.dom.new_text(t)
+    b.place(id, blank)
+}
+
+/// Inserts an element for a start tag and opens it unless it is void.
+priv fn Builder.open(mut b: Builder, tag: str, move attrs: Vec<Attr>, self_closing: bool) -> u64 {
+    let id = b.dom.new_element(tag)
+    b.dom.nodes[id].attrs = attrs
+    b.place(id, b.xml || is_table_content(tag) || tag == "table")
+    let foreign = b.dom.inside(id, "svg") || b.dom.inside(id, "math") || tag == "svg" || tag == "math"
+    let closed = if b.xml || foreign { self_closing } else { false }
+    if !is_void_element(tag) && !closed { b.stack.push(id) }
+    id
+}
+
+/// Pops back to the nearest table, table section or row, so table content goes in the
+/// right place.
+priv fn Builder.clear_to(mut b: Builder, keep: [str]) {
+    while b.stack.len() > 1 {
+        let t = b.dom.nodes[b.current()].tag.clone()
+        if has_name(keep, t) || t == "html" { return }
+        b.pop()
+    }
+}
+
+priv fn Builder.start_table_part(mut b: Builder, tag: str, move attrs: Vec<Attr>) {
+    if !b.in_table_scope("table") {
+        // Outside a table these tags mean nothing and are dropped; their content stays.
+        return
+    }
+    if tag == "caption" || tag == "colgroup" {
+        b.clear_to(["table"])
+        let _id = b.open(tag, attrs, false)
+        return
+    }
+    if tag == "col" {
+        if !b.current_is("colgroup") {
+            b.clear_to(["table"])
+            let _group = b.open("colgroup", [], false)
+        }
+        let _id = b.open(tag, attrs, false)
+        return
+    }
+    if is_table_section(tag) {
+        b.clear_to(["table"])
+        let _id = b.open(tag, attrs, false)
+        return
+    }
+    if tag == "tr" {
+        b.clear_to(["tbody", "thead", "tfoot", "table"])
+        if b.current_is("table") { let _body = b.open("tbody", [], false) }
+        let _id = b.open(tag, attrs, false)
+        return
+    }
+    // td or th
+    if b.in_table_scope("td") || b.in_table_scope("th") {
+        while b.stack.len() > 1 {
+            let t = b.dom.nodes[b.current()].tag.clone()
+            b.pop()
+            if t == "td" || t == "th" { break }
+        }
+    }
+    if !b.current_is("tr") {
+        b.clear_to(["tr", "tbody", "thead", "tfoot", "table"])
+        if !b.current_is("tr") {
+            if b.current_is("table") { let _body = b.open("tbody", [], false) }
+            let _row = b.open("tr", [], false)
+        }
+    }
+    let _id = b.open(tag, attrs, false)
+}
+
+/// A list item, `dd` or `dt` closes the open one it would otherwise nest in.
+priv fn Builder.close_list_item(mut b: Builder, names: [str]) {
+    let i = b.stack.len()
+    while i > 0 {
+        i -= 1
+        let t = b.dom.nodes[b.stack[i]].tag.clone()
+        if has_name(names, t) {
+            b.pop_until(t)
+            return
+        }
+        if is_special_element(t) && t != "address" && t != "div" && t != "p" { return }
+    }
+}
+
+priv fn Builder.merge_attrs(mut b: Builder, id: u64, attrs: [Attr]) {
+    for a in attrs {
+        if !b.dom.has_attr(id, a.name) { b.dom.set_attr(id, a.name, a.value) }
+    }
+}
+
+priv fn Builder.start_tag(mut b: Builder, tag: str, move attrs: Vec<Attr>, self_closing: bool) {
+    if b.xml {
+        let _id = b.open(tag, attrs, self_closing)
+        return
+    }
+    if tag == "html" {
+        b.merge_attrs(HTML_NODE, attrs)
+        return
+    }
+    if b.phase != Phase.InBody {
+        if tag == "head" { return }
+        if is_head_element(tag) {
+            let id = b.dom.new_element(tag)
+            b.dom.nodes[id].attrs = attrs
+            b.dom.append(HEAD_NODE, id)
+            return
+        }
+        if tag == "body" {
+            b.merge_attrs(BODY_NODE, attrs)
+            b.enter_body()
+            return
+        }
+        b.enter_body()
+    }
+    if tag == "body" {
+        b.merge_attrs(BODY_NODE, attrs)
+        return
+    }
+    if tag == "head" { return }
+    let t = if tag == "image" { "img" } else { tag.clone() }
+    if is_table_content(t) {
+        b.start_table_part(t, attrs)
+        return
+    }
+    if t == "table" {
+        if !b.quirks { b.close_paragraph() }
+        let _id = b.open(t, attrs, false)
+        return
+    }
+    if t == "li" {
+        b.close_list_item(["li"])
+        b.close_paragraph()
+    } else if t == "dd" || t == "dt" {
+        b.close_list_item(["dd", "dt"])
+        b.close_paragraph()
+    } else if closes_paragraph(t) {
+        b.close_paragraph()
+        if is_heading_tag(t) && is_heading_tag(b.dom.nodes[b.current()].tag) { b.pop() }
+    } else if t == "a" {
+        // A link inside a link closes the outer one first.
+        let i = b.stack.len()
+        while i > 0 {
+            i -= 1
+            let open_tag = b.dom.nodes[b.stack[i]].tag.clone()
+            if open_tag == "a" {
+                b.pop_until("a")
+                break
+            }
+            if is_scope_boundary(open_tag) { break }
+        }
+    } else if t == "button" {
+        if b.in_scope("button", false, false) { b.pop_until("button") }
+    } else if t == "option" || t == "optgroup" {
+        if b.current_is("option") { b.pop() }
+    }
+    let _id = b.open(t, attrs, self_closing)
+    if t == "pre" || t == "listing" || t == "textarea" { b.skip_newline = true }
+}
+
+priv fn Builder.end_tag(mut b: Builder, tag: str) {
+    if b.xml {
+        if b.stack_has(tag) { b.pop_until(tag) }
+        return
+    }
+    if tag == "head" {
+        if b.phase == Phase.InHead { b.phase = .AfterHead }
+        return
+    }
+    if tag == "html" || tag == "body" {
+        return
+    }
+    if b.phase != Phase.InBody {
+        if tag != "br" { return }
+        b.enter_body()
+    }
+    if tag == "br" {
+        let _br = b.open("br", [], false)
+        return
+    }
+    if tag == "p" {
+        if b.in_scope("p", false, true) { b.pop_until("p") } else {
+            let _p = b.open("p", [], false)
+            b.pop_until("p")
+        }
+        return
+    }
+    if tag == "li" {
+        if b.in_scope("li", true, false) { b.pop_until("li") }
+        return
+    }
+    if is_heading_tag(tag) {
+        let i = b.stack.len()
+        while i > 0 {
+            i -= 1
+            let t = b.dom.nodes[b.stack[i]].tag.clone()
+            if is_heading_tag(t) {
+                b.pop_until(t)
+                return
+            }
+            if is_scope_boundary(t) { return }
+        }
+        return
+    }
+    if is_table_content(tag) || tag == "table" {
+        if b.in_table_scope(tag) { b.pop_until(tag) }
+        return
+    }
+    if is_special_element(tag) {
+        if b.in_scope(tag, false, false) { b.pop_until(tag) }
+        return
+    }
+    // Any other end tag closes the nearest open element of its name, never past a special one.
+    let i = b.stack.len()
+    while i > 1 {
+        i -= 1
+        let t = b.dom.nodes[b.stack[i]].tag.clone()
+        if t == tag {
+            b.stack.truncate(i)
+            return
+        }
+        if is_special_element(t) { return }
+    }
+}
+
+priv fn Builder.stack_has(b: Builder, tag: str) -> bool {
+    for id in b.stack {
+        if b.dom.nodes[id].tag == tag { return true }
+    }
+    false
+}
+
+// ----- Tokenizer -----
+
+/// Index of the first `needle` at or after `from`, ignoring ASCII case; `s.len()` when absent.
+priv fn find_ci(s: str, needle: str, from: u64) -> u64 {
+    let n = s.len()
+    let m = needle.len()
+    if m == 0 { return from }
+    let i = from
+    while i + m <= n {
+        let j: u64 = 0
+        while j < m && ascii_lower_byte(s.byte(i + j)) == needle.byte(j) { j += 1 }
+        if j == m { return i }
+        i += 1
+    }
+    n
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+/// Where the end tag of raw-text element `tag` starts: `</tag` followed by space, `/` or `>`.
+priv fn raw_text_end(s: str, tag: str, from: u64) -> u64 {
+    let needle = "</$tag"
+    let at = from
+    let n = s.len()
+    while at < n {
+        let found = find_ci(s, needle, at)
+        if found >= n { return n }
+        let after = found + needle.len()
+        if after >= n || is_html_space(s.byte(after)) || s.byte(after) == '/' || s.byte(after) == '>' { return found }
+        at = found + 1
+    }
+    n
+}
+
+priv struct Tag {
+    pub name: str,
+    pub attrs: Vec<Attr>,
+    pub self_closing: bool,
+    pub end: u64,
+}
+
+/// Reads a tag whose name starts at `at` (after `<` or `</`) up to and including its `>`.
+priv fn read_tag(s: str, at: u64, keep_case: bool) -> Tag {
+    let n = s.len()
+    let i = at
+    while i < n && !is_html_space(s.byte(i)) && s.byte(i) != '/' && s.byte(i) != '>' { i += 1 }
+    let raw_name = s[at..i].clone()
+    let name = if keep_case { raw_name } else { std.text.ascii_lower_str(raw_name).clone() }
+    let attrs: Vec<Attr> = []
+    let self_closing = false
+    while i < n {
+        let c = s.byte(i)
+        if c == '>' {
+            return Tag { name, attrs, self_closing, end: i + 1 }
+        }
+        if is_html_space(c) {
+            i += 1
+            continue
+        }
+        if c == '/' {
+            self_closing = i + 1 < n && s.byte(i + 1) == '>'
+            i += 1
+            continue
+        }
+        self_closing = false
+        let start = i
+        // An attribute name may begin with `=` but otherwise ends at one.
+        i += 1
+        while i < n && !is_html_space(s.byte(i)) && s.byte(i) != '/' && s.byte(i) != '>' && s.byte(i) != '=' { i += 1 }
+        let raw_attr = s[start..i].clone()
+        let attr_name = if keep_case { raw_attr } else { std.text.ascii_lower_str(raw_attr).clone() }
+        let j = i
+        while j < n && is_html_space(s.byte(j)) { j += 1 }
+        let value = ""
+        if j < n && s.byte(j) == '=' {
+            j += 1
+            while j < n && is_html_space(s.byte(j)) { j += 1 }
+            if j < n && (s.byte(j) == '"' || s.byte(j) == '\'') {
+                let quote = s.byte(j)
+                let vstart = j + 1
+                let vend = vstart
+                while vend < n && s.byte(vend) != quote { vend += 1 }
+                value = decode_entities(s[vstart..vend].clone(), true)
+                i = if vend < n { vend + 1 } else { n }
+            } else {
+                let vstart = j
+                let vend = vstart
+                while vend < n && !is_html_space(s.byte(vend)) && s.byte(vend) != '>' { vend += 1 }
+                value = decode_entities(s[vstart..vend].clone(), true)
+                i = vend
+            }
+        }
+        let duplicate = false
+        for a in attrs {
+            if a.name == attr_name { duplicate = true }
+        }
+        if !duplicate { attrs.push(Attr { name: attr_name, value }) }
+    }
+    Tag { name, attrs, self_closing, end: n }
+}
+
+priv fn new_builder(xml: bool) -> Builder {
+    let dom = Dom { nodes: [Node { kind: .Element, tag: "#document" }] }
+    if xml { return Builder { dom, stack: [], phase: .InBody, xml: true } }
+    let html = dom.new_element("html")
+    let head = dom.new_element("head")
+    let body = dom.new_element("body")
+    dom.append(DOCUMENT_NODE, html)
+    dom.append(html, head)
+    dom.append(html, body)
+    Builder { dom, stack: [html, head], phase: .InHead }
+}
+
+priv fn run_builder(s: str, xml: bool) -> Dom {
+    let b = new_builder(xml)
+    let n = s.len()
+    let i: u64 = 0
+    let text_start: u64 = 0
+    while i < n {
+        if s.byte(i) != '<' {
+            i += 1
+            continue
+        }
+        let next: u8 = if i + 1 < n { s.byte(i + 1) } else { 0 }
+        let is_markup = is_ascii_alpha(next) || next == '/' || next == '!' || next == '?'
+        if !is_markup {
+            i += 1
+            continue
+        }
+        if i > text_start { b.add_text(decode_entities(s[text_start..i].clone(), false)) }
+        if next == '!' {
+            if std.text.matches_at(s, i, "<!--") {
+                let close = s.find_from("-->", i + 4) ?? n
+                i = if close >= n { n } else { close + 3 }
+            } else if std.text.matches_at(s, i, "<![CDATA[") {
+                let close = s.find_from("]]>", i + 9) ?? n
+                b.add_text(s[i + 9..close].clone())
+                i = if close >= n { n } else { close + 3 }
+            } else {
+                let close = s.find_from(">", i) ?? n
+                if !xml && find_ci(s[i..close].clone(), "doctype html", 0) < close - i { b.quirks = false }
+                i = if close >= n { n } else { close + 1 }
+            }
+            text_start = i
+            continue
+        }
+        if next == '?' {
+            let close = s.find_from(">", i) ?? n
+            i = if close >= n { n } else { close + 1 }
+            text_start = i
+            continue
+        }
+        if next == '/' {
+            if i + 2 < n && is_ascii_alpha(s.byte(i + 2)) {
+                let tag = read_tag(s, i + 2, xml)
+                b.end_tag(tag.name)
+                i = tag.end
+            } else {
+                // `</>` is dropped; `</ ...>` is a bogus comment.
+                let close = s.find_from(">", i) ?? n
+                i = if close >= n { n } else { close + 1 }
+            }
+            text_start = i
+            continue
+        }
+        let tag = read_tag(s, i + 1, xml)
+        i = tag.end
+        text_start = i
+        let name = tag.name.clone()
+        let raw = !xml && (is_raw_text_element(name) || (name == "noscript" && b.phase != Phase.InBody))
+        if !xml && name == "template" {
+            // A template's content is not part of the page; skip it whole.
+            let end = raw_text_end(s, "template", i)
+            i = if end >= n { n } else { read_tag(s, end + 2, false).end }
+            text_start = i
+            continue
+        }
+        b.start_tag(name, tag.attrs, tag.self_closing)
+        if raw && !tag.self_closing {
+            let end = raw_text_end(s, name, i)
+            let body = s[i..end].clone()
+            let text = if name == "title" || name == "textarea" { decode_entities(body, false) } else { body }
+            let holder = b.raw_holder(name)
+            if !text.is_empty() {
+                let id = b.dom.new_text(text)
+                b.dom.append(holder, id)
+            }
+            if b.phase == Phase.InBody && b.current() == holder { b.pop() }
+            i = if end >= n { n } else { read_tag(s, end + 2, false).end }
+            text_start = i
+        }
+    }
+    if n > text_start { b.add_text(decode_entities(s[text_start..n].clone(), false)) }
+    b.dom
+}
+
+/// The element a raw-text start tag just created: the newest child of the head before the body
+/// starts, otherwise the current node.
+priv fn Builder.raw_holder(b: Builder, name: str) -> u64 {
+    if b.phase != Phase.InBody {
+        if b.dom.last_child(HEAD_NODE) is .Some(last) {
+            if b.dom.nodes[last].tag == name { return last }
+        }
+    }
+    b.current()
+}
+
+/// Parses an HTML document. The result always has html, head and body elements.
+priv fn parse_html(text: str) -> Dom {
+    run_builder(text, false)
+}
+
+/// Parses XML into the same tree: names keep their case and `<x/>` closes itself.
+priv fn parse_xml(text: str) -> Dom {
+    run_builder(text, true)
+}
+
+/// The document's title as `document.title` gives it: the first title element's text with
+/// white space collapsed.
+pub fn Dom.document_title(d: Dom) -> str {
+    for e in d.descendants(DOCUMENT_NODE) {
+        if d.nodes[e].tag == "title" && !d.inside(e, "svg") { return collapse_whitespace(d.text_content(e)) }
+    }
+    ""
+}
+
+/// The HTML 4 named character references plus `&apos;`, as code points.
+priv fn named_entity(name: str) -> Option<u32> {
+    let c: u32 = match name {
+        "AElig" => 198,
+        "Aacute" => 193,
+        "Acirc" => 194,
+        "Agrave" => 192,
+        "Alpha" => 913,
+        "Aring" => 197,
+        "Atilde" => 195,
+        "Auml" => 196,
+        "Beta" => 914,
+        "Ccedil" => 199,
+        "Chi" => 935,
+        "Dagger" => 8225,
+        "Delta" => 916,
+        "ETH" => 208,
+        "Eacute" => 201,
+        "Ecirc" => 202,
+        "Egrave" => 200,
+        "Epsilon" => 917,
+        "Eta" => 919,
+        "Euml" => 203,
+        "Gamma" => 915,
+        "Iacute" => 205,
+        "Icirc" => 206,
+        "Igrave" => 204,
+        "Iota" => 921,
+        "Iuml" => 207,
+        "Kappa" => 922,
+        "Lambda" => 923,
+        "Mu" => 924,
+        "Ntilde" => 209,
+        "Nu" => 925,
+        "OElig" => 338,
+        "Oacute" => 211,
+        "Ocirc" => 212,
+        "Ograve" => 210,
+        "Omega" => 937,
+        "Omicron" => 927,
+        "Oslash" => 216,
+        "Otilde" => 213,
+        "Ouml" => 214,
+        "Phi" => 934,
+        "Pi" => 928,
+        "Prime" => 8243,
+        "Psi" => 936,
+        "Rho" => 929,
+        "Scaron" => 352,
+        "Sigma" => 931,
+        "THORN" => 222,
+        "Tau" => 932,
+        "Theta" => 920,
+        "Uacute" => 218,
+        "Ucirc" => 219,
+        "Ugrave" => 217,
+        "Upsilon" => 933,
+        "Uuml" => 220,
+        "Xi" => 926,
+        "Yacute" => 221,
+        "Yuml" => 376,
+        "Zeta" => 918,
+        "aacute" => 225,
+        "acirc" => 226,
+        "acute" => 180,
+        "aelig" => 230,
+        "agrave" => 224,
+        "alefsym" => 8501,
+        "alpha" => 945,
+        "amp" => 38,
+        "and" => 8743,
+        "ang" => 8736,
+        "apos" => 39,
+        "aring" => 229,
+        "asymp" => 8776,
+        "atilde" => 227,
+        "auml" => 228,
+        "bdquo" => 8222,
+        "beta" => 946,
+        "brvbar" => 166,
+        "bull" => 8226,
+        "cap" => 8745,
+        "ccedil" => 231,
+        "cedil" => 184,
+        "cent" => 162,
+        "chi" => 967,
+        "circ" => 710,
+        "clubs" => 9827,
+        "cong" => 8773,
+        "copy" => 169,
+        "crarr" => 8629,
+        "cup" => 8746,
+        "curren" => 164,
+        "dArr" => 8659,
+        "dagger" => 8224,
+        "darr" => 8595,
+        "deg" => 176,
+        "delta" => 948,
+        "diams" => 9830,
+        "divide" => 247,
+        "eacute" => 233,
+        "ecirc" => 234,
+        "egrave" => 232,
+        "empty" => 8709,
+        "emsp" => 8195,
+        "ensp" => 8194,
+        "epsilon" => 949,
+        "equiv" => 8801,
+        "eta" => 951,
+        "eth" => 240,
+        "euml" => 235,
+        "euro" => 8364,
+        "exist" => 8707,
+        "fnof" => 402,
+        "forall" => 8704,
+        "frac12" => 189,
+        "frac14" => 188,
+        "frac34" => 190,
+        "frasl" => 8260,
+        "gamma" => 947,
+        "ge" => 8805,
+        "gt" => 62,
+        "hArr" => 8660,
+        "harr" => 8596,
+        "hearts" => 9829,
+        "hellip" => 8230,
+        "iacute" => 237,
+        "icirc" => 238,
+        "iexcl" => 161,
+        "igrave" => 236,
+        "image" => 8465,
+        "infin" => 8734,
+        "int" => 8747,
+        "iota" => 953,
+        "iquest" => 191,
+        "isin" => 8712,
+        "iuml" => 239,
+        "kappa" => 954,
+        "lArr" => 8656,
+        "lambda" => 955,
+        "lang" => 9001,
+        "laquo" => 171,
+        "larr" => 8592,
+        "lceil" => 8968,
+        "ldquo" => 8220,
+        "le" => 8804,
+        "lfloor" => 8970,
+        "lowast" => 8727,
+        "loz" => 9674,
+        "lrm" => 8206,
+        "lsaquo" => 8249,
+        "lsquo" => 8216,
+        "lt" => 60,
+        "macr" => 175,
+        "mdash" => 8212,
+        "micro" => 181,
+        "middot" => 183,
+        "minus" => 8722,
+        "mu" => 956,
+        "nabla" => 8711,
+        "nbsp" => 160,
+        "ndash" => 8211,
+        "ne" => 8800,
+        "ni" => 8715,
+        "not" => 172,
+        "notin" => 8713,
+        "nsub" => 8836,
+        "ntilde" => 241,
+        "nu" => 957,
+        "oacute" => 243,
+        "ocirc" => 244,
+        "oelig" => 339,
+        "ograve" => 242,
+        "oline" => 8254,
+        "omega" => 969,
+        "omicron" => 959,
+        "oplus" => 8853,
+        "or" => 8744,
+        "ordf" => 170,
+        "ordm" => 186,
+        "oslash" => 248,
+        "otilde" => 245,
+        "otimes" => 8855,
+        "ouml" => 246,
+        "para" => 182,
+        "part" => 8706,
+        "permil" => 8240,
+        "perp" => 8869,
+        "phi" => 966,
+        "pi" => 960,
+        "piv" => 982,
+        "plusmn" => 177,
+        "pound" => 163,
+        "prime" => 8242,
+        "prod" => 8719,
+        "prop" => 8733,
+        "psi" => 968,
+        "quot" => 34,
+        "rArr" => 8658,
+        "radic" => 8730,
+        "rang" => 9002,
+        "raquo" => 187,
+        "rarr" => 8594,
+        "rceil" => 8969,
+        "rdquo" => 8221,
+        "real" => 8476,
+        "reg" => 174,
+        "rfloor" => 8971,
+        "rho" => 961,
+        "rlm" => 8207,
+        "rsaquo" => 8250,
+        "rsquo" => 8217,
+        "sbquo" => 8218,
+        "scaron" => 353,
+        "sdot" => 8901,
+        "sect" => 167,
+        "shy" => 173,
+        "sigma" => 963,
+        "sigmaf" => 962,
+        "sim" => 8764,
+        "spades" => 9824,
+        "sub" => 8834,
+        "sube" => 8838,
+        "sum" => 8721,
+        "sup" => 8835,
+        "sup1" => 185,
+        "sup2" => 178,
+        "sup3" => 179,
+        "supe" => 8839,
+        "szlig" => 223,
+        "tau" => 964,
+        "there4" => 8756,
+        "theta" => 952,
+        "thetasym" => 977,
+        "thinsp" => 8201,
+        "thorn" => 254,
+        "tilde" => 732,
+        "times" => 215,
+        "trade" => 8482,
+        "uArr" => 8657,
+        "uacute" => 250,
+        "uarr" => 8593,
+        "ucirc" => 251,
+        "ugrave" => 249,
+        "uml" => 168,
+        "upsih" => 978,
+        "upsilon" => 965,
+        "uuml" => 252,
+        "weierp" => 8472,
+        "xi" => 958,
+        "yacute" => 253,
+        "yen" => 165,
+        "yuml" => 255,
+        "zeta" => 950,
+        "zwj" => 8205,
+        "zwnj" => 8204,
+        _ => 0,
+    }
+    if c == 0 { .None } else { .Some(c) }
+}
+
+/// References a page may write without the closing `;` (the Latin-1 set).
+priv fn is_legacy_entity(name: str) -> bool {
+    match name {
+        "AElig" | "Aacute" | "Acirc" | "Agrave" | "Aring" | "Atilde" | "Auml" | "Ccedil" | "ETH"
+            | "Eacute" | "Ecirc" | "Egrave" | "Euml" | "Iacute" | "Icirc" | "Igrave" | "Iuml"
+            | "Ntilde" | "Oacute" | "Ocirc" | "Ograve" | "Oslash" | "Otilde" | "Ouml" | "THORN"
+            | "Uacute" | "Ucirc" | "Ugrave" | "Uuml" | "Yacute" | "aacute" | "acirc" | "acute"
+            | "aelig" | "agrave" | "amp" | "aring" | "atilde" | "auml" | "brvbar" | "ccedil"
+            | "cedil" | "cent" | "copy" | "curren" | "deg" | "divide" | "eacute" | "ecirc"
+            | "egrave" | "eth" | "euml" | "frac12" | "frac14" | "frac34" | "gt" | "iacute" | "icirc"
+            | "iexcl" | "igrave" | "iquest" | "iuml" | "laquo" | "lt" | "macr" | "micro" | "middot"
+            | "nbsp" | "not" | "ntilde" | "oacute" | "ocirc" | "ograve" | "ordf" | "ordm" | "oslash"
+            | "otilde" | "ouml" | "para" | "plusmn" | "pound" | "quot" | "raquo" | "reg" | "sect"
+            | "shy" | "sup1" | "sup2" | "sup3" | "szlig" | "thorn" | "times" | "uacute" | "ucirc"
+            | "ugrave" | "uml" | "uuml" | "yacute" | "yen" | "yuml" => true,
+        _ => false,
+    }
+}
