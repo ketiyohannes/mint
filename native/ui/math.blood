@@ -10,6 +10,8 @@ pub const MATH_SCALE: f32 = 1.21
 pub const TEXT_ASCENT: f32 = 0.95
 /// How far the system font reaches below its baseline, as a share of its size.
 pub const TEXT_DESCENT: f32 = 0.25
+/// STIX Two's ascent less its descent, as a share of its size.
+pub const MATH_ASCENT_LESS_DESCENT: f32 = 0.524
 
 /// A formula laid out for drawing: its extent around the baseline and what to paint.
 pub struct Formula {
@@ -34,8 +36,20 @@ pub fn typeset_math(tex: str, display: bool, size: f32) -> Option<Formula> {
     .Some(Formula { width: b.width, ascent, descent, b })
 }
 
-/// Paints `f` on the open group with its baseline at (`x`, `base`) in the group's points.
-pub fn paint_formula(mut v: ui.View<Msg>, f: Formula, x: f32, base: f32, color: ui.Color) {
+/// One run of a laid-out formula: glyphs or text, the face it is drawn in, and the rect that puts
+/// its baseline where `math.tex` placed it.
+@derive(std.Eq)
+pub struct FormulaInk {
+    pub text: str,
+    pub at: ui.Rect,
+    pub size: f32,
+    pub face: u8,
+}
+
+/// The glyph and text runs of `f` with its baseline at (`x`, `base`) in the group's points.
+/// Glyphs are drawn in STIX Two Math, text in STIX Two Text, as KaTeX draws its own serif faces.
+pub fn formula_inks(f: Formula, x: f32, base: f32) -> Vec<FormulaInk> {
+    let out: Vec<FormulaInk> = []
     for item in f.b.items {
         match item {
             .Glyph { x: gx, y: gy, size, codepoint, .. } => {
@@ -44,31 +58,47 @@ pub fn paint_formula(mut v: ui.View<Msg>, f: Formula, x: f32, base: f32, color: 
                 }
                 let s = ""
                 std.text.push_char(mut s, c)
-                paint_glyph(mut v, s, x + gx, base - gy, size, color, ui.FACE_REGULAR)
-            },
-            .Rule { x: rx, y: ry, width, height } => {
-                let h = std.num.max(height, 0.6)
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + rx, base - ry - h, std.num.max(width, 0.6), h), fill: color })
+                math_push_ink(mut out, s, x + gx, base - gy, size, FACE_MATH)
             },
             .Text { x: tx, y: ty, size, byte_off, byte_len } => {
                 let off = byte_off.to_u64()
                 let end = off + byte_len.to_u64()
                 if end <= f.b.text.len() && f.b.text.is_char_boundary(off) && f.b.text.is_char_boundary(end) {
-                    paint_glyph(mut v, f.b.text[off..end], x + tx, base - ty, size, color, ui.FACE_REGULAR)
+                    math_push_ink(mut out, f.b.text[off..end].clone(), x + tx, base - ty, size, FACE_MATH_TEXT)
                 }
             },
+            .Rule { .. } => {},
+        }
+    }
+    out
+}
+
+priv fn math_push_ink(mut out: Vec<FormulaInk>, text: str, x: f32, base: f32, size: f32, face: u8) {
+    if text.is_empty() || !(size > 0.0) {
+        return
+    }
+    let w = std.num.max(size * 1.4 * char_count(text).to_f64().to_f32(), size)
+    out.push(FormulaInk { text: text.clone(), at: math_glyph_rect(x, base, size, w), size, face })
+}
+
+/// Paints `f` on the open group with its baseline at (`x`, `base`) in the group's points.
+pub fn paint_formula(mut v: ui.View<Msg>, f: Formula, x: f32, base: f32, color: ui.Color) {
+    for ink in formula_inks(f, x, base) {
+        let _ = v.paint_text(ink.text, ui.PaintText { at: ink.at, color, font: ui.Font.sized(ink.size, ink.face) })
+    }
+    for item in f.b.items {
+        if item is .Rule { x: rx, y: ry, width, height } {
+            let h = std.num.max(height, 0.6)
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + rx, base - ry - h, std.num.max(width, 0.6), h), fill: color })
         }
     }
 }
 
-/// Paints `text` with its baseline at (`x`, `base`).
-priv fn paint_glyph(mut v: ui.View<Msg>, text: str, x: f32, base: f32, size: f32, color: ui.Color, face: u8) {
-    if text.is_empty() || !(size > 0.0) {
-        return
-    }
-    let top = base - size * TEXT_ASCENT
-    let w = std.num.max(size * 1.4 * char_count(text).to_f64().to_f32(), size)
-    let _ = v.paint_text(text, ui.PaintText { at: ui.Rect.new(x, top, w, size * (TEXT_ASCENT + TEXT_DESCENT) + 2.0), color, font: ui.Font.sized(size, face) })
+/// The rect a formula run is painted in so its baseline lands on `base`: a one-line run centres
+/// its face's ascent less descent in its rect.
+pub fn math_glyph_rect(x: f32, base: f32, size: f32, w: f32) -> ui.Rect {
+    let h = size * (TEXT_ASCENT + TEXT_DESCENT) + 2.0
+    ui.Rect.new(x, base - (h + size * MATH_ASCENT_LESS_DESCENT) / 2.0, w, h)
 }
 
 /// A display formula on a line of its own, centred in `width`, or its source as code when it
@@ -89,7 +119,7 @@ pub fn display_math(mut v: ui.View<Msg>, i: u64, tex: str, size: f32, width: f32
 /// TeX that does not parse, as code.
 priv fn source_block(mut v: ui.View<Msg>, i: u64, tex: str, size: f32, width: f32, f: Frame) -> f32 {
     let l = f.look
-    let font = ui.Font.sized(size * 0.88, ui.FACE_MONO)
+    let font = ui.Font.sized(size * 0.88, FACE_CODE)
     let lines = tex.split("\n")
     let lh = size * 0.88 * 1.6
     let h = lines.len().to_f64().to_f32() * lh + 16.0
