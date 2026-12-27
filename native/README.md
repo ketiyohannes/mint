@@ -17,7 +17,7 @@ Run these in `native/` with `~/.blood/bin` on `PATH`.
 | `out/mint --smoke [folder]`         | Runs a whole course headless on the Demo runtime. Never opens a window.     |
 | `out/mint --probe-api`              | Checks `ANTHROPIC_API_KEY` against the Anthropic API and prints the result; exits 1 unless it is ready. |
 | `out/mint`                          | Opens the app window.                                                       |
-| `scripts/bundle.sh [--release]`     | Builds `out/mint.app`, signs it ad hoc and smoke-tests it; `--release` also writes the release zip and feed. See [Packaging](#packaging). |
+| `scripts/bundle.sh [--release]`     | Builds `out/mint-blood-alpha.app`, signs it ad hoc and smoke-tests it; `--release` also writes the release zip and feed. See [Packaging](#packaging). |
 
 Do not run `blood run` or `out/mint` without a flag to check a change: both open a window on your screen.
 
@@ -111,22 +111,22 @@ written to; the class tries a fresh id, up to three, then reports that it could 
 ## Packaging
 
 `scripts/bundle.sh` (or `npm run bundle:native` from the repository root; options go after `--`) turns a checkout into
-a self-contained `out/mint.app`. It does not touch the Electron app's `npm run release`.
+a self-contained `out/mint-blood-alpha.app`. It does not touch the Electron app's `npm run release`.
 
 1. In the repository root, run `npm install` and `npm run prepare-runtimes` once. They write the diagram sandbox's
    `resources/diagram-sandbox/vendor` (p5, three) and `pyodide` folders, which git ignores; the script stops and says so
    when a file is missing.
 2. In `native/`, run `scripts/bundle.sh`. It builds `blood build mint.main --release`, assembles the bundle, signs it
    ad hoc, checks it with `plutil -lint` and `codesign --verify --deep --strict`, and runs
-   `mint.app/Contents/MacOS/mint --smoke` from `$TMPDIR`, failing unless the smoke run found the fonts and the sandbox
+   `mint-blood-alpha.app/Contents/MacOS/mint --smoke` from `$TMPDIR`, failing unless the smoke run found the fonts and the sandbox
    inside the bundle and ended with `smoke: ok`. `--skip-smoke` leaves the smoke run out.
-3. Run the result with `open out/mint.app`, or copy it to `/Applications`. It uses the same data folder as a
+3. Run the result with `open out/mint-blood-alpha.app`, or copy it to `/Applications`. It uses the same data folder as a
    development build.
 
 The bundle:
 
 ```
-mint.app/Contents/
+mint-blood-alpha.app/Contents/
   Info.plist           from scripts/Info.plist.in
   PkgInfo
   MacOS/mint           the release build
@@ -141,21 +141,21 @@ The binary finds its resources from its own path, not the working directory: `mi
 `mint.platform.sandbox_dir_for` answer `Contents/Resources/…` for a binary in `Contents/MacOS`, and
 `native/assets/fonts` and `resources/diagram-sandbox` of the checkout for a development build in `native/out`.
 
-`Info.plist` names the app `mint` with the bundle id `com.ketiyohannes.mint.native`, distinct from the Electron app's
+`Info.plist` names the app `mint-blood-alpha` with the bundle id `com.ketiyohannes.mint.native`, distinct from the Electron app's
 `com.ketiyohannes.mint`, so the two keep their preferences and notifications apart.
 `CFBundleShortVersionString` is `NATIVE_VERSION` (`platform/updater.blood`; a unit test keeps `package.blood` the same),
 `LSMinimumSystemVersion` is the deployment target the toolchain linked the binary for (macOS 15.0 with 0.0.22), and
 `NSRequiresAquaSystemAppearance` is false, so the app follows the system's light or dark mode. Web content may load
 plain `http` pages (`NSAllowsArbitraryLoadsInWebContent`), as the Electron app's browser pane does.
 
-The bundle file stays `mint.app` because the updater installs into `…/mint.app`. The Electron app's bundle has the same
-name, so the two cannot both sit in the same `Applications` folder; keep one of them in `~/Applications`.
+The bundle is `mint-blood-alpha.app` (`mint.platform.APP_BUNDLE`), so it sits next to the Electron app's `mint.app` in
+`/Applications`. The updater unpacks and installs that same name.
 
 ### Releasing
 
 `scripts/bundle.sh --release [--notes notes.html]` also writes into `out/release/`:
 
-- `mint-native-<version>-mac-<arch>.zip`: `mint.app` at the top of the zip, made with `ditto`, as the updater unpacks it.
+- `mint-blood-alpha-<version>-mac-<arch>.zip`: `mint-blood-alpha.app` at the top of the zip, made with `ditto`, as the updater unpacks it.
 - `latest-native-mac.yml`: the feed, written by `scripts/feed.sh` in electron-builder's shape: `version`, `files`
   (`url`, base64 `sha512`, `size`), `path`, `sha512`, `releaseDate`, and the notes as a `releaseNotes: |` block.
 
