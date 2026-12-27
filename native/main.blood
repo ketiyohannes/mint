@@ -36,7 +36,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
             // `Keychain.Live` keeps the Keychain it was provided with; everything inside sees the
             // in-memory copy.
             provide { Keychain.Live } {
-                provide { ui.desktop.CredentialHost.Memory, mint.sources.PdfKitSys, mint.sources.PdfReader.Native, mint.platform.NativeHost, mint.ui.TextHost, mint.ui.SystemSys, mint.platform.WebHost, std.os.Libc } { run_window() }
+                provide { ui.desktop.CredentialHost.Memory, mint.sources.PdfKitSys, mint.sources.PdfReader.Native, mint.platform.NativeHost, mint.ui.TextHost, mint.ui.SystemSys, mint.platform.WebHost, mint.ui.PdfPagesSys, std.os.Libc } { run_window() }
             }
         }
     }
@@ -134,6 +134,26 @@ priv fn fail_picker(why: str) -> Option<Vec<str>> needs { std.sys.Stdio } {
     .None
 }
 
+/// The files and folders to add to the open class, or none when the dialog is cancelled.
+priv fn pick_files() -> Vec<str> needs { ui.desktop.Host, std.sys.Stdio } {
+    let opts = ui.desktop.OpenFileOptions {
+        title: .Some("Add files or a folder"),
+        prompt: .Some("Add"),
+        directory: .None,
+        can_choose_files: true,
+        can_choose_directories: true,
+        allows_multiple: true,
+        allowed_extensions: [],
+    }
+    let picked = try {
+        ui.desktop.open_files(opts)?
+    } catch {
+        ui.desktop.Error.Unsupported => fail_picker("file dialogs are not supported here"),
+        ui.desktop.Error.InvalidUrl { message } | ui.desktop.Error.InvalidInput { message } | ui.desktop.Error.Failed { message } => fail_picker(message),
+    }
+    picked ?? []
+}
+
 /// The folder the learner picks for a new course; `None` when the dialog is cancelled.
 priv fn pick_folder() -> Option<str> needs { ui.desktop.Host, std.sys.Stdio } {
     let opts = ui.desktop.OpenFileOptions {
@@ -191,7 +211,7 @@ priv struct Hosted { main: u64, lesson: u64, panel: u64 }
 
 /// Moves the native views of every window to where its last frame drew their slots, and removes
 /// those of a window that closed.
-priv fn host_views(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, mut hosted: Hosted) needs { mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, ui.WindowHost } {
+priv fn host_views(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, mut hosted: Hosted) needs { mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, mint.ui.PdfPagesSys, ui.WindowHost } {
     hosted.main = host_window(mut r, mut s, Win.Main, hosted.main)
     hosted.lesson = host_window(mut r, mut s, Win.Lesson, hosted.lesson)
     hosted.panel = host_window(mut r, mut s, Win.Panel, hosted.panel)
@@ -199,7 +219,7 @@ priv fn host_views(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen
 
 /// Places a window's native views where its last frame drew their slots, then syncs the text views
 /// with the screen every turn: typing reaches the state, and box requests reach the views.
-priv fn host_window(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, w: Win, was: u64) -> u64 needs { mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, ui.WindowHost } {
+priv fn host_window(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, w: Win, was: u64) -> u64 needs { mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, mint.ui.PdfPagesSys, ui.WindowHost } {
     let handle = r.window_handle(w)
     if was != 0 && was != handle {
         let _ = mint.platform.drop_window(was)
@@ -225,8 +245,14 @@ priv fn host_window(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Scree
             for m in move mint.ui.text_turn(lw.session.scene, handle, mut s, { st, mut v => draw_window(w, st, mut v) }) {
                 texts.push(m)
             }
+            // The reader scrolls to jumps and saved places, and pages get their images, once laid out.
+            let read = mint.ui.reader_turn(mut lw.session.scene, mut s)
+            let drew = mint.ui.pdf_images(mut lw.sh, mut s, read.here)
+            for m in move read.msgs {
+                texts.push(move m)
+            }
             r.restore_slot(ix, move lw)
-            if moved {
+            if moved || read.redraw || drew {
                 r.invalidate(w)
             }
         }
@@ -260,7 +286,7 @@ priv fn keychain_refusal(key: str) -> Option<str> needs { Keychain, ui.desktop.C
     .None
 }
 
-priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, http.Client, Keychain, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.desktop.Host, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.ui.SystemSys, mint.platform.WebHost, std.os.Libc } {
+priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, http.Client, Keychain, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.desktop.Host, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.ui.SystemSys, mint.platform.WebHost, mint.ui.PdfPagesSys, std.os.Libc } {
     let .Some(dir) = data_dir() else {
         return 1
     }
@@ -300,6 +326,13 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
                 if s.app.settings.font != faces.0 || s.app.settings.mono_font != faces.1 {
                     faces = (s.app.settings.font, s.app.settings.mono_font)
                     mint.ui.install_fonts(mut r, fonts, faces.0, faces.1)
+                }
+                if s.reader.picking_files {
+                    let picked = pick_files()
+                    let _ = r.send(mut s, Win.Main, mint.ui.Msg.ReaderView(.FilesPicked), mint.ui.update)
+                    if !picked.is_empty() {
+                        let _ = r.send(mut s, Win.Main, mint.ui.Msg.App(.Imports(.AddFiles(picked))), mint.ui.update)
+                    }
                 }
                 if s.local.picking_folder {
                     let picked = pick_folder()
