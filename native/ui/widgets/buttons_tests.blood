@@ -91,8 +91,8 @@ test "an enabled button's label sits in the vertical middle, as a disabled one's
 priv fn btn_icons_draw(s: Screen, mut v: ui.View<Msg>) {
     let l = frame_of(s).look
     v.row("icons", ui.Box { gap: 8.0, pad: ui.Insets.all(20.0) }) { mut v =>
-        icon_btn(mut v, "ready", .Plus, 15.0, l, .Ready, Msg.OpenSettings)
-        icon_btn(mut v, "off", .Plus, 15.0, l, .Off, Msg.OpenSettings)
+        icon_btn(mut v, "ready", .Plus, "Add", 15.0, l, .Ready, Msg.OpenSettings)
+        icon_btn(mut v, "off", .Plus, "Add", 15.0, l, .Off, Msg.OpenSettings)
     }
 }
 
@@ -101,17 +101,156 @@ priv fn btn_icons_on(mut s: Screen, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmd
     c
 }
 
-test "a disabled icon button is a dimmed button to a screen reader, and takes no press" {
+test "an icon button is named by its label, a disabled one is a dimmed button to a screen reader, and takes no press" {
     let s = Screen.new(mint.app.State.new(std.time.Timestamp { ns: 0 }), false, "/data")
     let scene = ui.Scene.open<Msg>(4096, 400.0, 120.0)
     let sh = ui.FakeShell {}
     let _ = scene.step_with(s, mut sh, ui.OutlineText {}, btn_icons_draw)
     let ready = scene.a11y.speak(ui.key("icons").child("ready"))
     let off = scene.a11y.speak(ui.key("icons").child("off"))
-    assert ready.ends_with("button")
+    assert ready == "button, Add"
     assert off == "$ready, dimmed"
     scene.input_with(mut s, .Activate { id: ui.key("icons").child("off") }, btn_icons_draw, btn_icons_on)
     assert !s.local.settings_open
     scene.input_with(mut s, .Activate { id: ui.key("icons").child("ready") }, btn_icons_draw, btn_icons_on)
     assert s.local.settings_open
+}
+
+@derive(std.Eq, Copy)
+priv enum TipShotWin {
+    Main,
+}
+
+/// The tip sheet's window: one icon button near each side.
+priv const TIP_SHEET_W: f32 = 360.0
+priv const TIP_SHEET_H: f32 = 120.0
+
+priv fn tip_sheet_shell(s: Screen, mut sh: ui.app.Shell<TipShotWin, Msg>) {
+    sh.window_with(TipShotWin.Main, "tips", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size.new(TIP_SHEET_W, TIP_SHEET_H), min: .None },
+        theme: frame_of(s).look.kit(),
+        capacity: 1024,
+    })
+}
+
+priv fn tip_sheet_draw(s: Screen, mut v: ui.View<Msg>) {
+    let l = frame_of(s).look
+    v.col("sheet", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(20.0), style: v.style(ui.Style { bg: .Some(l.bg) }) }) { mut v =>
+        v.row("top", ui.Box { w: .Fill }) { mut v =>
+            icon_btn(mut v, "left", .Swap, "Swap the chat and the panel", 14.0, l, .Ready, Msg.OpenSettings)
+            v.space()
+            icon_btn_end(mut v, "right", .PopOut, "Move the panel into a window of its own", 15.0, l, .Ready, Msg.OpenSettings)
+        }
+        v.space()
+        v.row("bottom", ui.Box { w: .Fill }) { mut v =>
+            v.space()
+            icon_btn_sized(mut v, "corner", .Plus, "Zoom in", 13.0, 24.0, .AboveBefore, l, .Ready, Msg.OpenSettings)
+        }
+    }
+}
+
+/// Runs the tip sheet with the pointer at (`x`, `y`) and saves it as `name`. A headless window's
+/// clock stands still, so the window moves straight to where it is going (`MotionPref.Instant`):
+/// the shot shows where and how the tip draws, and the delay has a test of its own.
+priv fn tip_sheet_shoot(mut s: Screen, x: f32, y: f32, name: str) -> Vec<u8> needs { ui.WindowHost, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("out/shots")?
+    let r = ui.app.Runner.open_headless<TipShotWin, Msg>(.Scale1x)
+    r.set_idle_wait_ms(0)
+    for _ in 0..2 {
+        let _ = r.next(mut s, tip_sheet_shell, { _w, st, mut v => tip_sheet_draw(st, mut v) }, update)
+    }
+    if r.find_slot(TipShotWin.Main) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lw) {
+            lw.session.scene.prefer(.Instant)
+            lw.session.scene.input_with(mut s, .Move { x, y }, tip_sheet_draw, btn_icons_on)
+            r.restore_slot(ix, move lw)
+            r.invalidate(TipShotWin.Main)
+        }
+    }
+    for _ in 0..2 {
+        let _ = r.next(mut s, tip_sheet_shell, { _w, st, mut v => tip_sheet_draw(st, mut v) }, update)
+    }
+    let path = "out/shots/$name.png"
+    let ok = false
+    let _ = r.with_window(TipShotWin.Main, { mut sh => ok = sh.screenshot(path) })
+    r.close()
+    assert ok
+    std.sys.Fs.read(path)?
+}
+
+/// How many pixels of `img` inside `at` differ clearly from the window's background at (2, 2).
+priv fn tip_ink_pixels(bytes: Vec<u8>, at: ui.Rect) -> u64 {
+    let .Ok(img) = try image.decode(bytes.view_of(), image.Caps.default()) else {
+        assert false
+        return 0
+    }
+    let w = img.w.to_u64()
+    let bg = (img.pixels[(2 * w + 2) * 4].to_i64(), img.pixels[(2 * w + 2) * 4 + 1].to_i64(), img.pixels[(2 * w + 2) * 4 + 2].to_i64())
+    let n: u64 = 0
+    for y in at.y.to_u64()..std.num.min(img.h.to_u64(), (at.y + at.h).to_u64()) {
+        for x in at.x.to_u64()..std.num.min(w, (at.x + at.w).to_u64()) {
+            let i = (y * w + x) * 4
+            let d = (img.pixels[i].to_i64() - bg.0).abs() + (img.pixels[i + 1].to_i64() - bg.1).abs() + (img.pixels[i + 2].to_i64() - bg.2).abs()
+            if d > 60 {
+                n = n + 1
+            }
+        }
+    }
+    n
+}
+
+test "an icon button's tip draws under the pointer, as a system tooltip does" {
+    provide { ui.WindowHost, std.sys.SystemFs } {
+        let s = Screen.new(mint.app.State.new(std.time.Timestamp { ns: 0 }), false, "/data")
+        // The left button is 26 points square at (20, 20): its tip starts under the pointer.
+        let left = tip_sheet_shoot(mut s, 33.0, 33.0, "tip-left")?
+        assert tip_ink_pixels(left, ui.Rect.new(33.0, 50.0, 200.0, 24.0)) > 100
+        assert tip_ink_pixels(left, ui.Rect.new(0.0, 50.0, 30.0, 24.0)) == 0
+        // The right button, at a trailing edge, ends its tip under the pointer, inside the window.
+        let right = tip_sheet_shoot(mut s, TIP_SHEET_W - 33.0, 33.0, "tip-right")?
+        assert tip_ink_pixels(right, ui.Rect.new(TIP_SHEET_W - 230.0, 50.0, 190.0, 24.0)) > 100
+        assert tip_ink_pixels(right, ui.Rect.new(TIP_SHEET_W - 30.0, 50.0, 30.0, 24.0)) == 0
+        // The corner button (24 points, its bottom 20 above the window's) puts its tip above.
+        let corner = tip_sheet_shoot(mut s, TIP_SHEET_W - 32.0, TIP_SHEET_H - 32.0, "tip-corner")?
+        assert tip_ink_pixels(corner, ui.Rect.new(TIP_SHEET_W - 120.0, TIP_SHEET_H - 70.0, 90.0, 26.0)) > 50
+        assert tip_ink_pixels(corner, ui.Rect.new(0.0, TIP_SHEET_H - 18.0, TIP_SHEET_W, 18.0)) == 0
+    }
+}
+
+/// The presented opacity of the tip of icon button `key` in `btn_icons_draw`, or -1 when it is not
+/// drawn.
+priv fn tip_alpha(scene: ui.Scene<Msg>, key: str) -> f32 {
+    let .Some(i) = scene.slab.shown.find(ui.key("icons").child(key).child("tip")) else {
+        return -1.0
+    }
+    scene.slab.shown.alpha[i]
+}
+
+test "an icon button's tip waits a second under the pointer before it shows, and goes when the pointer leaves" {
+    let s = Screen.new(mint.app.State.new(std.time.Timestamp { ns: 0 }), false, "/data")
+    let scene = ui.Scene.open<Msg>(4096, 400.0, 120.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, btn_icons_draw)
+    assert tip_alpha(scene, "ready") == -1.0
+    // The first button is 26 points square at (20, 20).
+    scene.input_with(mut s, .Move { x: 33.0, y: 33.0 }, btn_icons_draw, btn_icons_on)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, btn_icons_draw)
+    assert tip_alpha(scene, "ready") == 0.0
+    let at: u64 = 0
+    let shown_at: u64 = 0
+    for k in 1..200u64 {
+        at = k * 10_000_000
+        scene.input_with(mut s, .Tick { now_ns: at }, btn_icons_draw, btn_icons_on)
+        let _ = scene.step_with(s, mut sh, ui.OutlineText {}, btn_icons_draw)
+        if tip_alpha(scene, "ready") > 0.0 && shown_at == 0 {
+            shown_at = at
+        }
+    }
+    // Hidden for the first 0.9 s, showing by 1.1 s, and solid once it has.
+    assert shown_at >= 900_000_000 && shown_at <= 1_100_000_000
+    assert tip_alpha(scene, "ready") == 1.0
+    scene.input_with(mut s, .Move { x: 300.0, y: 100.0 }, btn_icons_draw, btn_icons_on)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, btn_icons_draw)
+    assert tip_alpha(scene, "ready") == -1.0
 }
