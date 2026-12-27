@@ -50,6 +50,18 @@ pub enum SetupMsg {
     /// A class's materials changed: a Simple class is listed again, and a course waiting for its
     /// first sources gets its plan. Waits for the class's imports to finish.
     SourcesChanged { class_id: str },
+    /// Ticks or unticks a suggested source in the proposals list.
+    PickProposal(str),
+    /// The unsent focus of a trusted search.
+    SetFocusDraft(str),
+    /// Searches the trusted sites for the open class, with the focus if one was typed.
+    FindSources,
+    /// Imports the ticked suggestions.
+    ImportPicked,
+    /// Rejects every suggestion not ticked.
+    DismissRest,
+    /// Folds or unfolds the Lessons tab's glossary.
+    ToggleGlossary,
 }
 
 /// A class `setup` asked for, with what follows once it is on disk.
@@ -71,9 +83,13 @@ pub struct SetupState {
     pub folder_mode: mint.model.ClassMode = .Course,
     pub plan_draft: str = "",
     pub pending: Vec<PendingSetup> = [],
+    /// Suggested sources ticked for import, by proposal id.
+    pub picked: Vec<str> = [],
+    pub focus_draft: str = "",
+    pub glossary_open: bool = false,
 }
 
-priv fn update_setup(mut s: State, move m: SetupMsg) {
+pub fn update_setup(mut s: State, move m: SetupMsg) {
     // A class made before boot would take unseeded ids: it waits, as `update` holds other actions.
     if !s.booted && makes_class(m) {
         s.before_boot.push(.Setup(m))
@@ -107,7 +123,11 @@ priv fn update_setup(mut s: State, move m: SetupMsg) {
                 error(mut s, "Pick a folder first.")
                 return
             }
-            start_class(mut s, mode, folder, [])
+            if mode == .Simple {
+                start_class(mut s, mode, folder, [])
+            } else {
+                s.inbox.push(.NewCourseFromFolder(folder))
+            }
         },
         .StartEmpty(mode) => start_class(mut s, if mode == .Quick { .Quick } else { .Course }, "", []),
         .SetMode(mode) => set_mode(mut s, mode),
@@ -122,17 +142,63 @@ priv fn update_setup(mut s: State, move m: SetupMsg) {
             sources_changed(mut s, mut d)
             put_class(mut s, move d)
         },
+        .PickProposal(id) => {
+            if s.setup.picked.contains(id) {
+                s.setup.picked = s.setup.picked.filter({ x => x != id })
+            } else {
+                s.setup.picked.push(id)
+            }
+        },
+        .SetFocusDraft(text) => s.setup.focus_draft = text,
+        .FindSources => {
+            let focus = s.setup.focus_draft.trim()
+            update_imports(mut s, .ProposeTrusted { focus, thread_id: .None })
+        },
+        .ImportPicked => {
+            let approve = waiting_picks(s)
+            s.setup.picked = []
+            if !approve.is_empty() {
+                update_imports(mut s, .ResolveProposals { approve, reject: [] })
+            }
+        },
+        .DismissRest => {
+            let picked = std.mem.replace(mut s.setup.picked, [])
+            let reject: Vec<str> = []
+            for p in open_proposals(s) {
+                if p.status != .Approved && !picked.contains(p.id) {
+                    reject.push(p.id.clone())
+                }
+            }
+            if !reject.is_empty() {
+                update_imports(mut s, .ResolveProposals { approve: [], reject })
+            }
+        },
+        .ToggleGlossary => s.setup.glossary_open = !s.setup.glossary_open,
     }
+}
+
+/// The open class's suggestions still on the list: waiting, being imported, or failed.
+pub fn open_proposals(s: State) -> Vec<mint.model.SourceProposal> {
+    let .Some(ci) = s.open_class_index() else {
+        return []
+    }
+    s.loaded[ci].state.proposals.filter({ p => p.status == .Proposed || p.status == .Failed || p.status == .Approved })
+}
+
+/// The ticked suggestions that can still be imported.
+pub fn waiting_picks(s: State) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in open_proposals(s) {
+        if p.status != .Approved && s.setup.picked.contains(p.id) {
+            out.push(p.id.clone())
+        }
+    }
+    out
 }
 
 /// Whether `m` makes a class, which needs the ids boot seeds.
 priv fn makes_class(m: SetupMsg) -> bool {
     m is .SubmitLinks || m is .FolderPicked(_) || m is .StartEmpty(_)
-}
-
-/// What the window sends when the folder dialog answers: the kind chosen before it opened.
-pub fn folder_picked_msg(s: State, path: str) -> Msg {
-    if s.setup.folder_mode == .Simple { .Setup(.FolderPicked(path.clone())) } else { .NewCourseFromFolder(path.clone()) }
 }
 
 /// Sets what the next picked folder starts; the window opens the folder dialog itself.

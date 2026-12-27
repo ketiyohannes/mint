@@ -1,93 +1,360 @@
 namespace mint.ui
 
-// The Lessons tab of a course: the plan's parts and topics with what each one offers next. Owned
-// by U5.
+// The Lessons tab of a course (`LessonsPanel.tsx`): the plan as a checklist with what is next and
+// due, the way to change it, the glossary, and the suggested sources. Owned by U5, with the
+// helpers the Contents and Course tabs share: `guide_width`, `cite_chip`, `hover_tip`.
+
+/// The guide pages' inner padding (`.panel-pad`).
+pub const GUIDE_PAD: f32 = 14.0
 
 priv const NO_PLAN_TEXT: str = "No plan yet. Tell the tutor what you want in the chat and it plans your lessons, each tied to the pages that teach it."
+priv const REVISE_PLACEHOLDER: str = "Change the plan… e.g. skip the history, more practice on proofs"
+priv const GAP_SELF_TIP: str = "Your materials do not cover this. Finding a good source is part of the skill: search in the Browser tab and add it."
+priv const GAP_SUGGEST_TIP: str = "Your materials do not cover this. mint can suggest trusted sources for you to approve."
+
+/// The width text wraps at on a guide page: the panel, or its narrower half when split across.
+pub fn guide_width(s: Screen, mut v: ui.View<Msg>) -> f32 {
+    let inner = panel_width(s, v.vp().w) - (SPLITTER_HIT - 1.0) / 2.0
+    let share: f32 = if s.app.prefs.split is .Some(sp) && sp.direction == .Row {
+        let r = mint.app.clamp_ratio(sp.ratio).to_f32()
+        std.num.min(r, 1.0 - r)
+    } else {
+        1.0
+    }
+    std.num.max(160.0, (inner * share).floor() - GUIDE_PAD * 2.0)
+}
+
+/// A chip that opens the passage a lesson or item comes from (`.cite-chip`).
+pub fn cite_chip(mut v: ui.View<Msg>, key: str, r: mint.model.SourceRef, l: Look) {
+    let label = if r.section.is_empty() { "source" } else { r.section.clone() }
+    let st = v.style(ui.Style {
+        bg: .Some(l.surface),
+        hover_bg: .Some(l.surface_2),
+        border_w: 1.0,
+        border: .Some(l.border_strong),
+        radius: RADIUS_SM,
+        pad: ui.Insets.xy(6.0, 0.0),
+    })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, style: st }) { mut v =>
+        v.on_click(Msg.App(.OpenSource { source_id: r.source_id.clone(), section: if r.section.is_empty() { .None } else { .Some(r.section.clone()) } }))
+        v.text("label", "↗ $label", v.style(type_of(l.fg_2, 11.5, .Regular)))
+    }
+}
+
+/// What a control's tooltip says, shown under it while `target` is hovered.
+pub fn hover_tip(mut v: ui.View<Msg>, key: str, target: ui.Id, text: str, l: Look) {
+    if !v.hover_within(target) {
+        return
+    }
+    let tip = v.style(ui.Style { bg: .Some(l.fg), radius: RADIUS_SM, pad: ui.Insets.xy(8.0, 4.0) })
+    v.row(key, ui.Box { w: .Hug, max_w: 360.0, style: tip }) { mut v =>
+        v.text("text", text, v.style(type_of(l.bg, 12.0, .Regular)))
+    }
+}
+
+/// A one-line status with a spinner (`.status-line`).
+pub fn status_line(mut v: ui.View<Msg>, key: str, text: str, l: Look) {
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        spinner(mut v, "spinner", 11.0, l.muted)
+        v.text("text", text, v.style(type_of(l.muted, 12.5, .Regular)))
+    }
+}
+
+/// Tutor-written text in the muted small type of a guide page.
+pub fn guide_small(mut v: ui.View<Msg>, key: str, text: str, f: Frame, width: f32) {
+    let _ = rich_text_in(mut v, key, text, f, RichOpts { width, size: 12.0, color: .Some(f.look.muted) })
+}
 
 pub fn lessons_page(s: Screen, f: Frame, mut v: ui.View<Msg>) {
     let .Some(ci) = s.app.open_class_index() else {
         return
     }
-    lessons(s, f, s.app.loaded[ci], mut v)
+    let width = guide_width(s, mut v)
+    let d = s.app.loaded[ci].clone()
+    v.scroll("lessons", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.all(GUIDE_PAD) }) { mut v =>
+        if d.state.curriculum.is_none() {
+            no_plan(s, f, d, width, mut v)
+        } else {
+            plan(s, f, d, width, mut v)
+        }
+    }
 }
 
-priv fn lessons(s: Screen, f: Frame, d: mint.app.ClassData, mut v: ui.View<Msg>) {
+/// Before there is a plan: suggested sources while there are no materials, else the way to plan.
+priv fn no_plan(s: Screen, f: Frame, d: mint.app.ClassData, width: f32, mut v: ui.View<Msg>) {
     let l = f.look
-    v.scroll("lessons", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
-        let .Some(c) = d.state.curriculum.clone() else {
-            v.text("empty", NO_PLAN_TEXT, v.style(l.small()))
-            if d.meta.stage == .Active {
-                ui.kit.button(mut v, "make-plan", "Make a plan", button(.Primary, .Ready), l.kit(), Msg.App(.MakePlan))
-            }
-            return
+    if d.state.sources.is_empty() {
+        proposals_view(s, f, d, width, false, mut v)
+        return
+    }
+    if mint.app.plan_running(s.app, d.meta.id) {
+        status_line(mut v, "planning", "Planning a curriculum from your materials…", l)
+        return
+    }
+    v.col("empty", ui.Box { gap: 10.0 }) { mut v =>
+        v.text("text", NO_PLAN_TEXT, v.style(type_of(l.muted, 13.0, .Regular)))
+        btn_icon(mut v, "plan-curriculum", .Sparkle, "Plan curriculum", l, .Primary, .Md, true, Msg.App(.Setup(.RevisePlan)))
+    }
+}
+
+priv fn plan(s: Screen, f: Frame, d: mint.app.ClassData, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let c = d.state.curriculum.clone() ?? mint.model.Curriculum { version: 0, updated_at: "", summary: "", project: .None, assumptions: [], cadence: "", milestones: [], removed: [] }
+    let topics = mint.learning.all_topics(d.state.curriculum)
+    let mastered = topics.filter({ t => d.progress.get_view(t.id) is .Some(p) && p.status == .Mastered }).len()
+    v.row("stats", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+        v.row("independence", ui.Box { w: .Hug, align: .Center, gap: 5.0 }) { mut v =>
+            icon(mut v, "icon", .Target, 13.0, l.fg_2)
+            v.text("label", mint.learning.level_name(d.independence.level), v.style(type_of(l.fg_2, 12.5, .Medium)))
         }
-        v.row("stats", ui.Box { gap: 12.0, align: .Center }) { mut v =>
-            v.text("independence", mint.learning.level_name(d.independence.level), v.style(ink(l.accent, 12.5, ui.FACE_MEDIUM)))
-            for c in s.app.classes {
-                if c.id == d.meta.id {
-                    v.text("mastered", "${c.topics_mastered}/${c.topics_total} mastered", v.style(l.small()))
+        v.text("mastered", "$mastered/${topics.len()} mastered", v.style(type_of(l.muted, 12.5, .Regular)))
+        if !d.reviews_due.is_empty() {
+            let n = d.reviews_due.len()
+            v.text("reviews", "$n review${if n > 1 { "s" } else { "" }} due", v.style(type_of(l.warn, 12.5, .Medium)))
+        }
+    }
+    if !d.independence.reason.is_empty() {
+        hover_tip(mut v, "independence-tip", v.scope_id().child("stats").child("independence"), d.independence.reason, l)
+    }
+    if open_session(d) is .Some(session) {
+        let title = if mint.learning.find_topic(d.state.curriculum, session.topic_id) is .Some(t) { t.title.clone() } else { "lesson" }
+        let st = v.style(l.key_shadow(ui.Style {
+            bg: .Some(l.surface),
+            hover_bg: .Some(l.surface_2),
+            border_w: 1.0,
+            border: .Some(l.border_strong),
+            radius: RADIUS,
+            pad: ui.Insets.xy(12.0, 0.0),
+        }))
+        v.row("resume-session", ui.Box { h: .Fixed(38.0), align: .Center, gap: 8.0, style: st }) { mut v =>
+            v.on_click(Msg.App(.ResumeLesson(session.id.clone())))
+            icon(mut v, "icon", .Book, 14.0, l.fg)
+            rich_line(mut v, "label", "Resume: $title", f, width - 80.0, 13.0, l.fg)
+            v.space()
+            icon(mut v, "arrow", .Arrow, 13.0, l.muted)
+        }
+    }
+    if mint.app.pending_plan_proposal(d) is .Some(p) {
+        let st = v.style(ui.Style { bg: .Some(l.surface_2), border_w: 1.0, border: .Some(l.border), radius: RADIUS, pad: ui.Insets.all(12.0) })
+        v.col("legacy-proposal", ui.Box { gap: 8.0, style: st }) { mut v =>
+            v.text("text", "A proposed plan is waiting.", v.style(type_of(l.fg, 13.0, .Regular)))
+            v.row("buttons", ui.Box { gap: 8.0 }) { mut v =>
+                btn(mut v, "use", "Use it", l, .Primary, .Sm, true, Msg.App(.Setup(.ResolvePlanProposal { id: p.id.clone(), accept: true })))
+                btn(mut v, "discard", "Discard", l, .Ghost, .Sm, true, Msg.App(.Setup(.ResolvePlanProposal { id: p.id.clone(), accept: false })))
+            }
+        }
+    }
+    if !c.summary.is_empty() {
+        guide_small(mut v, "summary", c.summary, f, width)
+    }
+    for i in 0..c.milestones.len() {
+        milestone(s, f, d, c.milestones[i], i, topics, width, mut v)
+    }
+    revise_row(s, f, d, mut v)
+    if !d.state.glossary.is_empty() {
+        glossary(s, f, d, width, mut v)
+    }
+    proposals_view(s, f, d, width, true, mut v)
+}
+
+/// The lesson under way, if one is: the latest session not ended.
+priv fn open_session(d: mint.app.ClassData) -> Option<mint.model.Session> {
+    let n = d.state.sessions.len()
+    for k in 0..n {
+        let x = d.state.sessions[n - 1 - k].clone()
+        if x.ended_at.is_none() {
+            return .Some(x)
+        }
+    }
+    .None
+}
+
+priv fn milestone(s: Screen, f: Frame, d: mint.app.ClassData, m: mint.model.Milestone, i: u64, topics: [mint.model.Topic], width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let (done, total) = mint.app.milestone_progress(d, m)
+    v.col_ix(i, ui.Box { gap: 2.0 }) { mut v =>
+        v.row("head", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { bottom: 4.0 } }) { mut v =>
+            v.text("number", two_digits(i + 1), v.style(type_of(l.muted, 13.0, .Semibold)))
+            // The count sits right after the title, so the title is cut to what it needs.
+            let title_w = std.num.min(v.measure_text(m.title, ui.Font.sized(13.5, FACE_SANS_SEMIBOLD)) + 6.0, std.num.max(60.0, width - 90.0))
+            rich_line(mut v, "title", "**${m.title}**", f, title_w, 13.5, l.fg)
+            v.text("progress", "$done/$total", v.style(type_of(l.muted, 12.0, .Regular)))
+        }
+        hover_tip(mut v, "progress-tip", v.scope_id().child("head").child("progress"), "Lessons mastered in this part", l)
+        for j in 0..m.topics.len() {
+            topic_row(s, f, d, m.topics[j], j, topics, width, mut v)
+        }
+    }
+}
+
+/// The confirmation for taking a lesson out: its progress goes with it, so it says so.
+pub fn remove_topic_question(d: mint.app.ClassData, t: mint.model.Topic) -> str {
+    let studied = (d.progress.get_view(t.id) is .Some(p) && p.last_studied_at.is_some()) || d.state.sessions.any({ x => x.topic_id == t.id })
+    "Remove the lesson \"${t.title}\" from the plan?${if studied { " Your progress in it is removed too." } else { "" }}"
+}
+
+priv fn topic_row(s: Screen, f: Frame, d: mint.app.ClassData, t: mint.model.Topic, j: u64, topics: [mint.model.Topic], width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let status = if d.progress.get_view(t.id) is .Some(p) { p.status } else { mint.model.TopicStatus.Locked }
+    let is_next = d.next_topic_id == .Some(t.id.clone())
+    let due = d.reviews_due.contains(t.id)
+    let action_w: f32 = 120.0
+    let body_w = std.num.max(80.0, width - 14.0 - action_w - 20.0 - 16.0)
+    let st = v.style(ui.Style {
+        bg: .Some(if is_next { l.surface_3 } else { ui.Color.clear() }),
+        radius: RADIUS,
+        pad: ui.Insets.xy(8.0, 8.0),
+    })
+    v.row_ix(j, ui.Box { align: .Start, gap: 10.0, style: st }) { mut v =>
+        let row_id = v.scope_id()
+        v.col("dot", ui.Box { w: .Hug, pad: ui.Insets { top: 2.0 } }) { mut v =>
+            status_dot(f, status, 14.0, mut v)
+        }
+        v.col("body", ui.Box { w: .Fixed(body_w), gap: 3.0 }) { mut v =>
+            let _ = rich_text_in(mut v, "title", t.title, f, RichOpts { width: body_w, size: 13.0, color: .Some(if status == .Locked { l.muted } else { l.fg }) })
+            if !t.objective.is_empty() {
+                guide_small(mut v, "objective", t.objective, f, body_w)
+            }
+            v.row("meta", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                for k in 0..t.sources.len() {
+                    cite_chip(mut v, "cite$k", t.sources[k], l)
+                }
+                if t.sources.is_empty() {
+                    gap_badge(s, d, t, l, mut v)
+                }
+                let review = mint.app.review_label(d, t.id, s.app.now)
+                if !review.is_empty() {
+                    v.text("review", "review $review", v.style(type_of(l.muted, 12.0, .Regular)))
+                }
+            }
+            if t.sources.is_empty() {
+                let tip = if d.independence.level >= 2 { GAP_SELF_TIP } else { GAP_SUGGEST_TIP }
+                hover_tip(mut v, "gap-tip", v.scope_id().child("meta").child("gap"), tip, l)
+            }
+            if status == .Locked {
+                hover_tip(mut v, "needs-tip", row_id.child("locked"), needs_text(t, topics), l)
+            }
+        }
+        v.space()
+        // `action` is the row's button (Start, Continue, Resume, Review), or "locked".
+        if status == .Locked {
+            v.text("locked", "locked", v.style(type_of(l.muted, 12.0, .Regular)))
+        } else {
+            let label = mint.app.topic_action(d, t.id) ?? "Start"
+            let primary = if status == .Mastered { due } else { is_next }
+            btn(mut v, "action", label, l, if primary { .Primary } else { .Default }, .Sm, true, start_msg(d, t.id))
+        }
+        remove_button(mut v, v.hover_within(row_id), l, Msg.Ask(Confirm { text: remove_topic_question(d, t), yes: "Remove", action: .RemoveTopic(t.id.clone()) }))
+    }
+}
+
+/// The trash button of a lesson row (`.icon-btn.ghost-hover`): drawn only while the row is under
+/// the pointer, and keeping its place otherwise so the row does not shift.
+priv fn remove_button(mut v: ui.View<Msg>, shown: bool, l: Look, move msg: Msg) {
+    let hovered = v.hover_within(v.scope_id().child("remove"))
+    let st = v.style(ui.Style { bg: .Some(if hovered { l.surface_3 } else { ui.Color.clear() }), radius: RADIUS_SM })
+    v.row("remove", ui.Box { w: .Fixed(26.0), h: .Fixed(26.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        icon(mut v, "icon", .Trash, 13.0, if hovered { l.fg } else if shown { l.muted } else { ui.Color.clear() })
+    }
+}
+
+/// "Needs: Vectors, Matrices": the lessons a locked one waits for.
+priv fn needs_text(t: mint.model.Topic, topics: [mint.model.Topic]) -> str {
+    let names: Vec<str> = []
+    for pid in t.prerequisites {
+        names.push(if topics.find_index({ x => x.id == pid }) is .Some(k) { topics[k].title.clone() } else { pid.clone() })
+    }
+    "Needs: ${std.text.join(names, ", ")}"
+}
+
+/// Resume the topic's open lesson, or start one.
+priv fn start_msg(d: mint.app.ClassData, topic_id: str) -> Msg {
+    if d.state.sessions.find({ x => x.topic_id == topic_id && x.ended_at.is_none() }) is .Some(x) {
+        Msg.App(.ResumeLesson(x.id.clone()))
+    } else {
+        Msg.App(.StartTopic(topic_id.clone()))
+    }
+}
+
+/// A lesson the materials do not cover: mint suggests sources early on; later the learner finds
+/// one in the Browser tab.
+priv fn gap_badge(s: Screen, d: mint.app.ClassData, t: mint.model.Topic, l: Look, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(l.warn_soft), radius: 99.0, pad: ui.Insets.xy(8.0, 2.0) })
+    if d.independence.level >= 2 {
+        v.row("gap", ui.Box { w: .Hug, align: .Center, style: st }) { mut v =>
+            v.text("label", "gap: find a source", v.style(type_of(l.warn, 11.5, .Medium)))
+        }
+        return
+    }
+    let busy = s.app.finding_sources(d.meta.id)
+    v.row("gap", ui.Box { w: .Hug, align: .Center, gap: 5.0, style: st }) { mut v =>
+        if busy {
+            spinner(mut v, "spinner", 10.0, l.warn)
+        } else {
+            v.on_click(Msg.App(.Setup(.SuggestSources(t.id.clone()))))
+        }
+        v.text("label", "gap: suggest sources", v.style(type_of(l.warn, 11.5, .Medium)))
+    }
+}
+
+/// "Change the plan…": Refresh plans again from the evidence, Apply with the reason typed.
+priv fn revise_row(s: Screen, f: Frame, d: mint.app.ClassData, mut v: ui.View<Msg>) {
+    let l = f.look
+    let busy = mint.app.plan_running(s.app, d.meta.id)
+    let typed = !s.app.setup.plan_draft.trim().is_empty()
+    v.row("plan-adjust", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+        if !busy {
+            v.key(.Enter, ui.Mods {}, Msg.App(.Setup(.RevisePlan)))
+        }
+        text_input(mut v, "revise-input", REVISE_PLACEHOLDER, s.app.setup.plan_draft, l, .Sm) { move t => Msg.App(.Setup(.SetPlanDraft(t))) }
+        if busy {
+            v.row("revise-plan", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: v.style(btn_style(l, .Default, .Sm, false)) }) { mut v =>
+                spinner(mut v, "spinner", 11.0, l.fg)
+                v.text("label", if typed { "Apply" } else { "Refresh" }, v.style(type_of(l.fg, 13.0, .Medium)))
+            }
+        } else {
+            btn_icon(mut v, "revise-plan", .Refresh, if typed { "Apply" } else { "Refresh" }, l, .Default, .Sm, true, Msg.App(.Setup(.RevisePlan)))
+        }
+    }
+}
+
+/// The terms the learner has earned, each as they defined it, A to Z. Folded until asked for.
+priv fn glossary(s: Screen, f: Frame, d: mint.app.ClassData, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let open = s.app.setup.glossary_open
+    let terms = glossary_terms(d.state.glossary)
+    v.col("glossary", ui.Box { gap: 6.0, pad: ui.Insets { top: 8.0 } }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 100000.0, 1.0), fill: l.border })
+        let head = v.style(ui.Style { hover_bg: .Some(l.surface_2), radius: RADIUS_SM })
+        v.row("glossary-toggle", ui.Box { h: .Fixed(28.0), align: .Center, gap: 6.0, style: head }) { mut v =>
+            v.on_click(Msg.App(.Setup(.ToggleGlossary)))
+            icon(mut v, "icon", .Term, 13.0, l.fg_2)
+            v.text("label", "Glossary", v.style(type_of(l.fg, 13.0, .Medium)))
+            v.text("count", "${terms.len()}", v.style(type_of(l.muted, 12.0, .Regular)))
+            v.space()
+            icon(mut v, "caret", .Caret, 12.0, l.muted)
+        }
+        if open {
+            for i in 0..terms.len() {
+                let t = terms[i].clone()
+                v.col_ix(i, ui.Box { gap: 3.0, pad: ui.Insets { top: 4.0, bottom: 4.0 } }) { mut v =>
+                    v.text("term", t.term, v.style(type_of(l.fg, 13.0, .Semibold)))
+                    let _ = rich_text_in(mut v, "definition", t.definition, f, RichOpts { width: width - 20.0, size: 12.5, color: .Some(l.fg_2) })
+                    if t.source_ref is .Some(r) {
+                        v.row("refs", ui.Box {}) { mut v =>
+                            cite_chip(mut v, "glossary-source", r, l)
+                        }
+                    }
                 }
             }
         }
-        if !d.reviews_due.is_empty() {
-            let n = d.reviews_due.len()
-            v.text("reviews", if n == 1 { "1 review due" } else { "$n reviews due" }, v.style(ink(l.warn, 12.5, ui.FACE_MEDIUM)))
-        }
-        if s.app.open_lesson() is .Some(session) && !s.app.view.dock_open && session.ended_at.is_none() {
-            let topic = mint.learning.find_topic(d.state.curriculum, session.topic_id)
-            let title = if topic is .Some(t) { t.title.clone() } else { "lesson" }
-            ui.kit.button(mut v, "resume-open", "Resume: $title", button(.Primary, .Ready), l.kit(), Msg.App(.ResumeLesson(session.id.clone())))
-        }
-        for i in 0..c.milestones.len() {
-            milestone(s, f, d, c.milestones[i], i, mut v)
-        }
     }
 }
 
-priv fn milestone(s: Screen, f: Frame, d: mint.app.ClassData, m: mint.model.Milestone, i: u64, mut v: ui.View<Msg>) {
-    let l = f.look
-    let (done, total) = mint.app.milestone_progress(d, m)
-    v.col_ix(i, ui.Box { gap: 4.0 }) { mut v =>
-        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            v.text("title", "${if i + 1 < 10 { "0" } else { "" }}${i + 1}  ${m.title}", v.style(ink(l.text, 13.5, ui.FACE_SEMIBOLD)))
-            v.space()
-            v.text("progress", "$done/$total", v.style(l.small()))
-        }
-        for j in 0..m.topics.len() {
-            topic_row(s, f, d, m.topics[j], j, mut v)
-        }
-    }
-}
-
-priv fn topic_row(s: Screen, f: Frame, d: mint.app.ClassData, t: mint.model.Topic, j: u64, mut v: ui.View<Msg>) {
-    let l = f.look
-    let action = mint.app.topic_action(d, t.id)
-    let review = mint.app.review_label(d, t.id, s.app.now)
-    let is_next = d.next_topic_id == .Some(t.id.clone())
-    v.row_ix(j, ui.Box { gap: 8.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(4.0, 3.0) }) }) { mut v =>
-        v.text("status", status_mark(d, t.id), v.style(ink(l.accent, 13.0, ui.FACE_MEDIUM)))
-        v.col("body", ui.Box { gap: 1.0 }) { mut v =>
-            v.text("title", t.title, v.style(ink(l.text, 13.0, ui.FACE_REGULAR)))
-            if !review.is_empty() {
-                v.text("review", "review $review", v.style(l.small()))
-            }
-        }
-        if action is .Some(label) {
-            let msg = if label == "Resume" {
-                let open = d.state.sessions.find_index({ x => x.topic_id == t.id && x.ended_at.is_none() })
-                if open is .Some(k) { Msg.App(.ResumeLesson(d.state.sessions[k].id.clone())) } else { Msg.App(.StartTopic(t.id.clone())) }
-            } else {
-                Msg.App(.StartTopic(t.id.clone()))
-            }
-            ui.kit.button(mut v, "action", label, button(kind_for(is_next || label == "Resume"), .Ready), l.kit(), msg)
-        } else {
-            v.text("locked", "Locked", v.style(l.small()))
-        }
-        v.button_styled("remove", "×", v.style(l.chip()), Msg.Ask(Confirm {
-            text: "Remove “${t.title}” from the plan?",
-            yes: "Remove",
-            action: .RemoveTopic(t.id.clone()),
-        }))
-    }
+/// The glossary sorted by term, ignoring case.
+pub fn glossary_terms(terms: [mint.model.GlossaryTerm]) -> Vec<mint.model.GlossaryTerm> {
+    let out: Vec<mint.model.GlossaryTerm> = terms.to_vec()
+    out.sort_by({ a, b => std.text.lower(a.term).cmp(std.text.lower(b.term)) })
+    out
 }
