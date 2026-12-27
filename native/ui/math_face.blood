@@ -1,0 +1,143 @@
+namespace mint.ui
+
+// The measures formulas are laid out by: STIX Two Math's own, read from the copy macOS ships, as
+// KaTeX lays out by its fonts' metrics. Without them `math.tex` guesses each glyph's width from its
+// shape class, and the guesses run wide: `n \cdot c` spread apart and a gap opened before the comma
+// after a formula.
+//
+// Only widths, italic corrections, accent points and the font's constants are taken. Size variants
+// and assemblies stay off: the window draws each glyph by its code point, which always draws the
+// base glyph, so a stretched delimiter is drawn at a larger size instead, as with the guesses.
+
+/// Where macOS keeps STIX Two Math.
+pub const MATH_FONT_PATH: str = "/System/Library/Fonts/Supplemental/STIXTwoMath.otf"
+
+/// What `math.tex` lays a glyph out by, in ems.
+@derive(std.Eq, Copy, Show)
+pub struct MathGlyph {
+    pub cp: u32,
+    pub advance: f32,
+    pub italic: f32,
+    pub accent: f32,
+}
+
+/// STIX Two Math's measures, or none (`glyphs` empty) when the font could not be read, which
+/// leaves `math.tex`'s guesses.
+@derive(Show)
+pub struct MathFace {
+    /// By code point, ascending.
+    pub glyphs: Vec<MathGlyph> = [],
+    pub constants: Option<math.tex.MathConstants> = .None,
+    pub overlap: f32 = 0.08,
+    pub ascent: f32 = 0.68,
+    pub descent: f32 = 0.22,
+}
+
+// The constants come from the same font as the glyphs, so faces with equal glyphs have equal
+// constants; `MathConstants` has no equality to compare them by.
+impl std.Eq for MathFace {
+    fn eq(a: MathFace, b: MathFace) -> bool {
+        a.glyphs == b.glyphs && a.constants.is_some() == b.constants.is_some() && a.overlap == b.overlap && a.ascent == b.ascent && a.descent == b.descent
+    }
+}
+
+/// The code points `math.tex` sets: Latin and Greek, general punctuation through the supplemental
+/// operators (letterlike symbols, arrows, operators, technical and geometric shapes), and the
+/// mathematical alphanumerics its identifiers map to.
+priv const MATH_FACE_RANGES: [(u32, u32); 4] = [(0x20, 0x24F), (0x370, 0x3FF), (0x2000, 0x2BFF), (0x1D400, 0x1D7FF)]
+
+/// Reads the font at `path`; a face with no glyphs when it is missing or does not parse.
+pub fn load_math_face(path: str) -> MathFace needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read(path)).ok() ?? []
+    if bytes.is_empty() {
+        return MathFace {}
+    }
+    let .Some(font) = (try math.tex.parse_font(bytes.view_of())).ok() else {
+        return MathFace {}
+    }
+    math_face_of(font)
+}
+
+/// The measures of `font`, for the code points it has among `MATH_FACE_RANGES`.
+pub fn math_face_of(font: math.tex.MathFont) -> MathFace {
+    let glyphs: Vec<MathGlyph> = []
+    for range in MATH_FACE_RANGES {
+        for cp in range.0..(range.1 + 1) {
+            let gid = font.lookup_glyph(cp)
+            if gid == 0 {
+                continue
+            }
+            let advance = font.advance_width(gid)
+            glyphs.push(MathGlyph { cp, advance, italic: font.italic_correction(gid), accent: font.top_accent(gid) ?? (advance * 0.5) })
+        }
+    }
+    let upem = if font.units_per_em > 0 { font.units_per_em.to_f32() } else { 1000.0 }
+    MathFace {
+        glyphs,
+        constants: .Some(font.math.clone()),
+        overlap: font.min_connector_overlap,
+        ascent: if font.ascender > 0 { font.ascender.to_f32() / upem } else { 0.68 },
+        descent: if font.descender < 0 { (0 - font.descender.to_i32()).to_f32() / upem } else { 0.22 },
+    }
+}
+
+/// The measures of code point `cp`, when the face has them.
+pub fn MathFace.glyph(f: MathFace, cp: u32) -> Option<MathGlyph> {
+    let lo: u64 = 0
+    let hi = f.glyphs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let g = f.glyphs[mid]
+        if g.cp == cp {
+            return .Some(g)
+        }
+        if g.cp < cp { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+priv fn math_face_metrics(f: MathFace, cp: u32) -> math.tex.GlyphMetrics {
+    // The guesses keep the heights: the font's outlines, which hold the real ones, are not read.
+    let guess = math.tex.fallback_glyph_metrics(cp)
+    let .Some(g) = f.glyph(cp) else {
+        return guess
+    }
+    // Glyph 0 marks a glyph drawn by its code point, so the layout never looks for its variants.
+    math.tex.GlyphMetrics { glyph_id: 0, advance: g.advance, italic_correction: g.italic, accent_attachment: g.accent, ..guess }
+}
+
+impl math.tex.MathMetrics for MathFace {
+    fn constants(m: MathFace) -> math.tex.MathConstants {
+        match m.constants {
+            .Some(c) => c.clone(),
+            .None => math.tex.MathConstants.default(),
+        }
+    }
+    fn glyph_metrics(m: MathFace, codepoint: u32) -> math.tex.GlyphMetrics { math_face_metrics(m, codepoint) }
+    fn glyph_metrics_by_id(m: MathFace, _glyph_id: u16, fallback_cp: u32) -> math.tex.GlyphMetrics { math_face_metrics(m, fallback_cp) }
+    fn text_metrics(m: MathFace, text: str) -> math.tex.TextMetrics {
+        if m.glyphs.is_empty() {
+            return math.tex.FallbackMetrics.new().text_metrics(text)
+        }
+        let raw: [u8] = text
+        let n = raw.len()
+        let w: f32 = 0.0
+        let i: u64 = 0
+        while i < n {
+            let cp: u32 = 0xFFFD
+            let len: u64 = 1
+            if (try math.tex.decode_utf8_at(raw, i, n)).ok() is .Some(sc) {
+                cp = sc.codepoint
+                len = sc.len
+            }
+            w += if m.glyph(cp) is .Some(g) { g.advance } else { math.tex.fallback_glyph_metrics(cp).advance }
+            i += len
+        }
+        math.tex.TextMetrics { width: w, ascent: m.ascent, descent: m.descent }
+    }
+    fn min_connector_overlap(m: MathFace) -> f32 { m.overlap }
+    fn vert_variant_count(_m: MathFace, _glyph_id: u16) -> u64 { 0 }
+    fn vert_variant(_m: MathFace, _glyph_id: u16, _index: u64) -> Option<math.tex.GlyphVariantRecord> { .None }
+    fn vert_assembly_info(_m: MathFace, _glyph_id: u16) -> Option<math.tex.AssemblyInfo> { .None }
+    fn vert_assembly_part(_m: MathFace, _glyph_id: u16, _index: u64) -> Option<math.tex.GlyphPartRecord> { .None }
+}
