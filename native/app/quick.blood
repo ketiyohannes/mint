@@ -1,11 +1,27 @@
 namespace mint.app
 
-// Quick classes: the written course, its sections and where the learner is. Owned by U5.
+// Quick classes (`QuickCourseService`): the first message plans a short written course, then its
+// parts are written one job at a time in the background and streamed on `quick:<class>:<part>`.
+// Each part is stored as it is finished, so a stop, a failure or a restart keeps what was written
+// and Resume writes the rest. Owned by U5.
+
+pub const QUICK_BUSY_MESSAGE: str = "This course is already being written."
+pub const NO_QUICK_COURSE_MESSAGE: str = "There is no course to continue yet."
+pub const EMPTY_QUICK_PLAN_MESSAGE: str = "The plan for the course came back empty. Try again."
+priv const QUICK_PLAN_LABEL: str = "Planning your course"
+priv const QUICK_WRITE_LABEL: str = "Writing your course"
 
 @derive(std.Eq)
 pub enum QuickMsg {
     /// The Course tab's scroll offset, kept across restarts.
     SetPosition { class_id: str, offset: f64 },
+    /// The first message of the open quick class: plans a course from it, about `minutes` long
+    /// when the learner picked a length (the composer's length choice).
+    Start { request: str, minutes: Option<u32> },
+    /// Stops writing; the parts already written stay.
+    Stop,
+    /// Writes the parts not written yet ("Write the rest").
+    Resume,
 }
 
 @derive(std.Eq, Show, Copy)
@@ -17,31 +33,278 @@ priv fn update_quick(mut s: State, move m: QuickMsg) {
             s.prefs.quick_positions.insert(class_id, offset)
             s.prefs_changed()
         },
+        .Start { request, minutes } => start_quick_course(mut s, request, minutes),
+        .Stop => stop_quick(mut s),
+        .Resume => {
+            let .Some(d) = take_open_class(mut s) else {
+                return
+            }
+            resume_quick(mut s, mut d)
+            put_class(mut s, move d)
+        },
     }
 }
 
 /// Quick jobs, nested in `JobPurpose.Quick`.
-@derive(std.Eq, Show, Copy)
+@derive(std.Eq, Show)
 pub enum QuickJob {
-    /// Writes one section of the quick course.
-    Section { index: u64 },
+    /// Plans the course the learner asked for in `thread_id`.
+    Plan { thread_id: str, request: str, minutes: Option<u32> },
+    /// Writes one part; `retry` is the second attempt after tool-call markup.
+    Section { index: u64, retry: bool },
 }
 
-/// The chat whose stop button stops the job, if any.
+/// The chat whose stop button stops the job, if any. The parts are written in the background: the
+/// Course tab's Stop stops them.
 priv fn quick_job_thread(purpose: QuickJob) -> Option<str> {
     match purpose {
+        .Plan { thread_id, .. } => .Some(thread_id.clone()),
         .Section { .. } => .None,
     }
 }
 
-/// Uses a decoded, checked answer. Nothing starts these jobs yet, so an answer is refused.
-priv fn quick_job_answered(mut s: State, mut d: ClassData, job: PendingJob, purpose: QuickJob, text: str) fails { mint.jobs.JobError } {
-    fail unusable(UNUSED_ANSWER_MESSAGE)
+// ---------------------------------------------------------------------------------------------
+// Queries
+// ---------------------------------------------------------------------------------------------
+
+/// The job writing a part of class `class_id`'s course, if one runs.
+priv fn quick_writing_job(s: State, class_id: str) -> Option<PendingJob> {
+    s.jobs.find { j => j.class_id == class_id && j.purpose is .Quick(.Section { .. }) }
 }
 
-/// Reports a job that failed or was stopped.
+priv fn quick_planning(s: State, class_id: str) -> bool {
+    s.jobs.any { j => j.class_id == class_id && j.purpose is .Quick(.Plan { .. }) }
+}
+
+/// The course's status as the learner sees it. A course still marked as being written with no job
+/// writing it was cut off (mint quit meanwhile): it shows as stopped, so it can be continued.
+pub fn State.quick_status(s: State, d: ClassData) -> Option<mint.model.QuickStatus> {
+    let .Some(course) = d.state.quick_course.clone() else {
+        return .None
+    }
+    if course.status == .Writing && quick_writing_job(s, d.meta.id).is_none() {
+        return .Some(.Stopped)
+    }
+    .Some(course.status)
+}
+
+/// The part being written and what it has streamed so far.
+pub fn State.quick_writing(s: State, d: ClassData) -> Option<(u64, str)> {
+    let .Some(job) = quick_writing_job(s, d.meta.id) else {
+        return .None
+    }
+    let .Quick(.Section { index, .. }) = job.purpose else {
+        return .None
+    }
+    let text = s.streams.find({ st => st.job_id == job.id }).map({ move st => st.text }) ?? ""
+    .Some((index, text))
+}
+
+/// How many parts of the course are written.
+pub fn quick_written(course: mint.model.QuickCourse) -> u64 {
+    let n: u64 = 0
+    for section in course.sections {
+        if section.body.is_some() {
+            n += 1
+        }
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------------------------
+// Planning
+// ---------------------------------------------------------------------------------------------
+
+/// The open quick class's first message: posted in the chat, then planned.
+priv fn start_quick_course(mut s: State, request: str, minutes: Option<u32>) {
+    let text = mint.learning.clip(request.trim(), MAX_MESSAGE)
+    if text.is_empty() {
+        error(mut s, EMPTY_MESSAGE)
+        return
+    }
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    if d.meta.class_mode() != .Quick {
+        put_class(mut s, move d)
+        send(mut s, text)
+        return
+    }
+    // A class that has its course takes later messages as questions about it.
+    if d.state.quick_course.is_some() {
+        put_class(mut s, move d)
+        send(mut s, text)
+        return
+    }
+    if quick_planning(s, d.meta.id) || quick_writing_job(s, d.meta.id).is_some() {
+        error(mut s, QUICK_BUSY_MESSAGE)
+        put_class(mut s, move d)
+        return
+    }
+    let key = draft_key(s)
+    if s.prefs.drafts.remove(key) is .Some(_) {
+        s.prefs_changed()
+    }
+    let thread_id = post_user_message(mut s, mut d, text, text)
+    let asked: Option<u32> = if minutes is .Some(m) { mint.learning.clean_minutes(m.to_f64()) } else { .None }
+    let job = mint.jobs.build_quick_plan(context(d), text, asked)
+    start_job(mut s, d, QUICK_PLAN_LABEL, .Quick(.Plan { thread_id, request: text.clone(), minutes: asked }), move job)
+    put_class(mut s, move d)
+}
+
+priv fn quick_plan_answered(mut s: State, mut d: ClassData, thread_id: str, request: str, minutes: Option<u32>, text: str) fails { mint.jobs.JobError } {
+    let raw = mint.jobs.decode_quick_plan(text)?
+    let .Some(course) = mint.learning.validate_quick_plan(raw, request, minutes, s.now) else {
+        fail unusable(EMPTY_QUICK_PLAN_MESSAGE)
+    }
+    d.state.quick_course = .Some(course.clone())
+    save_state(mut s, d, .QuickCourse)
+    // The class is named after its course, unless the learner already named it.
+    if d.meta.title == mint.model.UNNAMED_CLASS {
+        d.meta.title = course.title.clone()
+    }
+    d.meta.stage = .Active
+    d.meta.mission.topic = course.title.clone()
+    d.meta.mission.why = mint.learning.clip(course.request, 2000)
+    touch(mut d, s.now)
+    save_meta(mut s, d)
+    let parts = course.sections.len()
+    let note = "**${course.title}.** ${course.summary}\n\nI am writing it now: about ${mint.model.reading_time(course.minutes)} to read, in $parts part${plural(parts)}. It opens beside the chat as it is written. Ask me anything about it here."
+    append_messages(mut s, mut d, thread_id, [tutor_message(mut s, note, .Some(mint.model.Widget.Course))])
+    write_next(mut s, mut d, false)
+}
+
+priv fn quick_plan_failed(mut s: State, mut d: ClassData, thread_id: str, message: str, stopped: bool) {
+    let text = if stopped { "${STOPPED_NOTE} Send another message when you are ready." } else { "Sorry, I could not plan the course: $message\n\nSend another message to try again." }
+    tutor_note(mut s, mut d, thread_id, text, !stopped)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Writing
+// ---------------------------------------------------------------------------------------------
+
+/// Changes the stored course and writes it.
+priv fn set_course(mut s: State, mut d: ClassData, move course: mint.model.QuickCourse) {
+    course.updated_at = mint.model.iso(s.now)
+    d.state.quick_course = .Some(course)
+    save_state(mut s, d, .QuickCourse)
+}
+
+/// Writes the first part not written yet, one job at a time; once every part is in, the course is
+/// ready.
+priv fn write_next(mut s: State, mut d: ClassData, retry: bool) {
+    let .Some(course) = d.state.quick_course.clone() else {
+        return
+    }
+    if quick_writing_job(s, d.meta.id).is_some() {
+        return
+    }
+    let .Some(index) = course.sections.find_index({ x => x.body.is_none() }) else {
+        course.status = .Ready
+        course.error = .None
+        set_course(mut s, mut d, course)
+        return
+    }
+    let section_id = course.sections[index].id.clone()
+    let job = mint.jobs.build_quick_section(context(d), course, index, retry)
+    start_job(mut s, d, QUICK_WRITE_LABEL, .Quick(.Section { index, retry }), move job)
+    // The part streams on a stream of its own, which the Course tab follows.
+    if s.jobs.get_cloned(s.jobs.len() - 1) is .Some(started) {
+        s.streams.push(Stream { thread_id: mint.model.quick_stream_id(d.meta.id, section_id), job_id: started.id.clone(), text: "" })
+    }
+}
+
+priv fn quick_section_answered(mut s: State, mut d: ClassData, index: u64, retry: bool, text: str) fails { mint.jobs.JobError } {
+    let .Some(course) = d.state.quick_course.clone() else {
+        return
+    }
+    if index >= course.sections.len() || course.sections[index].body.is_some() {
+        write_next(mut s, mut d, false)
+        return
+    }
+    let malformed = "Part ${index + 1} came back malformed. Try writing the rest again."
+    // A model that tried to call tools wrote markup, not prose: one more try, told why, then a
+    // clean failure. The markup is never stored.
+    if mint.learning.has_tool_call_markup(text) {
+        if retry {
+            fail unusable(malformed)
+        }
+        write_next(mut s, mut d, true)
+        return
+    }
+    let body = mint.learning.clean_section_body(text)
+    if body.is_empty() {
+        fail unusable("Part ${index + 1} came back empty.")
+    }
+    course.sections[index].body = .Some(body)
+    set_course(mut s, mut d, course)
+    write_next(mut s, mut d, false)
+}
+
+/// A stop keeps the parts written; any other failure is shown on the course.
+priv fn quick_section_failed(mut s: State, mut d: ClassData, message: str, stopped: bool) {
+    let .Some(course) = d.state.quick_course.clone() else {
+        return
+    }
+    if stopped {
+        course.status = .Stopped
+    } else {
+        course.status = .Failed
+        course.error = .Some(message.clone())
+    }
+    set_course(mut s, mut d, course)
+}
+
+/// Stops the open class's writing. With no job writing, a course marked as being written is
+/// marked stopped; any other course stays as it is.
+priv fn stop_quick(mut s: State) {
+    let .Some(id) = s.open_class_id.clone() else {
+        error(mut s, NO_CLASS_MESSAGE)
+        return
+    }
+    if quick_writing_job(s, id) is .Some(job) {
+        // `fail_job` marks the course as stopped.
+        stop_job(mut s, job.id)
+        return
+    }
+    let .Some(d) = take_open_class(mut s) else {
+        return
+    }
+    if d.state.quick_course.clone() is .Some(course) && course.status == .Writing {
+        course.status = .Stopped
+        set_course(mut s, mut d, course)
+    }
+    put_class(mut s, move d)
+}
+
+priv fn resume_quick(mut s: State, mut d: ClassData) {
+    let .Some(course) = d.state.quick_course.clone() else {
+        error(mut s, NO_QUICK_COURSE_MESSAGE)
+        return
+    }
+    if quick_writing_job(s, d.meta.id).is_some() {
+        return
+    }
+    course.status = if course.sections.all({ x => x.body.is_some() }) { .Ready } else { .Writing }
+    course.error = .None
+    set_course(mut s, mut d, course)
+    write_next(mut s, mut d, false)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Job answers
+// ---------------------------------------------------------------------------------------------
+
+priv fn quick_job_answered(mut s: State, mut d: ClassData, job: PendingJob, purpose: QuickJob, text: str) fails { mint.jobs.JobError } {
+    match purpose {
+        .Plan { thread_id, request, minutes } => quick_plan_answered(mut s, mut d, thread_id, request, minutes, text)?,
+        .Section { index, retry } => quick_section_answered(mut s, mut d, index, retry, text)?,
+    }
+}
+
 priv fn quick_job_failed(mut s: State, mut d: ClassData, job: PendingJob, purpose: QuickJob, streamed: str, message: str, stopped: bool) {
-    if !stopped {
-        error(mut s, message)
+    match purpose {
+        .Plan { thread_id, .. } => quick_plan_failed(mut s, mut d, thread_id, message, stopped),
+        .Section { .. } => quick_section_failed(mut s, mut d, message, stopped),
     }
 }

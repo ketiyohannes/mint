@@ -1,21 +1,42 @@
 namespace mint.app
 
-// Simple classes: the contents list and its items. Owned by U5.
+// Simple classes (`ContentsService`): the list of what a class's materials contain. The model reads
+// the materials and proposes the list; code checks it (real sources and sections, stable ids) and
+// stores it. Picking an item opens its chat (`explain_item` in `chat.blood`). Owned by U5.
+
+pub const NO_MATERIAL_MESSAGE: str = "Add the material you want to read first."
+pub const EMPTY_CONTENTS_MESSAGE: str = "The list came back empty. Try again."
+priv const CONTENTS_LABEL: str = "Listing what is in your materials"
 
 @derive(std.Eq)
 pub enum ContentsMsg {
     /// Shows an item of the contents; `None` shows the list.
     SelectItem(Option<str>),
+    /// Lists the open class's materials again (the Contents tab's Refresh and "List what is in it").
+    Refresh,
 }
 
 @derive(std.Eq, Show)
 pub struct ContentsState {
     pub selected: Option<str> = .None,
+    /// Classes whose materials changed while their list was being written: they are listed once more.
+    pub stale: Vec<str> = [],
 }
 
 priv fn update_contents(mut s: State, move m: ContentsMsg) {
     match move m {
         .SelectItem(id) => s.contents.selected = id,
+        .Refresh => {
+            let .Some(d) = take_open_class(mut s) else {
+                return
+            }
+            if d.materials.is_empty() {
+                error(mut s, NO_MATERIAL_MESSAGE)
+            } else {
+                refresh_contents(mut s, mut d)
+            }
+            put_class(mut s, move d)
+        },
     }
 }
 
@@ -33,14 +54,70 @@ priv fn contents_job_thread(purpose: ContentsJob) -> Option<str> {
     }
 }
 
-/// Uses a decoded, checked answer. Nothing starts these jobs yet, so an answer is refused.
+/// Whether class `class_id`'s list is being written.
+pub fn State.contents_listing(s: State, class_id: str) -> bool {
+    s.jobs.any { j => j.class_id == class_id && j.purpose is .Contents(.Refresh) }
+}
+
+/// Lists the materials of `d` again. A request while it is being listed shares that run, and
+/// lists once more after it if the materials changed meanwhile.
+priv fn refresh_contents(mut s: State, mut d: ClassData) {
+    if s.contents_listing(d.meta.id) {
+        if !s.contents.stale.contains(d.meta.id) {
+            s.contents.stale.push(d.meta.id.clone())
+        }
+        return
+    }
+    if d.materials.is_empty() {
+        // Nothing left to list: the old list would point at sources that are gone.
+        if d.state.contents.is_some() {
+            d.state.contents = .None
+            save_state(mut s, d, .Contents)
+        }
+        return
+    }
+    let job = mint.jobs.build_list_contents(context(d))
+    start_job(mut s, d, CONTENTS_LABEL, .Contents(.Refresh), move job)
+}
+
+/// Lists again a class whose materials changed while its list was being written.
+priv fn refresh_if_stale(mut s: State, mut d: ClassData) {
+    if s.contents.stale.contains(d.meta.id) {
+        s.contents.stale.retain { id => id != d.meta.id }
+        refresh_contents(mut s, mut d)
+    }
+}
+
+/// Uses a decoded, checked list.
 priv fn contents_job_answered(mut s: State, mut d: ClassData, job: PendingJob, purpose: ContentsJob, text: str) fails { mint.jobs.JobError } {
-    fail unusable(UNUSED_ANSWER_MESSAGE)
+    let raw = mint.jobs.decode_list_contents(text)?
+    let contents = mint.learning.validate_contents(raw, source_indexes(d), d.state.contents, s.now)
+    if contents.items.is_empty() {
+        refresh_if_stale(mut s, mut d)
+        fail unusable(EMPTY_CONTENTS_MESSAGE)
+    }
+    d.state.contents = .Some(contents)
+    save_state(mut s, d, .Contents)
+    refresh_if_stale(mut s, mut d)
 }
 
 /// Reports a job that failed or was stopped.
 priv fn contents_job_failed(mut s: State, mut d: ClassData, job: PendingJob, purpose: ContentsJob, streamed: str, message: str, stopped: bool) {
     if !stopped {
-        error(mut s, message)
+        error(mut s, "$CONTENTS_LABEL: $message")
     }
+    refresh_if_stale(mut s, mut d)
+}
+
+/// Each material's id, title and section labels, for the checks that point at sections.
+priv fn source_indexes(d: ClassData) -> Vec<mint.learning.SourceIndex> {
+    let out: Vec<mint.learning.SourceIndex> = []
+    for m in d.materials {
+        let labels: Vec<str> = []
+        for sec in m.doc.sections {
+            labels.push(sec.label.clone())
+        }
+        out.push(mint.learning.SourceIndex { source_id: m.doc.meta.id.clone(), title: m.doc.meta.title.clone(), section_labels: labels })
+    }
+    out
 }
