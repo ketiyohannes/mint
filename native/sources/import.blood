@@ -3,6 +3,9 @@ namespace mint.sources
 /// Local files larger than this are refused before they are read into memory.
 priv const MAX_FILE_BYTES: u64 = 100 * 1024 * 1024
 
+/// Source titles are cut to this many characters.
+priv const MAX_TITLE_CHARS: u64 = 300
+
 /// Paragraphs per "Part N" section for text without headings.
 priv const PARAGRAPHS_PER_PART: u64 = 30
 
@@ -36,6 +39,10 @@ pub struct NewSource {
     pub class_id: str,
     /// ISO time, as `mint.model.iso` writes it.
     pub added_at: str,
+    /// Trusted for an approved proposal of the trusted search, else the learner's own.
+    pub origin: mint.model.SourceOrigin = .User,
+    /// Why the trusted search proposed it.
+    pub why: Option<str> = .None,
 }
 
 /// An imported file: the source doc for `doc.json`, and the bytes to keep as
@@ -76,17 +83,18 @@ priv fn is_supported_extension(ext: str) -> bool {
 /// relative to the class folder.
 priv fn to_doc(move parsed: Parsed, source: NewSource, ext: str) -> mint.model.SourceDoc {
     let id = source.id.clone()
+    let title = take_chars(trim_space(parsed.title), MAX_TITLE_CHARS)
     let meta = mint.model.SourceMeta {
         id: id.clone(),
         class_id: source.class_id.clone(),
         kind: parsed.kind,
-        title: parsed.title.clone(),
-        origin: .User,
+        title: if title.is_empty() { "Untitled source" } else { title },
+        origin: source.origin,
         url: parsed.url.clone(),
         domain: parsed.domain.clone(),
         author: parsed.author.clone(),
         video_id: parsed.video_id.clone(),
-        why: .None,
+        why: source.why.clone(),
         added_at: source.added_at.clone(),
         word_count: word_count(parsed.sections),
         section_count: parsed.sections.len(),
@@ -159,4 +167,150 @@ pub fn parse_text(text: str, file_name: str) -> Parsed fails { ImportError } {
 priv fn clean_text(text: str) -> str {
     let body = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() }
     unify_newlines(body)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Links
+// ---------------------------------------------------------------------------------------------
+
+priv const DOCX_MIME: str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+/// A source read from the web, before it has an id: what the importer made of it, and for a PDF
+/// or a Word file the bytes to keep (`ext` is empty when there are none).
+@derive(std.Eq, Show)
+pub struct FetchedSource {
+    pub parsed: Parsed,
+    pub original: Vec<u8> = [],
+    pub ext: str = "",
+}
+
+/// A Content-Type split as the Electron app splits it: the media type in lower case, and the
+/// `charset` parameter without quotes.
+priv fn content_type_parts(content_type: str) -> (str, Option<str>) {
+    let parts = lower(content_type).split(";")
+    let mime = if parts.is_empty() { "" } else { trim_space(parts[0]) }
+    let charset: Option<str> = .None
+    for i in 1..parts.len() {
+        let p = trim_space(parts[i])
+        if charset.is_none() && p.starts_with("charset=") {
+            charset = .Some(p["charset=".len()..p.len()].clone().replace("\"", ""))
+        }
+    }
+    (mime, charset)
+}
+
+/// The first 512 bytes read as Latin-1, leading white space dropped: enough to tell a PDF, a zip
+/// or an HTML page by its first bytes.
+priv fn body_head(bytes: [u8]) -> str {
+    let end = std.num.min(bytes.len(), 512)
+    let start: u64 = 0
+    while start < end {
+        let b = bytes[start]
+        if (b >= 9 && b <= 13) || b == ' ' || b == 0xa0 { start += 1 } else { break }
+    }
+    std.text.from_windows_1252(bytes[start..end])
+}
+
+priv fn has_ascii_letter(s: str) -> bool {
+    for i in 0..s.len() {
+        if is_ascii_alpha(s.byte(i)) { return true }
+    }
+    false
+}
+
+/// A file name for the title fallback: the address's last path segment ("notes.pdf"), or
+/// `<domain>.<ext>` so the importer's extension stripping leaves the domain.
+priv fn file_name_from_url(url: str, ext: str) -> str {
+    if (try parse_url(url)) is .Ok(u) {
+        let segments = u.segments()
+        if segments.len() > 0 {
+            // Malformed percent-encoding falls through to the domain.
+            if decode_component(segments[segments.len() - 1]) is .Some(segment) {
+                if has_ascii_letter(segment) { return segment }
+            }
+        }
+    }
+    "${domain_of(url)}.$ext"
+}
+
+/// Whether the text starts with `<!doctype html` or `<html`, in any case.
+priv fn starts_like_html(head: str) -> bool {
+    let start = lower(head[0..std.num.min(head.len(), 14)].clone())
+    start.starts_with("<!doctype html") || start.starts_with("<html")
+}
+
+/// The name the server gives the download says more than the address of an export does.
+priv fn download_name(fetched: Fetched, ext: str) -> str {
+    if fetched.file_name is .Some(n) && has_ascii_letter(n) { return n.clone() }
+    file_name_from_url(fetched.final_url, ext)
+}
+
+priv fn on_web(move parsed: Parsed, page_url: str, domain: str) -> Parsed {
+    Parsed { url: .Some(page_url.clone()), domain: .Some(domain.clone()), ..parsed }
+}
+
+/// Imports a link: YouTube videos through their transcript, everything else through `safe_fetch`,
+/// chosen by content type (PDF, Word, HTML, Markdown, plain text). A link to a viewer page (a
+/// Google Doc, a paper's abstract, a file on GitHub) is read from the address that serves the
+/// document itself.
+pub fn import_url(url: str) -> FetchedSource needs { http.Client, PdfReader } fails { ImportError } {
+    if parse_youtube_id(url).is_some() { return FetchedSource { parsed: import_youtube(url, YOUTUBE_TIMEOUT_MS)? } }
+    let link = resolve_link(url)
+    let fetched = safe_fetch(link.fetch_url, FetchOptions {}) catch {
+        ImportError { message } => fail import_error(refusal_message(link, message) ?? message),
+    }
+    // The source keeps the page the learner linked to, not the download behind it.
+    let page_url = if link.fetch_url == link.page_url { fetched.final_url.clone() } else { link.page_url.clone() }
+    let domain = domain_of(page_url)
+    let (mime, charset) = content_type_parts(fetched.content_type)
+    let bytes = fetched.bytes.clone()
+    let head = body_head(bytes)
+    let path = if (try parse_url(fetched.final_url)) is .Ok(u) { lower(u.path) } else { "" }
+
+    let looks_like_pdf = mime == "application/pdf" || head.starts_with("%PDF-")
+    let looks_like_html = mime == "text/html" || mime == "application/xhtml+xml" || ((mime == "" || mime == "application/octet-stream") && starts_like_html(head))
+    // A Word file is a zip: the type or the name has to say which kind.
+    let named = if fetched.file_name is .Some(n) { lower(n) } else { path.clone() }
+    let looks_like_docx = mime == DOCX_MIME || (head.starts_with("PK") && named.ends_with(".docx"))
+    let looks_like_markdown = mime == "text/markdown" || mime == "text/x-markdown" || (mime == "text/plain" && (path.ends_with(".md") || path.ends_with(".markdown")))
+
+    if sign_in_wall(link, looks_like_html) is .Some(wall) { fail import_error(wall) }
+
+    if looks_like_pdf {
+        let parsed = parse_pdf_with_reader(bytes, download_name(fetched, "pdf"))?
+        return FetchedSource { parsed: on_web(move parsed, page_url, domain), original: bytes, ext: "pdf" }
+    }
+    if looks_like_docx {
+        let parsed = import_docx(bytes, download_name(fetched, "docx"))?
+        return FetchedSource { parsed: on_web(move parsed, page_url, domain), original: bytes, ext: "docx" }
+    }
+    if looks_like_html {
+        return FetchedSource { parsed: import_html(decode_html(bytes, charset), .Some(page_url), domain)? }
+    }
+    let text = decode_text(bytes, charset ?? "")
+    if looks_like_markdown {
+        let parsed = parse_markdown(text, download_name(fetched, "md"))?
+        return FetchedSource { parsed: on_web(move parsed, page_url, domain) }
+    }
+    if mime == "text/plain" || mime == "text/csv" {
+        let parsed = parse_text(text, download_name(fetched, "txt"))?
+        return FetchedSource { parsed: on_web(move parsed, page_url, domain) }
+    }
+    let what = if mime.is_empty() { "this kind of content" } else { mime }
+    fail import_error("mint can't import $what from $domain. Supported links: web pages, PDFs, Word and Google documents, plain text, and YouTube videos or playlists.")
+}
+
+/// A page as the Browser tab shows it, signed in and after its scripts ran. `None` when it has no
+/// readable text, so the caller reads its address instead.
+pub fn import_page(html: str, url: str) -> Option<Parsed> {
+    (try import_html(html, .Some(url.clone()), domain_of(url))).ok()
+}
+
+/// The source doc for a fetched source, with its bytes to keep. A source without text is refused.
+pub fn store_fetched(move fetched: FetchedSource, source: NewSource) -> Imported fails { ImportError } {
+    if fetched.parsed.sections.is_empty() { fail import_error("No readable text was found in that source.") }
+    let ext = fetched.ext.clone()
+    let original = std.mem.take(mut fetched.original)
+    let doc = to_doc(move fetched.parsed, source, ext)
+    Imported { doc, original, ext }
 }

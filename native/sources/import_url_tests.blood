@@ -1,0 +1,213 @@
+namespace mint.sources
+
+// Ported from tests/unit/sources-index.test.ts ("importUrl"), the link imports of
+// tests/unit/links.test.ts and the URL case of tests/unit/youtube-captions.test.ts. Every answer
+// comes from `http.Client.Stub`; an address with no route answers 404, as the Electron tests'
+// fetch table does.
+
+priv const DOCX_TYPE: str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+priv const ARTICLE_URL: str = "https://www.mathnotes.example/eigen"
+
+priv fn answer_404() needs { http.ClientStubCtrl } {
+    http.ClientStubCtrl.set_default_reply(.Some(http.StubReply.Ok { status: 404, headers: stub_headers([]), body: std.bytes.of_str("Not found") }))
+}
+
+priv fn url_error(url: str) -> str needs { http.Client, PdfReader } {
+    try {
+        import_url(url)?
+        "no error"
+    } catch {
+        ImportError { message } => message,
+    }
+}
+
+priv fn vector_notes() -> Vec<u8> {
+    build_docx("${docx_paragraph("Vectors", 1)}${docx_paragraph("A vector has a length and a direction.", 0)}", "", "")
+}
+
+priv fn article_html() -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("sources/testdata/article.html") ?? ""
+}
+
+priv fn first_texts(p: Parsed) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in p.sections {
+        for b in s.blocks { out.push(b.text.clone()) }
+    }
+    out
+}
+
+test "HTML pages import as web sources" {
+    let html = provide { std.sys.SystemFs } { article_html() }
+    assert !html.is_empty()
+    let got = provide { http.Client.Stub(.empty()), PdfReader.Builtin } {
+        serve_html(ARTICLE_URL, html)
+        import_url(ARTICLE_URL)?
+    }
+    assert got.parsed.kind == .Web
+    assert got.parsed.domain == .Some("mathnotes.example")
+    assert got.parsed.url == .Some(ARTICLE_URL)
+    assert got.parsed.sections.len() > 1
+    assert got.ext == ""
+}
+
+test "PDFs import with their address and keep their bytes" {
+    let pdf = build_pdf([["Abstract text."]], "")
+    let got = provide { http.Client.Stub(.empty()), PdfReader.Builtin } {
+        serve_bytes("https://arxiv.example/pdf/2401.00001", "application/octet-stream", pdf.clone())
+        import_url("https://arxiv.example/pdf/2401.00001")?
+    }
+    assert got.parsed.kind == .Pdf
+    assert got.parsed.url == .Some("https://arxiv.example/pdf/2401.00001")
+    assert got.parsed.domain == .Some("arxiv.example")
+    // A numeric path segment is not a useful name, so the domain becomes the title.
+    assert got.parsed.title == "arxiv.example"
+    assert got.ext == "pdf"
+    assert got.original == pdf
+    let named = provide { http.Client.Stub(.empty()), PdfReader.Builtin } {
+        serve_bytes("https://cs.example.edu/~prof/lecture_notes.pdf", "application/pdf", build_pdf([["Notes."]], ""))
+        import_url("https://cs.example.edu/~prof/lecture_notes.pdf")?
+    }
+    assert named.parsed.title == "lecture notes"
+}
+
+test "plain text and Markdown import, the title falling back to the domain" {
+    provide { http.Client.Stub(.empty()), PdfReader.Builtin } {
+        serve_url("https://www.example.com/", 200, [("content-type", "text/plain")], "Hello.\n\nWorld.")
+        let text = import_url("https://www.example.com/")?
+        assert text.parsed.kind == .Text
+        assert text.parsed.title == "example.com"
+        assert text.parsed.domain == .Some("example.com")
+        serve_url("https://raw.example.com/repo/README.md", 200, [("content-type", "text/plain; charset=utf-8")], "# Project\n\nIntro.")
+        let md = import_url("https://raw.example.com/repo/README.md")?
+        assert md.parsed.kind == .Markdown
+        assert md.parsed.title == "Project"
+        assert md.parsed.url == .Some("https://raw.example.com/repo/README.md")
+        serve_url("https://data.example.com/table", 200, [("content-type", "text/csv; charset=\"windows-1252\"")], "a,b\n1,2")
+        assert import_url("https://data.example.com/table")?.parsed.kind == .Text
+    }
+}
+
+test "YouTube links go to the transcript importer" {
+    let got = provide { http.Client.Stub(.empty()), PdfReader.Builtin } {
+        serve_json(WEB_PLAYER, player_json("Video", ""))
+        serve_json(WEB_NEXT, NEXT_JSON)
+        serve_json(WEB_TRANSCRIPT, transcript_json([segment_json(0, "Hi.")]))
+        let g = import_url("https://youtu.be/dQw4w9WgXcQ")?
+        for u in asked_urls() {
+            assert u.starts_with("https://www.youtube.com/youtubei/")
+        }
+        g
+    }
+    assert got.parsed.kind == .Youtube
+    let imported = store_fetched(got, NewSource { id: "v1", class_id: "c", added_at: "now" })?
+    assert content_md(imported.doc).contains("[00:00] Hi.  ^s0b0")
+}
+
+test "a link import reads captions from YouTube's own address" {
+    let en = "https://www.youtube.com/api/timedtext?v=x&lang=en"
+    let got = provide { http.Client.Stub(.empty()), PdfReader.Builtin } {
+        serve_json(WEB_PLAYER, player_json("Lecture", ""))
+        serve_json(WEB_NEXT, "{}")
+        serve_json(MOBILE_PLAYER, tracks_json([(en.clone(), "en")]))
+        serve_url(en, 200, [("content-type", "text/xml")], "<timedtext format=\"3\"><body><p t=\"0\" d=\"1\">From YouTube's own address.</p></body></timedtext>")
+        import_url("https://youtu.be/PFDu9oVAE-g")?
+    }
+    assert got.parsed.sections[0].blocks[0].text == "From YouTube's own address."
+}
+
+test "other content types are refused with what they are" {
+    provide { http.Client.Stub(.empty()), PdfReader.Builtin } {
+        serve_bytes("https://example.com/pic.png", "image/png", [137, 80, 78, 71])
+        assert url_error("https://example.com/pic.png") == "mint can't import image/png from example.com. Supported links: web pages, PDFs, Word and Google documents, plain text, and YouTube videos or playlists."
+        serve_bytes("https://example.com/blob", "", [1, 2, 3])
+        assert url_error("https://example.com/blob").starts_with("mint can't import this kind of content from example.com.")
+    }
+}
+
+test "a Google Doc imports as the Word document behind it" {
+    let got = provide { http.Client.Stub(.empty()), PdfReader.Builtin } {
+        http.ClientStubCtrl.add_route(http.StubRoute.any(http.StubMatch.Url { url: DOC_EXPORT }, http.StubReply.Ok { status: 200, headers: stub_headers([("content-type", DOCX_TYPE), ("content-disposition", "attachment; filename=\"Vector notes.docx\"")]), body: vector_notes() }))
+        let g = import_url(DOC)?
+        assert asked_urls() == [DOC_EXPORT]
+        g
+    }
+    assert got.parsed.kind == .Docx
+    assert got.parsed.title == "Vector notes"
+    assert got.parsed.url == .Some(DOC)
+    assert got.parsed.domain == .Some("docs.google.com")
+    assert first_texts(got.parsed).any({ t => t.contains("length and a direction") })
+    assert got.ext == "docx"
+    assert got.original == vector_notes()
+}
+
+test "a Word document imports from any link, by its type or by its name" {
+    let docx = build_docx(docx_paragraph("Only paragraph.", 0), "", "")
+    provide { http.Client.Stub(.empty()), PdfReader.Builtin } {
+        serve_bytes("https://cs.example.edu/handouts/week-1.docx", "application/octet-stream", docx.clone())
+        let by_name = import_url("https://cs.example.edu/handouts/week-1.docx")?
+        assert by_name.parsed.kind == .Docx
+        assert by_name.parsed.title == "week-1"
+        assert by_name.parsed.url == .Some("https://cs.example.edu/handouts/week-1.docx")
+        // Another kind of zip is not a Word document.
+        serve_bytes("https://cs.example.edu/code.zip", "application/zip", docx)
+        assert url_error("https://cs.example.edu/code.zip").starts_with("mint can't import application/zip from cs.example.edu.")
+    }
+}
+
+test "a paper is read from its abstract page and a file from its GitHub page" {
+    provide { http.Client.Stub(.empty()), PdfReader.Builtin } {
+        answer_404()
+        serve_bytes("https://arxiv.org/pdf/1706.03762", "application/pdf", build_pdf([["Attention is all you need."]], ""))
+        serve_url("https://raw.githubusercontent.com/o/r/main/docs/guide.md", 200, [("content-type", "text/plain; charset=utf-8")], "# Guide\n\nStart here.")
+        let paper = import_url("https://arxiv.org/abs/1706.03762")?
+        assert paper.parsed.kind == .Pdf
+        assert paper.parsed.url == .Some("https://arxiv.org/abs/1706.03762")
+        assert paper.parsed.domain == .Some("arxiv.org")
+        let guide = import_url("https://github.com/o/r/blob/main/docs/guide.md")?
+        assert guide.parsed.kind == .Markdown
+        assert guide.parsed.title == "Guide"
+        assert guide.parsed.url == .Some("https://github.com/o/r/blob/main/docs/guide.md")
+        assert guide.parsed.domain == .Some("github.com")
+        assert asked_urls() == ["https://arxiv.org/pdf/1706.03762", "https://raw.githubusercontent.com/o/r/main/docs/guide.md"]
+    }
+}
+
+test "a Google file behind a sign-in page or a refusal says how to share it" {
+    provide { http.Client.Stub(.empty()), PdfReader.Builtin } {
+        serve_url(DOC_EXPORT, 200, [("content-type", "text/html")], "<!doctype html><html><body><h1>Sign in</h1><p>to continue to Google Docs</p></body></html>")
+        assert url_error(DOC).contains("not shared by link")
+        http.ClientStubCtrl.clear_routes()
+        serve_url(DOC_EXPORT, 401, [], "")
+        assert url_error(DOC).contains("Anyone with the link")
+        // Another failure is reported as what it is.
+        http.ClientStubCtrl.clear_routes()
+        answer_404()
+        assert url_error(DOC).contains("HTTP 404")
+    }
+}
+
+test "a fetched source becomes a doc with its origin, and one without text is refused" {
+    let parsed = Parsed { kind: .Web, title: "  ", url: .Some("https://en.wikipedia.org/wiki/X"), domain: .Some("en.wikipedia.org"), sections: normalize_sections([RawSection { label: "Introduction", blocks: [RawBlock { kind: .Paragraph, text: "Some text." }] }]) }
+    let source = NewSource { id: "src_w", class_id: "c", added_at: "now", origin: .Trusted, why: .Some("Edited reference work.") }
+    let imported = store_fetched(FetchedSource { parsed }, source)?
+    assert imported.doc.meta.title == "Untitled source"
+    assert imported.doc.meta.origin == .Trusted
+    assert imported.doc.meta.why == .Some("Edited reference work.")
+    assert imported.doc.meta.original_file == .None
+    assert imported.ext == ""
+    let long_title = std.text.repeat("t", 400)
+    let titled = store_fetched(FetchedSource { parsed: Parsed { kind: .Web, title: long_title, sections: imported.doc.sections.clone() } }, NewSource { id: "src_x", class_id: "c", added_at: "now" })?
+    assert titled.doc.meta.title.len() == 300
+    let empty = try store_fetched(FetchedSource { parsed: Parsed { kind: .Web, title: "Empty", sections: [] } }, NewSource { id: "src_y", class_id: "c", added_at: "now" })
+    assert empty == .Err(ImportError { message: "No readable text was found in that source." })
+}
+
+test "a page the Browser tab shows is read from what it shows" {
+    let html = provide { std.sys.SystemFs } { article_html() }
+    let page = import_page(html, "https://members.example/lesson/3") ?? Parsed { kind: .Text, title: "", sections: [] }
+    assert page.kind == .Web
+    assert page.url == .Some("https://members.example/lesson/3")
+    assert page.domain == .Some("members.example")
+    assert import_page("<html><body><embed type=\"application/pdf\"></body></html>", "https://www.mathnotes.example/eigen").is_none()
+}
