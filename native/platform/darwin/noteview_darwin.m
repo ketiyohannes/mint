@@ -497,6 +497,13 @@ static MintNoteDelegate *note_delegate(void) {
 
 @implementation MintNoteView
 
+// A new event wakes the window loop, which reads the events on its next turn: not every change
+// comes with input that would wake it (a drop, an autocorrection, a menu command).
+- (void)setEvents:(uint32_t)events {
+    if (events & ~_events) mint_wake_poke();
+    _events = events;
+}
+
 - (uint64_t)takeId { return self.nextId++; }
 
 - (NSTextStorage *)ts { return self.textStorage; }
