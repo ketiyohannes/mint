@@ -1,0 +1,610 @@
+/// `stage`: a small test-only screen on `host.next`, for what no feature draws yet. It shows the
+/// live host's web views in each layout the embed spike checked (one view, resized, split,
+/// clipped, absent, faded, moved to a second window, beside a third) with a Blood field, a
+/// button, a popover and a shortcut around them, and counts what reaches each, so the scenarios
+/// in packages/host/e2e can drive it like a person and read it back through the driver. Kinds
+/// opens one view of each of the six kinds, the Browser tab sent where the Address field says and
+/// the video player from the stand-in origin the stage was started with.
+namespace testhost
+
+pub extern service Stage {
+    fn pages() -> i32 = "mint_testhost_pages"
+    /// Where the host's Video views find the player: a local stand-in, so no test reaches the
+    /// internet. Without one they load nothing.
+    fn set_player(origin: [u8]) = "mint_testhost_set_player"
+}
+
+/// The exit code when the stage's pages are not where the host looks for them.
+pub const NO_PAGES: u8 = 22u8
+
+@derive(Copy, Eq, Show)
+pub enum StageWin { Main, Second }
+
+@derive(Copy, Eq, Show)
+pub enum Layout { Single, Resize, Split, Clip, Absent, Faded, Moved, Pair, Native, Kinds }
+
+@derive(Eq, Show)
+pub enum StageMsg {
+    Show(testhost.Layout)
+    Second
+    Menu
+    CloseMenu
+    MenuItem
+    AddView
+    Name { text: str }
+    Click
+    Shortcut
+    CloseViews
+    OpenViews
+    Kinds
+    Address { text: str }
+    Go
+    Wake
+    /// Sends the PDF view to page `n`.
+    Page { n: u64 }
+    /// Takes what the secure field holds.
+    TakeKey
+    /// Pops up a native menu at `MENU_AT`.
+    NativeMenu
+    /// Opens only the first view; Open views opens the rest.
+    OneView
+}
+
+/// Where the stage pops up its native menu, in the window's logical points.
+pub const MENU_AT: (f32, f32) = (120.0, 80.0)
+
+@derive(Eq, Show)
+pub struct StageState {
+    pub layout: testhost.Layout = .Single
+    pub second: bool = false
+    pub menu: bool = false
+    pub name: str = ""
+    pub clicks: u64 = 0
+    pub shortcuts: u64 = 0
+    pub menu_clicks: u64 = 0
+    pub dismissals: u64 = 0
+    pub messages: u64 = 0
+    pub last: str = ""
+    /// Whether the views should be open: Close views and Open views flip it.
+    pub open: bool = true
+    /// Whether the third view, a diagram, should be open.
+    pub extra: bool = false
+    /// Whether only the first view should be open, so a perf scenario can add views one by one.
+    pub only_a: bool = false
+    pub views: u64 = 0
+    pub dropped: u64 = 0
+    /// The PDF the Native layout shows; empty for none.
+    pub pdf: str = ""
+    /// What opening it answered: `open`, or why it did not.
+    pub pdf_state: str = ""
+    /// The last page the PDF view reported, and how many reports came.
+    pub pdf_page: u64 = 0
+    pub pdf_reports: u64 = 0
+    pub drops: u64 = 0
+    pub last_drop: str = ""
+    pub entered: u64 = 0
+    /// What the last take of the secure field gave, as its length and a hash, never the text.
+    pub key: str = ""
+    /// The text of every host event, so a test can see what events carried.
+    pub log: str = ""
+    /// What `act` has still to do with the views.
+    pub asked: Vec<testhost.StageMsg> = []
+    /// What the native menu answered last: the item picked, or `none`.
+    pub menu_answer: str = ""
+    /// Whether the other four kinds should be open: a Browser tab, a video, an exercise and an
+    /// importer.
+    pub kinds: bool = false
+    pub address: str = ""
+    /// The address the Browser tab was last sent to, until the views loop sends it.
+    pub go: str = ""
+    /// How many views were reported Ended, and the ones to open again.
+    pub ended: u64 = 0
+    pub gone: Vec<u64> = []
+}
+
+/// The views the stage holds, each with the inbox that checks its page's messages: two editors,
+/// once asked for a diagram, and once asked for one view of each other kind.
+pub linear struct StageViews {
+    priv a: Option<host.WebView<host.kind.Editor>>
+    priv b: Option<host.WebView<host.kind.Editor>>
+    priv c: Option<host.WebView<host.kind.Diagram>>
+    priv d: Option<host.WebView<host.kind.Browser>>
+    priv e: Option<host.WebView<host.kind.Video>>
+    priv f: Option<host.WebView<host.kind.Exercise>>
+    priv g: Option<host.WebView<host.kind.Importer>>
+    priv inboxes: Vec<(u64, host.Inbox<host.kind.Editor>)>
+    priv diagram: Vec<(u64, host.Inbox<host.kind.Diagram>)>
+    priv pdf: Option<host.PdfSlot>
+    priv key: Option<host.SecureField>
+    priv exercise: Vec<(u64, host.Inbox<host.kind.Exercise>)>
+    priv importer: Vec<(u64, host.Inbox<host.kind.Importer>)>
+}
+
+pub fn StageViews.empty() -> testhost.StageViews {
+    testhost.StageViews { a: .None, b: .None, c: .None, d: .None, e: .None, f: .None, g: .None, inboxes: [], diagram: [], exercise: [], importer: [], pdf: .None, key: .None }
+}
+
+/// The places the stage's views are shown at, so each has the slot a real one would.
+pub fn place_a() -> host.Place { .Editor(.Larger) }
+pub fn place_b() -> host.Place { host.Place.read("editor/note/stage") ?? .Editor(.Larger) }
+pub fn place_c() -> host.Place { host.Place.read("diagram/stage") ?? .Editor(.Larger) }
+pub fn place_pdf() -> host.Place { host.Place.read("pdf/stage") ?? .Editor(.Larger) }
+pub fn place_key() -> host.Place { .Secret { name: .Anthropic } }
+pub fn place_d() -> host.Place { host.Place.read("browser/stage") ?? .Editor(.Larger) }
+pub fn place_e() -> host.Place { host.Place.read("video/stage") ?? .Editor(.Larger) }
+
+/// The video the stage's player shows.
+pub const VIDEO: str = "M7lc1UVf-VE"
+
+/// What the stage sends each view as soon as it opens, before its page has loaded: the host
+/// holds it and delivers it once, in order.
+pub const EARLY: [str; 2] = ["{\"n\":1}", "{\"n\":2}"]
+
+priv fn spec(w: f32, h: f32) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(w, h) } }
+}
+
+pub fn stage_windows(s: testhost.StageState, mut sh: ui.app.Shell<testhost.StageWin, testhost.StageMsg>) {
+    sh.window_with(.Main, "Stage", spec(800.0, 600.0))
+    if s.second { sh.window_with(.Second, "Stage 2", spec(500.0, 400.0)) }
+}
+
+priv fn slot(p: host.Place) -> u32 { host.Slot.of(p).raw() }
+
+priv fn draw_body(s: testhost.StageState, mut v: ui.View<testhost.StageMsg>) {
+    let rounded = v.style(ui.Style { radius: 12.0, corners: .Rounded })
+    match s.layout {
+        .Single => v.surface_styled("a", slot(place_a()), .Fixed { pt: 400.0 }, .Fixed { pt: 300.0 }, rounded)
+        .Resize => v.surface("a", slot(place_a()), .Fixed { pt: 500.0 }, .Fixed { pt: 200.0 })
+        .Split => v.row("split", ui.Box { gap: 10.0, h: .Fixed { pt: 300.0 } }) { mut v =>
+            v.surface("a", slot(place_a()), .Fill, .Fill)
+            v.surface("b", slot(place_b()), .Fill, .Fill)
+        }
+        .Clip => {
+            v.col("clip", ui.Box { w: .Fixed { pt: 200.0 }, h: .Fixed { pt: 150.0 }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                v.surface_styled("a", slot(place_a()), .Fixed { pt: 400.0 }, .Fixed { pt: 300.0 }, rounded)
+            }
+        }
+        .Absent => v.surface("b", slot(place_b()), .Fixed { pt: 400.0 }, .Fixed { pt: 300.0 })
+        .Faded => {
+            v.surface_styled("a", slot(place_a()), .Fixed { pt: 400.0 }, .Fixed { pt: 300.0 }, v.style(ui.Style { opacity: 0.0 }))
+        }
+        .Moved => v.text("moved", "The view is in the second window", ui.StyleId.none())
+        .Pair => v.row("pair", ui.Box { gap: 10.0 }) { mut v =>
+            v.surface_styled("a", slot(place_a()), .Fixed { pt: 400.0 }, .Fixed { pt: 300.0 }, rounded)
+            v.surface("c", slot(place_c()), .Fixed { pt: 200.0 }, .Fixed { pt: 150.0 })
+        }
+        .Native => v.row("native", ui.Box { gap: 10.0 }) { mut v =>
+            v.surface("pdf", slot(place_pdf()), .Fixed { pt: 400.0 }, .Fixed { pt: 300.0 })
+            v.col("keycol", ui.Box { gap: 8.0 }) { mut v =>
+                v.surface("key", slot(place_key()), .Fixed { pt: 240.0 }, .Fixed { pt: 28.0 })
+                v.button("take", "Take key", .TakeKey)
+                v.button("page1", "Page 1", .Page { n: 1 })
+                v.button("page3", "Page 3", .Page { n: 3 })
+            }
+        }
+        .Kinds => v.row("kinds", ui.Box { gap: 10.0 }) { mut v =>
+            v.surface("a", slot(place_a()), .Fixed { pt: 180.0 }, .Fixed { pt: 150.0 })
+            v.surface("c", slot(place_c()), .Fixed { pt: 180.0 }, .Fixed { pt: 150.0 })
+            v.surface("d", slot(place_d()), .Fixed { pt: 180.0 }, .Fixed { pt: 150.0 })
+            v.surface("e", slot(place_e()), .Fixed { pt: 180.0 }, .Fixed { pt: 150.0 })
+        }
+    }
+}
+
+priv fn draw_main(s: testhost.StageState, mut v: ui.View<testhost.StageMsg>) {
+    let t = ui.Theme.dark()
+    let bg = v.style(ui.Style { bg: .Some(t.bg) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
+        v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods { cmd: true }, .Shortcut)
+        v.col("main", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: v.style(ui.Style { pad: ui.Insets.all(16.0) }) }) { mut v =>
+            v.row("bar", ui.Box { gap: 8.0 }) { mut v =>
+                v.field("name", "Name", s.name, ui.FieldSpec { w: .Fixed { pt: 240.0 } }, { move t => testhost.StageMsg.Name { text: t } })
+                v.button("click", "Click", .Click)
+            }
+            v.col("body", ui.Box { h: .Fixed { pt: 300.0 } }) { mut v => draw_body(s, mut v) }
+            v.row("layouts", ui.Box { gap: 6.0 }) { mut v =>
+                v.button("single", "Single", .Show(.Single))
+                v.button("resize", "Resize", .Show(.Resize))
+                v.button("split", "Split", .Show(.Split))
+                v.button("clip", "Clip", .Show(.Clip))
+                v.button("absent", "Absent", .Show(.Absent))
+                v.button("faded", "Faded", .Show(.Faded))
+                v.button("moved", "Moved", .Show(.Moved))
+                v.button("native", "Native", .Show(.Native))
+            }
+            v.row("actions", ui.Box { gap: 6.0 }) { mut v =>
+                v.button("menu", "Menu", .Menu)
+                v.button("second", "Second window", .Second)
+                v.button("close", "Close views", .CloseViews)
+                v.button("open", "Open views", .OpenViews)
+                v.button("native_menu", "Native menu", .NativeMenu)
+                v.button("one_view", "One view", .OneView)
+                v.button("kinds", "Kinds", .Kinds)
+            }
+            v.row("browse", ui.Box { gap: 8.0 }) { mut v =>
+                v.field("address", "Address", s.address, ui.FieldSpec { w: .Fixed { pt: 360.0 } }, { move t => testhost.StageMsg.Address { text: t } })
+                v.button("go", "Go", .Go)
+            }
+            v.row("counts", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("clicks", "Clicks ${s.clicks}", ui.StyleId.none())
+                v.text("shortcuts", "Shortcuts ${s.shortcuts}", ui.StyleId.none())
+                v.text("menu_clicks", "Menu clicks ${s.menu_clicks}", ui.StyleId.none())
+                v.text("dismissals", "Dismissals ${s.dismissals}", ui.StyleId.none())
+                v.text("messages", "Messages ${s.messages}", ui.StyleId.none())
+                v.text("views", "Views ${s.views}", ui.StyleId.none())
+                v.text("dropped", "Dropped ${s.dropped}", ui.StyleId.none())
+                v.text("ended", "Ended ${s.ended}", ui.StyleId.none())
+            }
+            v.text("last", "Last ${s.last}", ui.StyleId.none())
+            v.row("native_counts", ui.Box { gap: 12.0 }) { mut v =>
+                v.text("pdf_state", "Pdf ${s.pdf_state}", ui.StyleId.none())
+                v.text("pdf_page", "Pdf page ${s.pdf_page}", ui.StyleId.none())
+                v.text("pdf_reports", "Pdf reports ${s.pdf_reports}", ui.StyleId.none())
+                v.text("drops", "Drops ${s.drops}", ui.StyleId.none())
+                v.text("entered", "Entered ${s.entered}", ui.StyleId.none())
+                v.text("key", "Key ${s.key}", ui.StyleId.none())
+                v.text("menu_answer", "Menu answer ${s.menu_answer}", ui.StyleId.none())
+            }
+            v.text("last_drop", "Drop ${s.last_drop}", ui.StyleId.none())
+            v.text("log", "Log ${s.log}", ui.StyleId.none())
+        }
+        ui.kit.popover(mut v, "pop", s.menu, .Dark, ui.kit.PopoverConfig { width: 220.0, side: .Top, align: .Start }, .CloseMenu) { mut v =>
+            v.button("p1", "Count", .MenuItem)
+            v.button("p2", "Add view", .AddView)
+            v.button("p3", "Count again", .MenuItem)
+            // The popover hides the rest of the window from the accessibility tree, so it shows
+            // its own count.
+            v.text("p_clicks", "Menu clicks ${s.menu_clicks}", ui.StyleId.none())
+        }
+    }
+}
+
+priv fn draw_second(s: testhost.StageState, mut v: ui.View<testhost.StageMsg>) {
+    let t = ui.Theme.dark()
+    let st = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
+    v.col("root2", ui.Box { w: .Fill, h: .Fill, gap: 12.0, style: st }) { mut v =>
+        v.text("title", "Second window", ui.StyleId.none())
+        if s.layout == .Moved { v.surface("a", slot(place_a()), .Fixed { pt: 300.0 }, .Fixed { pt: 200.0 }) }
+    }
+}
+
+pub fn draw_stage(w: testhost.StageWin, s: testhost.StageState, mut v: ui.View<testhost.StageMsg>) {
+    match w {
+        .Main => draw_main(s, mut v)
+        .Second => draw_second(s, mut v)
+    }
+}
+
+pub fn update_stage(mut s: testhost.StageState, move m: testhost.StageMsg) {
+    match move m {
+        .Show(l) => {
+            s.layout = l
+            if l == .Moved { s.second = true }
+        }
+        .Second => s.second = !s.second
+        .Menu => s.menu = !s.menu
+        .CloseMenu => {
+            s.menu = false
+            s.dismissals += 1
+        }
+        .MenuItem => s.menu_clicks += 1
+        .AddView => {
+            s.extra = true
+            s.layout = .Pair
+        }
+        .Name { text } => s.name = text
+        .Click => s.clicks += 1
+        .Shortcut => s.shortcuts += 1
+        .CloseViews => s.open = false
+        .OpenViews => {
+            s.open = true
+            s.only_a = false
+        }
+        .Kinds => {
+            s.kinds = true
+            s.extra = true
+            s.layout = .Kinds
+        }
+        .Address { text } => s.address = text
+        .Go => s.go = s.address.clone()
+        .Wake => {}
+        .Page { n } => s.asked.push(.Page { n })
+        .TakeKey => s.asked.push(.TakeKey)
+        .NativeMenu => s.asked.push(.NativeMenu)
+        .OneView => {
+            s.open = true
+            s.only_a = true
+        }
+    }
+}
+
+/// What a stage message asks of the native views themselves.
+pub fn act(mut s: testhost.StageState, mut v: testhost.StageViews, m: testhost.StageMsg) needs { host.Native, host.Menus } {
+    match m {
+        .Page { n } => { if v.pdf is .Some(p) { p.show_page(n) } }
+        .TakeKey => {
+            let .Some(f) = v.key else { return }
+            s.key = match f.take() {
+                .Some(secret) => secret.consume { b => key_summary(b) }
+                .None => "none"
+            }
+        }
+        .NativeMenu => {
+            let items: Vec<host.MenuItem> = [host.MenuItem { label: "One", enabled: true }, host.MenuItem { label: "Two", enabled: false }, host.MenuItem { label: "Three", enabled: true }]
+            s.menu_answer = match host.Menus.pop_up(items, MENU_AT.0, MENU_AT.1) {
+                .Some(i) => "picked $i"
+                .None => "none"
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The length and a hash of what was taken, so a test can tell the key arrived whole without it
+/// being shown.
+@overflow(wrap)
+pub fn key_summary(b: [u8]) -> str {
+    let h: u32 = 0x811C_9DC5
+    for i in 0..b.len() { h = (h ^ b[i].to_u32()) * 0x0100_0193 }
+    "${b.len()} bytes ${h}"
+}
+
+priv fn drop_text(window: u64, x: f32, y: f32, items: Vec<host.Dropped>) -> str {
+    let out: str = "${window} ${x.round().to_i64()},${y.round().to_i64()}"
+    for i in items {
+        match i {
+            .File { path } => out.push(" file:$path")
+            .Link { url } => out.push(" link:$url")
+            .Text { text } => out.push(" text:$text")
+        }
+    }
+    out
+}
+
+/// What a host event changes on the stage: every page message is counted, and the last one an
+/// inbox passed is shown. Answers whether it changed anything.
+pub fn take_event(mut s: testhost.StageState, mut v: testhost.StageViews, move e: host.Event) -> bool {
+    match move e {
+        .Message(a) => {
+            s.messages += 1
+            let view = a.view()
+            for i in 0..v.inboxes.len() {
+                if v.inboxes[i].0 != view { continue }
+                if move v.inboxes[i].1.check(move a) is .Some(m) { s.last = m.body().to_owned(); s.log.push(" ${s.last}") }
+                return true
+            }
+            for i in 0..v.diagram.len() {
+                if v.diagram[i].0 != view { continue }
+                if move v.diagram[i].1.check(move a) is .Some(m) { s.last = m.body().to_owned(); s.log.push(" ${s.last}") }
+                return true
+            }
+            for i in 0..v.exercise.len() {
+                if v.exercise[i].0 != view { continue }
+                if move v.exercise[i].1.check(move a) is .Some(m) { s.last = m.body().to_owned() }
+                return true
+            }
+            for i in 0..v.importer.len() {
+                if v.importer[i].0 != view { continue }
+                if move v.importer[i].1.check(move a) is .Some(m) { s.last = m.body().to_owned() }
+                return true
+            }
+            true
+        }
+        .Loaded { view, page } => {
+            for i in 0..v.inboxes.len() { if v.inboxes[i].0 == view { v.inboxes[i].1.navigated(page) } }
+            for i in 0..v.diagram.len() { if v.diagram[i].0 == view { v.diagram[i].1.navigated(page) } }
+            for i in 0..v.exercise.len() { if v.exercise[i].0 == view { v.exercise[i].1.navigated(page) } }
+            for i in 0..v.importer.len() { if v.importer[i].0 == view { v.importer[i].1.navigated(page) } }
+            false
+        }
+        .PdfPage { view: _, page } => {
+            s.pdf_page = page
+            s.pdf_reports += 1
+            true
+        }
+        .Dropped { window, x, y, items } => {
+            s.drops += 1
+            s.last_drop = drop_text(window, x, y, items)
+            s.log.push(" ${s.last_drop}")
+            true
+        }
+        .Entered { .. } => {
+            s.entered += 1
+            true
+        }
+        .Navigated { url, title, .. } => {
+            s.log.push(" $url $title")
+            false
+        }
+        .PageRead { html, .. } => {
+            s.log.push(" $html")
+            false
+        }
+        .Ended { view } => {
+            s.ended += 1
+            s.gone.push(view)
+            true
+        }
+    }
+}
+
+priv fn open_editor(p: host.Place, mut inboxes: Vec<(u64, host.Inbox<host.kind.Editor>)>) -> Option<host.WebView<host.kind.Editor>> needs { host.Native } {
+    let .Editor(place) = p else { return .None }
+    let w = host.WebView.editor(place)
+    inboxes.push((w.id(), host.Inbox.of(w)))
+    for m in EARLY { w.send(.None, m) }
+    .Some(w)
+}
+
+priv fn destroy_view<K>(move o: Option<host.WebView<K>>) needs { host.Native } {
+    if move o is .Some(w) { w.destroy() }
+}
+
+/// Destroys the view `id` if `o` holds it, so the views loop opens a new one in its place.
+priv fn drop_if<K>(mut o: Option<host.WebView<K>>, id: u64) needs { host.Native } {
+    let hit = match o {
+        .Some(w) => w.id() == id
+        .None => false
+    }
+    if hit { destroy_view(std.mem.replace(mut o, .None)) }
+}
+
+/// Destroys every view reported Ended.
+pub fn reopen(mut s: testhost.StageState, mut v: testhost.StageViews) needs { host.Native } {
+    for id in s.gone {
+        drop_if(mut v.a, id)
+        drop_if(mut v.b, id)
+        drop_if(mut v.c, id)
+        drop_if(mut v.d, id)
+        drop_if(mut v.e, id)
+        drop_if(mut v.f, id)
+        drop_if(mut v.g, id)
+    }
+    s.gone.clear()
+}
+
+/// Opens the four kinds the first layouts do not show, once each.
+priv fn open_kinds(mut v: testhost.StageViews, player: bool) needs { host.Native } {
+    if v.d.is_none() {
+        let .Browser { class } = place_d() else { return }
+        destroy_view(std.mem.replace(mut v.d, .Some(host.WebView.browser(class))))
+    }
+    if player && v.e.is_none() {
+        let .Video { source } = place_e() else { return }
+        if host.VideoId.parse(VIDEO) is .Some(id) { destroy_view(std.mem.replace(mut v.e, .Some(host.WebView.video(source, id)))) }
+    }
+    if v.f.is_none() {
+        let w = host.WebView.exercise()
+        v.exercise.push((w.id(), host.Inbox.of(w)))
+        for m in EARLY { w.send(.None, m) }
+        destroy_view(std.mem.replace(mut v.f, .Some(w)))
+    }
+    if v.g.is_none() {
+        let w = host.WebView.importer()
+        v.importer.push((w.id(), host.Inbox.of(w)))
+        for m in EARLY { w.send(.None, m) }
+        destroy_view(std.mem.replace(mut v.g, .Some(w)))
+    }
+}
+
+/// Sends the Browser tab where the Address field said, once.
+pub fn browse(mut s: testhost.StageState, v: testhost.StageViews) needs { host.Native } {
+    if s.go.is_empty() { return }
+    let url = std.mem.take(mut s.go)
+    match v.d {
+        .Some(w) => w.navigate(url)
+        .None => {}
+    }
+}
+
+/// Opens and destroys views as the state asks; the video only with a stand-in for its player.
+pub fn sync_views(s: testhost.StageState, mut v: testhost.StageViews, player: bool) needs { host.Native } {
+    if s.open {
+        if v.a.is_none() { destroy_view(std.mem.replace(mut v.a, open_editor(place_a(), mut v.inboxes))) }
+        if v.b.is_none() && !s.only_a { destroy_view(std.mem.replace(mut v.b, open_editor(place_b(), mut v.inboxes))) }
+        if s.extra && v.c.is_none() {
+            let .Diagram { message } = place_c() else { return }
+            let w = host.WebView.diagram(message)
+            v.diagram.push((w.id(), host.Inbox.of(w)))
+            for m in EARLY { w.send(.None, m) }
+            destroy_view(std.mem.replace(mut v.c, .Some(w)))
+        }
+        if s.kinds { open_kinds(mut v, player) }
+    } else {
+        destroy_view(std.mem.replace(mut v.a, .None))
+        destroy_view(std.mem.replace(mut v.b, .None))
+        destroy_view(std.mem.replace(mut v.c, .None))
+        destroy_view(std.mem.replace(mut v.d, .None))
+        destroy_view(std.mem.replace(mut v.e, .None))
+        destroy_view(std.mem.replace(mut v.f, .None))
+        destroy_view(std.mem.replace(mut v.g, .None))
+        v.inboxes.clear()
+        v.diagram.clear()
+        v.exercise.clear()
+        v.importer.clear()
+    }
+}
+
+/// Opens the PDF view and the secure field while the Native layout is shown with the views
+/// open, and destroys them otherwise, as a feature would.
+pub fn sync_native(mut s: testhost.StageState, mut v: testhost.StageViews) needs { host.Native } {
+    let want = s.open && s.layout == .Native
+    if want && v.pdf.is_none() && s.pdf_state != "open" {
+        let .Pdf { source } = place_pdf() else { return }
+        s.pdf_state = match move try host.PdfSlot.open(source, s.pdf) {
+            .Ok(p) => {
+                destroy_pdf(std.mem.replace(mut v.pdf, .Some(p)))
+                "open"
+            }
+            .Err(e) => std.text.show(e)
+        }
+    }
+    if want && v.key.is_none() {
+        if move std.mem.replace(mut v.key, .Some(host.SecureField.open(.Anthropic))) is .Some(old) { old.destroy() }
+    }
+    if !want {
+        destroy_pdf(std.mem.replace(mut v.pdf, .None))
+        if move std.mem.replace(mut v.key, .None) is .Some(f) { f.destroy() }
+        if s.pdf_state == "open" { s.pdf_state = "" }
+    }
+}
+
+priv fn destroy_pdf(move o: Option<host.PdfSlot>) needs { host.Native } {
+    if move o is .Some(p) { p.destroy() }
+}
+
+pub fn StageViews.close(move v: testhost.StageViews) needs { host.Native } {
+    let testhost.StageViews { a, b, c, d, e, f, g, inboxes: _, diagram: _, exercise: _, importer: _, pdf, key } = move v
+    destroy_view(move a)
+    destroy_view(move b)
+    destroy_view(move c)
+    destroy_view(move d)
+    destroy_view(move e)
+    destroy_view(move f)
+    destroy_view(move g)
+    destroy_pdf(move pdf)
+    if move key is .Some(k) { k.destroy() }
+}
+
+/// Runs the stage until the app is asked to quit, with the player's stand-in origin when one is
+/// given ("" for none), the Native layout showing the PDF at `pdf`, and no view open at first
+/// when `closed`. Exit 0.
+pub fn stage_main(player: str, pdf: str, closed: bool) -> u8 needs { ui.WindowHost, host.Native, host.Menus, testhost.Stage } {
+    let has_player = !player.is_empty()
+    if has_player { testhost.Stage.set_player(std.bytes.of_str(player).view_of()) }
+    let r = ui.app.Runner.open<testhost.StageWin, testhost.StageMsg>()
+    let s = testhost.StageState { pdf: pdf.clone(), open: !closed }
+    let views = testhost.StageViews.empty()
+    host.Native.shortcuts([host.Chord { ch: 'b', mods: ui.Mods { cmd: true } }])
+    sync_views(s, mut views, has_player)
+    s.views = host.Native.open_count()
+    r.wake_now()
+    while host.next(mut r, mut s, .Wake, stage_windows, draw_stage, { st, move m, mut _c => update_stage(mut st, move m) }) {
+        sync_views(s, mut views, has_player)
+        browse(mut s, views)
+        sync_native(mut s, mut views)
+        let asked = std.mem.take(mut s.asked)
+        for m in asked { act(mut s, mut views, m) }
+        let changed = !asked.is_empty()
+        loop {
+            let .Some(e) = host.Native.next() else { break }
+            if take_event(mut s, mut views, move e) { changed = true }
+        }
+        if !s.gone.is_empty() {
+            reopen(mut s, mut views)
+            sync_views(s, mut views, has_player)
+        }
+        let views_now = host.Native.open_count()
+        let dropped = host.Native.dropped()
+        if views_now != s.views || dropped != s.dropped {
+            s.views = views_now
+            s.dropped = dropped
+            changed = true
+        }
+        if changed { r.invalidate_all() }
+    }
+    r.close()
+    views.close()
+    0u8
+}

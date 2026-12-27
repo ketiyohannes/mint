@@ -1,0 +1,39 @@
+#!/usr/bin/perl
+# usage: scripts/lib/deadline UNTIL COMMAND [ARG...]
+# Runs COMMAND in a process group of its own and ends the whole group, by its id, once the clock
+# passes UNTIL (seconds since 1970, fractions allowed), so a build's compilers end with it. A HUP,
+# INT or TERM sent here ends the group too. Exit: COMMAND's own (128 + signal when one ended it),
+# 124 when UNTIL passed, 127 when COMMAND could not run.
+use strict;
+use warnings;
+use POSIX ();
+use Time::HiRes qw(time alarm);
+
+my $until = shift @ARGV;
+die "usage: scripts/lib/deadline UNTIL COMMAND [ARG...]\n" unless defined $until && $until =~ /^\d+(\.\d+)?$/ && @ARGV;
+my $left = $until - time;
+exit 124 if $left <= 0;
+
+my $pid = fork();
+die "deadline: fork failed: $!\n" unless defined $pid;
+if ($pid == 0) {
+    setpgrp(0, 0);
+    exec { $ARGV[0] } @ARGV or exit 127;
+}
+setpgrp($pid, $pid);
+
+my $timed = 0;
+my %num = (HUP => 1, INT => 2, TERM => 15);
+for my $sig (keys %num) {
+    $SIG{$sig} = sub { kill 'KILL', -$pid; waitpid($pid, 0); exit 128 + $num{$sig} };
+}
+$SIG{ALRM} = sub { $timed = 1; kill 'KILL', -$pid };
+alarm $left;
+waitpid($pid, 0);
+my $status = $?;
+alarm 0;
+# The command is gone; anything it left in its group goes too.
+kill 'KILL', -$pid;
+exit 124 if $timed;
+exit 128 + ($status & 127) if $status & 127;
+exit $status >> 8;
