@@ -1,5 +1,5 @@
 // Makes the PDFs in this folder that eigen.pdf cannot stand for: a locked one, one encrypted for
-// its owner only, and a scan. CoreGraphics writes them, so the encryption is the kind macOS apps
+// its owner only, a scan, and five pages with a web link and a link to page 4 for the PDF view. CoreGraphics writes them, so the encryption is the kind macOS apps
 // make. Run from this folder:
 //   clang -fobjc-arc -framework AppKit -framework CoreText make.m -o /tmp/mint-make-pdfs && /tmp/mint-make-pdfs
 #import <AppKit/AppKit.h>
@@ -30,6 +30,28 @@ static void make(NSString *name, NSDictionary *info, void (^draw)(CGContextRef c
     CGContextRelease(c);
 }
 
+// Five pages of text. Page 1 links its second line to a web page and its third to page 4.
+static void book(NSString *name) {
+    CGRect box = CGRectMake(0, 0, 612, 792);
+    CGContextRef c = CGPDFContextCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:name], &box, (__bridge CFDictionaryRef) @{(id)kCGPDFContextTitle: @"Five pages"});
+    NSArray *words = @[@"one", @"two", @"three", @"four", @"five"];
+    for (NSUInteger i = 0; i < words.count; i++) {
+        CGPDFContextBeginPage(c, NULL);
+        NSString *head = [NSString stringWithFormat:@"Page %@ of five.", words[i]];
+        if (i == 0) {
+            lines(c, @[head, @"Read the example site.", @"Go to page four."]);
+            CGPDFContextSetURLForRect(c, (__bridge CFURLRef)[NSURL URLWithString:@"https://example.com/"], CGRectMake(72, 698, 200, 16));
+            CGPDFContextSetDestinationForRect(c, CFSTR("four"), CGRectMake(72, 680, 200, 16));
+        } else {
+            lines(c, @[head, @"Nothing else is on this page."]);
+        }
+        if (i == 3) CGPDFContextAddDestinationAtPoint(c, CFSTR("four"), CGPointMake(72, 740));
+        CGPDFContextEndPage(c);
+    }
+    CGPDFContextClose(c);
+    CGContextRelease(c);
+}
+
 int main(void) {
     @autoreleasepool {
         make(@"locked.pdf", @{(id)kCGPDFContextUserPassword: @"mint", (id)kCGPDFContextOwnerPassword: @"owner"}, ^(CGContextRef c) {
@@ -50,6 +72,7 @@ int main(void) {
             CGContextRelease(bits);
             CGColorSpaceRelease(rgb);
         });
+        book(@"book.pdf");
     }
     return 0;
 }

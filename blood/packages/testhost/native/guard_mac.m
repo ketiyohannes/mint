@@ -183,6 +183,45 @@ static BOOL g_select_file(id self, SEL cmd, NSString *path, NSString *root) {
     return NO;
 }
 
+// ---- menus ----
+//
+// A real pop-up menu runs AppKit's tracking loop in a window of its own, which the guard cannot
+// keep off this screen, so it never opens. In its place the guard keeps where the menu was asked
+// to open and its items, and then does what the test planned: pick an item as a click on it does
+// (performActionForItemAtIndex: sends that item's action), or nothing, as a dismissal does.
+
+static NSMutableArray<NSDictionary *> *g_menus;
+static NSInteger g_menu_pick = -1;
+
+void mint_testhost_menu_plan(NSInteger pick) {
+    @synchronized([NSMenu class]) { g_menu_pick = pick; }
+}
+
+NSArray *mint_testhost_menus(void) {
+    @synchronized([NSMenu class]) { return [g_menus copy] ?: @[]; }
+}
+
+static BOOL g_popUp(id self, SEL cmd, NSMenuItem *item, NSPoint at, NSView *view) {
+    (void)item;
+    NSMenu *menu = self;
+    note(self, cmd, [NSString stringWithFormat:@"%.1f,%.1f in %@", at.x, at.y, view ? NSStringFromClass([view class]) : @"no view"]);
+    NSMutableArray *titles = [NSMutableArray array];
+    for (NSMenuItem *i in menu.itemArray) [titles addObject:@{ @"title": i.title ?: @"", @"enabled": @(i.isEnabled) }];
+    // The point from the top left of the view, as mint gives it.
+    NSPoint top = NSMakePoint(at.x, view && !view.isFlipped ? view.bounds.size.height - at.y : at.y);
+    NSInteger pick;
+    @synchronized([NSMenu class]) {
+        pick = g_menu_pick;
+        g_menu_pick = -1;
+        if (!g_menus) g_menus = [NSMutableArray array];
+        [g_menus addObject:@{ @"x": @(top.x), @"y": @(top.y), @"view": view ? NSStringFromClass([view class]) : @"", @"window": @(view.window.windowNumber),
+                              @"items": titles, @"pick": @(pick) }];
+    }
+    if (pick < 0 || pick >= menu.numberOfItems) return NO;
+    [menu performActionForItemAtIndex:pick];
+    return YES;
+}
+
 // ---- the private pasteboards ----
 
 static NSPasteboard *g_general;
@@ -302,7 +341,8 @@ static void install(void) {
     hook_all(all, n, R, false, other_apps, LEN(other_apps), (IMP)g_zero);
 
     // Menus never pop up.
-    static const char *const menus[] = { "popUpMenuPositioningItem:atLocation:inView:", "popUpMenuPositioningItem:atLocation:inView:appearance:",
+    hook(all, n, M, false, "popUpMenuPositioningItem:atLocation:inView:", (IMP)g_popUp, true);
+    static const char *const menus[] = { "popUpMenuPositioningItem:atLocation:inView:appearance:",
         "_popUpContextMenu:withEvent:forView:", "_popUpContextMenu:withEvent:forView:withFont:",
         "_popUpContextMenu:withEvent:forView:withFont:completionBlock:", "_popUpContextMenu:withContext:forView:",
         "_popUpContextMenu:withContext:forView:withFont:", "_popUpContextMenu:withContext:forView:withFont:completionBlock:",

@@ -297,3 +297,128 @@ test "what the test host's editing start delivers shows the note in the larger e
         v.close()
     }
 }
+
+priv fn exercise() -> host.EditorPlace { .Exercise { message: message("m1") } }
+
+/// n2 shown in a chat message's exercise place, its caret and undo as mint holds them.
+priv fn exercise_shown(mut s: mint.State, mut v: mint.Views) -> u64 needs { host.Native, host.Native.MemoryControl, host.Sound } {
+    deliver(mut s, .Editor { m: .Show { place: exercise(), doc: notes.document(note("n2", "<p>two</p>")) } })
+    s.editor.docs[0].snapshot.anchor = 3
+    s.editor.docs[0].snapshot.head = 5
+    s.editor.docs[0].snapshot.history = "from mint"
+    let _ = serve(mut s, mut v)
+    view_on(.Editor(exercise()))
+}
+
+priv fn closes(view: u64) -> u64 needs { host.Native.MemoryControl } {
+    let n: u64 = 0
+    for b in host.Native.MemoryControl.sent_to(view) { if b.contains("\"type\":\"close\"") { n += 1 } }
+    n
+}
+
+/// Once what is waiting was served, the larger editor's page says it is ready; answers the one
+/// open it was sent, or "".
+priv fn larger_opens(mut s: mint.State, mut v: mint.Views) -> str needs { host.Native, host.Native.MemoryControl, host.Sound } {
+    let _ = serve(mut s, mut v)
+    let larger_view = view_on(larger())
+    says(larger_view, 0, READY)
+    let _ = serve(mut s, mut v)
+    let _ = serve(mut s, mut v)
+    let got: Vec<str> = []
+    for b in host.Native.MemoryControl.sent_to(larger_view) { if b.contains("\"type\":\"open\"") { got.push(b.clone()) } }
+    if got.len() == 1 { got[0].clone() } else { "" }
+}
+
+test "a close for an editor view whose page is not ready is not sent: the root answers it with the caret and undo mint holds" {
+    provide { host.Native.Memory, host.Sound.Count() } {
+        let s = loaded()
+        let v = mint.Views.new()
+        let shown = exercise_shown(mut s, mut v)
+        assert shown != 0 && opens(shown) == 0
+        // Made larger before the exercise view's page said it is ready, as the editing start does.
+        deliver(mut s, .Editor { m: .Enlarge { place: exercise() } })
+        let _ = serve(mut s, mut v)
+        let _ = serve(mut s, mut v)
+        assert host.Native.MemoryControl.sent_to(shown).is_empty()
+        let open = larger_opens(mut s, mut v)
+        assert open.contains("\"anchor\":3") && open.contains("\"head\":5") && open.contains("\"history\":\"from mint\"")
+        assert view_on(.Editor(exercise())) == 0 && s.editor.dropped == 0
+        v.close()
+    }
+}
+
+test "an editor view that ends or loads a new page before answering its close is answered for, also once its place used up its reopens" {
+    provide { host.Native.Memory, host.Sound.Count() } {
+        // It ends, and opens again.
+        let s = loaded()
+        let v = mint.Views.new()
+        let shown = exercise_shown(mut s, mut v)
+        says(shown, 0, READY)
+        let _ = serve(mut s, mut v)
+        deliver(mut s, .Editor { m: .Enlarge { place: exercise() } })
+        let _ = serve(mut s, mut v)
+        assert closes(shown) == 1
+        end_view(mut s, mut v, shown, 1_000.0)
+        assert larger_opens(mut s, mut v).contains("\"history\":\"from mint\"")
+        assert view_on(.Editor(exercise())) == 0 && s.editor.dropped == 0
+        v.close()
+    }
+    provide { host.Native.Memory, host.Sound.Count() } {
+        // Its place already opened again twice this minute, so it stays closed.
+        let s = loaded()
+        let v = mint.Views.new()
+        let first = exercise_shown(mut s, mut v)
+        end_view(mut s, mut v, first, 1_000.0)
+        end_view(mut s, mut v, view_on(.Editor(exercise())), 2_000.0)
+        let shown = view_on(.Editor(exercise()))
+        says(shown, 0, READY)
+        let _ = serve(mut s, mut v)
+        let _ = serve(mut s, mut v)
+        assert opens(shown) == 1
+        deliver(mut s, .Editor { m: .Enlarge { place: exercise() } })
+        let _ = serve(mut s, mut v)
+        assert closes(shown) == 1
+        end_view(mut s, mut v, shown, 3_000.0)
+        assert larger_opens(mut s, mut v).contains("\"history\":\"from mint\"")
+        assert view_on(.Editor(exercise())) == 0 && s.editor.dropped == 0
+        v.close()
+    }
+    provide { host.Native.Memory, host.Sound.Count() } {
+        // It loads a new page, which never had the document.
+        let s = loaded()
+        let v = mint.Views.new()
+        let shown = exercise_shown(mut s, mut v)
+        says(shown, 0, READY)
+        let _ = serve(mut s, mut v)
+        deliver(mut s, .Editor { m: .Enlarge { place: exercise() } })
+        let _ = serve(mut s, mut v)
+        assert closes(shown) == 1
+        host.Native.MemoryControl.report(.Loaded { view: shown, page: 2 })
+        let _ = serve(mut s, mut v)
+        assert larger_opens(mut s, mut v).contains("\"history\":\"from mint\"")
+        assert s.editor.dropped == 0
+        v.close()
+    }
+}
+
+test "an editor view that answers its close itself is never answered for as well, even if it ends right after" {
+    provide { host.Native.Memory, host.Sound.Count() } {
+        let s = loaded()
+        let v = mint.Views.new()
+        let shown = exercise_shown(mut s, mut v)
+        says(shown, 0, READY)
+        let _ = serve(mut s, mut v)
+        deliver(mut s, .Editor { m: .Enlarge { place: exercise() } })
+        let _ = serve(mut s, mut v)
+        assert closes(shown) == 1
+        // Nothing answers for a ready view while it may still answer.
+        let _ = serve(mut s, mut v)
+        assert s.editor.dropped == 0 && s.editor.docs[0].snapshot.history == "from mint"
+        says(shown, 0, "{\"type\":\"kept\",\"doc\":\"note/algebra/n2\",\"anchor\":1,\"head\":2,\"history\":\"from the page\"}")
+        host.Native.MemoryControl.report(.Ended { view: shown })
+        let open = larger_opens(mut s, mut v)
+        assert open.contains("\"anchor\":1") && open.contains("\"head\":2") && open.contains("\"history\":\"from the page\"")
+        assert s.editor.dropped == 0 && s.editor.docs[0].snapshot.history == "from the page"
+        v.close()
+    }
+}

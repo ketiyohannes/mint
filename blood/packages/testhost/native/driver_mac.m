@@ -12,10 +12,12 @@
 #include <string.h>
 #include <stdio.h>
 #include <libproc.h>
+#include <dlfcn.h>
 #include <sys/resource.h>
 #include <dlfcn.h>
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
+#import <PDFKit/PDFKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 #include "testhost_mac.h"
@@ -154,6 +156,7 @@ static NSRect logical_rect(NSWindow *w, NSRect screen) {
 // ---- polls and delivery ----
 
 static IMP g_next_orig;
+static IMP g_inner_orig;
 static atomic_ulong g_polls = 0;
 static atomic_ulong g_waits = 0;
 static atomic_int g_waiting = 0;
@@ -218,8 +221,36 @@ static NSEvent *next_event(id app, SEL cmd, NSEventMask mask, NSDate *until, NSR
     }
     NSEvent *e = ((NSEvent * (*)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL))g_next_orig)(app, cmd, mask, until, mode, deq);
     if (main && blocking) atomic_fetch_sub(&g_waiting, 1);
-    if (main && e && deq) taken(e);
+    if (main && e && deq && !g_inner_orig) taken(e);
     return e;
+}
+
+// AppKit's own tracking loops, such as a text field's while the mouse is down, take events from
+// the private method under nextEventMatchingMask:, so input is counted there when it exists.
+// Without it, input is counted as before, and a batch a tracking loop takes is answered late.
+
+static NSEvent *inner_next_event(id app, SEL cmd, NSEventMask mask, NSDate *until, NSRunLoopMode mode, BOOL deq) {
+    NSEvent *e = ((NSEvent * (*)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL))g_inner_orig)(app, cmd, mask, until, mode, deq);
+    if (pthread_main_np() && e && deq) taken(e);
+    return e;
+}
+
+// A text field that starts editing on a click discards every event still waiting, the sentinel
+// of its batch included. The sentinels are taken out first, which answers their batches: the app
+// is done with the input before them. Other events of the kind are put back.
+static IMP g_discard_orig;
+
+static void discard_events(id app, SEL cmd, NSEventMask mask, NSEvent *before) {
+    if (pthread_main_np() && g_batches.count && (mask & NSEventMaskApplicationDefined)) {
+        NSMutableArray *others = [NSMutableArray array];
+        for (;;) {
+            NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskApplicationDefined untilDate:[NSDate distantPast] inMode:NSDefaultRunLoopMode dequeue:YES];
+            if (!e) break;
+            if (e.subtype != SENTINEL) [others addObject:e];
+        }
+        for (NSEvent *e in others) [NSApp postEvent:e atStart:NO];
+    }
+    ((void (*)(id, SEL, NSEventMask, NSEvent *))g_discard_orig)(app, cmd, mask, before);
 }
 
 // ---- delivery to windows that were never ordered in ----
@@ -427,6 +458,11 @@ static void cmd_scroll(id rid, NSDictionary *d) {
     // NSEvent takes its window from field 51, the one a mouse event made with windowNumber: carries;
     // the public window-under-pointer fields do not give a scroll event a window.
     CGEventSetIntegerValueField(cg, (CGEventField)51, w.windowNumber);
+    // The window server cannot place an event in a window it never showed, so NSEvent would give the
+    // wheel a point outside it, and Blood would never pass it to a native view under the pointer.
+    // CGEventSetWindowLocation is private: without it, the wheel still reaches Blood's own view.
+    void (*set_at)(CGEventRef, CGPoint) = (void (*)(CGEventRef, CGPoint))dlsym(RTLD_DEFAULT, "CGEventSetWindowLocation");
+    if (set_at) set_at(cg, CGPointMake(p.x, w.frame.size.height - p.y));
     NSEvent *e = [NSEvent eventWithCGEvent:cg];
     CFRelease(cg);
     if (!e) { refuse(rid, @"could not make a scroll event"); return; }
@@ -765,6 +801,248 @@ static void cmd_js(id rid, NSDictionary *d) {
     });
 }
 
+// ---- the host's PDF pages and secure field ----
+
+static NSView *slot_view(uint64_t view) {
+    for (NSView *c in slot_views()) if (prop(c, @"mintView") == view) return c;
+    return nil;
+}
+
+// Every text an element and the elements under it give a screen reader.
+static void ax_texts(id el, int depth, NSMutableArray *into) {
+    if (!el || depth > MAX_DEPTH || into.count > 2000) return;
+    SEL sels[] = { @selector(accessibilityValue), @selector(accessibilityTitle), @selector(accessibilityLabel), @selector(accessibilityHelp),
+                   @selector(accessibilityPlaceholderValue), @selector(accessibilitySelectedText), @selector(accessibilityValueDescription) };
+    for (size_t i = 0; i < sizeof sels / sizeof *sels; i++) {
+        if (![el respondsToSelector:sels[i]]) continue;
+        id v = ((id (*)(id, SEL))objc_msgSend)(el, sels[i]);
+        if ([v isKindOfClass:[NSString class]] && [v length]) [into addObject:v];
+        else if ([v isKindOfClass:[NSAttributedString class]] && [v length]) [into addObject:[v string]];
+    }
+    if ([el respondsToSelector:@selector(accessibilityNumberOfCharacters)] && [el respondsToSelector:@selector(accessibilityStringForRange:)]) {
+        NSInteger n = [el accessibilityNumberOfCharacters];
+        if (n > 0 && n < 100000) {
+            NSString *t = [el accessibilityStringForRange:NSMakeRange(0, (NSUInteger)n)];
+            if (t.length) [into addObject:t];
+        }
+    }
+    NSArray *kids = [el respondsToSelector:@selector(accessibilityChildren)] ? [el accessibilityChildren] : nil;
+    for (id k in kids) ax_texts(k, depth + 1, into);
+}
+
+// A picture of the view and every view in it, as they draw themselves: its size and a hash of
+// its pixels, and the PNG when asked.
+static NSDictionary *snapshot(NSView *v, bool png) {
+    NSRect b = v.bounds;
+    if (b.size.width < 1 || b.size.height < 1) return @{ @"w": @0, @"h": @0, @"hash": @0 };
+    NSBitmapImageRep *rep = [v bitmapImageRepForCachingDisplayInRect:b];
+    [v cacheDisplayInRect:b toBitmapImageRep:rep];
+    uint64_t h = 1469598103934665603ull;
+    const uint8_t *px = rep.bitmapData;
+    size_t n = (size_t)rep.bytesPerRow * (size_t)rep.pixelsHigh;
+    for (size_t i = 0; i < n; i++) h = (h ^ px[i]) * 1099511628211ull;
+    NSMutableDictionary *out = [@{ @"w": @(rep.pixelsWide), @"h": @(rep.pixelsHigh), @"hash": [NSString stringWithFormat:@"%016llx", h] } mutableCopy];
+    if (png) out[@"png"] = [[rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}] base64EncodedStringWithOptions:0] ?: @"";
+    return out;
+}
+
+// What a host view other than a web view shows: a PDF's page, its page count and the text
+// selected; a secure field's length and whether it is being edited, never its text.
+static void cmd_native(id rid, NSDictionary *d) {
+    double which = 0;
+    if (!number(d, @"web", &which) || which < 1 || which != floor(which)) { refuse(rid, @"web must be the id of one of the host's views, from 1"); return; }
+    NSView *c = slot_view((uint64_t)which);
+    if (!c) { refuse(rid, [NSString stringWithFormat:@"the host has no view %llu in a window", (unsigned long long)which]); return; }
+    NSView *content = [c.subviews.firstObject subviews].firstObject;
+    NSMutableDictionary *out = [@{ @"class": content ? NSStringFromClass([content class]) : @"", @"frame": logical_frame(c), @"hidden": @(c.isHidden) } mutableCopy];
+    NSWindow *w = c.window;
+    if ([content isKindOfClass:[PDFView class]]) {
+        PDFView *pv = (PDFView *)content;
+        PDFPage *page = pv.currentPage;
+        out[@"page"] = @(page ? [pv.document indexForPage:page] + 1 : 0);
+        out[@"pages"] = @(pv.document.pageCount);
+        out[@"selection"] = pv.currentSelection.string ?: @"";
+        out[@"focused"] = @((bool)(w.firstResponder && [w.firstResponder isKindOfClass:[NSView class]] && [(NSView *)w.firstResponder isDescendantOf:pv]));
+        out[@"url"] = pv.document.documentURL.path ?: @"";
+        // The links of the page shown, where a click on each lands.
+        NSMutableArray *links = [NSMutableArray array];
+        for (PDFAnnotation *an in page.annotations) {
+            NSURL *u = an.URL ?: ([an.action isKindOfClass:[PDFActionURL class]] ? ((PDFActionURL *)an.action).URL : nil);
+            PDFDestination *dest = an.destination ?: ([an.action isKindOfClass:[PDFActionGoTo class]] ? ((PDFActionGoTo *)an.action).destination : nil);
+            if (!u && !dest) continue;
+            NSRect r = [pv convertRect:an.bounds fromPage:page];
+            NSRect inWindow = [pv convertRect:r toView:nil];
+            [links addObject:@{ @"url": u.absoluteString ?: @"", @"page": @(dest.page ? [pv.document indexForPage:dest.page] + 1 : 0),
+                                @"frame": rect(logical_rect(w, [w convertRectToScreen:inWindow])) }];
+        }
+        out[@"links"] = links;
+    } else if ([content isKindOfClass:[NSSecureTextField class]]) {
+        NSTextField *f = (NSTextField *)content;
+        NSText *editor = f.currentEditor;
+        out[@"length"] = @((editor ? editor.string : f.stringValue).length);
+        out[@"editing"] = @((bool)(editor != nil));
+        NSUndoManager *um = editor ? editor.undoManager : w.undoManager;
+        out[@"can_undo"] = @((bool)um.canUndo);
+        out[@"can_redo"] = @((bool)um.canRedo);
+        out[@"allows_undo"] = @((bool)([editor isKindOfClass:[NSTextView class]] && ((NSTextView *)editor).allowsUndo));
+    }
+    NSMutableArray *texts = [NSMutableArray array];
+    ax_texts(content, 0, texts);
+    out[@"ax"] = texts;
+    if ([d[@"picture"] isEqual:@YES]) out[@"picture"] = snapshot(c, [d[@"png"] isEqual:@YES]);
+    answer(rid, out);
+}
+
+// What a click on a link of the PDF view's page does in PDFKit's public terms: the view performs
+// the link's action, in the order the native command lists them. A real click reaches PDFKit
+// through gesture recognizers, which AppKit feeds only in a window that was ordered in, and the
+// delivery above sends a hidden window's mouse events straight to the hit view.
+static void cmd_pdf_link(id rid, NSDictionary *d) {
+    double which = 0, index = 0;
+    if (!number(d, @"web", &which) || !number(d, @"index", &index) || index < 0 || index != floor(index)) { refuse(rid, @"web must be a view's id and index a link's, from 0"); return; }
+    NSView *c = slot_view((uint64_t)which);
+    PDFView *pv = (PDFView *)[c.subviews.firstObject subviews].firstObject;
+    if (![pv isKindOfClass:[PDFView class]]) { refuse(rid, @"that view shows no PDF"); return; }
+    NSMutableArray<PDFAction *> *actions = [NSMutableArray array];
+    for (PDFAnnotation *an in pv.currentPage.annotations) {
+        PDFAction *a = an.action;
+        if (!a && an.URL) a = [[PDFActionURL alloc] initWithURL:an.URL];
+        if (!a && an.destination) a = [[PDFActionGoTo alloc] initWithDestination:an.destination];
+        if (a) [actions addObject:a];
+    }
+    if ((NSUInteger)index >= actions.count) { refuse(rid, [NSString stringWithFormat:@"the page has %lu links", (unsigned long)actions.count]); return; }
+    PDFAction *a = actions[(NSUInteger)index];
+    [pv performAction:a];
+    answer(rid, @{ @"action": NSStringFromClass([a class]) });
+}
+
+// An edit menu command, sent to the key window's first responder as its menu item would: only
+// when the target leaves the item on.
+static void cmd_action(id rid, NSDictionary *d) {
+    NSString *name = text(d, @"name");
+    NSArray *known = @[ @"copy:", @"cut:", @"paste:", @"selectAll:", @"undo:", @"redo:", @"delete:" ];
+    if (!name || ![known containsObject:name]) { refuse(rid, [NSString stringWithFormat:@"name must be one of %@", [known componentsJoinedByString:@", "]]); return; }
+    NSWindow *k = g_key;
+    id r = k.firstResponder;
+    SEL sel = NSSelectorFromString(name);
+    id target = [NSApp targetForAction:sel to:nil from:nil];
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:name action:sel keyEquivalent:@""];
+    bool enabled = target != nil;
+    if (enabled && [target respondsToSelector:@selector(validateMenuItem:)]) enabled = [target validateMenuItem:item];
+    else if (enabled && [target respondsToSelector:@selector(validateUserInterfaceItem:)]) enabled = [target validateUserInterfaceItem:item];
+    bool handled = enabled && [NSApp sendAction:sel to:target from:nil];
+    answer(rid, @{ @"handled": @(handled), @"enabled": @(enabled), @"responder": r ? NSStringFromClass([r class]) : @"", @"target": target ? NSStringFromClass([target class]) : @"" });
+}
+
+// Every pasteboard the app writes to through AppKit's names: the guard's private ones.
+static void cmd_boards(id rid) {
+    NSPasteboard *general = [NSPasteboard generalPasteboard], *find = [NSPasteboard pasteboardWithName:NSPasteboardNameFind];
+    answer(rid, @{ @"general": [general stringForType:NSPasteboardTypeString] ?: @"", @"general_types": general.types ?: @[], @"general_changes": @(general.changeCount),
+                   @"find": [find stringForType:NSPasteboardTypeString] ?: @"", @"find_types": find.types ?: @[] });
+}
+
+// ---- drops ----
+//
+// A drop without a drag session: a stand-in for what AppKit hands a destination, on a pasteboard
+// of its own that nobody else reads. The driver does AppKit's part, as for clicks: it finds the
+// deepest view under the point registered for one of the pasteboard's types and sends it the
+// destination's messages in AppKit's order.
+
+@interface MintStandInDrag : NSObject <NSDraggingInfo>
+@property (nonatomic, strong) NSWindow *window;
+@property (nonatomic) NSPoint location;
+@property (nonatomic, strong) NSPasteboard *board;
+@property (nonatomic, strong) id source;
+@property (nonatomic) NSDragOperation mask;
+@property (nonatomic) NSInteger sequence;
+@property NSDraggingFormation draggingFormation;
+@property BOOL animatesToDestination;
+@property NSInteger numberOfValidItemsForDrop;
+@end
+
+@implementation MintStandInDrag
+- (NSWindow *)draggingDestinationWindow { return self.window; }
+- (NSDragOperation)draggingSourceOperationMask { return self.mask; }
+- (NSPoint)draggingLocation { return self.location; }
+- (NSPoint)draggedImageLocation { return self.location; }
+- (NSImage *)draggedImage { return nil; }
+- (NSPasteboard *)draggingPasteboard { return self.board; }
+- (id)draggingSource { return self.source; }
+- (NSInteger)draggingSequenceNumber { return self.sequence; }
+- (void)slideDraggedImageTo:(NSPoint)p { (void)p; }
+- (NSArray<NSString *> *)namesOfPromisedFilesDroppedAtDestination:(NSURL *)u { (void)u; return nil; }
+- (void)enumerateDraggingItemsWithOptions:(NSDraggingItemEnumerationOptions)o forView:(NSView *)v classes:(NSArray<Class> *)c searchOptions:(NSDictionary *)s usingBlock:(void (^)(NSDraggingItem *, NSInteger, BOOL *))b {
+    (void)o; (void)v; (void)c; (void)s; (void)b;
+}
+- (NSSpringLoadingHighlight)springLoadingHighlight { return NSSpringLoadingHighlightNone; }
+- (void)resetSpringLoading {}
+@end
+
+static bool accepts(NSView *v, NSArray *types) {
+    for (NSString *t in v.registeredDraggedTypes) if ([types containsObject:t]) return true;
+    return false;
+}
+
+static void cmd_drop(id rid, NSDictionary *d) {
+    NSString *why = nil;
+    NSWindow *w = target_window(d, &why);
+    double x, y;
+    if (!w || !point_arg(d, nil, &x, &y, &why)) { refuse(rid, why); return; }
+    NSArray *files = d[@"files"], *links = d[@"links"];
+    NSString *str = text(d, @"text");
+    if ((files && ![files isKindOfClass:[NSArray class]]) || (links && ![links isKindOfClass:[NSArray class]])) { refuse(rid, @"files and links must be lists of strings"); return; }
+    NSMutableArray *objects = [NSMutableArray array];
+    for (id f in files) { if (![f isKindOfClass:[NSString class]]) { refuse(rid, @"files must be paths"); return; } [objects addObject:[NSURL fileURLWithPath:f]]; }
+    for (id l in links) {
+        NSURL *u = [l isKindOfClass:[NSString class]] ? [NSURL URLWithString:l] : nil;
+        if (!u) { refuse(rid, @"links must be addresses"); return; }
+        [objects addObject:u];
+    }
+    if (str) [objects addObject:str];
+    if (!objects.count) { refuse(rid, @"give files, links or text to drop"); return; }
+    NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
+    [pb clearContents];
+    [pb writeObjects:objects];
+    MintStandInDrag *info = [MintStandInDrag new];
+    info.window = w;
+    info.location = window_point(w, x, y);
+    info.board = pb;
+    info.mask = NSDragOperationCopy | NSDragOperationLink | NSDragOperationGeneric;
+    info.sequence = ++g_event_number;
+    if ([d[@"own"] isEqual:@YES]) info.source = w.contentView;
+    NSView *frame = w.contentView.superview ?: w.contentView;
+    NSView *hit = [frame hitTest:frame.superview ? [frame.superview convertPoint:info.location fromView:nil] : info.location];
+    NSView *dest = hit;
+    while (dest && !accepts(dest, pb.types)) dest = dest.superview;
+    NSMutableDictionary *out = [@{ @"hit": hit ? NSStringFromClass([hit class]) : @"", @"target": dest ? NSStringFromClass([dest class]) : @"" } mutableCopy];
+    if (dest) {
+        id<NSDraggingDestination> t = (id<NSDraggingDestination>)dest;
+        NSDragOperation op = [t respondsToSelector:@selector(draggingEntered:)] ? [t draggingEntered:info] : NSDragOperationNone;
+        if ([t respondsToSelector:@selector(draggingUpdated:)]) op = [t draggingUpdated:info];
+        bool done = false;
+        if (op != NSDragOperationNone) {
+            bool ready = ![t respondsToSelector:@selector(prepareForDragOperation:)] || [t prepareForDragOperation:info];
+            done = ready && [t respondsToSelector:@selector(performDragOperation:)] && [t performDragOperation:info];
+            if (done && [t respondsToSelector:@selector(concludeDragOperation:)]) [t concludeDragOperation:info];
+        } else if ([t respondsToSelector:@selector(draggingExited:)]) {
+            [t draggingExited:info];
+        }
+        out[@"operation"] = @(op);
+        out[@"performed"] = @(done);
+    }
+    [pb releaseGlobally];
+    answer(rid, out);
+}
+
+// ---- menus ----
+
+static void cmd_menu_plan(id rid, NSDictionary *d) {
+    double pick = -1;
+    if (d[@"pick"] != nil && d[@"pick"] != [NSNull null] && (!number(d, @"pick", &pick) || pick < 0 || pick != floor(pick))) { refuse(rid, @"pick must be an item's index, from 0, or null to dismiss"); return; }
+    mint_testhost_menu_plan((NSInteger)pick);
+    answer(rid, @{ @"pick": @(pick) });
+}
+
 // ---- what a host web view grants ----
 
 // Asks the view's UI delegate every permission WebKit can ask it for, as WebKit would, and
@@ -859,7 +1137,7 @@ static NSDictionary *polls(void) {
     return @{ @"polls": @(atomic_load(&g_polls)), @"waits": @(atomic_load(&g_waits)), @"waiting": @((bool)(atomic_load(&g_waiting) > 0)) };
 }
 
-static NSString *const COMMANDS = @"ping, windows, views, tree, click, right_click, key, type, ime, scroll, drag, js, slots, hit, polls, blocked, clipboard, memory, startup, permissions, inspector, guarded, watching, quit";
+static NSString *const COMMANDS = @"ping, windows, views, tree, click, right_click, key, type, ime, scroll, drag, js, slots, hit, polls, blocked, clipboard, memory, startup, permissions, inspector, guarded, watching, quit, native, pdf_link, action, boards, drop, menu_plan, menus";
 
 static void on_main(id rid, NSString *cmd, NSDictionary *d) {
     @try {
@@ -887,6 +1165,13 @@ static void on_main(id rid, NSString *cmd, NSDictionary *d) {
             else answer(rid, mint_testhost_guards(c));
         }
         else if ([cmd isEqual:@"quit"]) { answer(rid, @{ @"quitting": @YES }); [NSApp terminate:nil]; }
+        else if ([cmd isEqual:@"native"]) cmd_native(rid, d);
+        else if ([cmd isEqual:@"pdf_link"]) cmd_pdf_link(rid, d);
+        else if ([cmd isEqual:@"action"]) cmd_action(rid, d);
+        else if ([cmd isEqual:@"boards"]) cmd_boards(rid);
+        else if ([cmd isEqual:@"drop"]) cmd_drop(rid, d);
+        else if ([cmd isEqual:@"menu_plan"]) cmd_menu_plan(rid, d);
+        else if ([cmd isEqual:@"menus"]) answer(rid, @{ @"menus": mint_testhost_menus() });
     } @catch (NSException *e) {
         refuse(rid, [NSString stringWithFormat:@"%@ raised %@: %@", cmd, e.name, e.reason]);
     }
@@ -954,7 +1239,10 @@ int32_t mint_testhost_driver_start(void) {
         mint_testhost_measure_start();
         record_host_webs();
         g_next_orig = swap([NSApplication class], @selector(nextEventMatchingMask:untilDate:inMode:dequeue:), (IMP)next_event);
+        SEL inner = NSSelectorFromString(@"_nextEventMatchingEventMask:untilDate:inMode:dequeue:");
+        if (class_getInstanceMethod([NSApplication class], inner)) g_inner_orig = swap([NSApplication class], inner, (IMP)inner_next_event);
         g_app_send_orig = swap([NSApplication class], @selector(sendEvent:), (IMP)app_send);
+        g_discard_orig = swap([NSApplication class], @selector(discardEventsMatchingMask:beforeEvent:), (IMP)discard_events);
         g_window_send_orig = swap([NSWindow class], @selector(sendEvent:), (IMP)window_send);
         g_is_key_orig = swap([NSWindow class], @selector(isKeyWindow), (IMP)is_key_window);
         g_key_window_orig = swap([NSApplication class], @selector(keyWindow), (IMP)key_window);
