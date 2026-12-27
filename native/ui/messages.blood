@@ -1,3 +1,266 @@
 namespace mint.ui
 
-// The chat's messages. Owned by U2.
+// The chat's messages (`MessageView`, `UserMessage` in ChatView.tsx): the learner's on the right,
+// a tool call as a pill, a quoted passage above the question; the tutor's as rich text with its
+// card, then Copy, the help rung, More help or Try again. A reply still arriving streams at the
+// end. The list keeps the newest message in view while the learner is within 80 points of the
+// end (`follow_turn`); scrolled further up, "Jump to latest" brings it back.
+
+/// How close to the end still counts as at the end.
+pub const FOLLOW_SLACK: f32 = 80.0
+
+/// The ladder's rung names (`RUNG_LABELS`).
+pub fn rung_label(rung: u8) -> str {
+    match rung {
+        1 => "Pointer",
+        2 => "Guiding question",
+        3 => "Hint",
+        _ => "Explanation",
+    }
+}
+
+/// The messages' scroll, as the window draws it.
+pub fn messages_id() -> ui.Id {
+    ui.key("root").child("main").child("workspace").child("chat").child("body").child("messages")
+}
+
+/// A reply as plain text for the clipboard: a cite chip becomes "(Source, section)", the other
+/// chips go, and lines lose their trailing spaces (`plainReply`).
+pub fn plain_reply(text: str, titles: Map<str, str>) -> str {
+    let out = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == '[' && directive_at(text, i) is .Some((d, next)) {
+            out.push(text[start..i])
+            if d is .Cite(c) {
+                let parts: Vec<str> = []
+                if titles.get_cloned(c.source_id) is .Some(t) && !t.is_empty() {
+                    parts.push(t)
+                }
+                if !c.section.is_empty() {
+                    parts.push(c.section.clone())
+                }
+                if !parts.is_empty() {
+                    out.push("(${std.text.join(parts, ", ")})")
+                }
+            }
+            i = next
+            start = next
+            continue
+        }
+        i += 1
+    }
+    out.push(text[start..text.len()])
+    let lines: Vec<str> = []
+    for line in out.split("\n") {
+        lines.push(trim_line_end(line).clone())
+    }
+    std.text.join(lines, "\n").trim()
+}
+
+/// `line` without the spaces and tabs it ends with.
+priv fn trim_line_end(line: str) -> str {
+    let end = line.len()
+    while end > 0 && (line.byte(end - 1) == ' ' || line.byte(end - 1) == '\t') {
+        end -= 1
+    }
+    line[0..end]
+}
+
+/// `s` in capitals (`text-transform: uppercase`), for ASCII letters.
+priv fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 'a' && b <= 'z' { b - 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// The open chat's messages, keyed `messages` in the chat body. `width` is the column's.
+pub fn messages(s: Screen, f: Frame, d: mint.app.ClassData, t: mint.model.Thread, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let last_tutor = last_tutor_index(t)
+    let ladder = s.app.settings.tutor_style == .Coach
+    let can_more = ladder && s.app.can_more_help(t)
+    let busy = s.app.open_chat_busy()
+    // The column sits in the middle of the pane (`.chat-col`); a scroll lays its rows from the left.
+    let vp = v.vp()
+    let side = std.num.max(0.0, (chat_right(s, vp.w) - chat_left(s, vp.w) - width) / 2.0)
+    v.scroll("messages", ui.Box { h: .Fill, gap: 18.0, pad: ui.Insets { left: side, top: 24.0, right: side, bottom: 12.0 } }) { mut v =>
+        for i in 0..t.messages.len() {
+            let m = t.messages[i].clone()
+            if m.role == .User {
+                user_message(f, i, m.text, width, mut v)
+            } else {
+                tutor_message(s, f, d, t, i, last_tutor == .Some(i), ladder, can_more, busy, width, mut v)
+            }
+        }
+        if busy || s.app.stream_text(t.id).is_some() {
+            let text = s.app.stream_text(t.id) ?? ""
+            v.col("stream", ui.Box { w: .Fixed(width), gap: 10.0 }) { mut v =>
+                if !text.trim().is_empty() {
+                    let _ = rich_text_in(mut v, "text", text, f, RichOpts { width, streaming: true })
+                } else {
+                    let label = s.app.chat_job_label(t.id) ?? "Thinking"
+                    v.row("thinking", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        spinner(mut v, "spinner", 11.0, l.muted)
+                        v.text("label", "${if label.is_empty() { "Thinking" } else { label }}…", v.style(type_of(l.muted, 13.5, .Regular)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn last_tutor_index(t: mint.model.Thread) -> Option<u64> {
+    let i = t.messages.len()
+    while i > 0 {
+        i -= 1
+        if t.messages[i].role == .Tutor {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// A learner's message: a tool call as a pill, a quoted passage over its question, else a bubble.
+priv fn user_message(f: Frame, i: u64, text: str, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    v.row_ix(i, ui.Box { w: .Fixed(width), justify: .End }) { mut v =>
+        if mint.app.slash_command(text) is .Some((command, arg)) {
+            let st = v.style(ui.Style { border_w: 1.0, border: .Some(l.border), radius: 99.0, pad: ui.Insets.xy(10.0, 4.0) })
+            v.row("call", ui.Box { w: .Hug, align: .Center, gap: 6.0, style: st }) { mut v =>
+                icon(mut v, "icon", command_icon(command), 13.0, l.fg_2)
+                v.text("name", "/${slash_word(command)}", v.style(type_of(l.fg_2, 12.0, .Semibold)))
+                if !arg.is_empty() {
+                    line_text(mut v, "arg", arg, type_of(l.muted, 12.0, .Regular), width * 0.6)
+                }
+            }
+            return
+        }
+        let bubble = v.style(ui.Style { bg: .Some(l.surface_3), radii: .Some(ui.CornerRadii { tl: 12.0, tr: 12.0, br: 4.0, bl: 12.0 }), pad: ui.Insets.xy(12.0, 8.0) })
+        let q = mint.app.split_quoted(text)
+        v.col("bubble", ui.Box { w: .Hug, max_w: width * 0.8, gap: 6.0, style: bubble }) { mut v =>
+            if q.quote is .Some(passage) {
+                v.row("quote", ui.Box { w: .Hug, gap: 10.0 }) { mut v =>
+                    v.rect("rule", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: .Some(l.border_strong) }) })
+                    v.col("text", ui.Box { w: .Hug, gap: 2.0, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+                        v.text("passage", passage, v.style(type_of(l.fg_2, 12.5, .Regular)))
+                        if q.source is .Some(source) {
+                            v.text("source", source, v.style(type_of(l.muted, 11.0, .Regular)))
+                        }
+                    }
+                }
+                if !q.body.is_empty() {
+                    v.text("text", q.body, v.style(type_of(l.fg, 13.5, .Regular)))
+                }
+            } else {
+                v.text("text", text, v.style(type_of(l.fg, 13.5, .Regular)))
+            }
+        }
+    }
+}
+
+/// A tutor's message with its card and its actions.
+priv fn tutor_message(s: Screen, f: Frame, d: mint.app.ClassData, t: mint.model.Thread, i: u64, last: bool, ladder: bool, can_more: bool, busy: bool, width: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let m = t.messages[i].clone()
+    let failed = m.error == .Some(true)
+    let id = v.scope_id().index(i)
+    let hovered = v.hover_within(id)
+    v.col_ix(i, ui.Box { w: .Fixed(width), gap: 10.0 }) { mut v =>
+        if !m.text.trim().is_empty() {
+            let o = RichOpts.selectable(width, "msg/${m.id}", s.text)
+            let _ = rich_text_in(mut v, "text", m.text, f, if failed { RichOpts { color: .Some(l.danger), ..o } } else { o })
+        }
+        if m.widget is .Some(w) {
+            widget(s, f, d, t.id, m.id, w, width, mut v)
+        }
+        if !m.text.trim().is_empty() && !failed {
+            let copy = plain_reply(m.text, f.titles)
+            let copied = s.text.copied == .Some(copy.clone())
+            let shown = last || hovered
+            v.row("actions", ui.Box { h: .Fixed(24.0), align: .Center, gap: 2.0, style: v.style(ui.Style { opacity: if shown { 1.0 } else { 0.0 } }) }) { mut v =>
+                icon_btn_sized(mut v, "copy", if copied { .Check } else { .Copy }, 14.0, 24.0, l, .Ready, Msg.Text(.CopyCode(copy)))
+                if ladder && m.widget.is_none() && m.rung is .Some(r) {
+                    v.row("rung", ui.Box { w: .Hug, pad: ui.Insets { left: 4.0, right: 6.0 } }) { mut v =>
+                        v.text("label", ascii_upper(rung_label(r)), v.style(code_type_of(l.muted, 10.0)))
+                    }
+                }
+                if last && can_more && m.widget.is_none() {
+                    link_button(f, "more-help", .Lifebuoy, "More help", Msg.App(.Threads(.MoreHelp { thread_id: t.id.clone() })), mut v)
+                }
+            }
+        }
+        if failed && !busy {
+            v.row("actions", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+                link_button(f, "retry", .Refresh, "Try again", Msg.App(.Threads(.Retry { message_id: m.id.clone() })), mut v)
+            }
+        }
+    }
+}
+
+/// A small text button with an icon (`.link-btn`).
+priv fn link_button(f: Frame, key: str, name: IconName, label: str, move msg: Msg, mut v: ui.View<Msg>) {
+    let l = f.look
+    let hovered = v.hover_within(v.scope_id().child(key))
+    let ink_color = if hovered { l.fg } else { l.fg_2 }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, gap: 4.0, pad: ui.Insets.xy(4.0, 0.0) }) { mut v =>
+        v.on_click(msg)
+        icon(mut v, "icon", name, 13.0, ink_color)
+        v.text("label", label, v.style(type_of(ink_color, 11.5, .Regular)))
+    }
+}
+
+/// "Jump to latest" over the box while the learner reads further up (`.jump-latest`).
+pub fn jump_pill(s: Screen, f: Frame, mut v: ui.View<Msg>) {
+    if s.composer.at_bottom {
+        return
+    }
+    let l = f.look
+    v.col("jump", ui.Box { h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 6.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let st = v.style(l.float_shadow(ui.Style { bg: .Some(l.surface), hover_bg: .Some(l.surface), border_w: 1.0, border: .Some(l.border_strong), radius: 99.0, pad: ui.Insets.xy(11.0, 0.0) }))
+        v.row("latest", ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, gap: 5.0, style: st }) { mut v =>
+            v.on_click(Msg.Composer(.Jump))
+            icon(mut v, "icon", .ArrowDown, 12.0, l.fg_2)
+            v.text("label", "Jump to latest", v.style(type_of(l.fg_2, 11.5, .Regular)))
+        }
+    }
+}
+
+/// Keeps the newest message in view while the learner is near the end: a scroll up by the
+/// learner stops it, coming back within 80 points (or Send, or "Jump to latest") starts it.
+/// True when it moved the list.
+pub fn follow_turn(mut scene: ui.Scene<Msg>, mut s: Screen) -> bool {
+    let key = s.app.open_thread_id.clone() ?? ""
+    if key != s.composer.follow_key {
+        s.composer.follow_key = key
+        s.composer.follow = true
+        s.composer.last_at = 0.0
+    }
+    let id = messages_id()
+    let .Some(r) = scene.rect_of(id) else {
+        s.composer.at_bottom = true
+        return false
+    }
+    let .Some(range) = scene.scroll_range(r.x + r.w / 2.0, r.y + r.h / 2.0) else {
+        s.composer.at_bottom = true
+        return false
+    }
+    let most = range.most
+    let at = scene.scroll_of(id)
+    if std.f32.abs(at - s.composer.last_at) > 0.5 {
+        // The learner scrolled since the last turn.
+        s.composer.follow = most - at < FOLLOW_SLACK
+    }
+    let moved = false
+    if s.composer.follow && most - at > 0.5 {
+        moved = scene.eph.scroll_by(id, most - at, most, scene.now_ns)
+        at = scene.scroll_of(id)
+    }
+    s.composer.last_at = at
+    s.composer.at_bottom = s.composer.follow || most - at < FOLLOW_SLACK
+    moved
+}

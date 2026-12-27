@@ -1,0 +1,350 @@
+namespace mint.ui
+
+// The chat pane driven as a learner would: the box through its hosted AppKit view, the slash list,
+// a reply's actions, the model menu, following the newest message, and each card's own button.
+// It reuses the journey's rig (`view_tests.blood`).
+
+priv const QUESTION: str = "What is\nan eigenvalue?"
+
+/// A course on the eigen fixture whose intake is answered (the last question in the learner's own
+/// words), so the chat holds the questions card and the plan card. Answers the intake card's path.
+priv fn planned_course(mut r: Rig) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    app(mut r, .SetProvider(.Demo))
+    send(mut r, .FolderPicked(.Some(FOLDER)))
+    app(mut r, .SetDraft("I want to understand eigenvectors for graphics."))
+    press(mut r, ["root", "main", "workspace", "chat", "composer", "bar", "tools", "send"])
+    let card = at(messages_path(), [last_index(r), "card"])
+    let message_id = chat_messages(r)[chat_messages(r).len() - 1].id.clone()
+    let .Some(mint.model.Widget.Questions { questions, .. }) = chat_messages(r)[chat_messages(r).len() - 1].widget.clone() else {
+        assert false
+        return card
+    }
+    let last = questions.len() - 1
+    for i in 0..last {
+        press(mut r, at(card, ["#$i", "options", "#0", "option"]))
+    }
+    // The last question shows on its own, with its "Other" field.
+    expect_shown(r, at(card, ["#$last", "options", "other", "field"]))
+    send(mut r, Msg.SetOther { message_id, question_id: questions[last].id.clone(), text: "For shaders" })
+    press(mut r, at(card, ["foot", "submit"]))
+    assert r.screen.app.loaded[0].meta.stage == .Active
+    card
+}
+
+/// One turn of the window for the chat: the frame is drawn, the box's hosted view placed in the
+/// unshown window `handle`, its edits and keys applied, and the chat's own turn taken.
+priv fn box_turn(mut r: Rig, handle: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process, mint.platform.NativeHost, TextHost } {
+    redraw(mut r)
+    let placements: Vec<ui.engine.SurfacePlacement> = []
+    for p in r.scene.surfaces() {
+        placements.push(p)
+    }
+    let _ = mint.platform.place_surfaces(handle, placements.view_of())
+    let ms = text_turn(r.scene, handle, mut r.screen, draw)
+    for m in move ms {
+        send(mut r, move m)
+    }
+    let _ = chat_turn(mut r.scene, mut r.screen)
+    redraw(mut r)
+}
+
+priv fn composer_path(more: [str]) -> Vec<str> {
+    at(["root", "main", "workspace", "chat", "composer"], more)
+}
+
+priv fn body_path(more: [str]) -> Vec<str> {
+    at(["root", "main", "workspace", "chat", "body"], more)
+}
+
+test "Enter in the box sends, Shift+Enter breaks the line, and Up in the empty box brings the last message back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        put_folder()?
+        let r = rig()
+        let _ = planned_course(mut r)
+        let handle: u64 = 5301
+        assert mint.platform.NativeHost.offscreen(handle, 1280.0, 9000.0) == 1
+        box_turn(mut r, handle)
+        assert TextHost.focus(handle, COMPOSER_SLOT) == 1
+        typed(handle, COMPOSER_SLOT, "What is")
+        assert TextHost.key(handle, COMPOSER_SLOT, TEXT_KEY_RETURN, TEXT_MOD_SHIFT) == 1
+        typed(handle, COMPOSER_SLOT, "an eigenvalue?")
+        box_turn(mut r, handle)
+        // Shift+Enter is a line in the draft, not a send.
+        assert r.screen.app.draft() == QUESTION
+        let before = chat_messages(r).len()
+        assert TextHost.key(handle, COMPOSER_SLOT, TEXT_KEY_RETURN, 0) == 1
+        box_turn(mut r, handle)
+        let sent = chat_messages(r)
+        assert sent.len() == before + 2
+        assert sent[before].role == .User && sent[before].text == QUESTION
+        assert sent[before + 1].role == .Tutor
+        assert r.screen.app.draft() == ""
+        box_turn(mut r, handle)
+        assert read_view(handle, COMPOSER_SLOT) == .Some("")
+        // Up at the start of the empty box: the question comes back to edit.
+        assert TextHost.key(handle, COMPOSER_SLOT, TEXT_KEY_UP, 0) == 1
+        box_turn(mut r, handle)
+        assert r.screen.app.draft() == QUESTION
+        box_turn(mut r, handle)
+        assert read_view(handle, COMPOSER_SLOT) == .Some(QUESTION)
+        // Enter on an empty box sends nothing.
+        set_text(mut r.screen.text, COMPOSER_BOX, "")
+        send(mut r, Msg.Composer(.Changed))
+        send(mut r, Msg.Composer(.Submit))
+        assert chat_messages(r).len() == before + 2
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "the slash list: Enter puts the highlighted tool in the box, a click does too, Escape hides it until the text changes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder()?
+        let r = rig()
+        let _ = planned_course(mut r)
+        // "/" lists a course's five tools, the first highlighted.
+        set_text(mut r.screen.text, COMPOSER_BOX, "/")
+        send(mut r, Msg.Composer(.Changed))
+        assert slash_shown(r.screen).len() == 5
+        expect_shown(r, composer_path(["slash", "#4", "run"]))
+        assert r.screen.composer.slash == .Some(0)
+        // Enter completes the highlighted one; it does not run it.
+        send(mut r, Msg.Composer(.HighlightSlash(1)))
+        let before = chat_messages(r).len()
+        send(mut r, Msg.Composer(.Submit))
+        assert r.screen.app.draft() == "/quiz "
+        assert text_value(r.screen.text, COMPOSER_BOX) == "/quiz "
+        assert chat_messages(r).len() == before
+        assert !shows(r, composer_path(["slash"]))
+        // A second Enter sends it: the quiz arrives as a card.
+        send(mut r, Msg.Composer(.Submit))
+        let quiz = chat_messages(r)
+        assert quiz[quiz.len() - 1].widget is .Some(mint.model.Widget.Quiz { .. })
+        // A click on an item puts it in the box too.
+        set_text(mut r.screen.text, COMPOSER_BOX, "/d")
+        send(mut r, Msg.Composer(.Changed))
+        assert slash_shown(r.screen).len() == 1
+        press(mut r, composer_path(["slash", "#0", "run"]))
+        assert r.screen.app.draft() == "/diagram "
+        // Escape puts the list away; the next edit brings it back.
+        set_text(mut r.screen.text, COMPOSER_BOX, "/l")
+        send(mut r, Msg.Composer(.Changed))
+        expect_shown(r, composer_path(["slash", "#0", "run"]))
+        send(mut r, Msg.Composer(.Escape))
+        assert slash_shown(r.screen).is_empty()
+        assert !shows(r, composer_path(["slash"]))
+        set_text(mut r.screen.text, COMPOSER_BOX, "/le")
+        send(mut r, Msg.Composer(.Changed))
+        assert slash_shown(r.screen).len() == 1
+    }
+}
+
+test "a reply's Copy copies its plain text and shows Copied; Try again puts a failed reply's question back in the box" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder()?
+        let r = rig()
+        let _ = planned_course(mut r)
+        app(mut r, .Send("What does the eigenvalue measure?"))
+        let reply = chat_messages(r)[chat_messages(r).len() - 1].clone()
+        assert reply.role == .Tutor && reply.widget.is_none()
+        let actions = at(messages_path(), [last_index(r), "actions"])
+        press(mut r, at(actions, ["copy"]))
+        let plain = plain_reply(reply.text, frame_of(r.screen).titles)
+        assert !plain.is_empty()
+        assert r.screen.text.copied == .Some(plain)
+        // A failed reply offers Try again, which puts the question back to edit.
+        r.hold = true
+        app(mut r, .Send("Why is x not zero?"))
+        let job_id = r.screen.app.jobs[0].id.clone()
+        app(mut r, .JobFailed { job_id, error: mint.agent.AgentError { kind: .Unavailable, message: "The service is busy." } })
+        release(mut r)
+        let failed = chat_messages(r)[chat_messages(r).len() - 1].clone()
+        assert failed.error == .Some(true)
+        let failed_actions = at(messages_path(), [last_index(r), "actions"])
+        assert !shows(r, at(failed_actions, ["copy"]))
+        assert r.screen.app.draft() == ""
+        press(mut r, at(failed_actions, ["retry"]))
+        assert r.screen.app.draft() == "Why is x not zero?"
+        let _ = chat_turn(mut r.scene, mut r.screen)
+        assert text_value(r.screen.text, COMPOSER_BOX) == "Why is x not zero?"
+    }
+}
+
+test "the model menu picks a harness model, takes a custom id, and leads to Settings" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder()?
+        let r = rig()
+        let _ = planned_course(mut r)
+        let pill = composer_path(["bar", "tools", "model"])
+        let panel = body_path(["model-menu", "frame", "panel"])
+        // Demo has no models: the menu says so.
+        press(mut r, pill)
+        expect_shown(r, at(panel, ["note"]))
+        press(mut r, pill)
+        assert r.screen.composer.menu.is_none()
+        app(mut r, .SetProvider(.Claude))
+        let models = mint.agent.claude_models()
+        assert models.len() >= 2
+        press(mut r, pill)
+        assert r.screen.composer.menu == .Some(MODELS_MENU)
+        press(mut r, at(panel, ["#1"]))
+        let want = if models[1].is_default == .Some(true) { "" } else { models[1].id.clone() }
+        assert r.screen.app.settings.model_for(.Claude) == want
+        assert r.screen.composer.menu.is_none()
+        // A custom id, typed and used with Enter.
+        press(mut r, pill)
+        press(mut r, at(panel, ["custom"]))
+        expect_shown(r, at(panel, ["custom", "field"]))
+        send(mut r, Msg.Composer(.EditModel(.Some("claude-test-1"))))
+        send(mut r, Msg.Composer(.UseModel))
+        assert r.screen.app.settings.model_for(.Claude) == "claude-test-1"
+        assert r.screen.composer.menu.is_none()
+        // The custom id shows as its own chosen row; Settings is a click away.
+        press(mut r, pill)
+        expect_shown(r, at(panel, ["#${models.len()}", "check", "icon"]))
+        press(mut r, at(panel, ["settings"]))
+        assert r.screen.local.settings_open
+        assert r.screen.composer.menu.is_none()
+    }
+}
+
+test "the messages follow the newest one within 80 points; further up, Jump to latest brings it back" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder()?
+        let r = rig()
+        let _ = planned_course(mut r)
+        for i in 0..6 {
+            app(mut r, .Send("Tell me more about part $i of the eigenvalue story."))
+        }
+        // A window of ordinary height, so the messages scroll.
+        r.scene = ui.Scene.open<Msg>(16384, 1280.0, 760.0)
+        redraw(mut r)
+        let id = messages_id()
+        let _ = chat_turn(mut r.scene, mut r.screen)
+        redraw(mut r)
+        let most = scroll_most(r)
+        assert most > 400.0
+        assert std.f32.abs(r.scene.scroll_of(id) - most) < 1.0
+        assert r.screen.composer.at_bottom
+        // A small scroll up stays within 80 points: the list keeps following.
+        let _ = r.scene.eph.scroll_by(id, -50.0, most, r.scene.now_ns)
+        let _ = chat_turn(mut r.scene, mut r.screen)
+        assert r.screen.composer.follow
+        assert std.f32.abs(r.scene.scroll_of(id) - most) < 1.0
+        // Further up it stops, and "Jump to latest" shows.
+        let _ = r.scene.eph.scroll_by(id, -300.0, most, r.scene.now_ns)
+        let _ = chat_turn(mut r.scene, mut r.screen)
+        redraw(mut r)
+        assert !r.screen.composer.follow && !r.screen.composer.at_bottom
+        let held = r.scene.scroll_of(id)
+        assert most - held > 250.0
+        let _ = chat_turn(mut r.scene, mut r.screen)
+        assert std.f32.abs(r.scene.scroll_of(id) - held) < 0.5
+        press(mut r, body_path(["jump", "latest"]))
+        assert r.screen.composer.follow
+        let _ = chat_turn(mut r.scene, mut r.screen)
+        redraw(mut r)
+        assert std.f32.abs(r.scene.scroll_of(id) - scroll_most(r)) < 1.0
+        assert r.screen.composer.at_bottom
+        assert !shows(r, body_path(["jump", "latest"]))
+    }
+}
+
+/// How far the messages scroll.
+priv fn scroll_most(r: Rig) -> f32 {
+    let .Some(rect) = r.scene.rect_of(messages_id()) else {
+        return 0.0
+    }
+    if r.scene.scroll_range(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0) is .Some(range) { range.most } else { 0.0 }
+}
+
+test "each card's button: the intake's answers, Start the next lesson, the lesson's Show, a quiz's check" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder()?
+        let r = rig()
+        let intake = planned_course(mut r)
+        // The answered intake lists each answer, the typed one too.
+        let ms = chat_messages(r)
+        let at_intake = ms.find_index({ m => m.widget is .Some(mint.model.Widget.Questions { .. }) }) ?? 0
+        let .Some(mint.model.Widget.Questions { questions, answers: .Some(given), .. }) = ms[at_intake].widget.clone() else {
+            assert false
+            return
+        }
+        assert given.get_cloned(questions[questions.len() - 1].id) == .Some(["For shaders"])
+        expect_shown(r, at(intake, ["#${questions.len() - 1}", "answer"]))
+        // The plan card starts the next lesson in the dock.
+        let plan = at(messages_path(), [last_index(r), "card"])
+        expect_shown(r, at(plan, ["head", "done"]))
+        press(mut r, at(plan, ["start"]))
+        let .Some(session) = r.screen.app.open_lesson() else {
+            assert false
+            return
+        }
+        assert r.screen.app.view.dock_open
+        // The lesson's card in the chat shows it again once the dock is put away.
+        let lesson_at = chat_messages(r).find_index({ m => m.widget is .Some(mint.model.Widget.Lesson { .. }) }) ?? 0
+        let lesson = at(messages_path(), ["#$lesson_at", "card"])
+        expect_shown(r, at(lesson, ["body", "status"]))
+        app(mut r, .CloseLesson)
+        assert !r.screen.app.view.dock_open && r.screen.app.open_lesson().is_none()
+        press(mut r, at(lesson, ["open"]))
+        assert r.screen.app.view.dock_open
+        assert r.screen.app.open_lesson() is .Some(again) && again.id == session.id
+        // A quiz's check grades it.
+        app(mut r, .CloseLesson)
+        app(mut r, .Send("/quiz"))
+        let quiz = at(messages_path(), [last_index(r), "card"])
+        let .Some(mint.model.Widget.Quiz { questions: quiz_questions, .. }) = chat_messages(r)[chat_messages(r).len() - 1].widget.clone() else {
+            assert false
+            return
+        }
+        expect_shown(r, at(quiz, ["foot", "count"]))
+        for i in 0..quiz_questions.len() {
+            press(mut r, quiz_option_path(r, quiz, i, quiz_questions[i].answer))
+        }
+        press(mut r, at(quiz, ["foot", "submit"]))
+        let graded = chat_messages(r)[chat_messages(r).len() - 1].widget.clone()
+        assert graded is .Some(mint.model.Widget.Quiz { choices: .Some(_), .. })
+        expect_shown(r, at(quiz, ["head", "score", "text"]))
+        assert !shows(r, at(quiz, ["foot", "submit"]))
+    }
+}
+
+test "a quick class's course card opens the course in the panel" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder()?
+        let r = rig()
+        app(mut r, .SetProvider(.Demo))
+        send(mut r, .FolderPicked(.Some(FOLDER)))
+        app(mut r, .Shell(.SetClassMode(.Quick)))
+        app(mut r, .SetPanelTab(.Sources))
+        // Writing the course is U5's; here the course and its card are put in place as it would.
+        r.screen.app.loaded[0].state.quick_course = .Some(mint.model.QuickCourse {
+            title: "Eigenvectors in ten minutes",
+            summary: "",
+            request: "eigenvectors",
+            minutes: 10.0,
+            sections: [mint.model.QuickSection { id: "s1", title: "Stretch", covers: "", minutes: 5.0, body: .Some("Text") }, mint.model.QuickSection { id: "s2", title: "Use", covers: "", minutes: 5.0 }],
+            status: .Writing,
+            created_at: NOW,
+            updated_at: NOW,
+        })
+        app(mut r, .Send("What is a stretch?"))
+        let thread_id = r.screen.app.open_thread_id.clone() ?? ""
+        assert !thread_id.is_empty()
+        let ti = r.screen.app.loaded[0].state.threads.find_index({ t => t.id == thread_id }) ?? 0
+        r.screen.app.loaded[0].state.threads[ti].messages.push(mint.model.ThreadMessage { id: "m-course", role: .Tutor, text: "", at: NOW, rung: .None, error: .None, widget: .Some(.Course) })
+        redraw(mut r)
+        let card = at(messages_path(), [last_index(r), "card", "course-card"])
+        expect_shown(r, at(card, ["body", "status"]))
+        assert course_status(r.screen.app.loaded[0].state.quick_course ?? mint.model.QuickCourse { title: "", summary: "", request: "", minutes: 0.0, sections: [], status: .Ready, created_at: "", updated_at: "" }) == "writing part 2 of 2"
+        press(mut r, at(card, ["read"]))
+        assert r.screen.app.prefs.panel.tab == .Lessons
+    }
+}
+
+test "hero chips fill rows up to the column's width, each as wide as its text" {
+    assert chip_rows([100.0, 100.0, 100.0], 400.0, 8.0) == [(0, 3)]
+    assert chip_rows([300.0, 200.0, 200.0], 420.0, 8.0) == [(0, 1), (1, 3)]
+    assert chip_rows([500.0, 100.0], 400.0, 8.0) == [(0, 1), (1, 2)]
+    assert chip_rows([], 400.0, 8.0).is_empty()
+}
