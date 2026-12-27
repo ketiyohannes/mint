@@ -1,0 +1,151 @@
+namespace mint.ui
+
+// ⌘-scroll over the PDF's pages, sent as the macOS window host sends it: a pointer move, then a
+// wheel event with the modifier bits, through a headless window and its input routing.
+
+/// Draws `s` `n` times in the shot window, running the reader's turn after each frame as the window
+/// loop does.
+priv fn zoom_frames(mut r: ui.app.Runner<ShotWin, Msg>, mut s: Screen, n: u64) needs { ui.WindowHost, PdfPagesSys } {
+    for _ in 0..n {
+        let _ = r.next(mut s, shot_shell, { _w, st, mut v => draw(st, mut v) }, update)
+        let msgs: Vec<Msg> = []
+        if r.find_slot(ShotWin.Main) is .Some(ix) {
+            let leased = r.take_slot(ix)
+            if move leased is .Some(lw) {
+                let t = reader_turn(mut lw.session.scene, mut s)
+                msgs = t.msgs
+                r.restore_slot(ix, move lw)
+            }
+        }
+        for m in move msgs {
+            let _ = r.send(mut s, ShotWin.Main, move m, update)
+        }
+        s.app.outbox = []
+        r.invalidate(ShotWin.Main)
+    }
+}
+
+/// Where `id` was drawn in the shot window's last frame, and its scroll offset.
+priv fn zoom_place(mut r: ui.app.Runner<ShotWin, Msg>, id: ui.Id) -> Option<(ui.Rect, f32)> {
+    let out: Option<(ui.Rect, f32)> = .None
+    if r.find_slot(ShotWin.Main) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lw) {
+            if lw.session.scene.rect_of(id) is .Some(rect) {
+                out = .Some((rect, lw.session.scene.scroll_of(id)))
+            }
+            r.restore_slot(ix, move lw)
+        }
+    }
+    out
+}
+
+/// Posts a host event to the shot window, as the macOS shell posts it.
+priv fn zoom_post(mut r: ui.app.Runner<ShotWin, Msg>, kind: u32, mods: u32, a: i32, b: i32) needs { ui.WindowHost } {
+    let ok = false
+    let _ = r.with_window(ShotWin.Main, { mut sh => ok = sh.post_event(kind, mods, a, b) })
+    assert ok
+}
+
+/// A window point in the host's sixteenths of a point.
+priv fn zoom_sixteenths(x: f32) -> i32 {
+    (x * 16.0).round().to_i64().to_i32()
+}
+
+test "⌘ and the wheel over a page zoom one step around the pointer; the wheel alone scrolls" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost, PdfPagesSys } {
+        let rig = sources_rig()?
+        let pdf = sources_doc(rig, .Pdf)
+        app(mut rig, .Reader(.Focus { source_id: pdf.meta.id.clone(), section: .None, quote: .None }))
+        sources_turns(mut rig)
+        assert rig.screen.reader.doc.is_some()
+        let r = ui.app.Runner.open_headless<ShotWin, Msg>(.Scale1x)
+        r.set_idle_wait_ms(0)
+        zoom_frames(mut r, mut rig.screen, 4)
+        let pages = id_of(sources_path(["body", "pdf", "pages"]))
+        let first = id_of(sources_path(["body", "pdf", "pages", "list", "#0", "page"]))
+        let .Some((page, _)) = zoom_place(mut r, first) else {
+            assert false
+            return
+        }
+        assert rig.screen.reader.zoom == 1.0
+        // A point 30 % across and 40 % down the first page, under the pointer.
+        let x = page.x + page.w * 0.3
+        let y = page.y + page.h * 0.4
+        zoom_post(mut r, ui.engine.EV_MOVE, 0, zoom_sixteenths(x), zoom_sixteenths(y))
+        zoom_frames(mut r, mut rig.screen, 1)
+        // ⌘ (bit 0) and one notch away from the learner: the content moves down, the wheel's dy is -1.
+        zoom_post(mut r, ui.engine.EV_SCROLL, 1, 0, 16)
+        zoom_frames(mut r, mut rig.screen, 3)
+        assert rig.screen.reader.zoom == 1.25
+        let .Some((zoomed, _)) = zoom_place(mut r, first) else {
+            assert false
+            return
+        }
+        assert zoomed.w > page.w + 50.0
+        // The same spot of the page is still under the pointer, across and down.
+        assert std.f32.abs((x - zoomed.x) / zoomed.w - 0.3) < 0.01
+        assert std.f32.abs((y - zoomed.y) / zoomed.h - 0.4) < 0.01
+        // Without ⌘ the wheel scrolls the pages and leaves the zoom.
+        let .Some((_, before)) = zoom_place(mut r, pages) else {
+            assert false
+            return
+        }
+        zoom_post(mut r, ui.engine.EV_SCROLL, 0, 0, -16 * 120)
+        zoom_frames(mut r, mut rig.screen, 3)
+        assert rig.screen.reader.zoom == 1.25
+        let .Some((_, after)) = zoom_place(mut r, pages) else {
+            assert false
+            return
+        }
+        assert after > before + 40.0
+        // ⌘ and a notch toward the learner steps back down; Ctrl zooms as ⌘ does.
+        zoom_post(mut r, ui.engine.EV_SCROLL, 1, 0, -16)
+        zoom_frames(mut r, mut rig.screen, 3)
+        assert rig.screen.reader.zoom == 1.0
+        zoom_post(mut r, ui.engine.EV_SCROLL, 8, 0, 16)
+        zoom_frames(mut r, mut rig.screen, 3)
+        assert rig.screen.reader.zoom == 1.25
+        r.close()
+    }
+}
+
+test "a notch of the wheel is one zoom step; a trackpad zooms smoothly, held to 50 to 300 %" {
+    assert wheel_zoom(1.0, -1.0, false) == 1.25
+    assert wheel_zoom(1.0, -40.0, false) == 1.25
+    assert wheel_zoom(1.25, 3.0, false) == 1.0
+    assert wheel_zoom(3.0, -1.0, false) == 3.0
+    assert wheel_zoom(0.5, 1.0, false) == 0.5
+    assert wheel_zoom(1.0, 0.0, false) == 1.0
+    // e^(10 / 100) for ten points toward zooming in; a big swipe counts as 30 points.
+    assert std.f64.abs(wheel_zoom(1.0, -10.0, true) - std.f64.exp(0.1)) < 0.000001
+    assert std.f64.abs(wheel_zoom(1.0, -500.0, true) - std.f64.exp(0.3)) < 0.000001
+    assert std.f64.abs(wheel_zoom(1.0, 30.0, true) - std.f64.exp(-0.3)) < 0.000001
+    assert wheel_zoom(2.9, -30.0, true) == 3.0
+    assert wheel_zoom(0.55, 30.0, true) == 0.5
+}
+
+test "the + and − buttons zoom around the middle of the view" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = sources_rig()?
+        let pdf = sources_doc(r, .Pdf)
+        app(mut r, .Reader(.Focus { source_id: pdf.meta.id.clone(), section: .None, quote: .None }))
+        sources_turns(mut r)
+        let pages = sources_path(["body", "pdf", "pages"])
+        let .Some(view) = r.scene.rect_of(id_of(pages)) else {
+            assert false
+            return
+        }
+        let boxes = current_boxes(r.screen, r.screen.reader.col_w)
+        // The middle of the view, as a share of the page under it.
+        let mid = sources_scroll(r, pages) + view.h / 2.0
+        let i = page_at(boxes, mid)
+        let share = (mid - boxes[i].top) / boxes[i].h
+        press(mut r, sources_path(["body", "pdf", "bar", "frame", "zoom-in"]))
+        sources_turns(mut r)
+        let zoomed = current_boxes(r.screen, r.screen.reader.col_w)
+        let mid2 = sources_scroll(r, pages) + view.h / 2.0
+        assert page_at(zoomed, mid2) == i
+        assert std.f32.abs((mid2 - zoomed[i].top) / zoomed[i].h - share) < 0.01
+    }
+}

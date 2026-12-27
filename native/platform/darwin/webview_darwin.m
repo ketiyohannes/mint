@@ -447,3 +447,138 @@ int32_t mint_web_resolve(const uint8_t *root, size_t rn, const uint8_t *url, siz
         return copy_out(file, out, cap, len);
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// The video player
+// ---------------------------------------------------------------------------------------------
+//
+// The reader's YouTube player (Reader.tsx `.video-frame`). Blood builds the page: a youtube-nocookie
+// iframe with the original's parameters, sandbox, permissions and referrer policy, and a small
+// script that turns `{"type":"seek","t":..}` (sent with `mint_web_send`) into the embed API's
+// `seekTo` and `playVideo` commands. The page loads from a string with `https://mint.local/` as its
+// base, so the embed is asked for with that page as its referrer, as the Electron app sends it
+// (`src/main/index.ts` configureSession): the embedded player refuses to play without one.
+//
+// The view is kept with the other web views under (handle, slot), so `mint_web_unmount`,
+// `mint_web_send`, `mint_web_eval`, `mint_web_poll` and `mint_web_loads` reach it. It has its own
+// navigation and UI delegate: the page never leaves its base, frames stay on the web, no window
+// opens, and no page gets the camera or microphone.
+
+#import <objc/runtime.h>
+
+// Keep in step with `WEB_PLAYER` in platform/webview.blood.
+static const uint32_t KIND_PLAYER = 3;
+
+// Where the player keeps its delegate: the view holds its delegates weakly.
+static char PLAYER_DELEGATE_KEY;
+
+static BOOL player_is_web(NSURL *url) {
+    NSString *scheme = url.scheme.lowercaseString;
+    return [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
+}
+
+@interface MintPlayer : NSObject <WKNavigationDelegate, WKUIDelegate>
+@property(nonatomic, weak) MintWeb *web;
+@property(nonatomic, copy) NSString *html;
+@property(nonatomic, strong) NSURL *base;
+@end
+
+@implementation MintPlayer
+
+// The page itself stays the one loaded at the base; its frames may go anywhere on the web, and make
+// their own blank, data and blob documents.
+- (void)webView:(WKWebView *)view decidePolicyForNavigationAction:(WKNavigationAction *)action decisionHandler:(void (^)(WKNavigationActionPolicy))decide {
+    (void)view;
+    NSURL *url = action.request.URL;
+    BOOL main = action.targetFrame == nil || action.targetFrame.isMainFrame;
+    BOOL allow;
+    if (main) {
+        allow = url && ([url.absoluteString isEqualToString:self.base.absoluteString] || [url.absoluteString isEqualToString:@"about:blank"]);
+    } else {
+        NSString *scheme = url.scheme.lowercaseString ?: @"";
+        allow = url && (player_is_web(url) || [scheme isEqualToString:@"about"] || [scheme isEqualToString:@"data"] || [scheme isEqualToString:@"blob"]);
+    }
+    if (!allow) self.web.denied++;
+    decide(allow ? WKNavigationActionPolicyAllow : WKNavigationActionPolicyCancel);
+}
+
+- (void)webView:(WKWebView *)view didFinishNavigation:(WKNavigation *)navigation {
+    (void)view;
+    (void)navigation;
+    self.web.loads++;
+}
+
+// The page's process died: load the page again; Blood's next seek reaches the new one.
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)view {
+    [view loadHTMLString:self.html baseURL:self.base];
+}
+
+// The iframe is sandboxed without popups; nothing opens a window here either.
+- (WKWebView *)webView:(WKWebView *)view createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)action windowFeatures:(WKWindowFeatures *)features {
+    (void)view;
+    (void)configuration;
+    (void)action;
+    (void)features;
+    return nil;
+}
+
+- (void)webView:(WKWebView *)view requestMediaCapturePermissionForOrigin:(WKSecurityOrigin *)origin initiatedByFrame:(WKFrameInfo *)frame type:(WKMediaCaptureType)type decisionHandler:(void (^)(WKPermissionDecision))decide API_AVAILABLE(macos(12.0)) {
+    (void)view;
+    (void)origin;
+    (void)frame;
+    (void)type;
+    decide(WKPermissionDecisionDeny);
+}
+
+- (void)webView:(WKWebView *)view requestDeviceOrientationAndMotionPermissionForOrigin:(WKSecurityOrigin *)origin initiatedByFrame:(WKFrameInfo *)frame decisionHandler:(void (^)(WKPermissionDecision))decide API_AVAILABLE(macos(12.0)) {
+    (void)view;
+    (void)origin;
+    (void)frame;
+    decide(WKPermissionDecisionDeny);
+}
+
+@end
+
+// Makes the player view of (handle, slot) and loads `html` with `base` as its address, or leaves the
+// one there. Nothing is stored: a fresh, non-persistent data store each time. Media may start without
+// a click in the page, so a cue clicked in the reader plays (Electron plays without a gesture too);
+// the element may go full screen, as the iframe's `allow` lets it.
+// 1 made, 0 already there, -1 no window has `handle`, -2 `base` is not a web address.
+int32_t mint_web_player_mount(uint64_t handle, uint32_t slot, const uint8_t *html, size_t hn, const uint8_t *base, size_t bn) {
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        if (web_at(handle, slot)) return 0;
+        NSURL *base_url = [NSURL URLWithString:string_of(base, bn)];
+        if (!base_url || !player_is_web(base_url)) return -2;
+        NSView *content = nil;
+        if (handle != 0) {
+            content = mint_host_content(handle, slot);
+            if (!content) return -1;
+        }
+        MintWeb *w = [[MintWeb alloc] init];
+        w.root = @"";
+        w.kind = KIND_PLAYER;
+        w.inbox = [NSMutableArray array];
+        WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+        cfg.websiteDataStore = WKWebsiteDataStore.nonPersistentDataStore;
+        cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+        if (@available(macOS 12.3, *)) cfg.preferences.elementFullscreenEnabled = YES;
+        NSRect frame = content ? content.bounds : NSMakeRect(0, 0, 640, 360);
+        WKWebView *v = [[WKWebView alloc] initWithFrame:frame configuration:cfg];
+        MintPlayer *p = [[MintPlayer alloc] init];
+        p.web = w;
+        p.html = string_of(html, hn);
+        p.base = base_url;
+        v.navigationDelegate = p;
+        v.UIDelegate = p;
+        objc_setAssociatedObject(v, &PLAYER_DELEGATE_KEY, p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        w.view = v;
+        if (content) {
+            v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+            [content addSubview:v];
+        }
+        webs()[web_key(handle, slot)] = w;
+        [v loadHTMLString:p.html baseURL:base_url];
+        return 1;
+    }
+}

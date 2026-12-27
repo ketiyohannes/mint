@@ -13,9 +13,19 @@ namespace mint.ui
 // selection, marks and pins (U7): a block's text is drawn by `rich_text_in` with `block_id` set to
 // the block id, so `Msg.Text(.Select(..))` reports ranges in it; `reader_block_rect` gives a block's
 // place on screen, and `source_markdown` the text the selection offsets count in.
+//
+// A video source plays in the reader (`.video-frame`): a youtube-nocookie player in a web view in
+// slot `VIDEO_SLOT`, whose page is `mint.platform.player_page`. A cue, a section's ▶, or a citation
+// of a moment asks it to play from there (`ReaderViewMsg.Seek`); `video_turn` mounts the player in
+// the window that draws its slot and sends the seek. Where no player can be made, the cue opens the
+// video at that moment in the browser instead. The player stays in view while the transcript
+// scrolls, as the original's sticky frame does: once its place scrolls past the top, it is drawn
+// pinned over the top of the reader (`body/video-pinned`) and its place keeps the room.
 
 /// The text box of the transcript card. Its slot is far from the composer's.
 pub const TRANSCRIPT_SLOT: u32 = mint.platform.SLOT_TEXT_FIRST + 90
+/// The video player's web view.
+pub const VIDEO_SLOT: u32 = mint.platform.SLOT_READER
 /// How long the quote of a citation stays lit (Reader.tsx), and its block (`.block.flash`).
 priv const FLASH_TEXT_NS: i64 = 2_600_000_000
 priv const FLASH_BLOCK_NS: i64 = 2_200_000_000
@@ -96,6 +106,15 @@ pub struct ReaderLocal {
     /// The zoom the pages were laid out at last turn, and when it last changed.
     pub laid_zoom: f64 = 1.0,
     pub zoomed_at: i64 = 0,
+    /// The window point the next zoom keeps in place (⌘-scroll); `None` keeps the view's middle.
+    pub zoom_at: Option<(f32, f32)> = .None,
+    /// A moment to play the video from, until the player takes it.
+    pub video_seek: Option<f64> = .None,
+    /// The video the player has loaded, and the host handle of its window; empty and 0 with no player.
+    pub video_id: str = "",
+    pub video_window: u64 = 0,
+    /// The player's place has scrolled past the top of the reader: it is drawn pinned there.
+    pub video_pinned: bool = false,
 }
 
 @derive(std.Eq)
@@ -114,6 +133,11 @@ pub enum ReaderViewMsg {
     PickFiles,
     /// The file dialog closed; the window loop sends the picked paths on as `Imports(.AddFiles)`.
     FilesPicked,
+    /// Plays the shown video from this many seconds.
+    Seek(f64),
+    /// ⌘ or Ctrl and the wheel over the pages: zoom around the window point (`x`, `y`). `dy` is
+    /// the wheel's, `precise` for a trackpad.
+    WheelZoom { dy: f32, precise: bool, x: f32, y: f32 },
 }
 
 priv fn update_reader_view(mut s: Screen, move m: ReaderViewMsg) {
@@ -133,6 +157,14 @@ priv fn update_reader_view(mut s: Screen, move m: ReaderViewMsg) {
         .TogglePins => s.reader.hide_pins = !s.reader.hide_pins,
         .PickFiles => s.reader.picking_files = true,
         .FilesPicked => s.reader.picking_files = false,
+        .Seek(t) => s.reader.video_seek = .Some(std.num.max(0.0, t)),
+        .WheelZoom { dy, precise, x, y } => {
+            let next = wheel_zoom(s.reader.zoom, dy, precise)
+            if std.f64.abs(next - s.reader.zoom) > 0.0001 {
+                s.reader.zoom = next
+                s.reader.zoom_at = .Some((x, y))
+            }
+        },
     }
 }
 
@@ -277,8 +309,8 @@ pub fn text_reader(s: Screen, f: Frame, doc: mint.model.SourceDoc, mut v: ui.Vie
                     v.button_styled("open-original", "Open original", v.style(ui.Style { color: .Some(l.fg_2), font: ui.Font.sized(12.0, FACE_SANS), hover_bg: .Some(l.surface_3), radius: 4.0 }), Msg.Text(.OpenLink(url.clone())))
                 }
             }
-            if doc.meta.kind == .Youtube && doc.meta.video_id is .Some(vid) {
-                video_card(f, doc.meta.title, vid, width, mut v)
+            if is_video(doc.meta) {
+                video_card(s, f, width, mut v)
             }
             if doc.meta.needs_transcript == .Some(true) {
                 transcript_card(s, f, doc.meta.id, width, mut v)
@@ -294,6 +326,12 @@ pub fn text_reader(s: Screen, f: Frame, doc: mint.model.SourceDoc, mut v: ui.Vie
             }
         }
     }
+    if is_video(doc.meta) && s.reader.video_pinned {
+        // Over the top of the scroll, in line with the column.
+        v.col("video-pinned", ui.Box { w: .Fixed(side + 48.0 + width), pad: ui.Insets { left: side + 48.0 } }) { mut v =>
+            video_frame(f, video_height(width, mut v), mut v)
+        }
+    }
 }
 
 priv fn section_label(f: Frame, m: mint.model.SourceMeta, sec: mint.model.SourceSection, mut v: ui.View<Msg>) {
@@ -301,8 +339,8 @@ priv fn section_label(f: Frame, m: mint.model.SourceMeta, sec: mint.model.Source
     let style = type_of(l.muted, 11.5, .Semibold)
     v.row("label", ui.Box { w: .Fill, gap: 8.0, align: .Center }) { mut v =>
         let label = std.text.upper(sec.label)
-        if sec.t is .Some(t) && m.video_id is .Some(vid) {
-            v.button_styled("seek", "▶ $label", v.style(ui.Style { hover_bg: .Some(l.surface_3), radius: 4.0, ..style }), Msg.Text(.OpenLink(video_at(vid, .Some(t)))))
+        if sec.t is .Some(t) && m.video_id.is_some() {
+            v.button_styled("seek", "▶ $label", v.style(ui.Style { hover_bg: .Some(l.surface_3), radius: 4.0, ..style }), Msg.ReaderView(.Seek(t)))
         } else {
             v.text("text", label, v.style(style))
         }
@@ -350,7 +388,7 @@ priv fn reader_block(s: Screen, f: Frame, m: mint.model.SourceMeta, b: mint.mode
             .Cue => v.row("body", ui.Box { w: .Fill, gap: 10.0, style: v.style(ui.Style { bg, radius: 4.0 }) }) { mut v =>
                 v.col("time", ui.Box { w: .Fixed(54.0), pad: ui.Insets { top: 4.0 } }) { mut v =>
                     if b.t is .Some(t) {
-                        let target: Msg = if m.video_id is .Some(vid) { Msg.Text(.OpenLink(video_at(vid, .Some(t)))) } else { Msg.ReaderView(.ClearPageDraft) }
+                        let target: Msg = if m.video_id.is_some() { Msg.ReaderView(.Seek(t)) } else { Msg.ReaderView(.ClearPageDraft) }
                         v.button_styled("seek", cue_time(t), v.style(ui.Style { hover_bg: .Some(l.surface_3), radius: 4.0, ..code_type_of(l.fg_2, 12.0) }), target)
                     }
                 }
@@ -365,20 +403,39 @@ priv fn reader_block(s: Screen, f: Frame, m: mint.model.SourceMeta, b: mint.mode
     }
 }
 
-/// The video's place (`.video-frame`): mint has no player of its own, so it opens the video in
-/// the browser, and each timestamp opens it at that moment.
-priv fn video_card(f: Frame, title: str, video_id: str, width: f32, mut v: ui.View<Msg>) {
-    let l = f.look
-    let h = std.num.min(width * 9.0 / 16.0, 380.0)
-    let style = v.style(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 1.0)), radius: 12.0, hover_bg: .Some(ui.Color.srgb(24, 24, 24, 1.0)) })
+/// Whether `m` is a video the player can show.
+priv fn is_video(m: mint.model.SourceMeta) -> bool {
+    m.kind == .Youtube && m.video_id is .Some(id) && !id.is_empty()
+}
+
+/// The player's height in a column `width` wide (`.video-frame`): 16 : 9, at most 42 % of the
+/// window's height.
+priv fn video_height(width: f32, mut v: ui.View<Msg>) -> f32 {
+    let vp = v.vp()
+    let most = if vp.h > 0.0 { vp.h * 0.42 } else { 380.0 }
+    std.num.max(1.0, std.num.min(width * 9.0 / 16.0, most))
+}
+
+/// The video's place at the top of the column (`.video-frame`). While the player is pinned, the
+/// place keeps its room and the player is drawn over the top of the reader instead.
+priv fn video_card(s: Screen, f: Frame, width: f32, mut v: ui.View<Msg>) {
+    let h = video_height(width, mut v)
     v.col("video", ui.Box { w: .Fill, pad: ui.Insets { bottom: 16.0 } }) { mut v =>
-        v.col("frame", ui.Box { w: .Fill, h: .Fixed(h), align: .Center, justify: .Center, gap: 10.0, style }) { mut v =>
-            icon(mut v, "play", .Play, 34.0, ui.Color.srgb(255, 255, 255, 1.0))
-            v.text("label", "Watch “$title” on YouTube", v.style(type_of(ui.Color.srgb(230, 230, 230, 1.0), 12.5, .Medium)))
-            v.on_click(Msg.Text(.OpenLink(video_at(video_id, .None))))
+        if s.reader.video_pinned {
+            v.col("frame", ui.Box { w: .Fill, h: .Fixed(h) }) { mut _v => }
+        } else {
+            video_frame(f, h, mut v)
         }
     }
-    let _ = l
+}
+
+/// The player's frame: black, rounded, with the shadow of the original, its web view filling it.
+priv fn video_frame(f: Frame, h: f32, mut v: ui.View<Msg>) {
+    let l = f.look
+    let style = l.key_shadow(ui.Style { bg: .Some(ui.Color.srgb(0, 0, 0, 1.0)), radius: 12.0 })
+    v.col("frame", ui.Box { w: .Fill, h: .Fixed(h), style: v.style(style) }) { mut v =>
+        v.surface_styled("player", VIDEO_SLOT, .Fill, .Fill, v.style(ui.Style { radius: 12.0 }))
+    }
 }
 
 priv fn transcript_card(s: Screen, f: Frame, source_id: str, width: f32, mut v: ui.View<Msg>) {
@@ -494,6 +551,7 @@ pub fn reader_turn(mut scene: ui.Scene<Msg>, mut s: Screen) -> ReaderTurn needs 
     let target: Option<f32> = if pages {
         pdf_scroll_turn(mut s, doc, at, r, mut out)
     } else {
+        video_pin_turn(scene, mut s, doc.meta, page, r, mut out)
         text_scroll_turn(scene, mut s, doc, page, at, r, mut out)
     }
     if target is .Some(t) {
@@ -524,6 +582,10 @@ priv fn text_scroll_turn(scene: ui.Scene<Msg>, mut s: Screen, doc: mint.model.So
         }
         let .Some(b) = reader_block_rect(scene, page, doc.sections[sec].id, hit.block_id) else {
             return .None
+        }
+        // A cited moment of a video plays from there, whether or not its words were found.
+        if is_video(doc.meta) && block_of(doc, hit.block_id).t is .Some(t) {
+            s.reader.video_seek = .Some(t)
         }
         let text = block_text_of(doc, hit.block_id)
         let shown = rich_block_text(source_markdown(block_of(doc, hit.block_id)))
@@ -562,6 +624,94 @@ priv fn text_scroll_turn(scene: ui.Scene<Msg>, mut s: Screen, doc: mint.model.So
         }
     }
     .None
+}
+
+/// Pins the player over the top of the reader once its place has scrolled past it, and lets it go
+/// when the place comes back.
+priv fn video_pin_turn(scene: ui.Scene<Msg>, mut s: Screen, m: mint.model.SourceMeta, page: ui.Id, r: ui.Rect, mut out: ReaderTurn) {
+    let place = page.child("body").child("reader").child("doc").child("video").child("frame")
+    let pinned = is_video(m) && scene.rect_of(place) is .Some(at) && at.y < r.y - 0.5
+    if pinned != s.reader.video_pinned {
+        s.reader.video_pinned = pinned
+        out.redraw = true
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The video player
+// ---------------------------------------------------------------------------------------------
+
+/// The video the reader shows now, as (video id, title).
+priv fn shown_video(s: Screen) -> Option<(str, str)> {
+    let (doc, pages) = shown_now(s)?
+    if pages || !is_video(doc.meta) {
+        return .None
+    }
+    .Some((doc.meta.video_id ?? "", doc.meta.title.clone()))
+}
+
+/// The player's work for the window whose host handle is `handle` and whose last frame is `scene`.
+/// Run it every turn, for every window. Returns what to send: the video opened in the browser at a
+/// moment asked for, when no player could be made.
+pub fn video_turn(scene: ui.Scene<Msg>, handle: u64, mut s: Screen) -> Vec<Msg> needs { mint.platform.WebHost } {
+    let drawn = false
+    for p in scene.surfaces() {
+        if p.slot_id == VIDEO_SLOT {
+            drawn = true
+        }
+    }
+    let embed = if shown_video(s) is .Some((id, _)) { mint.platform.video_embed_url(id) } else { "" }
+    video_drive(handle, mut s, drawn, embed)
+}
+
+/// Keeps the player of the shown video in window `handle` while that window draws its slot
+/// (`drawn`), loading `embed` in it; removes it when the window stops drawing it or no video
+/// shows; and sends it the moment asked for once its page has loaded.
+pub fn video_drive(handle: u64, mut s: Screen, drawn: bool, embed: str) -> Vec<Msg> needs { mint.platform.WebHost } {
+    let out: Vec<Msg> = []
+    let slot = VIDEO_SLOT
+    let here = !s.reader.video_id.is_empty() && s.reader.video_window == handle
+    let .Some((vid, title)) = shown_video(s) else {
+        s.reader.video_seek = .None
+        if here {
+            video_drop(mut s)
+        }
+        return out
+    }
+    if !drawn {
+        if here {
+            video_drop(mut s)
+        }
+        return out
+    }
+    if !here || s.reader.video_id != vid {
+        video_drop(mut s)
+        let page = mint.platform.player_page(embed, title)
+        let rc = mint.platform.WebHost.player(handle, slot, std.bytes.of_str(page).view_of(), std.bytes.of_str(mint.platform.PLAYER_BASE).view_of())
+        if rc < 0 {
+            // No player here: the moment opens in the browser, as before there was one.
+            if std.mem.replace(mut s.reader.video_seek, .None) is .Some(t) {
+                out.push(Msg.Text(.OpenLink(video_at(vid, .Some(t)))))
+            }
+            return out
+        }
+        s.reader.video_id = vid
+        s.reader.video_window = handle
+    }
+    if s.reader.video_seek is .Some(t) && mint.platform.WebHost.loads(handle, slot) >= 1 {
+        s.reader.video_seek = .None
+        let _ = mint.platform.WebHost.send(handle, slot, std.bytes.of_str(mint.platform.seek_message(t)).view_of())
+    }
+    out
+}
+
+/// Removes the player, wherever it is; the video stops with it.
+priv fn video_drop(mut s: Screen) needs { mint.platform.WebHost } {
+    if !s.reader.video_id.is_empty() {
+        let _ = mint.platform.WebHost.unmount(s.reader.video_window, VIDEO_SLOT)
+    }
+    s.reader.video_id = ""
+    s.reader.video_window = 0
 }
 
 priv fn section_of_block(doc: mint.model.SourceDoc, block_id: str) -> Option<u64> {
