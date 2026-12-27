@@ -1,34 +1,354 @@
 namespace mint.app
 
-// Adding and removing sources after creation: files, links, pages and trusted search. Owned by U4.
+// Adding and removing sources after creation: files, links, pages, pasted transcripts and trusted
+// search. Imports run one at a time, in the order asked for, as the Electron app awaits each: a
+// link is checked against the class's sources just before it is fetched, so the same link twice
+// is imported once and the second says so.
+
+/// A page handed over by the Browser tab that is larger than this is fetched from its address.
+pub const MAX_PAGE_CHARS: u64 = 6_000_000
+/// Paths taken from one request to add files.
+pub const MAX_PICKED_FILES: u64 = 200
+/// What an approved proposal whose import was cut off by a quit says.
+pub const INTERRUPTED_MESSAGE: str = "The import was interrupted. Approve it again to retry."
 
 @derive(std.Eq)
 pub enum ImportsMsg {
     /// The unsent address in the add-a-link field.
     SetUrlDraft(str),
+    /// Imports picked files and the importable files in picked folders into the open class.
+    AddFiles(Vec<str>),
+    /// Imports the links in pasted text into the open class; a playlist is every video in it.
+    AddLinks(Vec<str>),
+    /// Adds the page the Browser tab shows, from what it shows.
+    AddPage { url: str, html: str },
+    /// Attaches a pasted transcript to a video of the open class.
+    SetTranscript { source_id: str, text: str },
     /// Removes a source from the open class, with its files.
     RemoveSource(str),
+    /// Searches the open class's trusted domains for sources to propose.
+    ProposeTrusted { focus: str, thread_id: Option<str> },
+    /// Approves proposals (each is then imported) and rejects others.
+    ResolveProposals { approve: Vec<str>, reject: Vec<str> },
     SourceRemoved { class_id: str, source_id: str },
+    FilesExpanded { class_id: str, files: Vec<str>, truncated: bool },
+    /// The running import is stored.
+    SourceAdded { class_id: str, material: mint.jobs.Material },
+    /// The running import failed; `message` is for the learner as it is.
+    AddFailed { class_id: str, message: str },
+    PlaylistListed { class_id: str, listing: mint.sources.PlaylistListing },
+}
+
+/// One import waiting its turn.
+@derive(std.Eq, Show)
+pub struct ImportTask {
+    pub class_id: str,
+    pub target: ImportTarget,
+    /// Put before a failure message ("example.com: …"); empty for a bare message.
+    pub name: str = "",
+    pub origin: mint.model.SourceOrigin = .User,
+    pub why: Option<str> = .None,
+    /// The approved proposal this imports.
+    pub proposal_id: Option<str> = .None,
+}
+
+@derive(std.Eq, Show)
+pub enum ImportTarget {
+    File(str),
+    /// `duplicate_check`: a link the class already has is left alone.
+    Link { url: str, duplicate_check: bool },
+    /// A page from the Browser tab: what it shows, else what its address serves.
+    Page { url: str, html: Option<str> },
+    /// A playlist's videos, each queued as a link once listed.
+    Playlist(str),
 }
 
 @derive(std.Eq, Show)
 pub struct ImportsState {
     pub url_draft: str = "",
+    /// Imports waiting their turn, the next one last so taking it is cheap.
+    pub queue: Vec<ImportTask> = [],
+    /// The import the IO worker runs now.
+    pub running: Option<ImportTask> = .None,
 }
 
 priv fn update_imports(mut s: State, move m: ImportsMsg) {
     match move m {
         .SetUrlDraft(text) => s.imports.url_draft = text,
+        .AddFiles(paths) => add_files(mut s, paths),
+        .AddLinks(texts) => add_links(mut s, texts),
+        .AddPage { url, html } => add_page(mut s, url, html),
+        .SetTranscript { source_id, text } => set_transcript(mut s, source_id, text),
         .RemoveSource(source_id) => remove_source(mut s, source_id),
+        .ProposeTrusted { focus, thread_id } => propose_trusted(mut s, focus, thread_id),
+        .ResolveProposals { approve, reject } => resolve_proposals(mut s, approve, reject),
         .SourceRemoved { .. } => {},
+        .FilesExpanded { class_id, files, truncated } => files_expanded(mut s, class_id, files, truncated),
+        .SourceAdded { class_id, material } => source_added(mut s, class_id, material),
+        .AddFailed { class_id, message } => add_failed(mut s, class_id, message),
+        .PlaylistListed { class_id, listing } => playlist_listed(mut s, class_id, listing),
     }
 }
 
-priv fn remove_source(mut s: State, source_id: str) {
-    let .Some(d) = take_open_class(mut s) else {
-        error(mut s, NO_CLASS_MESSAGE)
+// ---------------------------------------------------------------------------------------------
+// The queue
+// ---------------------------------------------------------------------------------------------
+
+/// Counts `n` more imports the class's waiting steps wait for.
+priv fn expect_imports(mut d: ClassData, n: u64) {
+    let p = d.import ?? ImportProgress { done: 0, total: 0 }
+    d.import = .Some(ImportProgress { done: p.done, total: p.total + n })
+}
+
+/// Queues imports for class `d` after those already waiting.
+priv fn queue_imports(mut s: State, mut d: ClassData, move tasks: Vec<ImportTask>) {
+    expect_imports(mut d, tasks.len())
+    let waiting = std.mem.take(mut s.imports.queue)
+    push_reversed(mut s.imports.queue, tasks)
+    for t in move waiting {
+        s.imports.queue.push(t)
+    }
+}
+
+/// Puts `tasks` on the queue so the first of them is taken first.
+priv fn push_reversed(mut queue: Vec<ImportTask>, tasks: Vec<ImportTask>) {
+    let i = tasks.len()
+    while i > 0 {
+        i -= 1
+        queue.push(tasks[i].clone())
+    }
+}
+
+/// The source a link is already imported as: the same video, or the same address.
+priv fn existing_source(d: ClassData, url: str) -> Option<mint.model.SourceMeta> {
+    let video = mint.sources.parse_youtube_id(url)
+    for m in d.state.sources {
+        let same = if video is .Some(id) { m.video_id == .Some(id.clone()) } else { m.url == .Some(url.clone()) }
+        if same { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// Starts the next import unless one runs. An import of a deleted class is dropped; a link the
+/// class has is reported and skipped.
+priv fn next_import(mut s: State) {
+    while s.imports.running.is_none() && !s.imports.queue.is_empty() {
+        let .Ok(task) = try s.imports.queue.pop() else { return }
+        let .Some(d) = take_class(mut s, task.class_id) else { continue }
+        if task.target is .Link { url, duplicate_check } && duplicate_check {
+            if existing_source(d, url) is .Some(have) {
+                error(mut s, "\"${have.title}\" is already in this class.")
+                import_step(mut s, mut d, 1)
+                put_class(mut s, move d)
+                continue
+            }
+        }
+        let source = mint.sources.NewSource { id: s.ids.next_id("src"), class_id: d.meta.id.clone(), added_at: mint.model.iso(s.now), origin: task.origin, why: task.why.clone() }
+        let class_id = d.meta.id.clone()
+        let request = match task.target {
+            .File(path) => ImportsIo.ImportFile { class_id, path: path.clone(), source },
+            .Link { url, .. } => ImportsIo.ImportLink { class_id, url: url.clone(), html: .None, source },
+            .Page { url, html } => ImportsIo.ImportLink { class_id, url: url.clone(), html: html.clone(), source },
+            .Playlist(url) => ImportsIo.ListPlaylist { class_id, url: url.clone() },
+        }
+        s.outbox.push(.Io(.Imports(request)))
+        s.imports.running = .Some(task)
+        put_class(mut s, move d)
+    }
+}
+
+/// Ends the running import, whatever became of it.
+priv fn finish_running(mut s: State) -> Option<ImportTask> {
+    let done = std.mem.replace(mut s.imports.running, .None)
+    next_import(mut s)
+    done
+}
+
+priv fn source_added(mut s: State, class_id: str, move material: mint.jobs.Material) {
+    let task = std.mem.replace(mut s.imports.running, .None)
+    if take_class(mut s, class_id) is .Some(d) {
+        let source_id = material.doc.meta.id.clone()
+        d.state.sources.push(material.doc.meta.clone())
+        d.materials.push(material)
+        save_state(mut s, d, .Sources)
+        if task is .Some(t) && t.proposal_id is .Some(pid) {
+            set_proposal(mut s, mut d, pid, .Imported, .None, .Some(source_id))
+        }
+        import_step(mut s, mut d, 1)
+        put_class(mut s, move d)
+    }
+    next_import(mut s)
+}
+
+priv fn add_failed(mut s: State, class_id: str, message: str) {
+    let task = std.mem.replace(mut s.imports.running, .None)
+    if take_class(mut s, class_id) is .Some(d) {
+        match task {
+            .Some(t) if t.proposal_id.is_some() => set_proposal(mut s, mut d, t.proposal_id ?? "", .Failed, .Some(message.clone()), .None),
+            .Some(t) if !t.name.is_empty() => error(mut s, "${t.name}: ${message}"),
+            _ => error(mut s, message),
+        }
+        import_step(mut s, mut d, 1)
+        put_class(mut s, move d)
+    }
+    next_import(mut s)
+}
+
+/// A playlist's videos go first in the queue, in order, as the Electron app imports them before
+/// the next link.
+priv fn playlist_listed(mut s: State, class_id: str, listing: mint.sources.PlaylistListing) {
+    let _ = std.mem.replace(mut s.imports.running, .None)
+    if take_class(mut s, class_id) is .Some(d) {
+        if listing.truncated {
+            error(mut s, "\"${listing.title}\" is a long playlist: added its first ${listing.video_ids.len()} videos.")
+        }
+        let videos: Vec<ImportTask> = []
+        for id in listing.video_ids {
+            videos.push(ImportTask { class_id: class_id.clone(), target: .Link { url: "https://www.youtube.com/watch?v=$id", duplicate_check: true }, name: "Video $id" })
+        }
+        expect_imports(mut d, videos.len())
+        push_reversed(mut s.imports.queue, videos)
+        import_step(mut s, mut d, 1)
+        put_class(mut s, move d)
+    }
+    next_import(mut s)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Adding sources
+// ---------------------------------------------------------------------------------------------
+
+priv fn add_files(mut s: State, paths: Vec<str>) {
+    let given: Vec<str> = []
+    for p in paths {
+        if !p.is_empty() && given.len() < MAX_PICKED_FILES { given.push(p.clone()) }
+    }
+    if given.is_empty() { return }
+    let .Some(d) = take_open_class(mut s) else { return }
+    // The expansion counts as one import until its files are queued.
+    expect_imports(mut d, 1)
+    s.outbox.push(.Io(.Imports(.ExpandFiles { class_id: d.meta.id.clone(), paths: given })))
+    put_class(mut s, move d)
+}
+
+priv fn files_expanded(mut s: State, class_id: str, move files: Vec<str>, truncated: bool) {
+    let .Some(d) = take_class(mut s, class_id) else { return }
+    if files.is_empty() {
+        error(mut s, "No readable files found (PDF, Markdown, text, HTML or Word).")
+    }
+    if truncated {
+        error(mut s, "Imported the first ${files.len()} files. Add the rest separately if you need them.")
+    }
+    let tasks: Vec<ImportTask> = []
+    for path in files {
+        tasks.push(ImportTask { class_id: class_id.clone(), target: .File(path.clone()), name: base_name(path) })
+    }
+    queue_imports(mut s, mut d, tasks)
+    import_step(mut s, mut d, 1)
+    put_class(mut s, move d)
+    next_import(mut s)
+}
+
+/// Whether the text starts with `http://` or `https://`, in any case.
+priv fn is_web_address(url: str) -> bool {
+    let start = std.text.ascii_lower_str(url[0..std.num.min(url.len(), 8)].clone())
+    start.starts_with("http://") || start.starts_with("https://")
+}
+
+priv fn link_name(url: str) -> str {
+    let domain = mint.sources.domain_of(url)
+    if domain.is_empty() { mint.learning.clip(url, 60) } else { domain }
+}
+
+priv fn add_links(mut s: State, texts: Vec<str>) {
+    // What the links dialog reads from its text (a lone address may lack its scheme), then what
+    // the Electron handler accepts of that.
+    let typed = mint.sources.links_from_input(std.text.join(texts, "\n"))
+    let links = mint.sources.links_in(std.text.join(typed, "\n"))
+    if links.is_empty() {
+        error(mut s, "Paste a link that starts with http:// or https://")
         return
     }
+    let .Some(d) = take_open_class(mut s) else { return }
+    if links.len() > mint.sources.MAX_LINKS {
+        error(mut s, "Added the first ${mint.sources.MAX_LINKS} links. Add the rest separately.")
+    }
+    queue_links(mut s, mut d, links)
+    put_class(mut s, move d)
+    next_import(mut s)
+}
+
+/// Queues up to `MAX_LINKS` links for class `d`, each on its own so one that fails does not stop
+/// the others. Steps waiting for the class's import wait for these too.
+priv fn queue_links(mut s: State, mut d: ClassData, links: Vec<str>) {
+    let tasks: Vec<ImportTask> = []
+    for url in links {
+        if tasks.len() == mint.sources.MAX_LINKS { break }
+        if mint.sources.parse_youtube_playlist_id(url).is_some() {
+            tasks.push(ImportTask { class_id: d.meta.id.clone(), target: .Playlist(url.clone()) })
+        } else if !is_web_address(url) {
+            error(mut s, "${link_name(url)}: Links must start with http:// or https://")
+        } else {
+            tasks.push(ImportTask { class_id: d.meta.id.clone(), target: .Link { url: url.clone(), duplicate_check: true }, name: link_name(url) })
+        }
+    }
+    queue_imports(mut s, mut d, tasks)
+}
+
+/// `String.length`: UTF-16 code units.
+priv fn utf16_length(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x80 || b >= 0xc0 { n += 1 }
+        if b >= 0xf0 { n += 1 }
+    }
+    n
+}
+
+/// The page the Browser tab shows, read from what it shows: signed in and after its scripts ran,
+/// which fetching the address again would not give. A video or a document is still read from its
+/// address (what a page shows of those is a player or a viewer), and so is a page with no
+/// readable text in it.
+priv fn add_page(mut s: State, url: str, html: str) {
+    let trimmed = url.trim()
+    if !is_web_address(trimmed) {
+        error(mut s, "Only web pages can be added.")
+        return
+    }
+    let .Some(d) = take_open_class(mut s) else { return }
+    let shown = !html.is_empty() && (html.len() <= MAX_PAGE_CHARS || utf16_length(html) <= MAX_PAGE_CHARS)
+    let readable = shown && mint.sources.parse_youtube_id(trimmed).is_none() && mint.sources.resolve_link(trimmed).fetch_url == trimmed
+    let page: Option<str> = if readable { .Some(html.clone()) } else { .None }
+    queue_imports(mut s, mut d, [ImportTask { class_id: d.meta.id.clone(), target: .Page { url: trimmed.clone(), html: page } }])
+    put_class(mut s, move d)
+    next_import(mut s)
+}
+
+priv fn set_transcript(mut s: State, source_id: str, text: str) {
+    let .Some(d) = take_open_class(mut s) else { return }
+    let .Some(i) = d.materials.find_index({ m => m.doc.meta.id == source_id }) else {
+        error(mut s, "That source is no longer in this class.")
+        put_class(mut s, move d)
+        return
+    }
+    match try mint.sources.with_pasted_transcript(d.materials[i].doc.clone(), text) {
+        .Ok(doc) => {
+            let content = mint.sources.content_md(doc)
+            for j in 0..d.state.sources.len() {
+                if d.state.sources[j].id == source_id { d.state.sources[j] = doc.meta.clone() }
+            }
+            d.materials[i] = mint.jobs.Material { doc: doc.clone(), content: content.clone() }
+            s.outbox.push(.Io(.Imports(.WriteSource { doc, content })))
+            save_state(mut s, d, .Sources)
+        },
+        .Err(e) => error(mut s, e.message),
+    }
+    put_class(mut s, move d)
+}
+
+priv fn remove_source(mut s: State, source_id: str) {
+    let .Some(d) = take_open_class(mut s) else { return }
     if d.state.sources.find_index({ m => m.id == source_id }) is .Some(_) {
         d.state.sources.retain { m => m.id != source_id }
         d.materials.retain { m => m.doc.meta.id != source_id }
@@ -36,19 +356,170 @@ priv fn remove_source(mut s: State, source_id: str) {
             s.view.source = .None
         }
         save_state(mut s, d, .Sources)
+        // A proposal whose source is removed counts as rejected, so it is not proposed again.
+        let changed = false
+        for i in 0..d.state.proposals.len() {
+            if d.state.proposals[i].source_id == .Some(source_id.clone()) {
+                d.state.proposals[i].status = .Rejected
+                d.state.proposals[i].source_id = .None
+                changed = true
+            }
+        }
+        if changed { save_state(mut s, d, .Proposals) }
         s.outbox.push(.Io(.Imports(.RemoveSource { class_id: d.meta.id.clone(), source_id: source_id.clone() })))
     }
     put_class(mut s, move d)
 }
+
+// ---------------------------------------------------------------------------------------------
+// Trusted search
+// ---------------------------------------------------------------------------------------------
+
+/// Every address the class has, as a source or a proposal.
+priv fn known_urls(d: ClassData) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in d.state.sources {
+        if m.url is .Some(u) && !u.is_empty() { out.push(u.clone()) }
+    }
+    for p in d.state.proposals {
+        if !p.url.is_empty() { out.push(p.url.clone()) }
+    }
+    out
+}
+
+/// Asks the model for trusted public sources. It is told to stay on the class's allowlist; a
+/// suggestion from another domain is kept but marked `new_domain`, and approving it is what
+/// trusts that domain.
+priv fn propose_trusted(mut s: State, focus: str, thread_id: Option<str>) {
+    let .Some(d) = take_open_class(mut s) else { return }
+    let request = mint.jobs.build_propose_sources(context(d), focus, known_urls(d))
+    start_job(mut s, d, "Finding trusted sources", .Imports(.ProposeTrusted { thread_id: thread_id.clone() }), request)
+    put_class(mut s, move d)
+}
+
+priv fn set_proposal(mut s: State, mut d: ClassData, id: str, status: mint.model.ProposalStatus, error: Option<str>, source_id: Option<str>) {
+    for i in 0..d.state.proposals.len() {
+        if d.state.proposals[i].id == id {
+            d.state.proposals[i].status = status
+            d.state.proposals[i].error = error.clone()
+            if source_id.is_some() { d.state.proposals[i].source_id = source_id.clone() }
+        }
+    }
+    save_state(mut s, d, .Proposals)
+}
+
+/// Approves and rejects proposals. Approved ones are imported; approving one on a new domain adds
+/// that domain to the class's trusted list first.
+priv fn resolve_proposals(mut s: State, approve: Vec<str>, reject: Vec<str>) {
+    let .Some(d) = take_open_class(mut s) else { return }
+    let approved: Vec<mint.model.SourceProposal> = []
+    for p in d.state.proposals {
+        if approve.contains(p.id) && (p.status == .Proposed || p.status == .Failed) { approved.push(p.clone()) }
+    }
+    let added = false
+    for p in approved {
+        if p.new_domain && !d.meta.trusted_domains.contains(p.domain) {
+            d.meta.trusted_domains.push(p.domain.clone())
+            added = true
+        }
+    }
+    if added {
+        touch(mut d, s.now)
+        save_meta(mut s, d)
+    }
+    for i in 0..d.state.proposals.len() {
+        let p = d.state.proposals[i].clone()
+        if approved.any({ a => a.id == p.id }) {
+            d.state.proposals[i].status = .Approved
+            d.state.proposals[i].error = .None
+        } else if reject.contains(p.id) && p.status == .Proposed {
+            d.state.proposals[i].status = .Rejected
+        }
+    }
+    save_state(mut s, d, .Proposals)
+    let tasks: Vec<ImportTask> = []
+    for p in approved {
+        if !mint.sources.is_domain_allowed(p.url, d.meta.trusted_domains) {
+            set_proposal(mut s, mut d, p.id, .Failed, .Some("${p.domain} is not on this class's trusted list."), .None)
+            continue
+        }
+        tasks.push(ImportTask { class_id: d.meta.id.clone(), target: .Link { url: p.url.clone(), duplicate_check: false }, origin: .Trusted, why: .Some(p.why.clone()), proposal_id: .Some(p.id.clone()) })
+    }
+    queue_imports(mut s, mut d, tasks)
+    put_class(mut s, move d)
+    next_import(mut s)
+}
+
+/// Imports jobs, nested in `JobPurpose.Imports`.
+@derive(std.Eq, Show)
+pub enum ImportsJob {
+    /// Searches the trusted domains for sources to propose; `thread_id` is the chat it was asked
+    /// from, whose stop button stops it.
+    ProposeTrusted { thread_id: Option<str> },
+}
+
+/// The chat whose stop button stops the job, if any.
+priv fn imports_job_thread(purpose: ImportsJob) -> Option<str> {
+    match purpose {
+        .ProposeTrusted { thread_id } => thread_id.clone(),
+    }
+}
+
+/// Lists the checked proposals as proposed, each with an id of its own.
+priv fn imports_job_answered(mut s: State, mut d: ClassData, job: PendingJob, purpose: ImportsJob, text: str) fails { mint.jobs.JobError } {
+    match purpose {
+        .ProposeTrusted { .. } => {
+            let found = mint.jobs.decode_source_proposals(text, known_urls(d), d.meta.trusted_domains)?
+            for f in found {
+                d.state.proposals.push(mint.model.SourceProposal {
+                    id: s.ids.next_id("prop"),
+                    title: f.title.clone(),
+                    url: f.url.clone(),
+                    domain: f.domain.clone(),
+                    kind: f.kind,
+                    why: f.why.clone(),
+                    covers: f.covers.clone(),
+                    new_domain: f.new_domain,
+                    status: .Proposed,
+                })
+            }
+            save_state(mut s, d, .Proposals)
+        },
+    }
+}
+
+/// Reports a job that failed or was stopped.
+priv fn imports_job_failed(mut s: State, mut d: ClassData, job: PendingJob, purpose: ImportsJob, streamed: str, message: str, stopped: bool) {
+    if !stopped {
+        error(mut s, message)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// IO
+// ---------------------------------------------------------------------------------------------
 
 /// Source work for the IO worker.
 @derive(std.Eq, Show)
 pub enum ImportsIo {
     /// Deletes a source's folder; its listing was saved without it first.
     RemoveSource { class_id: str, source_id: str },
+    /// Lists the importable files in picked files and folders.
+    ExpandFiles { class_id: str, paths: Vec<str> },
+    ImportFile { class_id: str, path: str, source: mint.sources.NewSource },
+    /// Imports a link, or a page from what the Browser tab showed (`html`), else from its address.
+    ImportLink { class_id: str, url: str, html: Option<str>, source: mint.sources.NewSource },
+    ListPlaylist { class_id: str, url: str },
+    /// Rewrites a source's files after its text changed.
+    WriteSource { doc: mint.model.SourceDoc, content: str },
 }
 
-priv fn run_imports_io(dir: mint.store.DataDir, request: ImportsIo) -> Msg needs { std.sys.Fs } {
+/// Whether the request only adds a source, which a quit may skip.
+priv fn is_imports_import(request: ImportsIo) -> bool {
+    request is .ExpandFiles { .. } || request is .ImportFile { .. } || request is .ImportLink { .. } || request is .ListPlaylist { .. }
+}
+
+priv fn run_imports_io(dir: mint.store.DataDir, request: ImportsIo) -> Msg needs { std.sys.Fs, std.sys.Random, http.Client, mint.sources.PdfReader } {
     match request {
         .RemoveSource { class_id, source_id } => {
             let removed = Msg.Imports(.SourceRemoved { class_id: class_id.clone(), source_id: source_id.clone() })
@@ -62,31 +533,79 @@ priv fn run_imports_io(dir: mint.store.DataDir, request: ImportsIo) -> Msg needs
                 mint.store.Error.NoHome => .SaveFailed { class_id: .Some(class_id.clone()), message: unexpected("there is no home folder to keep data in") },
             }
         },
+        .ExpandFiles { class_id, paths } => {
+            let expanded = mint.sources.expand_paths(paths)
+            .Imports(.FilesExpanded { class_id: class_id.clone(), files: expanded.files, truncated: expanded.truncated })
+        },
+        .ImportFile { class_id, path, source } => added(class_id, try store_import(dir, try mint.sources.import_file_with_reader(path, source))),
+        .ImportLink { class_id, url, html, source } => added(class_id, try store_import(dir, try fetch_link(url, html, source))),
+        .ListPlaylist { class_id, url } => {
+            match try mint.sources.list_playlist(url, mint.sources.YOUTUBE_TIMEOUT_MS) {
+                .Ok(listing) => .Imports(.PlaylistListed { class_id: class_id.clone(), listing }),
+                .Err(e) => .Imports(.AddFailed { class_id: class_id.clone(), message: e.message }),
+            }
+        },
+        .WriteSource { doc, content } => {
+            let class_id = doc.meta.class_id.clone()
+            try {
+                dir.write_source(doc.clone(), content, .None)?
+                .Saved
+            } catch {
+                std.sys.IoError { kind, path } => .SaveFailed { class_id: .Some(class_id.clone()), message: unexpected("could not save the transcript (${kind} at ${path})") },
+                mint.store.Error.ClassGone { .. } | mint.store.Error.NoHome => .SaveFailed { class_id: .Some(class_id.clone()), message: CLASS_GONE_MESSAGE },
+                mint.store.Error.InvalidId { id } => .SaveFailed { class_id: .Some(class_id.clone()), message: unexpected("invalid id ${id}") },
+            }
+        },
     }
 }
 
-/// Imports jobs, nested in `JobPurpose.Imports`.
-@derive(std.Eq, Show)
-pub enum ImportsJob {
-    /// Searches the trusted domains for sources to propose in `thread_id`.
-    ProposeTrusted { thread_id: Option<str> },
+/// A link's source, or a page's from what the Browser tab showed when that has text.
+priv fn fetch_link(url: str, html: Option<str>, source: mint.sources.NewSource) -> mint.sources.Imported needs { http.Client, mint.sources.PdfReader } fails { mint.sources.ImportError } {
+    if html is .Some(page) {
+        if mint.sources.import_page(page, url) is .Some(parsed) {
+            return mint.sources.store_fetched(mint.sources.FetchedSource { parsed }, source)?
+        }
+    }
+    mint.sources.store_fetched(mint.sources.import_url(url)?, source)?
 }
 
-/// The chat whose stop button stops the job, if any.
-priv fn imports_job_thread(purpose: ImportsJob) -> Option<str> {
-    match purpose {
-        .ProposeTrusted { thread_id } => thread_id.clone(),
+/// The message for an import's outcome.
+priv fn added(class_id: str, move outcome: Result<mint.jobs.Material, StoreFailure>) -> Msg {
+    match move outcome {
+        .Ok(material) => .Imports(.SourceAdded { class_id: class_id.clone(), material }),
+        .Err(e) => .Imports(.AddFailed { class_id: class_id.clone(), message: e.message.clone() }),
     }
 }
 
-/// Uses a decoded, checked answer. Nothing starts these jobs yet, so an answer is refused.
-priv fn imports_job_answered(mut s: State, mut d: ClassData, job: PendingJob, purpose: ImportsJob, text: str) fails { mint.jobs.JobError } {
-    fail unusable(UNUSED_ANSWER_MESSAGE)
+/// Stores an import as a source of its class, the original bytes with it when there are any.
+priv fn store_import(dir: mint.store.DataDir, move imported: Result<mint.sources.Imported, mint.sources.ImportError>) -> mint.jobs.Material needs { std.sys.Fs, std.sys.Random } fails { StoreFailure } {
+    let got = match move imported {
+        .Ok(got) => got,
+        .Err(e) => fail StoreFailure { message: e.message.clone() },
+    }
+    try {
+        let content = mint.sources.content_md(got.doc)
+        let original: Option<mint.store.OriginalFile> = if got.ext.is_empty() { .None } else { .Some(mint.store.OriginalFile { bytes: got.original.clone(), ext: got.ext.clone() }) }
+        let stored = dir.write_source(got.doc.clone(), content, original)?
+        mint.jobs.Material { doc: stored, content }
+    } catch {
+        std.sys.IoError { kind, path: at } => fail StoreFailure { message: unexpected("${kind} at ${at}") },
+        mint.store.Error.ClassGone { .. } | mint.store.Error.NoHome => fail StoreFailure { message: CLASS_GONE_MESSAGE },
+        mint.store.Error.InvalidId { id } => fail StoreFailure { message: unexpected("invalid id ${id}") },
+    }
 }
 
-/// Reports a job that failed or was stopped.
-priv fn imports_job_failed(mut s: State, mut d: ClassData, job: PendingJob, purpose: ImportsJob, streamed: str, message: str, stopped: bool) {
-    if !stopped {
-        error(mut s, message)
+/// Marks approved proposals failed: one still approved when its class loads was cut off by a quit
+/// mid-import (imports only run for loaded classes) and would wait forever. Answers whether any
+/// changed.
+priv fn recover_interrupted(mut proposals: Vec<mint.model.SourceProposal>) -> bool {
+    let changed = false
+    for i in 0..proposals.len() {
+        if proposals[i].status == .Approved {
+            proposals[i].status = .Failed
+            proposals[i].error = .Some(INTERRUPTED_MESSAGE)
+            changed = true
+        }
     }
+    changed
 }

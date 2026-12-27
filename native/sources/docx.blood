@@ -1,0 +1,716 @@
+namespace mint.sources
+
+// Word documents. The Electron app converts them with mammoth and walks the HTML; this does the
+// same conversion with mammoth's default style map, so the walk sees the same tree: Heading 1-6
+// become h1-h6, numbered and bulleted paragraphs become nested ol/ul lists, tables become
+// tables, footnotes and endnotes follow the text as a numbered list, and every other paragraph
+// is a p. Text boxes follow the paragraph that holds them, deleted text is left out and
+// inserted text is kept, as mammoth does. Images and symbol-font glyphs carry no reading text.
+
+priv const NOT_A_ZIP: str = "Can't find end of central directory : is this a zip file ? If it is, see https://stuk.github.io/jszip/documentation/howto/read_zip.html"
+priv const NO_MAIN_PART: str = "Could not find main document part. Are you sure this is a valid .docx file?"
+
+// ----- The HTML mammoth builds -----
+
+/// An element of an HTML path. A fresh element always starts anew; one that is not fresh
+/// merges with the element before it when the names and attributes match (`ul|ol` matches
+/// either list and writes the first name).
+@derive(std.Eq, Show)
+priv struct HTag {
+    pub names: Vec<str>,
+    pub attrs: Vec<Attr> = [],
+    pub fresh: bool,
+}
+
+@derive(std.Eq, Show)
+priv enum HNode {
+    Element { tag: HTag, children: Vec<HNode> },
+    Text { value: str },
+    /// Keeps an element that has no content, such as a table cell.
+    Force,
+}
+
+priv fn tag_of_names(names: [str], fresh: bool) -> HTag {
+    HTag { names: [n.clone() for n in names], fresh }
+}
+
+priv fn fresh(name: str) -> HTag {
+    HTag { names: [name.clone()], fresh: true }
+}
+
+priv fn not_fresh(name: str) -> HTag {
+    HTag { names: [name.clone()], fresh: false }
+}
+
+priv fn element(move tag: HTag, move children: Vec<HNode>) -> HNode {
+    HNode.Element { tag, children }
+}
+
+/// Wraps `children` in the path's elements, the first outermost.
+priv fn wrap_path(path: [HTag], move children: Vec<HNode>) -> Vec<HNode> {
+    let nodes = children
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        nodes = [element(path[i].clone(), nodes)]
+    }
+    nodes
+}
+
+priv fn is_void_html(name: str) -> bool {
+    name == "br" || name == "hr" || name == "img" || name == "input"
+}
+
+/// mammoth's `removeEmpty`: elements left with no children go, except void ones.
+priv fn remove_empty(move nodes: Vec<HNode>) -> Vec<HNode> {
+    let out: Vec<HNode> = []
+    for node in move nodes {
+        match move node {
+            HNode.Element { tag, children } => {
+                let kept = remove_empty(children)
+                if !kept.is_empty() || is_void_html(tag.names[0]) { out.push(HNode.Element { tag, children: kept }) }
+            },
+            HNode.Text { value } => if !value.is_empty() { out.push(HNode.Text { value }) },
+            HNode.Force => out.push(HNode.Force),
+        }
+    }
+    out
+}
+
+priv fn tag_matches(later: HTag, earlier: HTag) -> bool {
+    later.names.contains(earlier.names[0]) && later.attrs == earlier.attrs
+}
+
+/// mammoth's `appendChild`: a non-fresh element joins the matching element before it.
+priv fn append_collapsed(mut children: Vec<HNode>, move child: HNode) {
+    let n = children.len()
+    let merge = if n > 0 {
+        match child {
+            HNode.Element { tag, .. } => !tag.fresh && (match children[n - 1] {
+                HNode.Element { tag: last_tag, .. } => tag_matches(tag, last_tag),
+                _ => false,
+            }),
+            _ => false,
+        }
+    } else { false }
+    if !merge {
+        children.push(child)
+        return
+    }
+    let .Ok(last) = try children.remove(n - 1) else { return }
+    match move last {
+        HNode.Element { tag: last_tag, children: last_children } => {
+            let merged = last_children
+            match move child {
+                HNode.Element { children: grand, .. } => {
+                    for g in move grand { append_collapsed(mut merged, g) }
+                },
+                other => merged.push(other),
+            }
+            children.push(HNode.Element { tag: last_tag, children: merged })
+        },
+        other => children.push(other),
+    }
+}
+
+priv fn collapse(move nodes: Vec<HNode>) -> Vec<HNode> {
+    let out: Vec<HNode> = []
+    for node in move nodes {
+        let collapsed = match move node {
+            HNode.Element { tag, children } => HNode.Element { tag, children: collapse(children) },
+            other => other,
+        }
+        append_collapsed(mut out, collapsed)
+    }
+    out
+}
+
+priv fn escape_html_text(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+}
+
+priv fn write_html(nodes: [HNode], mut out: str) {
+    for node in nodes {
+        match node {
+            HNode.Element { tag, children } => {
+                let name = tag.names[0].clone()
+                out.push("<$name")
+                for a in tag.attrs { out.push(" ${a.name}=\"${escape_html_text(a.value).replace("\"", "&quot;")}\"") }
+                if children.is_empty() && is_void_html(name) {
+                    out.push(" />")
+                } else {
+                    out.push(">")
+                    write_html(children, mut out)
+                    out.push("</$name>")
+                }
+            },
+            HNode.Text { value } => out.push(escape_html_text(value)),
+            HNode.Force => {},
+        }
+    }
+}
+
+// ----- The package -----
+
+@derive(std.Eq, Show)
+priv struct NumberingLevel {
+    pub ordered: bool,
+    /// The level index as written, "0" for the outermost.
+    pub level: str,
+}
+
+@derive(std.Eq, Copy, Show)
+priv enum NoteKind {
+    Footnote,
+    Endnote,
+}
+
+@derive(std.Eq, Show)
+priv struct NoteRef {
+    pub kind: NoteKind,
+    pub id: str,
+}
+
+@derive(std.Eq, Show)
+priv enum Field {
+    Begin,
+    Hyperlink(str),
+    Other,
+}
+
+/// What the conversion reads besides the body, and its running state.
+@derive(std.Eq, Show)
+priv struct DocxReader {
+    /// Paragraph style id to style name.
+    pub paragraph_styles: Map<str, str> = Map.new(),
+    pub character_styles: Map<str, str> = Map.new(),
+    /// Numbering style id to the numId it points at.
+    pub numbering_styles: Map<str, str> = Map.new(),
+    /// numId to abstractNumId.
+    pub nums: Map<str, str> = Map.new(),
+    /// "abstractNumId/ilvl" to the level.
+    pub levels: Map<str, NumberingLevel> = Map.new(),
+    pub style_links: Map<str, str> = Map.new(),
+    /// Paragraph style id to the numbering level that names it.
+    pub style_levels: Map<str, NumberingLevel> = Map.new(),
+    /// Relationship id to target, for links.
+    pub rels: Map<str, str> = Map.new(),
+    pub note_refs: Vec<NoteRef> = [],
+    pub note_number: u64 = 1,
+    pub fields: Vec<Field> = [],
+    pub instr: str = "",
+    /// Content of deleted paragraph marks, which joins the next paragraph.
+    pub deleted: Vec<u64> = [],
+    /// Text box content, placed after the paragraph that holds it.
+    pub extras: Vec<HNode> = [],
+}
+
+priv fn w_attr(d: Dom, id: u64, name: str) -> Option<str> {
+    d.attr(id, name)
+}
+
+/// The first child element of `id` named `name`.
+priv fn first_child_named(d: Dom, id: u64, name: str) -> Option<u64> {
+    for c in d.element_children(id) {
+        if d.nodes[c].tag == name { return .Some(c) }
+    }
+    .None
+}
+
+priv fn child_attr(d: Dom, id: Option<u64>, child: str, attr: str) -> Option<str> {
+    let .Some(parent) = id else { return .None }
+    let .Some(c) = first_child_named(d, parent, child) else { return .None }
+    d.attr(c, attr)
+}
+
+/// The document element of an XML part.
+priv fn root_element(d: Dom) -> Option<u64> {
+    d.first_element_child(DOCUMENT_NODE)
+}
+
+priv fn read_part(archive: zip.Archive, path: str) -> Option<str> {
+    let .Ok(bytes) = try archive.bytes(path, zip.Options.default()) else { return .None }
+    .Some(decode_text(bytes, ""))
+}
+
+/// Relationship id to target for a `.rels` part.
+priv fn read_rels(text: str) -> Vec<(str, str, str)> {
+    let d = parse_xml(text)
+    let out: Vec<(str, str, str)> = []
+    for r in d.find_all(DOCUMENT_NODE, ["Relationship"]) {
+        out.push((d.attr(r, "Id") ?? "", d.attr(r, "Type") ?? "", d.attr(r, "Target") ?? ""))
+    }
+    out
+}
+
+/// A part path relative to the folder of `base`, without a leading slash.
+priv fn part_path(base: str, target: str) -> str {
+    if target.starts_with("/") { return target[1..target.len()].clone() }
+    let dir = if (try base.rfind("/")) is .Ok(slash) { base[0..slash + 1].clone() } else { "" }
+    "$dir$target"
+}
+
+priv fn rels_path(part: str) -> str {
+    let .Ok(slash) = try part.rfind("/") else { return "_rels/$part.rels" }
+    "${part[0..slash + 1]}_rels/${part[slash + 1..part.len()]}.rels"
+}
+
+priv fn read_styles(mut r: DocxReader, text: str) {
+    let d = parse_xml(text)
+    for s in d.find_all(DOCUMENT_NODE, ["w:style"]) {
+        let id = d.attr(s, "w:styleId") ?? ""
+        let name = child_attr(d, .Some(s), "w:name", "w:val") ?? ""
+        match d.attr(s, "w:type") ?? "" {
+            "paragraph" => r.paragraph_styles.insert(id, name),
+            "character" => r.character_styles.insert(id, name),
+            "numbering" => {
+                let ppr = first_child_named(d, s, "w:pPr")
+                let numpr: Option<u64> = if ppr is .Some(p) { first_child_named(d, p, "w:numPr") } else { .None }
+                if child_attr(d, numpr, "w:numId", "w:val") is .Some(num_id) { r.numbering_styles.insert(id, num_id) }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn read_numbering(mut r: DocxReader, text: str) {
+    let d = parse_xml(text)
+    for a in d.find_all(DOCUMENT_NODE, ["w:abstractNum"]) {
+        let abstract_id = d.attr(a, "w:abstractNumId") ?? ""
+        let without_index: Option<NumberingLevel> = .None
+        let without_style: Option<str> = .None
+        for lvl in d.find_all(a, ["w:lvl"]) {
+            let ordered = child_attr(d, .Some(lvl), "w:numFmt", "w:val") != .Some("bullet")
+            let style = child_attr(d, .Some(lvl), "w:pStyle", "w:val")
+            if d.attr(lvl, "w:ilvl") is .Some(index) {
+                let level = NumberingLevel { ordered, level: index.clone() }
+                if style is .Some(st) { r.style_levels.insert(st, level.clone()) }
+                r.levels.insert("$abstract_id/$index", level)
+            } else {
+                // Some documents leave the index out and refer to the list without a level.
+                without_index = .Some(NumberingLevel { ordered, level: "0" })
+                without_style = style
+            }
+        }
+        if without_index is .Some(level) {
+            if !r.levels.contains("$abstract_id/0") {
+                if without_style is .Some(st) { r.style_levels.insert(st, level.clone()) }
+                r.levels.insert("$abstract_id/0", level)
+            }
+        }
+        if child_attr(d, .Some(a), "w:numStyleLink", "w:val") is .Some(link) { r.style_links.insert(abstract_id, link) }
+    }
+    for n in d.find_all(DOCUMENT_NODE, ["w:num"]) {
+        let num_id = d.attr(n, "w:numId") ?? ""
+        if child_attr(d, .Some(n), "w:abstractNumId", "w:val") is .Some(abstract_id) { r.nums.insert(num_id, abstract_id) }
+    }
+}
+
+priv fn find_level(r: DocxReader, num_id: str, level: str) -> Option<NumberingLevel> {
+    let seen: Set<str> = []
+    let current = num_id.clone()
+    while !seen.contains(current) {
+        seen.insert(current.clone())
+        let .Some(abstract_id) = r.nums.lookup(current) else { return .None }
+        if r.style_links.lookup(abstract_id) is .Some(link) {
+            let .Some(next) = r.numbering_styles.lookup(link) else { return .None }
+            current = next
+            continue
+        }
+        return r.levels.lookup("$abstract_id/$level")
+    }
+    .None
+}
+
+/// The list level a paragraph is at, from its numbering properties or its style.
+priv fn paragraph_numbering(d: Dom, r: DocxReader, style_id: Option<str>, ppr: Option<u64>) -> Option<NumberingLevel> {
+    let numpr: Option<u64> = if ppr is .Some(p) { first_child_named(d, p, "w:numPr") } else { .None }
+    let level = child_attr(d, numpr, "w:ilvl", "w:val")
+    let num_id = child_attr(d, numpr, "w:numId", "w:val")
+    if level is .Some(l) && num_id is .Some(n) { return find_level(r, n, l) }
+    if style_id is .Some(s) {
+        if r.style_levels.lookup(s) is .Some(found) { return .Some(found) }
+    }
+    if num_id is .Some(n) { return find_level(r, n, "0") }
+    .None
+}
+
+/// mammoth's default map for a paragraph: headings, lists, then a fresh `p`.
+priv fn paragraph_path(d: Dom, r: DocxReader, ppr: Option<u64>) -> Vec<HTag> {
+    let style_id = child_attr(d, ppr, "w:pStyle", "w:val")
+    let id = style_id ?? ""
+    let name = if style_id is .Some(s) { r.paragraph_styles.lookup(s) ?? "" } else { "" }
+    for n in 1u64..7u64 {
+        if id == "Heading$n" || name == "Heading $n" || name == "heading $n" { return [fresh("h$n")] }
+    }
+    if id == "Heading" || name == "Heading" { return [fresh("h1")] }
+    match name {
+        "footnote text" | "endnote text" | "annotation text" | "Footnote" | "Endnote" => return [fresh("p")],
+        _ => {},
+    }
+    if paragraph_numbering(d, r, style_id, ppr) is .Some(level) {
+        let depth = std.num.parse_u64(level.level) ?? 99
+        if depth < 5 {
+            let path: Vec<HTag> = []
+            for _ in 0..depth {
+                path.push(tag_of_names(["ul", "ol"], false))
+                path.push(not_fresh("li"))
+            }
+            path.push(not_fresh(if level.ordered { "ol" } else { "ul" }))
+            path.push(fresh("li"))
+            return path
+        }
+    }
+    [fresh("p")]
+}
+
+/// `w:val` absent, or anything but "false" and "0", turns a run property on.
+priv fn run_flag(d: Dom, rpr: Option<u64>, name: str) -> bool {
+    let .Some(p) = rpr else { return false }
+    let .Some(e) = first_child_named(d, p, name) else { return false }
+    let value = d.attr(e, "w:val") ?? ""
+    value != "false" && value != "0"
+}
+
+/// The run's formatting as mammoth wraps it, innermost first.
+priv fn run_path(d: Dom, r: DocxReader, rpr: Option<u64>) -> Vec<HTag> {
+    let inner: Vec<HTag> = []
+    if run_flag(d, rpr, "w:strike") { inner.push(not_fresh("s")) }
+    let vertical = child_attr(d, rpr, "w:vertAlign", "w:val") ?? ""
+    if vertical == "subscript" { inner.push(not_fresh("sub")) }
+    if vertical == "superscript" { inner.push(not_fresh("sup")) }
+    if run_flag(d, rpr, "w:i") { inner.push(not_fresh("em")) }
+    if run_flag(d, rpr, "w:b") { inner.push(not_fresh("strong")) }
+    if child_attr(d, rpr, "w:rStyle", "w:val") is .Some(style) {
+        if (r.character_styles.lookup(style) ?? "") == "Strong" { inner.push(not_fresh("strong")) }
+    }
+    // A path lists its outermost element first.
+    let path: Vec<HTag> = []
+    let i = inner.len()
+    while i > 0 {
+        i -= 1
+        path.push(inner[i].clone())
+    }
+    path
+}
+
+priv fn link_tag(href: str, target: Option<str>) -> HTag {
+    let attrs: Vec<Attr> = [Attr { name: "href", value: href.clone() }]
+    if target is .Some(t) { attrs.push(Attr { name: "target", value: t.clone() }) }
+    HTag { names: ["a"], attrs, fresh: false }
+}
+
+/// The address of a `HYPERLINK` field instruction, or `#anchor` for a `\l` link.
+priv fn field_link(instr: str) -> Option<str> {
+    let t = trim_space(instr)
+    if !t.starts_with("HYPERLINK") { return .None }
+    let rest = trim_space(t[9..t.len()].clone())
+    let anchor = false
+    if rest.starts_with("\\l") {
+        anchor = true
+        rest = trim_space(rest[2..rest.len()].clone())
+    }
+    let location = if rest.starts_with("\"") {
+        let end = rest.find_from("\"", 1) ?? rest.len()
+        rest[1..end].clone()
+    } else {
+        let end: u64 = 0
+        while end < rest.len() && !is_html_space(rest.byte(end)) { end += 1 }
+        rest[0..end].clone()
+    }
+    if location.is_empty() || location.starts_with("\\") { return .None }
+    .Some(if anchor { "#$location" } else { location })
+}
+
+priv fn current_link(r: DocxReader) -> Option<str> {
+    let i = r.fields.len()
+    while i > 0 {
+        i -= 1
+        if r.fields[i] is Field.Hyperlink(href) { return .Some(href.clone()) }
+    }
+    .None
+}
+
+priv fn note_body(notes: Dom, kind: NoteKind, id: str) -> Option<u64> {
+    let name = if kind == NoteKind.Footnote { "w:footnote" } else { "w:endnote" }
+    for n in notes.find_all(DOCUMENT_NODE, [name]) {
+        if notes.attr(n, "w:id") == .Some(id.clone()) { return .Some(n) }
+    }
+    .None
+}
+
+/// Converts the children of `id`.
+priv fn convert_children(d: Dom, mut r: DocxReader, id: u64) -> Vec<HNode> {
+    convert_list(d, mut r, d.element_children(id))
+}
+
+priv fn convert_list(d: Dom, mut r: DocxReader, ids: [u64]) -> Vec<HNode> {
+    let out: Vec<HNode> = []
+    for c in ids {
+        for n in move convert(d, mut r, c) { out.push(n) }
+    }
+    out
+}
+
+priv fn convert_paragraph(d: Dom, mut r: DocxReader, id: u64) -> Vec<HNode> {
+    let ppr = first_child_named(d, id, "w:pPr")
+    let deleted_mark = if ppr is .Some(p) {
+        if first_child_named(d, p, "w:rPr") is .Some(rpr) { first_child_named(d, rpr, "w:del").is_some() } else { false }
+    } else { false }
+    if deleted_mark {
+        for c in d.element_children(id) { r.deleted.push(c) }
+        return []
+    }
+    let kids: Vec<u64> = []
+    for c in r.deleted { kids.push(c) }
+    r.deleted = []
+    for c in d.element_children(id) { kids.push(c) }
+    let saved_extras = std.mem.take(mut r.extras)
+    let content = convert_list(d, mut r, kids)
+    let path = paragraph_path(d, r, ppr)
+    let out = wrap_path(path, content)
+    for e in move std.mem.take(mut r.extras) { out.push(e) }
+    r.extras = saved_extras
+    out
+}
+
+priv fn convert_run(d: Dom, mut r: DocxReader, id: u64) -> Vec<HNode> {
+    let rpr = first_child_named(d, id, "w:rPr")
+    let content = convert_children(d, mut r, id)
+    if current_link(r) is .Some(href) { content = [element(link_tag(href, .None), content)] }
+    wrap_path(run_path(d, r, rpr), content)
+}
+
+priv fn convert_field_char(d: Dom, mut r: DocxReader, id: u64) -> Vec<HNode> {
+    match d.attr(id, "w:fldCharType") ?? "" {
+        "begin" => {
+            r.fields.push(Field.Begin)
+            r.instr = ""
+        },
+        "separate" => {
+            if (r.fields.try_pop()) is .Some(_) {
+                let field = if field_link(r.instr) is .Some(href) { Field.Hyperlink(href) } else { Field.Other }
+                r.fields.push(field)
+            }
+        },
+        "end" => if (r.fields.try_pop()) is .Some(_) {},
+        _ => {},
+    }
+    []
+}
+
+priv fn convert_hyperlink(d: Dom, mut r: DocxReader, id: u64) -> Vec<HNode> {
+    let content = convert_children(d, mut r, id)
+    let target = d.attr(id, "w:tgtFrame")
+    let anchor = d.attr(id, "w:anchor")
+    if d.attr(id, "r:id") is .Some(rel) {
+        let href = r.rels.lookup(rel) ?? ""
+        if anchor is .Some(a) {
+            let base = if (try href.find("#")) is .Ok(hash) { href[0..hash].clone() } else { href }
+            href = "$base#$a"
+        }
+        return [element(link_tag(href, target), content)]
+    }
+    if anchor is .Some(a) { return [element(link_tag("#$a", target), content)] }
+    content
+}
+
+priv fn convert_note_reference(d: Dom, mut r: DocxReader, id: u64, kind: NoteKind) -> Vec<HNode> {
+    let note_id = d.attr(id, "w:id") ?? ""
+    let prefix = if kind == NoteKind.Footnote { "footnote" } else { "endnote" }
+    r.note_refs.push(NoteRef { kind, id: note_id.clone() })
+    let number = r.note_number
+    r.note_number += 1
+    let anchor = HTag { names: ["a"], attrs: [Attr { name: "href", value: "#$prefix-$note_id" }, Attr { name: "id", value: "$prefix-ref-$note_id" }], fresh: true }
+    [element(fresh("sup"), [element(anchor, [HNode.Text { value: "[$number]" }])])]
+}
+
+/// Merges vertically merged cells into the cell above, as mammoth does: the continuation cells go.
+priv fn is_merge_continuation(d: Dom, cell: u64) -> bool {
+    let .Some(tcpr) = first_child_named(d, cell, "w:tcPr") else { return false }
+    let .Some(vmerge) = first_child_named(d, tcpr, "w:vMerge") else { return false }
+    let value = d.attr(vmerge, "w:val") ?? "continue"
+    value == "continue"
+}
+
+priv fn convert_table(d: Dom, mut r: DocxReader, id: u64) -> Vec<HNode> {
+    let rows: Vec<(bool, Vec<HNode>)> = []
+    for tr in d.element_children(id) {
+        if d.nodes[tr].tag != "w:tr" { continue }
+        let trpr = first_child_named(d, tr, "w:trPr")
+        let deleted = if trpr is .Some(p) { first_child_named(d, p, "w:del").is_some() } else { false }
+        if deleted { continue }
+        let header = if trpr is .Some(p) { first_child_named(d, p, "w:tblHeader").is_some() } else { false }
+        rows.push((header, convert_row_cells(d, mut r, tr, header)))
+    }
+    let body_index = rows.len()
+    for i in 0..rows.len() {
+        let (header, _) = rows[i]
+        if !header {
+            body_index = i
+            break
+        }
+    }
+    let children: Vec<HNode> = [HNode.Force]
+    if body_index == 0 {
+        for (_, cells) in move rows { children.push(element(fresh("tr"), with_force(cells))) }
+    } else {
+        let head: Vec<HNode> = []
+        let body: Vec<HNode> = []
+        let i: u64 = 0
+        for (_, cells) in move rows {
+            if i < body_index { head.push(element(fresh("tr"), with_force(cells))) } else { body.push(element(fresh("tr"), with_force(cells))) }
+            i += 1
+        }
+        children.push(element(fresh("thead"), head))
+        children.push(element(fresh("tbody"), body))
+    }
+    [element(fresh("table"), children)]
+}
+
+priv fn with_force(move nodes: Vec<HNode>) -> Vec<HNode> {
+    let out: Vec<HNode> = [HNode.Force]
+    for n in move nodes { out.push(n) }
+    out
+}
+
+priv fn convert_row_cells(d: Dom, mut r: DocxReader, tr: u64, header: bool) -> Vec<HNode> {
+    let cells: Vec<HNode> = []
+    for tc in d.element_children(tr) {
+        if d.nodes[tc].tag == "w:tc" {
+            if is_merge_continuation(d, tc) { continue }
+            let content = convert_children(d, mut r, tc)
+            cells.push(element(fresh(if header { "th" } else { "td" }), with_force(content)))
+        } else {
+            for n in move convert(d, mut r, tc) { cells.push(n) }
+        }
+    }
+    cells
+}
+
+/// One element of the document, by mammoth's reader table. Elements it does not know are left out.
+priv fn convert(d: Dom, mut r: DocxReader, id: u64) -> Vec<HNode> {
+    let tag = d.tag_of(id)
+    match tag {
+        "w:p" => convert_paragraph(d, mut r, id),
+        "w:r" => convert_run(d, mut r, id),
+        "w:fldChar" => convert_field_char(d, mut r, id),
+        "w:instrText" => {
+            r.instr.push(d.text_content(id))
+            []
+        },
+        "w:t" => [HNode.Text { value: d.text_content(id) }],
+        "w:tab" => [HNode.Text { value: "\t" }],
+        "w:noBreakHyphen" => [HNode.Text { value: "\u{2011}" }],
+        "w:softHyphen" => [HNode.Text { value: "\u{ad}" }],
+        "w:hyperlink" => convert_hyperlink(d, mut r, id),
+        "w:tbl" => convert_table(d, mut r, id),
+        "w:footnoteReference" => convert_note_reference(d, mut r, id, .Footnote),
+        "w:endnoteReference" => convert_note_reference(d, mut r, id, .Endnote),
+        "w:br" => {
+            let kind = d.attr(id, "w:type") ?? "textWrapping"
+            if kind == "textWrapping" { [element(fresh("br"), [])] } else { [] }
+        },
+        "w:bookmarkStart" => {
+            let name = d.attr(id, "w:name") ?? ""
+            if name == "_GoBack" { [] } else {
+                [element(HTag { names: ["a"], attrs: [Attr { name: "id", value: name }], fresh: true }, [HNode.Force])]
+            }
+        },
+        "mc:AlternateContent" => {
+            if first_child_named(d, id, "mc:Fallback") is .Some(fallback) { convert_children(d, mut r, fallback) } else { [] }
+        },
+        "w:sdt" => {
+            if first_child_named(d, id, "w:sdtContent") is .Some(content) { convert_children(d, mut r, content) } else { [] }
+        },
+        "w:pict" => {
+            let content = convert_children(d, mut r, id)
+            for n in move content { r.extras.push(n) }
+            []
+        },
+        "w:body" | "w:customXml" | "w:ins" | "w:moveFromRangeEnd" | "w:moveFromRangeStart" | "w:moveTo" | "w:moveToRangeEnd"
+            | "w:moveToRangeStart" | "w:object" | "w:smartTag" | "w:drawing" | "v:roundrect" | "v:shape" | "v:textbox"
+            | "w:txbxContent" | "v:group" | "v:rect" => convert_children(d, mut r, id),
+        _ => [],
+    }
+}
+
+/// The notes the text referred to, in order, each followed by a link back.
+priv fn convert_notes(footnotes: Dom, endnotes: Dom, mut r: DocxReader) -> Vec<HNode> {
+    let out: Vec<HNode> = []
+    let done: u64 = 0
+    // A note can refer to another note, which then joins the end of the list.
+    while done < r.note_refs.len() {
+        let note = r.note_refs[done].clone()
+        done += 1
+        let item = if note.kind == NoteKind.Footnote { convert_note(footnotes, mut r, note) } else { convert_note(endnotes, mut r, note) }
+        if item is .Some(li) { out.push(li) }
+    }
+    out
+}
+
+/// One note as a list item, its text followed by a link back to where it was referred to.
+priv fn convert_note(notes: Dom, mut r: DocxReader, note: NoteRef) -> Option<HNode> {
+    let .Some(body) = note_body(notes, note.kind, note.id) else { return .None }
+    let prefix = if note.kind == NoteKind.Footnote { "footnote" } else { "endnote" }
+    let children = convert_children(notes, mut r, body)
+    let back = HTag { names: ["a"], attrs: [Attr { name: "href", value: "#$prefix-ref-${note.id}" }], fresh: true }
+    children.push(element(not_fresh("p"), [HNode.Text { value: " " }, element(back, [HNode.Text { value: "↑" }])]))
+    let li = HTag { names: ["li"], attrs: [Attr { name: "id", value: "$prefix-${note.id}" }], fresh: true }
+    .Some(element(li, children))
+}
+
+/// Why a Word file could not be read, in the words of the Electron app's libraries.
+priv fn zip_reason(e: zip.Error) -> str {
+    match e {
+        zip.Error.Truncated | zip.Error.Malformed => NOT_A_ZIP,
+        other => "the archive is damaged (${std.text.show(other)})",
+    }
+}
+
+/// The document as mammoth writes it in HTML.
+priv fn docx_to_html(bytes: [u8]) -> str fails { ImportError } {
+    let archive = zip.Archive.from_bytes(bytes) catch { e => fail import_error(zip_reason(e)) }
+    let main = "word/document.xml"
+    if read_part(archive, "_rels/.rels") is .Some(root_rels) {
+        for (_, kind, target) in read_rels(root_rels) {
+            if kind.ends_with("/officeDocument") { main = part_path("", target) }
+        }
+    }
+    let .Some(document) = read_part(archive, main) else { fail import_error(NO_MAIN_PART) }
+
+    let r = DocxReader {}
+    let styles_path = part_path(main, "styles.xml")
+    let numbering_path = part_path(main, "numbering.xml")
+    let footnotes_path = part_path(main, "footnotes.xml")
+    let endnotes_path = part_path(main, "endnotes.xml")
+    if read_part(archive, rels_path(main)) is .Some(doc_rels) {
+        for (id, kind, target) in read_rels(doc_rels) {
+            r.rels.insert(id.clone(), target.clone())
+            if kind.ends_with("/styles") { styles_path = part_path(main, target) } else if kind.ends_with("/numbering") { numbering_path = part_path(main, target) } else if kind.ends_with("/footnotes") { footnotes_path = part_path(main, target) } else if kind.ends_with("/endnotes") { endnotes_path = part_path(main, target) }
+        }
+    }
+    if read_part(archive, styles_path) is .Some(text) { read_styles(mut r, text) }
+    if read_part(archive, numbering_path) is .Some(text) { read_numbering(mut r, text) }
+    let footnotes = parse_xml(read_part(archive, footnotes_path) ?? "")
+    let endnotes = parse_xml(read_part(archive, endnotes_path) ?? "")
+
+    let d = parse_xml(document)
+    let .Some(root) = root_element(d) else { fail import_error(NO_MAIN_PART) }
+    let body_nodes: Vec<HNode> = []
+    if first_child_named(d, root, "w:body") is .Some(body) { body_nodes = convert_children(d, mut r, body) }
+    let notes = convert_notes(footnotes, endnotes, mut r)
+    body_nodes.push(element(fresh("ol"), notes))
+    body_nodes.push(element(fresh("dl"), []))
+    let html = ""
+    write_html(collapse(remove_empty(body_nodes)), mut html)
+    html
+}
+
+/// Imports a Word document. Sections follow its Heading 1 and Heading 2 paragraphs.
+pub fn import_docx(bytes: [u8], file_name: str) -> Parsed fails { ImportError } {
+    let html = docx_to_html(bytes) catch { ImportError { message } => fail import_error("This file could not be read as a Word document ($message).") }
+    let sections = normalize_sections(html_fragment_to_raw_sections(html))
+    if sections.is_empty() { fail import_error("This Word document has no text.") }
+    Parsed { kind: .Docx, title: title_from_file_name(file_name), sections }
+}
