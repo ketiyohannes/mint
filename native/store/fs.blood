@@ -20,7 +20,8 @@ pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random }
     errdefer {
         let _ = try std.sys.Fs.remove(tmp)
     }
-    // Ordered keeps the data ahead of the rename at a fraction of a full flush's cost.
+    // Ordered, not full: the bytes reach the drive before the rename does, at a fraction of a full
+    // flush's cost, but they may still sit in the drive's cache (`s5_flush_folder` has the tradeoff).
     let written = try {
         std.sys.Fs.write_all(fd, bytes)?
         std.sys.Fs.sync(fd, .Ordered)?
@@ -38,10 +39,14 @@ pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random }
 
 /// Flushes the rename in `folder` with an ordered flush (`F_BARRIERFSYNC` on macOS), not the full
 /// flush `std.sys.Fs.sync_dir_os` asks for (`F_FULLFSYNC`). The full flush empties the drive's own
-/// cache and was most of the IO worker's time, paid on every save. The tradeoff: if the power fails
-/// within the drive's cache window, the folder may still name the old file. It never names a
-/// partial one, because the file's own ordered flush lands its bytes before the rename, so a save
-/// is lost whole or kept whole, never torn.
+/// cache and was most of the IO worker's time, paid on every save; this choice was approved.
+///
+/// The tradeoff, plainly: a save reported as done is atomic but not durable. If the power fails
+/// within the drive's cache window, the save can be undone after it was reported, and the folder
+/// names the old file again. It never names a partial one: the file's own ordered flush lands its
+/// bytes before the rename, so a save is lost whole or kept whole, never torn. A crash of mint or
+/// a kernel panic loses nothing: both flushes have handed the bytes to the drive. Only a power cut
+/// before the drive writes out its cache does.
 priv fn s5_flush_folder(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(if folder.is_empty() { "." } else { folder }, .Read)?
     let synced = try std.sys.Fs.sync(fd, .Ordered)
