@@ -5,7 +5,8 @@ priv const TMP_RANDOM_BYTES: u64 = 8
 
 /// Replaces `path` with `bytes` so a crash never leaves half a file: makes the folder, writes
 /// `<path>.<random>.tmp`, flushes it to disk, renames it over `path` and flushes the folder. A
-/// write that fails removes its temp file and leaves any old file at `path` as it was.
+/// write that fails removes its temp file and leaves any old file at `path` as it was. A failed
+/// folder flush is reported, but the new file is already in place.
 pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let folder = std.path.parent(path) ?? ""
     if !folder.is_empty() {
@@ -32,7 +33,27 @@ pub fn write_atomic(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random }
         fail e
     }
     std.sys.Fs.rename(tmp, path)?
-    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+    s5_flush_folder(folder)?
+}
+
+/// Flushes the rename in `folder` with an ordered flush (`F_BARRIERFSYNC` on macOS), not the full
+/// flush `std.sys.Fs.sync_dir_os` asks for (`F_FULLFSYNC`). The full flush empties the drive's own
+/// cache and was most of the IO worker's time, paid on every save. The tradeoff: if the power fails
+/// within the drive's cache window, the folder may still name the old file. It never names a
+/// partial one, because the file's own ordered flush lands its bytes before the rename, so a save
+/// is lost whole or kept whole, never torn.
+priv fn s5_flush_folder(folder: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(if folder.is_empty() { "." } else { folder }, .Read)?
+    let synced = try std.sys.Fs.sync(fd, .Ordered)
+    std.sys.Fs.close(move fd)?
+    if synced is .Err(e) {
+        // As `std.os.sync_dir` does: a file system that cannot flush a folder has nothing to flush.
+        match e.kind {
+            .Invalid => {},
+            .Other { code } if code == std.os.ENOTSUP => {},
+            _ => fail e,
+        }
+    }
 }
 
 /// `value` as indented JSON (two spaces, as the Electron app writes it), written atomically.

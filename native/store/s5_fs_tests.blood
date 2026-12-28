@@ -1,0 +1,301 @@
+namespace mint.store
+
+// A file system that fails one chosen operation and records what is read, over the one it wraps.
+// It stands in for a crash or a full disk at each step of a save, and counts reads of a file a
+// load must not open.
+
+/// Fails the `nth` call (from 1) of operation `fail_at` with an IO error; an empty `fail_at` never
+/// fails. Every `read`, `read_text` and `open` is sent to `seen` as `"<op> <path>"`, and every
+/// flush as `"sync ordered"`, `"sync full"` or `"sync_dir_os"`.
+pub layer S5FaultFs(fail_at: str, nth: u64, count: std.sync.Atomic<u64>, seen: std.sync.Channel<str>): std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> std.Vec<u8> fails { std.sys.IoError } {
+        let _ = seen.try_send("read ${path}")
+        std.sys.Fs.read(path)?
+    }
+
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        let _ = seen.try_send("read_into ${path}")
+        std.sys.Fs.read_into(path, mut into)?
+    }
+
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let _ = seen.try_send("read_text ${path}")
+        std.sys.Fs.read_text(path)?
+    }
+
+    fn write(path: str, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        s5_trip(fail_at, nth, count, "write", path)?
+        std.sys.Fs.write(path, bytes)?
+    }
+
+    fn list(dir: str) -> std.Vec<std.sys.DirEntry> fails { std.sys.IoError } {
+        std.sys.Fs.list(dir)?
+    }
+
+    fn list_lossless(dir: str) -> std.os.DirListing fails { std.sys.IoError } {
+        std.sys.Fs.list_lossless(dir)?
+    }
+
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Fs.stat(path)?
+    }
+
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Fs.stat_fd(fd)?
+    }
+
+    fn remove(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove(path)?
+    }
+
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        s5_trip(fail_at, nth, count, "rename", to)?
+        std.sys.Fs.rename(from, to)?
+    }
+
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode(path, mode)?
+    }
+
+    fn read_link(path: str) -> str fails { std.sys.IoError } {
+        std.sys.Fs.read_link(path)?
+    }
+
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        std.sys.Fs.resolve(path)?
+    }
+
+    fn exists(path: str) -> bool fails { std.sys.IoError } {
+        std.sys.Fs.exists(path)?
+    }
+
+    fn make_dir_all(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all(path)?
+    }
+
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove_tree(path)?
+    }
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        s5_trip(fail_at, nth, count, "open", path)?
+        let _ = seen.try_send("open ${path}")
+        std.sys.Fs.open(path, how)?
+    }
+
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.read_some(fd, mut into)?
+    }
+
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        s5_trip(fail_at, nth, count, "write_all", "fd")?
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        s5_trip(fail_at, nth, count, "sync", "fd")?
+        let _ = seen.try_send(if how is .Ordered { "sync ordered" } else { "sync full" })
+        std.sys.Fs.sync(fd, how)?
+    }
+
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        std.sys.Fs.lock(fd, how)?
+    }
+
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.size(fd)?
+    }
+
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        std.sys.Fs.truncate(fd, len)?
+    }
+
+    fn temp_seed(leaf: str) -> (i32, u64) {
+        std.sys.Fs.temp_seed(leaf)
+    }
+
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.copy_file_with(from, to, opts)?
+    }
+
+    fn native_fd(fd: std.os.Fd) -> std.Option<std.sys.NativeFileFd> {
+        std.sys.Fs.native_fd(fd)
+    }
+
+    fn allow_native_child_mutations(_dir: std.os.Fd) -> bool {
+        std.sys.Fs.allow_native_child_mutations(_dir)
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+    }
+
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        std.sys.Fs.open_mode_os(path, how, mode)?
+    }
+
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } {
+        std.sys.Fs.read_into_os(path, mut into)?
+    }
+
+    fn write_os(path: std.path.OsPath, bytes: std.Vec<u8>) fails { std.sys.IoError } {
+        std.sys.Fs.write_os(path, bytes)?
+    }
+
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Fs.stat_os(path)?
+    }
+
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        std.sys.Fs.stat_follow_os(path)?
+    }
+
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } {
+        std.sys.Fs.exists_os(path)?
+    }
+
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.remove_os(path)?
+    }
+
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(from, to)?
+    }
+
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.link_os(from, to)?
+    }
+
+    fn symlink(_target: str, link: str) fails { std.sys.IoError } {
+        std.sys.Fs.symlink(_target, link)?
+    }
+
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode_os(path, mode)?
+    }
+
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        let _ = seen.try_send("sync_dir_os")
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } {
+        std.sys.Fs.mmap_ro_os(path)?
+    }
+
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } {
+        std.sys.Fs.mmap_ro_fd(fd)?
+    }
+
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } {
+        std.sys.Fs.mmap_shm_ro_fd(fd)?
+    }
+
+    fn read_some_max(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        std.sys.Fs.read_some_max(_fd, mut _into, _max_bytes)?
+    }
+
+    fn exchange(_from: str, _to: str) fails { std.sys.IoError } {
+        std.sys.Fs.exchange(_from, _to)?
+    }
+
+    fn set_times(path: str, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        std.sys.Fs.set_times(path, _atime, _mtime)?
+    }
+
+    fn set_times_nofollow(path: str, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        std.sys.Fs.set_times_nofollow(path, _atime, _mtime)?
+    }
+
+    fn set_times_fd(_fd: std.os.Fd, _atime: std.sys.FileTime, _mtime: std.sys.FileTime) fails { std.sys.IoError } {
+        std.sys.Fs.set_times_fd(_fd, _atime, _mtime)?
+    }
+}
+
+priv fn s5_trip(fail_at: str, nth: u64, count: std.sync.Atomic<u64>, op: str, path: str) fails { std.sys.IoError } {
+    if fail_at != op {
+        return
+    }
+    if count.fetch_add(1, .SeqCst) + 1 == nth {
+        fail std.sys.IoError { kind: .Other { code: 5 }, path: path.clone() }
+    }
+}
+
+/// Every path `seen` recorded, in order.
+pub fn s5_seen(seen: std.sync.Channel<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let _ = seen.drain(mut out)
+    out
+}
+
+@derive(std.Json, std.Eq, Show, Copy)
+priv struct S5Pair {
+    priv a: u64,
+}
+
+priv const S5_PATH: str = "/data/plain/state.json"
+
+/// Saves `{a: 2}` over `{a: 1}` with the `nth` call of `op` failing, and answers whether the save
+/// failed, the value left at the path, and the temp files left beside it.
+priv fn s5_save_failing(op: str, nth: u64) -> (bool, S5Pair, Vec<str>) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    write_json(S5_PATH, S5Pair { a: 1 })?
+    let log: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move log)
+    let failed = provide { S5FaultFs(op, nth, std.sync.Atomic.new(0u64), log) } {
+        (try write_json(S5_PATH, S5Pair { a: 2 })).is_err()
+    }
+    let left = std.json.decode<S5Pair>(std.sys.Fs.read_text(S5_PATH)?)?
+    let tmp: Vec<str> = []
+    for e in std.sys.Fs.list("/data/plain")? {
+        if e.name.ends_with(".tmp") {
+            tmp.push(e.name.clone())
+        }
+    }
+    (failed, left, tmp)
+}
+
+test "a save that fails at any step leaves the old file or the new one, never a temp file" {
+    // Before the rename the old file stays; once renamed, a failed folder flush is reported but the
+    // new file is in place. Each step fails on its own.
+    let steps: Vec<(str, u64, u64)> = [("open", 1, 1), ("write_all", 1, 1), ("sync", 1, 1), ("rename", 1, 1), ("open", 2, 2), ("sync", 2, 2)]
+    for (op, nth, want) in steps {
+        provide { std.sys.MemFs, std.sys.Random.Fixed } {
+            let (failed, left, tmp) = s5_save_failing(op, nth)?
+            assert failed
+            assert left == S5Pair { a: want }
+            assert tmp.is_empty()
+        }
+    }
+}
+
+test "a save flushes the file and then its folder, both ordered, never a full flush" {
+    let seen: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move seen)
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        provide { S5FaultFs("", 0, std.sync.Atomic.new(0u64), seen) } {
+            write_json(S5_PATH, S5Pair { a: 1 })?
+        }
+        assert std.json.decode<S5Pair>(std.sys.Fs.read_text(S5_PATH)?)? == S5Pair { a: 1 }
+    }
+    let flushes = [x.clone() for x in s5_seen(seen) if x.starts_with("sync") || x == "open /data/plain"]
+    assert flushes == ["sync ordered", "open /data/plain", "sync ordered"]
+}
+
+test "a save on a real disk flushes its folder and leaves the new file" {
+    provide { std.sys.SystemFs, std.sys.Random.Fixed } {
+        let base = "/tmp/mint-s5-flush-test"
+        let path = std.path.join(base, "state.json")
+        write_json(path, S5Pair { a: 1 })?
+        write_json(path, S5Pair { a: 2 })?
+        assert std.json.decode<S5Pair>(std.sys.Fs.read_text(path)?)? == S5Pair { a: 2 }
+        std.sys.Fs.remove_tree(base)?
+    }
+}
