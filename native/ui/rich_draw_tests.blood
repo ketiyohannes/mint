@@ -233,3 +233,111 @@ test "the twelve-language table colours languages the syntax package lacks" {
     assert language_from_name("C++") == .Some("cpp") && language_from_name("golang") == .Some("go") && language_from_name("klingon") == .None
     assert indent_size("python") == 4 && indent_size("ruby") == 2 && indent_size("plain") == 2
 }
+
+priv const RICHCACHE_TEXT: str = r"## Eigenvectors
+
+An **eigenvector** keeps its direction [[cite:src-1|p. 12]]: $A v = \lambda v$, for some *eigenvalue*.
+
+$$\det(A - \lambda I) = 0$$
+
+- Solve the characteristic polynomial, then each $(A - \lambda I) v = 0$.
+
+| Matrix | Eigenvalues |
+|:--|--:|
+| Rotation | complex |
+
+```python
+def eig(a):
+    return np.linalg.eig(a)
+```";
+
+/// Draws `p` into `scene` once more: the heap allocations its text took, and the height it gave.
+priv fn richcache_frame(mut scene: ui.Scene<Msg>, p: Page) -> (u64, f32) {
+    let allocs: u64 = 0
+    let height: f32 = 0.0
+    scene.invalidate()
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(p, mut sh, ui.OutlineText {}, { pg, mut v =>
+        let f = frame_of(pg.screen)
+        v.col("root", ui.Box { pad: ui.Insets.all(0.0) }) { mut v =>
+            let o = RichOpts.selectable(pg.width, "msg/1", pg.screen.text)
+            let before = std.perf.heap_allocs()
+            height = rich_text_in(mut v, "t", pg.text, f, RichOpts { streaming: pg.streaming, ..o })
+            allocs = std.perf.heap_allocs() - before
+        }
+    })
+    (allocs, height)
+}
+
+test "tutor text drawn as it was last frame is not laid out again" {
+    let p = page(RICHCACHE_TEXT, 600.0)
+    let scene = ui.Scene.open<Msg>(8192, 900.0, 2000.0)
+    let (laid, h1) = richcache_frame(mut scene, p)
+    let r1 = scene.rect_of(text_id())
+    let nodes = scene.node_count()
+    let (again, h2) = richcache_frame(mut scene, p)
+    assert h1 > 100.0 && h2 == h1
+    assert scene.rect_of(text_id()) == r1 && scene.node_count() == nodes
+    // Parsing, measuring, typesetting and colouring the code take thousands; the replay a few.
+    assert laid > 200 && again * 20 < laid
+    // What it is drawn from changing lays it out again: a selection, a width, the text.
+    p.screen.text.selection = .Some(mint.model.TextRange { block_id: "msg/1", start: 3, end: 9 })
+    let (selected, _) = richcache_frame(mut scene, p)
+    assert selected * 2 > laid
+    let (same_selection, _) = richcache_frame(mut scene, p)
+    assert same_selection * 20 < laid
+    p.width = 500.0
+    let (narrower, h3) = richcache_frame(mut scene, p)
+    assert narrower * 2 > laid && h3 > h1
+    p.text.push(" More.")
+    let (longer, _) = richcache_frame(mut scene, p)
+    assert longer * 2 > laid
+}
+
+test "the text cache holds only what the window's last frame drew" {
+    let p = page(RICHCACHE_TEXT, 600.0)
+    let scene = ui.Scene.open<Msg>(8192, 900.0, 2000.0)
+    let (laid, _) = richcache_frame(mut scene, p)
+    let other = page("Something **else** entirely, with $$x^2$$.", 600.0)
+    let _ = richcache_frame(mut scene, other)
+    // The first text was not drawn last frame, so nothing of it was kept to replay.
+    let (back, _) = richcache_frame(mut scene, p)
+    assert back * 2 > laid
+    let (kept, _) = richcache_frame(mut scene, p)
+    assert kept * 20 < laid
+}
+
+test "characters are measured one by one only for clicks, selections and marks" {
+    let p = page(RICHCACHE_TEXT, 600.0)
+    let f = frame_of(p.screen)
+    let v = ui.View.new<Msg>(4096, 900.0, 2000.0)
+    let full = lay_out(mut v, parse(p.text), f, RichOpts.at(600.0), true)
+    let lazy = lay_out(mut v, parse(p.text), f, RichOpts.at(600.0), false)
+    assert full.len() == lazy.len()
+    let words: u64 = 0
+    for i in 0..full.len() {
+        assert full[i].y == lazy[i].y && full[i].h == lazy[i].h && full[i].text_len == lazy[i].text_len
+        assert full[i].lines.len() == lazy[i].lines.len()
+        for li in 0..full[i].lines.len() {
+            let a = full[i].lines[li]
+            let b = lazy[i].lines[li]
+            assert a.pieces.len() == b.pieces.len() && a.h == b.h
+            for k in 0..a.pieces.len() {
+                assert a.pieces[k].x == b.pieces[k].x && a.pieces[k].w == b.pieces[k].w
+                if a.pieces[k].kind == KIND_WORD {
+                    words += 1
+                    assert !a.pieces[k].adv.is_empty() && b.pieces[k].adv.is_empty()
+                }
+            }
+        }
+    }
+    assert words > 10
+    // A word wider than its line is still broken by its characters.
+    let long = lay_out(mut v, parse("Supercalifragilisticexpialidocious"), f, RichOpts.at(100.0), false)
+    assert long[0].lines.len() > 1
+    let first = long[0].lines[0].pieces[0]
+    assert first.adv.len() == first.count && first.w <= 100.0
+    // A display formula is typeset once, by the layout, and drawn from there.
+    let math = lay_out(mut v, parse("$$$$x^2$$$$"), f, RichOpts.at(600.0), false)
+    assert math[0].formula is .Some(m) && math[0].h == m.ascent + m.descent + 8.0
+}

@@ -91,6 +91,8 @@ test "the window loop reads each box's spec from the frame and mounts its view" 
         let s = screen()
         let _ = turn(mut s, handle)
         assert s.text.specs.len() == 2
+        // The specs come from the frame's own bindings: the window is not drawn again.
+        assert s.text.scratch_reads == 0
         let .Some(spec) = s.text.specs.get_cloned(BOX_SLOT) else { assert false; return }
         assert spec == composer_spec()
         let .Some(code) = s.text.specs.get_cloned(mint.platform.SLOT_CODE_EDITOR) else { assert false; return }
@@ -177,9 +179,10 @@ test "while its owner shows a list, Up, Down and Tab are the list's, once the ow
         assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_DOWN, 0) == 1
         assert TextHost.key(handle, BOX_SLOT, TEXT_KEY_UP, 0) == 1
         assert list_turn(mut s, handle).is_empty()
-        // The list opens without the box moving: the view keeps its old spec until `respec`.
+        // The list opens without the box moving: the next frame carries the new spec.
         s.local.model_draft = .Some("open")
         assert list_turn(mut s, handle).is_empty()
+        assert s.text.specs.get_cloned(BOX_SLOT) is .Some(spec) && spec.list_keys
         respec(mut s.text)
         let _ = list_turn(mut s, handle)
         assert !s.text.respec
@@ -356,6 +359,14 @@ test "copies go to the clipboard once each, and the Copied moment ends" {
     }
 }
 
+test "a reply's Copy takes the reply as written and copies its plain text" {
+    let s = screen()
+    update_text(mut s, .CopyReply("See [[cite:src-9|Chapter 2]] here.  \nDone [[offer:quiz|x]]"))
+    let plain = plain_reply("See [[cite:src-9|Chapter 2]] here.  \nDone [[offer:quiz|x]]", frame_of(s).titles)
+    assert plain == "See (Chapter 2) here.\nDone"
+    assert s.text.clip == plain && s.text.clip_seq == 1 && s.text.copied == .Some(plain)
+}
+
 /// A framed box at (20, 20) and a frameless one at (20, 100), each 300 by 40, on the window's page.
 priv fn draw_framing(s: Screen, mut v: ui.View<Msg>) {
     let f = frame_of(s)
@@ -458,6 +469,76 @@ priv fn host_boxes(mut r: ui.app.Runner<BoxWin, Msg>, mut s: Screen, w: BoxWin) 
         let _ = r.send(mut s, w, move m, box_update)
     }
     handle
+}
+
+test "a spec changed between frames reaches the view after respec, and holds until the frame changes" {
+    provide { mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let handle: u64 = 5212
+        assert mint.platform.NativeHost.offscreen(handle, 900.0, 700.0) == 1
+        let s = screen()
+        let closed = ui.Scene.open<Msg>(4096, 900.0, 700.0)
+        let sh = ui.FakeShell {}
+        let _ = closed.step_with(s, mut sh, ui.OutlineText {}, draw_list_box)
+        let placements: Vec<ui.engine.SurfacePlacement> = []
+        for p in closed.surfaces() {
+            placements.push(p)
+        }
+        let _ = mint.platform.place_surfaces(handle, placements.view_of())
+        let _ = text_turn(closed, handle, mut s, draw_list_box)
+        assert s.text.specs.get_cloned(BOX_SLOT) is .Some(spec) && !spec.list_keys
+        // The screen changes, but the window has not drawn it yet: its frame still has no list.
+        s.local.model_draft = .Some("open")
+        let _ = text_turn(closed, handle, mut s, draw_list_box)
+        assert s.text.specs.get_cloned(BOX_SLOT) is .Some(spec) && !spec.list_keys
+        assert s.text.scratch_reads == 0
+        respec(mut s.text)
+        let _ = text_turn(closed, handle, mut s, draw_list_box)
+        assert s.text.specs.get_cloned(BOX_SLOT) is .Some(spec) && spec.list_keys
+        assert s.text.scratch_reads == 1
+        // The same old frame does not take the new spec back.
+        let _ = text_turn(closed, handle, mut s, draw_list_box)
+        assert s.text.specs.get_cloned(BOX_SLOT) is .Some(spec) && spec.list_keys
+        assert s.text.scratch_reads == 1
+        // The window draws the list: its frame's spec is new, so the frame is the views' word again.
+        closed.invalidate()
+        let _ = closed.step_with(s, mut sh, ui.OutlineText {}, draw_list_box)
+        let _ = text_turn(closed, handle, mut s, draw_list_box)
+        assert s.text.specs.get_cloned(BOX_SLOT) is .Some(spec) && spec.list_keys
+        s.local.model_draft = .None
+        closed.invalidate()
+        let _ = closed.step_with(s, mut sh, ui.OutlineText {}, draw_list_box)
+        let _ = text_turn(closed, handle, mut s, draw_list_box)
+        assert s.text.specs.get_cloned(BOX_SLOT) is .Some(spec) && !spec.list_keys
+        assert s.text.scratch_reads == 1
+        let _ = mint.platform.drop_window(handle)
+    }
+}
+
+test "typing and scrolling draw the window once a frame, not again to read the boxes" {
+    provide { ui.WindowHost, mint.platform.NativeHost, TextHost, std.mem.Arena } {
+        let r = ui.app.Runner.open_headless<BoxWin, Msg>(.Scale1x)
+        r.set_idle_wait_ms(0)
+        let s = screen()
+        let _ = r.next(mut s, box_shell, box_window, box_update)
+        let handle = r.window_handle(BoxWin.Main)
+        assert mint.platform.NativeHost.offscreen(handle, 900.0, 700.0) == 1
+        let _ = host_boxes(mut r, mut s, BoxWin.Main)
+        assert TextHost.focus(handle, BOX_SLOT) == 1
+        let line = ""
+        for word in ["one ", "two\n", "three\n", "four\n", "five"] {
+            typed(handle, BOX_SLOT, word)
+            line.push(word)
+            let _ = host_boxes(mut r, mut s, BoxWin.Main)
+            let _ = r.next(mut s, box_shell, box_window, box_update)
+            assert text_value(s.text, BOX_KEY) == line
+        }
+        // The box grew with its lines, so the code editor under it moved: its spec is still there.
+        let _ = host_boxes(mut r, mut s, BoxWin.Main)
+        assert s.text.specs.len() == 2 && s.text.specs.get_cloned(BOX_SLOT) == .Some(composer_spec())
+        assert s.text.scratch_reads == 0
+        assert mint.platform.drop_window(handle) == 2
+        r.close()
+    }
 }
 
 test "inside the window loop, typed text reaches the screen and Enter reaches the owner" {
