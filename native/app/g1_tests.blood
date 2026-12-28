@@ -1,0 +1,281 @@
+namespace mint.app
+
+// Fix round G1: what the reopened class's read rewrites it reports, recovered sources show even
+// when listing them again fails, a deleted class's prefs go without waiting for the IO answer,
+// and every class write settles exactly once.
+
+test "a list file the reopened class rewrites reports the records it skipped" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        first.send(.SetProvider(.Demo))
+        first.send(.NewCourseFromFolder([FOLDER]))
+        let class_id = first.state.classes[0].id.clone()
+        // One record that does not decode: the read skips it and the sources are listed again.
+        let path = std.path.join(data().class_path(class_id)?, "state/sources.json")
+        std.sys.Fs.write(path, b"[{\"id\": 1}]")?
+        f1_reopen_into(class_id)?
+        let reopened = Driver.open(data(), at(NOW))
+        assert data().read_state_reported(class_id)?.state.sources.len() == 2
+        assert class_of(reopened).materials.len() == 2
+        assert reopened.state.toasts.filter({ toast => toast.text.contains("sources.json.skipped-") }).len() == 1
+    }
+}
+
+test "the reopened class shows recovered sources when listing them again fails once" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    let seen: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move seen)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        first.send(.SetProvider(.Demo))
+        first.send(.NewCourseFromFolder([FOLDER]))
+        let class_id = first.state.classes[0].id.clone()
+        data().write_state_file(class_id, .Sources([]))?
+        f1_reopen_into(class_id)?
+        // The first write of the run, the reopened class's `sources.json`, fails.
+        let reopened = provide { mint.store.S5FaultFs("write_all", 1, std.sync.Atomic.new(0u64), seen) } { Driver.open(data(), at(NOW)) }
+        assert class_of(reopened).materials.len() == 2
+        assert class_of(reopened).state.sources.len() == 2
+        // The survey listed them again.
+        assert data().read_state_reported(class_id)?.state.sources.len() == 2
+        assert !reopened.state.toasts.any({ t => t.kind == .Error })
+    }
+}
+
+test "deleting a class that left memory and quitting at once forgets its reading positions" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let driver = Driver.open(data(), at(NOW))
+        driver.send(.SetProvider(.Demo))
+        let ids = s5_three_classes(mut driver)
+        let source = class_of(driver).state.sources[0].id.clone()
+        driver.send(.Reader(.SetPosition { source_id: source.clone(), position: mint.model.ReadingPosition { page: .Some(1) } }))
+        s5_open(mut driver, ids[0])
+        s5_open(mut driver, ids[1])
+        assert !driver.state.loaded.any({ loaded => loaded.meta.id == ids[2] })
+        send_now(mut driver.state, .DeleteClass(ids[2].clone()))
+        // The quit: the last writes run and no answer comes back.
+        driver.state.flush_prefs()
+        driver.state.flush_exports()
+        for request in driver.state.outbox {
+            if request is .Io(work) { let _ = run_io(data(), work) }
+        }
+        let reopened = Driver.open(data(), at(NOW))
+        assert !reopened.state.classes.any({ row => row.id == ids[2] })
+        assert !data().read_ui()?.reading_positions.contains(source)
+        assert !reopened.state.prefs.reading_positions.contains(source)
+    }
+}
+
+/// Two Demo classes, each with a reading position; the second is open, so it is the one a
+/// restart reopens. Answers the first class, its source and the second class's source.
+priv fn g1_two_read_classes(mut first: Driver) -> (str, str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    first.send(.SetProvider(.Demo))
+    first.send(.NewCourseFromFolder([FOLDER]))
+    let gone = class_of(first).meta.id.clone()
+    let source = class_of(first).state.sources[0].id.clone()
+    first.send(.Reader(.SetPosition { source_id: source.clone(), position: mint.model.ReadingPosition { page: .Some(1) } }))
+    first.send(.NewCourseFromFolder([FOLDER]))
+    let kept = class_of(first).state.sources[0].id.clone()
+    first.send(.Reader(.SetPosition { source_id: kept.clone(), position: mint.model.ReadingPosition { page: .Some(2) } }))
+    s5_settle(mut first)
+    (gone, source, kept)
+}
+
+/// A restart that has booted and not yet heard from the survey, with class `gone` deleted.
+priv fn g1_delete_before_survey(gone: str, source: str) -> State needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client } {
+    let s = State.new(at(NOW))
+    s.outbox = []
+    send_now(mut s, run_io(data(), .Boot))
+    assert s.outbox.any({ r => r is .Io(.Survey) })
+    send_now(mut s, .DeleteClass(gone.clone()))
+    // Not loaded and not surveyed yet: its ids are not known.
+    assert s.prefs.reading_positions.contains(source)
+    assert s.prefs.forget_pending == [gone.clone()]
+    s.flush_prefs()
+    s
+}
+
+test "a class deleted before the survey answers forgets its reading positions when the survey does" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        let (gone, source, kept) = g1_two_read_classes(mut first)
+        let s = g1_delete_before_survey(gone, source)
+        // Every answer but the deletion's comes back.
+        for request in std.mem.replace(mut s.outbox, []) {
+            if request is .Io(work) {
+                let answer = run_io(data(), work)
+                if !(answer is .ClassDeleted { .. }) {
+                    send_now(mut s, answer)
+                }
+            }
+        }
+        assert !s.prefs.reading_positions.contains(source)
+        assert s.prefs.reading_positions.contains(kept)
+        assert s.prefs.forget_pending.is_empty()
+    }
+}
+
+test "a class deleted before the survey answers, in a run that quit at once, is forgotten at the next start" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        let (gone, source, kept) = g1_two_read_classes(mut first)
+        let s = g1_delete_before_survey(gone, source)
+        // The quit: the queued work runs and no answer comes back.
+        for request in s.outbox {
+            if request is .Io(work) { let _ = run_io(data(), work) }
+        }
+        assert data().read_ui()?.forget_pending == [gone.clone()]
+        let reopened = Driver.open(data(), at(NOW))
+        assert !reopened.state.prefs.reading_positions.contains(source)
+        assert reopened.state.prefs.reading_positions.contains(kept)
+        assert reopened.state.prefs.forget_pending.is_empty()
+        reopened.send(.FlushPrefs)
+        let saved = data().read_ui()?
+        assert !saved.reading_positions.contains(source)
+        assert saved.reading_positions.contains(kept)
+        assert saved.forget_pending.is_empty()
+    }
+}
+
+test "a transcript for a source whose doc.json names another class settles its write" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        imports_unknown_is_404()
+        imports_answer_text(IMPORTS_YT_PLAYER, "application/json", "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"title\":\"Lecture\",\"author\":\"\"}}")
+        let driver = imports_open_class_driver()
+        let ids = s5_three_classes(mut driver)
+        driver.send(.Imports(.AddLinks(["https://youtu.be/aaaaaaaaaaa"])))
+        s5_settle(mut driver)
+        let current = class_of(driver)
+        let video = current.state.sources[current.state.sources.len() - 1].clone()
+        let .Some(doc) = data().read_source(ids[2], video.id)? else { assert false; return }
+        doc.meta.class_id = ids[0].clone()
+        mint.store.write_json(std.path.join(data().class_path(ids[2])?, "sources/${video.id}/doc.json"), doc)?
+        f1_reopen_into(ids[2])?
+        let reopened = Driver.open(data(), at(NOW))
+        reopened.send(.Imports(.SetTranscript { source_id: video.id.clone(), text: "0:00 This belongs in the current class." }))
+        s5_settle(mut reopened)
+        s5_open(mut reopened, ids[0])
+        s5_open(mut reopened, ids[1])
+        assert !reopened.state.loaded.any({ loaded => loaded.meta.id == ids[2] })
+        // The transcript went to the folder that holds the source, not the class its file named.
+        assert data().read_source(ids[0], video.id)?.is_none()
+        let .Some(saved) = data().read_source(ids[2], video.id)? else { assert false; return }
+        assert saved.meta.class_id == ids[2]
+    }
+}
+
+/// One of each class write of loaded class `d`, as `update` queues them, with a source write whose
+/// doc names another class and a source removal with an id no folder can have.
+priv fn g1_class_writes(d: ClassData) -> Vec<IoRequest> {
+    let id = d.meta.id.clone()
+    let doc = d.materials[0].doc.clone()
+    let stray = doc.clone()
+    stray.meta.class_id = "class_elsewhere"
+    [
+        .WriteClass(d.meta.clone()),
+        .WriteState { class_id: id.clone(), file: d.state.file(.Sources) },
+        .Exports(.Write { class_id: id.clone(), set: mint.store.class_exports(d.meta, d.state) }),
+        .Exports(.SaveNotes { class_id: id.clone(), file: d.state.file(.Notes), write: 0 }),
+        .Imports(.WriteSource { class_id: id.clone(), doc, content: "Text." }),
+        .Imports(.WriteSource { class_id: id.clone(), doc: stray, content: "Text." }),
+        .Imports(.RemoveSource { class_id: id.clone(), source_id: d.state.sources[1].id.clone() }),
+        .Imports(.RemoveSource { class_id: id.clone(), source_id: "../outside" }),
+    ]
+}
+
+test "every class write is answered once, for the class it counted, however it ends" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    let seen: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move seen)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let driver = imports_open_class_driver()
+        let d = class_of(driver)
+        let id = d.meta.id.clone()
+        // Written, failed on disk, and refused because the class is gone.
+        for outcome in 0..3 {
+            if outcome == 2 {
+                data().delete_class(id)?
+            }
+            let failures: u64 = 0
+            for request in g1_class_writes(d) {
+                assert class_write_target(request) == .Some(id.clone())
+                let answer = if outcome == 1 {
+                    provide { mint.store.S5FaultFs("open", 1, std.sync.Atomic.new(0u64), seen) } { run_io(data(), request) }
+                } else {
+                    run_io(data(), request)
+                }
+                let .Some((answered, failed)) = class_write_answer(answer) else {
+                    assert false
+                    return
+                }
+                assert answered == id
+                if failed {
+                    failures += 1
+                }
+            }
+            // The stray source and the bad id fail every time. The disk failure fails every
+            // other write but removing a source already gone; a gone class fails every write but
+            // the exports and the removals, which have nothing left to do.
+            assert failures == [2u64, 7u64, 5u64][outcome]
+        }
+        assert data().read_source("class_elsewhere", d.materials[0].doc.meta.id)?.is_none()
+    }
+}
+
+test "a class's write count returns to zero along every write path" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    let seen: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move seen)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        imports_unknown_is_404()
+        imports_answer_text(IMPORTS_YT_PLAYER, "application/json", "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"title\":\"Lecture\",\"author\":\"\"}}")
+        let driver = imports_open_class_driver()
+        let id = class_of(driver).meta.id.clone()
+        driver.send(.Send("I want to understand eigenvectors for my graphics course."))
+        s5_settle(mut driver)
+        assert driver.state.class_writes_pending(id) == 0
+        let thread = class_of(driver).state.threads[0].id.clone()
+        provide { mint.store.S5FaultFs("write_all", 1, std.sync.Atomic.new(0u64), seen) } {
+            driver.send(.Notes(.FromThread(thread.clone())))
+        }
+        assert driver.state.toasts.any({ toast => toast.text.contains("could not write your notes") })
+        assert driver.state.class_writes_pending(id) == 0
+        driver.send(.Imports(.AddLinks(["https://youtu.be/aaaaaaaaaaa"])))
+        s5_settle(mut driver)
+        assert driver.state.class_writes_pending(id) == 0
+        // A video whose stored doc named another class when it was read.
+        let i = driver.state.open_class_index() ?? 0
+        let last = driver.state.loaded[i].materials.len() - 1
+        let video = driver.state.loaded[i].materials[last].doc.meta.id.clone()
+        driver.state.loaded[i].materials[last].doc.meta.class_id = "class_elsewhere"
+        driver.send(.Imports(.SetTranscript { source_id: video.clone(), text: "0:00 A transcript." }))
+        assert driver.state.class_writes_pending(id) == 0
+        provide { mint.store.S5FaultFs("write_all", 1, std.sync.Atomic.new(0u64), seen) } {
+            driver.send(.DeleteChat(thread.clone()))
+        }
+        assert driver.state.class_writes_pending(id) == 0
+        driver.send(.Imports(.RemoveSource(video.clone())))
+        s5_settle(mut driver)
+        assert driver.state.class_writes_pending(id) == 0
+        // Writes still queued when the class is deleted are refused, and settle nothing twice.
+        send_now(mut driver.state, .Send("One more question about eigenvalues."))
+        assert driver.state.class_writes_pending(id) > 0
+        send_now(mut driver.state, .DeleteClass(id.clone()))
+        driver.send(.FlushPrefs)
+        assert driver.state.class_writes_pending(id) == 0
+        assert !driver.state.loaded.any({ c => c.meta.id == id })
+    }
+}
