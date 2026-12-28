@@ -299,6 +299,7 @@ pub fn text_reader(s: Screen, f: Frame, doc: mint.model.SourceDoc, mut v: ui.Vie
     let width = std.num.max(120.0, inner - 112.0)
     let now = s.app.now.ns
     let flash: Option<Flash> = if s.reader.flash is .Some(fl) && fl.source_id == doc.meta.id && fl.page == 0 { .Some(fl.clone()) } else { .None }
+    let marks = marks_of_source(s, l, doc.meta.id)
     v.scroll("reader", ui.Box { h: .Fill, pad: ui.Insets { top: 26.0, bottom: 120.0, left: side + 48.0, right: side + 64.0 } }) { mut v =>
         v.col("doc", ui.Box { w: .Fixed(width), gap: 0.0 }) { mut v =>
             // `.reader-title` and the list marker grow with the Text size, as the reading text does.
@@ -321,7 +322,7 @@ pub fn text_reader(s: Screen, f: Frame, doc: mint.model.SourceDoc, mut v: ui.Vie
                     section_label(f, doc.meta, sec, mut v)
                     for b in sec.blocks {
                         let lit: Option<Flash> = if flash is .Some(fl) && fl.block_id == b.id { .Some(fl.clone()) } else { .None }
-                        reader_block(s, f, doc.meta, b, width, lit, now, mut v)
+                        reader_block(s, f, doc.meta, b, marks, width, lit, now, mut v)
                     }
                 }
             }
@@ -349,7 +350,7 @@ priv fn section_label(f: Frame, m: mint.model.SourceMeta, sec: mint.model.Source
     }
 }
 
-priv fn reader_block(s: Screen, f: Frame, m: mint.model.SourceMeta, b: mint.model.SourceBlock, width: f32, lit: Option<Flash>, now: i64, mut v: ui.View<Msg>) {
+priv fn reader_block(s: Screen, f: Frame, m: mint.model.SourceMeta, b: mint.model.SourceBlock, marks: MarksOfSource, width: f32, lit: Option<Flash>, now: i64, mut v: ui.View<Msg>) {
     let l = f.look
     let block_lit = lit is .Some(fl) && now < fl.block_until
     let bg: Option<ui.Color> = if block_lit { .Some(l.highlight_strong) } else { .None }
@@ -368,7 +369,7 @@ priv fn reader_block(s: Screen, f: Frame, m: mint.model.SourceMeta, b: mint.mode
         o.color = .Some(l.fg_2)
     }
     let source = source_markdown(b)
-    o.marks = block_marks(s, l, m.id, b)
+    o.marks = marks_in_block(marks, b, source)
     // The block's pins sit over it, out in the gutter to its right.
     v.stack(b.id, ui.Box { w: .Fill }) { mut v =>
         match b.kind {
@@ -400,7 +401,7 @@ priv fn reader_block(s: Screen, f: Frame, m: mint.model.SourceMeta, b: mint.mode
                 let _ = rich_text_in(mut v, "text", source, f, o)
             },
         }
-        reader_pins(s, f, m.id, b.id, width, mut v)
+        marks_gutter(f, marks_pins_in_block(marks, b.id), width, mut v)
     }
 }
 
@@ -497,14 +498,21 @@ pub fn reader_block_rect(scene: ui.Scene<Msg>, page: ui.Id, section_id: str, blo
     scene.rect_of(page.child("body").child("reader").child("doc").child(section_id).child(block_id))
 }
 
-/// The source the Sources page shows now, and whether as pages.
-priv fn shown_now(s: Screen) -> Option<(mint.model.SourceDoc, bool)> {
+/// The source the Sources page shows now, and whether as pages. Lent from `s`: this runs several
+/// times a turn, and a copy of the class or of a long source costs milliseconds.
+priv fn shown_now(s: Screen) -> Option<(view mint.model.SourceDoc, bool)> {
+    let (ci, i, pages) = reader_shown_at(s)?
+    .Some((s.app.loaded[ci].materials[i].doc, pages))
+}
+
+/// Where the source the Sources page shows now is (the open class's index in `loaded`, the
+/// material's index in it), and whether it shows as pages.
+priv fn reader_shown_at(s: Screen) -> Option<(u64, u64, bool)> {
     let ci = s.app.open_class_index()?
-    let d = s.app.loaded[ci].clone()
+    let d = s.app.loaded[ci]
     let i = mint.app.shown_source(s.app, d)?
-    let doc = d.materials[i].doc.clone()
-    let pages = doc.meta.kind == .Pdf && !s.app.reader.as_text.contains(doc.meta.id)
-    .Some((doc, pages))
+    let m = d.materials[i].doc.meta
+    .Some((ci, i, m.kind == .Pdf && !s.app.reader.as_text.contains(m.id)))
 }
 
 /// The reader's work after a frame of the window whose scene is `scene`: opening the PDF, the
@@ -516,9 +524,11 @@ pub fn reader_turn(mut scene: ui.Scene<Msg>, mut s: Screen) -> ReaderTurn needs 
         s.reader.flash = .None
         out.redraw = true
     }
-    let .Some((doc, pages)) = shown_now(s) else {
+    let .Some((ci, di, pages)) = reader_shown_at(s) else {
         return out
     }
+    // A view of the source alone, so the reader's state beside it stays writable.
+    let doc = s.app.loaded[ci].materials[di].doc
     if pages {
         pdf_open_turn(mut s, doc, mut out)
     }
@@ -648,7 +658,7 @@ priv fn shown_video(s: Screen) -> Option<(str, str)> {
     if pages || !is_video(doc.meta) {
         return .None
     }
-    .Some((doc.meta.video_id ?? "", doc.meta.title.clone()))
+    .Some((doc.meta.video_id.clone() ?? "", doc.meta.title.clone()))
 }
 
 /// The player's work for the window whose host handle is `handle` and whose last frame is `scene`.

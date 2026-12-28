@@ -267,3 +267,97 @@ test "the video reader draws its player frame at the top of the column" {
         assert dark.to_f32() > inner.w * inner.h * 0.95
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// A long source in the class
+// ---------------------------------------------------------------------------------------------
+
+priv const LONG_ID: str = "long-1"
+priv const LONG_PARTS: u64 = 30
+priv const LONG_BLOCKS: u64 = 50
+
+/// A book of 30 parts of 50 paragraphs each (1,500 blocks), of uneven lengths so their heights
+/// differ from any guess.
+priv fn long_doc(class_id: str) -> mint.model.SourceDoc {
+    let sections: Vec<mint.model.SourceSection> = []
+    let n: u64 = 0
+    for p in 0..LONG_PARTS {
+        let blocks: Vec<mint.model.SourceBlock> = []
+        for i in 0..LONG_BLOCKS {
+            let text = "Paragraph ${p * LONG_BLOCKS + i} of part $p."
+            for _ in 0..((p * 7 + i * 3) % 11) {
+                text.push(" Each eigenvalue scales its eigenvector along one direction of the space.")
+            }
+            blocks.push(mint.model.SourceBlock { id: "p${p}b$i", kind: .Paragraph, text, level: .None, t: .None })
+            n += 1
+        }
+        sections.push(mint.model.SourceSection { id: "p$p", label: "Part $p", title: .None, t: .None, blocks })
+    }
+    let meta = mint.model.SourceMeta {
+        id: LONG_ID,
+        class_id: class_id.clone(),
+        kind: .Markdown,
+        title: "A long book on eigenvectors",
+        origin: .User,
+        url: .None,
+        domain: .None,
+        author: .None,
+        video_id: .None,
+        why: .None,
+        added_at: NOW,
+        word_count: n * 40,
+        section_count: LONG_PARTS,
+        original_file: .None,
+    }
+    mint.model.SourceDoc { meta, sections }
+}
+
+/// The Sources rig with the long book added to the open class and shown, in a window 600 points
+/// high, with the place `saved` remembered for it.
+priv fn long_rig(saved: Option<mint.model.ReadingPosition>) -> Rig needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } fails { std.sys.IoError } {
+    let r = sources_rig()?
+    r.scene = ui.Scene.open<Msg>(16384, 1440.0, 600.0)
+    let ci = r.screen.app.open_class_index() ?? 0
+    let doc = long_doc(r.screen.app.loaded[ci].meta.id)
+    r.screen.app.loaded[ci].materials.push(mint.jobs.Material { doc, content: "" })
+    if saved is .Some(p) {
+        r.screen.app.prefs.reading_positions.insert("$LONG_ID", p.clone())
+    }
+    app(mut r, .Reader(.Focus { source_id: LONG_ID, section: .None, quote: .None }))
+    r
+}
+
+/// The heap bytes one frame of the main window and the reader's, marks' and course's turns after
+/// it allocate.
+priv fn long_frame_bytes(mut r: Rig) -> u64 needs { PdfPagesSys } {
+    let before = std.perf.heap_bytes()
+    redraw(mut r)
+    let _ = reader_turn(mut r.scene, mut r.screen)
+    let _ = marks_turn(mut r.scene, mut r.screen)
+    let _ = course_scroll_turn(mut r.scene, mut r.screen)
+    std.perf.heap_bytes() - before
+}
+
+test "drawing a frame and the reader's turns do not copy the class's sources" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = long_rig(.None)?
+        // A short source shows; the long one only sits in the class.
+        let md = sources_meta(r, .Markdown)
+        app(mut r, .Reader(.Focus { source_id: md.id.clone(), section: .None, quote: .None }))
+        sources_turns(mut r)
+        let held: u64 = 0
+        for sec in long_doc("").sections {
+            for b in sec.blocks {
+                held += b.text.len()
+            }
+        }
+        assert held > 500_000
+        let with_long = long_frame_bytes(mut r)
+        let ci = r.screen.app.open_class_index() ?? 0
+        let _ = try r.screen.app.loaded[ci].materials.pop()
+        sources_turns(mut r)
+        let without = long_frame_bytes(mut r)
+        // A copy of the class would copy the long book's text, so a frame would grow with it.
+        assert with_long < without + held / 4
+    }
+}
