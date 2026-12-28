@@ -149,3 +149,281 @@ test "the + and − buttons zoom around the middle of the view" {
         assert std.f32.abs((mid2 - zoomed[i].top) / zoomed[i].h - share) < 0.01
     }
 }
+
+/// The shim's background counts: pages rendered and PDFs opened off the asking thread, and results
+/// that poked the loop.
+priv fn pdfmem_stats() -> Vec<u64> needs { PdfPagesSys } {
+    provide { std.mem.Arena } {
+        let out: [u64] = std.slice.new<u64>(3, 0u64)
+        let _ = PdfPagesSys.stats(mut out)
+        [out[0], out[1], out[2]]
+    }
+}
+
+/// Whether `rgba` has a pixel that is not white paper.
+priv fn pdfmem_inked(rgba: [u8]) -> bool {
+    let i: u64 = 0
+    while i + 3 < rgba.len() {
+        if rgba[i] < 200 {
+            return true
+        }
+        i += 4
+    }
+    false
+}
+
+test "a PDF opened from its file opens and renders on another thread, and each result pokes the loop" {
+    provide { std.sys.SystemFs, PdfPagesSys, std.mem.Arena } {
+        let path = std.sys.Fs.resolve("sources/testdata/eigen.pdf")?
+        let before = pdfmem_stats()
+        let doc = open_pdf_file("x", path, PDFMEM_BACKGROUND)
+        assert doc.handle != 0
+        assert doc.error.is_none()
+        assert PdfPagesSys.settle(doc.handle) == 1
+        let .Some(open) = pdfmem_finish(doc) else {
+            assert false
+            return
+        }
+        assert open.sizes.len() == 2
+        assert open.sizes[0].0 > 100.0
+        let rgba: [u8] = std.slice.new<u8>(100 * 130 * 4, 0u8)
+        // Nothing renders until it is asked for, and the loop does not wait for it.
+        assert PdfPagesSys.take(open.handle, 0, 100, 130, 0, mut rgba) == -5
+        assert PdfPagesSys.request(open.handle, 0, 100, 130, 0) == 0
+        assert PdfPagesSys.request(open.handle, 0, 100, 130, 0) <= 1
+        assert PdfPagesSys.settle(open.handle) == 1
+        assert PdfPagesSys.request(open.handle, 0, 100, 130, 0) == 1
+        assert PdfPagesSys.take(open.handle, 0, 100, 130, 0, mut rgba) == 0
+        assert pdfmem_inked(rgba)
+        // Taken once: the next ask renders it again.
+        assert PdfPagesSys.request(open.handle, 0, 100, 130, 0) == 0
+        assert PdfPagesSys.settle(open.handle) == 1
+        let after = pdfmem_stats()
+        assert after[0] >= before[0] + 2
+        assert after[1] >= before[1] + 1
+        assert after[2] >= before[2] + 3
+        assert PdfPagesSys.close(open.handle) == 1
+        assert PdfPagesSys.count(open.handle) == -3
+    }
+}
+
+test "renders asked for pages gone far, or at another size, are dropped" {
+    provide { std.sys.SystemFs, PdfPagesSys, std.mem.Arena } {
+        let path = std.sys.Fs.resolve("sources/testdata/eigen.pdf")?
+        let doc = open_pdf_file("x", path, PDFMEM_BACKGROUND)
+        assert PdfPagesSys.settle(doc.handle) == 1
+        let .Some(open) = pdfmem_finish(doc) else {
+            assert false
+            return
+        }
+        let h = open.handle
+        assert PdfPagesSys.request(h, 1, 100, 130, 0) == 0
+        assert PdfPagesSys.cancel_outside(h, 0, 0) == 1
+        // Dropped, finished or not: asked again, it renders anew.
+        assert PdfPagesSys.request(h, 1, 100, 130, 0) == 0
+        assert PdfPagesSys.settle(h) == 1
+        assert PdfPagesSys.request(h, 1, 100, 130, 0) == 1
+        assert PdfPagesSys.cancel_outside(h, 0, 1) == 0
+        // Another size, or the other shade, replaces the render asked before.
+        assert PdfPagesSys.request(h, 1, 120, 156, 0) == 0
+        let small: [u8] = std.slice.new<u8>(100 * 130 * 4, 0u8)
+        assert PdfPagesSys.take(h, 1, 100, 130, 0, mut small) == -5
+        assert PdfPagesSys.request(h, 1, 120, 156, 1) == 0
+        assert PdfPagesSys.settle(h) == 1
+        let big: [u8] = std.slice.new<u8>(120 * 156 * 4, 0u8)
+        assert PdfPagesSys.take(h, 1, 120, 156, 0, mut big) == -5
+        assert PdfPagesSys.take(h, 1, 120, 156, 1, mut big) == 0
+        // A closed PDF drops what it had asked for.
+        assert PdfPagesSys.request(h, 0, 100, 130, 0) == 0
+        assert PdfPagesSys.close(h) == 1
+        assert PdfPagesSys.request(h, 0, 100, 130, 0) == -3
+    }
+}
+
+/// `zoom_frames` with the page images taken as the window loop takes them.
+priv fn pdfmem_frames(mut r: ui.app.Runner<ShotWin, Msg>, mut s: Screen, n: u64) needs { ui.WindowHost, PdfPagesSys } {
+    for _ in 0..n {
+        let _ = r.next(mut s, shot_shell, { _w, st, mut v => draw(st, mut v) }, update)
+        let msgs: Vec<Msg> = []
+        if r.find_slot(ShotWin.Main) is .Some(ix) {
+            let leased = r.take_slot(ix)
+            if move leased is .Some(lw) {
+                let t = reader_turn(mut lw.session.scene, mut s)
+                let _ = pdf_images(mut lw.sh, mut s, t.here)
+                msgs = t.msgs
+                r.restore_slot(ix, move lw)
+            }
+        }
+        for m in move msgs {
+            let _ = r.send(mut s, ShotWin.Main, move m, update)
+        }
+        s.app.outbox = []
+        r.invalidate(ShotWin.Main)
+    }
+}
+
+test "a PDF opening in the background shows the spinner, then its pages, whose images come later" {
+    let path = provide { std.sys.SystemFs } { std.sys.Fs.resolve("sources/testdata/eigen.pdf")? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost, PdfPagesSys } {
+        let rig = sources_rig()?
+        let pdf = sources_doc(rig, .Pdf)
+        app(mut rig, .Reader(.Focus { source_id: pdf.meta.id.clone(), section: .None, quote: .None }))
+        sources_turns(mut rig)
+        let .Some(shown) = rig.screen.reader.doc.clone() else {
+            assert false
+            return
+        }
+        // The same PDF again, this time from its file in the background, as the window loop opens it.
+        assert PdfPagesSys.close(shown.handle) == 1
+        rig.screen.reader.doc = .None
+        let opening = open_pdf_file(pdf.meta.id, path, PDFMEM_BACKGROUND)
+        rig.screen.reader.opening = .Some(opening.clone())
+        let r = ui.app.Runner.open_headless<ShotWin, Msg>(.Scale1x)
+        r.set_idle_wait_ms(0)
+        let spinner = id_of(sources_path(["body", "loading", "spinner"]))
+        let shows_spinner = false
+        pdfmem_frames(mut r, mut rig.screen, 1)
+        // A small PDF may open before the first frame looks; until it does, the spinner shows.
+        if rig.screen.reader.doc.is_none() {
+            assert rig.screen.reader.opening.is_some()
+            if zoom_place(mut r, spinner) is .Some(_) {
+                shows_spinner = true
+            }
+        }
+        assert PdfPagesSys.settle(opening.handle) == 1
+        pdfmem_frames(mut r, mut rig.screen, 2)
+        let .Some(open) = rig.screen.reader.doc.clone() else {
+            assert false
+            return
+        }
+        assert open.handle == opening.handle
+        assert open.sizes == shown.sizes
+        assert rig.screen.reader.opening.is_none()
+        // The images were asked for; they come once rendered, on the turns after.
+        assert PdfPagesSys.settle(open.handle) == 1
+        pdfmem_frames(mut r, mut rig.screen, 2)
+        assert rig.screen.reader.images.len() == 2
+        assert shows_spinner || rig.screen.reader.doc.is_some()
+        r.close()
+    }
+}
+
+/// A PDF of `pages` Letter pages, each with its number, with a correct cross-reference table.
+priv fn pdfmem_book(pages: u64) -> Vec<u8> {
+    let out = "%PDF-1.4\n"
+    let offsets: Vec<u64> = []
+    let kids = ""
+    for i in 0..pages {
+        std.text.push(mut kids, "${4 + 2 * i} 0 R ")
+    }
+    let objects: Vec<str> = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [$kids] /Count $pages >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
+    for i in 0..pages {
+        let stream = "BT /F1 48 Tf 72 600 Td (Page ${i + 1}) Tj ET"
+        objects.push("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents ${5 + 2 * i} 0 R >>")
+        objects.push("<< /Length ${stream.len()} >>\nstream\n$stream\nendstream")
+    }
+    for k in 0..objects.len() {
+        offsets.push(out.len())
+        std.text.push(mut out, "${k + 1} 0 obj\n${objects[k]}\nendobj\n")
+    }
+    let xref = out.len()
+    std.text.push(mut out, "xref\n0 ${objects.len() + 1}\n0000000000 65535 f \n")
+    for at in offsets {
+        let digits = "$at"
+        let pad = ""
+        for _ in digits.len()..10 {
+            std.text.push(mut pad, "0")
+        }
+        std.text.push(mut out, "$pad$digits 00000 n \n")
+    }
+    std.text.push(mut out, "trailer\n<< /Size ${objects.len() + 1} /Root 1 0 R >>\nstartxref\n$xref\n%%EOF\n")
+    std.bytes.of_str(out)
+}
+
+/// Scrolls `book`, shown as the open PDF, 200 frames at 60 points a frame (3,600 points a second at
+/// 60 frames a second); returns how far it went and how many times a frame drew a page in view
+/// without its image. A PDF that renders in the background is given each frame's time to render.
+priv fn pdfmem_scroll(mut rig: Rig, book: PdfDoc) -> (f32, u64) needs { ui.WindowHost, PdfPagesSys } {
+    let handle = book.handle
+    rig.screen.reader.doc = .Some(book.clone())
+    rig.screen.reader.images = []
+    rig.screen.reader.images_window = 0
+    let r = ui.app.Runner.open_headless<ShotWin, Msg>(.Scale1x)
+    r.set_idle_wait_ms(0)
+    pdfmem_frames(mut r, mut rig.screen, 3)
+    let .Some((view, _)) = zoom_place(mut r, id_of(sources_path(["body", "pdf", "pages"]))) else {
+        r.close()
+        return (0.0, 1)
+    }
+    zoom_post(mut r, ui.engine.EV_MOVE, 0, zoom_sixteenths(view.x + view.w / 2.0), zoom_sixteenths(view.y + view.h / 2.0))
+    let _ = PdfPagesSys.settle(handle)
+    pdfmem_frames(mut r, mut rig.screen, 2)
+    let start = rig.screen.reader.at
+    let blank: u64 = 0
+    for _ in 0..200 {
+        zoom_post(mut r, ui.engine.EV_SCROLL, 0, 0, -16 * 60)
+        let _ = r.next(mut rig.screen, shot_shell, { _w, st, mut v => draw(st, mut v) }, update)
+        if r.find_slot(ShotWin.Main) is .Some(ix) {
+            let leased = r.take_slot(ix)
+            if move leased is .Some(lw) {
+                let _ = reader_turn(mut lw.session.scene, mut rig.screen)
+                // What this frame drew: the pages in view with the images of the turn before.
+                let boxes = current_boxes(rig.screen, rig.screen.reader.col_w)
+                let (top, bottom) = (rig.screen.reader.at, rig.screen.reader.at + rig.screen.reader.view_h)
+                for i in 0..boxes.len() {
+                    if boxes[i].top + boxes[i].h > top && boxes[i].top < bottom && !rig.screen.reader.images.any({ img => img.page == i }) {
+                        blank += 1
+                    }
+                }
+                let _ = pdf_images(mut lw.sh, mut rig.screen, true)
+                r.restore_slot(ix, move lw)
+            }
+        }
+        let _ = PdfPagesSys.settle(handle)
+        rig.screen.app.outbox = []
+        r.invalidate(ShotWin.Main)
+    }
+    r.close()
+    (rig.screen.reader.at - start, blank)
+}
+
+test "scrolling a long PDF quickly never shows a page in view without its image" {
+    let book = pdfmem_book(40)
+    let path = provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let p = "${std.sys.temp_dir()}/mint-pdfmem-scroll-test.pdf"
+        std.sys.Fs.write(p, book)?
+        std.sys.Fs.resolve(p)?
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost, PdfPagesSys } {
+        let rig = sources_rig()?
+        let pdf = sources_doc(rig, .Pdf)
+        app(mut rig, .Reader(.Focus { source_id: pdf.meta.id.clone(), section: .None, quote: .None }))
+        sources_turns(mut rig)
+        let .Some(shown) = rig.screen.reader.doc.clone() else {
+            assert false
+            return
+        }
+        assert PdfPagesSys.close(shown.handle) == 1
+        // Rendered as asked, a turn's share at a time.
+        let here = open_pdf(pdf.meta.id, book.view_of())
+        assert here.sizes.len() == 40
+        let (went, blank) = pdfmem_scroll(mut rig, here)
+        assert went > 6000.0
+        assert blank == 0
+        assert PdfPagesSys.close(here.handle) == 1
+        // Rendered in the background and taken on the turns after.
+        let opening = open_pdf_file(pdf.meta.id, path, PDFMEM_BACKGROUND)
+        assert PdfPagesSys.settle(opening.handle) == 1
+        let .Some(away) = pdfmem_finish(opening) else {
+            assert false
+            return
+        }
+        let (went_away, blank_away) = pdfmem_scroll(mut rig, away)
+        assert went_away > 6000.0
+        assert blank_away == 0
+        assert PdfPagesSys.close(away.handle) == 1
+    }
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.remove(path)?
+    }
+}

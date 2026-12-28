@@ -1,7 +1,7 @@
 namespace mint.app
 
-// The reader: which source the Sources tab shows and where it jumps, reading positions, the
-// original file a PDF's pages are drawn from, and pasted transcripts. Owned by U6.
+// The reader: which source the Sources tab shows and where it jumps, reading positions, where the
+// original file a PDF's pages are drawn from is, and pasted transcripts. Owned by U6.
 
 @derive(std.Eq)
 pub enum ReaderMsg {
@@ -13,9 +13,9 @@ pub enum ReaderMsg {
     Focus { source_id: str, section: Option<str>, quote: Option<str> },
     /// The reader made jump `seq`; it is not made again.
     JumpDone(u64),
-    /// Reads a source's original file of the open class, for the page view.
+    /// Finds a source's original file of the open class, for the page view.
     LoadOriginal(str),
-    OriginalLoaded { source_id: str, bytes: Vec<u8> },
+    OriginalLoaded { source_id: str, data: OriginalData },
     /// The source has no original file: it shows as text.
     OriginalMissing(str),
     OriginalFailed { source_id: str, message: str },
@@ -30,11 +30,20 @@ pub enum ReaderMsg {
     SaveTranscript { source_id: str, text: str },
 }
 
-/// A source's original file as read.
+/// Where the page view opens a source's original from.
 @derive(std.Eq, Show)
-pub struct OriginalBytes {
+pub enum OriginalData {
+    /// The file on disk, which PDFKit reads as it needs: its bytes are never held here.
+    File(str),
+    /// The bytes, only from a file system with no files of its own (the in-memory one of tests).
+    Bytes(Vec<u8>),
+}
+
+/// A source's original file, found.
+@derive(std.Eq, Show)
+pub struct Original {
     pub source_id: str,
-    pub bytes: Vec<u8>,
+    pub data: OriginalData,
 }
 
 /// Why a source's pages cannot be shown.
@@ -55,9 +64,9 @@ pub struct Jump {
 
 @derive(std.Eq, Show)
 pub struct ReaderState {
-    /// The original read last.
-    pub original: Option<OriginalBytes> = .None,
-    /// The source whose original is being read.
+    /// The original found last.
+    pub original: Option<Original> = .None,
+    /// The source whose original is being found.
     pub loading: Option<str> = .None,
     pub failed: Option<OriginalFailure> = .None,
     /// PDFs shown as text: picked by the learner, or with no original to draw.
@@ -100,9 +109,9 @@ priv fn update_reader(mut s: State, move m: ReaderMsg) {
             s.reader.failed = .None
             s.outbox.push(.Io(.Reader(.Original { class_id, source_id })))
         },
-        .OriginalLoaded { source_id, bytes } => {
+        .OriginalLoaded { source_id, data } => {
             s.reader.loading = .None
-            s.reader.original = .Some(OriginalBytes { source_id, bytes })
+            s.reader.original = .Some(Original { source_id, data })
         },
         .OriginalMissing(source_id) => {
             s.reader.loading = .None
@@ -231,8 +240,12 @@ priv fn run_reader_io(dir: mint.store.DataDir, request: ReaderIo) -> Msg needs {
     match request {
         .Original { class_id, source_id } => {
             try {
-                match dir.read_original(class_id, source_id)? {
-                    .Some(bytes) => .Reader(.OriginalLoaded { source_id: source_id.clone(), bytes }),
+                let found: Option<OriginalData> = match dir.original_path(class_id, source_id)? {
+                    .Some(path) => original_data(path)?,
+                    .None => .None,
+                }
+                match found {
+                    .Some(data) => .Reader(.OriginalLoaded { source_id: source_id.clone(), data }),
                     .None => .Reader(.OriginalMissing(source_id.clone())),
                 }
             } catch {
@@ -242,5 +255,22 @@ priv fn run_reader_io(dir: mint.store.DataDir, request: ReaderIo) -> Msg needs {
                 mint.store.Error.NoHome => .Reader(.OriginalFailed { source_id: source_id.clone(), message: "there is no home folder to keep data in" }),
             }
         },
+    }
+}
+
+/// How the page view opens the original at `path`: from the file when the file system has real
+/// files, so the PDF's bytes stay on disk; else from its bytes. `None` when it went just now.
+priv fn original_data(path: str) -> Option<OriginalData> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        let native = std.sys.Fs.native_fd(fd).is_some()
+        std.sys.Fs.close(move fd)?
+        if native {
+            return .Some(.File(std.sys.Fs.resolve(path)?))
+        }
+        .Some(.Bytes(std.sys.Fs.read(path)?))
+    } catch {
+        std.sys.IoError { kind, .. } if kind == .NotFound => .None,
+        e => fail e,
     }
 }

@@ -25,6 +25,12 @@ int32_t mint_wake_open(void) {
     return 1;
 }
 
+// 1 once the pokes are on. Work that would finish on another thread (`pdfview_darwin.m`) runs
+// there only when a poke can bring its result back to the loop.
+int32_t mint_wake_enabled(void) {
+    return atomic_load(&g_enabled);
+}
+
 // Wakes the loop. 1 when a wake is on its way, 0 while the pokes are off.
 int32_t mint_wake_poke(void) {
     if (atomic_load(&g_enabled) == 0) return 0;
