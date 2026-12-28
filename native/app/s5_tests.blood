@@ -1,0 +1,30 @@
+namespace mint.app
+
+// Package S5: classes load without their sources' `content.md`, and closed classes leave memory.
+
+test "opening a class reads each source's doc.json and never its content.md" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    let seen: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move seen)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        d.send(.NewCourseFromFolder([FOLDER]))
+        let id = d.state.classes[0].id.clone()
+        let loaded = provide { mint.store.S5FaultFs("", 0, std.sync.Atomic.new(0u64), seen) } { run_io(data(), .LoadClass(id.clone())) }
+        let .ClassLoaded { materials, .. } = loaded else {
+            assert false
+            return
+        }
+        assert materials.len() == 2
+        for m in materials {
+            assert m.content.is_empty()
+            // What a job reads is what the import wrote to content.md.
+            assert d.dir.read_source_content(id, m.doc.meta.id)? == .Some(m.content_text())
+        }
+    }
+    let reads = mint.store.s5_seen(seen)
+    assert reads.filter({ r => r.ends_with("/doc.json") }).len() == 2
+    assert !reads.any({ r => r.ends_with("/content.md") })
+}
