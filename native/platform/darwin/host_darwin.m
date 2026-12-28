@@ -1,5 +1,6 @@
 // The native view host: see host_darwin.h. Runs on the main thread, like the window it serves.
 #import "host_darwin.h"
+#import <QuartzCore/CAMetalLayer.h>
 
 // The shell's own view class and the handle property it carries. Both are private to pkg/ui, so the
 // toolchain is pinned and `platform/host_tests.blood` checks them against the real class.
@@ -140,6 +141,21 @@ uint32_t mint_host_front(uint64_t handle) {
         if (!w) return 0;
         [w makeKeyAndOrderFront:nil];
         return 1;
+    }
+}
+
+// Caps how many drawables the window's layer keeps at `most` and returns the cap it has then; 0 when
+// no window has `handle` or its view draws into no Metal layer. pkg/ui asks for three, and once two
+// quick frames make CoreAnimation allocate a third full-window drawable (20 MB at 2x) it keeps it
+// for good. Two is what the window needs: it presents at most one frame while showing another.
+uint32_t mint_host_cap_drawables(uint64_t handle, uint32_t most) {
+    @autoreleasepool {
+        CALayer *layer = metal_view(handle).layer;
+        Class metal = NSClassFromString(@"CAMetalLayer");
+        if (!layer || !metal || ![layer isKindOfClass:metal]) return 0;
+        CAMetalLayer *ml = (CAMetalLayer *)layer;
+        if (most >= 2 && ml.maximumDrawableCount > most) ml.maximumDrawableCount = most;
+        return (uint32_t)ml.maximumDrawableCount;
     }
 }
 

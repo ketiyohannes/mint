@@ -1,0 +1,84 @@
+namespace mint.ui
+
+// The guide pages, the lesson window and the selection bar read the open class in place: none of
+// them copies it, so drawing them costs the same with a long book in the class as without it.
+
+/// What `s1_draw_bytes` draws on its own.
+@derive(Copy, Eq)
+priv enum S1Page {
+    Lessons,
+    Study,
+    Contents,
+    LessonWindow,
+}
+
+priv fn s1_draw_page(page: S1Page, s: Screen, mut v: ui.View<Msg>) {
+    if page == .LessonWindow {
+        lesson_window(s, mut v)
+        return
+    }
+    let f = frame_of(s)
+    match page {
+        .Lessons => lessons_page(s, f, mut v),
+        .Study => study_tab(s, f, mut v),
+        .Contents => contents_page(s, f, mut v),
+        .LessonWindow => {},
+    }
+}
+
+/// The heap bytes one frame of `page`, drawn on its own into a fresh scene, allocates.
+priv fn s1_draw_bytes(r: Rig, page: S1Page) -> u64 {
+    let scene = ui.Scene.open<Msg>(16384, 1440.0, 900.0)
+    let sh = ui.FakeShell {}
+    let before = std.perf.heap_bytes()
+    let _ = scene.step_with(r.screen, mut sh, ui.OutlineText {}, { s, mut v => s1_draw_page(page, s, mut v) })
+    std.perf.heap_bytes() - before
+}
+
+/// The bytes of the long book's text: what a copy of the class would copy along with it.
+priv fn s1_long_text() -> u64 {
+    let held: u64 = 0
+    for sec in long_doc("").sections {
+        for b in sec.blocks {
+            held += b.text.len()
+        }
+    }
+    held
+}
+
+test "the guide pages and the lesson window draw without copying the class" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = long_rig(.None)?
+        let held = s1_long_text()
+        assert held > 500_000
+        let pages = [S1Page.Lessons, S1Page.Study, S1Page.Contents, S1Page.LessonWindow]
+        let with_long: Vec<u64> = []
+        for p in pages {
+            with_long.push(s1_draw_bytes(r, p))
+        }
+        let ci = r.screen.app.open_class_index() ?? 0
+        let _ = try r.screen.app.loaded[ci].materials.pop()
+        for k in 0..pages.len() {
+            let without = s1_draw_bytes(r, pages[k])
+            // A copy of the class would copy the long book's text, so the frame would grow with it.
+            assert with_long[k] < without + held / 4
+        }
+    }
+}
+
+test "the selection bar reads a passage of the shown source without copying it" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = long_rig(.None)?
+        sources_turns(mut r)
+        r.screen.text.selection = .Some(mint.model.TextRange { block_id: "p0b0", start: 0, end: 9 })
+        let before = std.perf.heap_bytes()
+        let kind = bar_kind(r.screen)
+        let bytes = std.perf.heap_bytes() - before
+        let .Some(BarKind.Source(.Source { source_id, .. })) = kind else {
+            assert false
+            return
+        }
+        assert source_id == LONG_ID
+        assert bytes < s1_long_text() / 4
+    }
+}
