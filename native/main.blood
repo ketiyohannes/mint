@@ -23,7 +23,8 @@ priv const NO_WAKE_WAIT_MS: u64 = 50
 priv const STEP_TIMEOUT_NS: u64 = 60_000_000_000
 
 pub fn main() -> u8 needs { std.sys.Host } {
-    provide { std.tasks.PoolTasks, mint.agent.StoppableLookup(mint.agent.Resolver.system()), http.Client.Live } {
+    provide { mint.platform.StartupTraceSys, std.tasks.PoolTasks, mint.agent.StoppableLookup(mint.agent.Resolver.system()), http.Client.Live } {
+        mint.platform.startup_mark(.MainEntered)
         let flag = std.sys.Env.arg(0) ?? ""
         if flag == "--smoke" {
             // The smoke run keeps the key in memory: it must never read or write the Keychain.
@@ -101,7 +102,7 @@ priv struct Pace {
 /// (`mint.platform.WakeSys`) with each result, and input and timers end it too. Otherwise the loop
 /// polls the workers every `NO_WAKE_WAIT_MS`. Results go in no sooner than `mint.ui.LOOP_RESULT_GAP_NS`
 /// after the window last drew (`mint.ui.results_hold_ms`).
-priv fn turn(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, p: mint.app.Pipes, mut pace: Pace, woken: bool) -> bool needs { ui.WindowHost, std.sys.Clock, mint.platform.WakeSys } {
+priv fn turn(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, p: mint.app.Pipes, mut pace: Pace, woken: bool) -> bool needs { ui.WindowHost, std.sys.Clock, mint.platform.WakeSys, mint.platform.StartupTraceSys } {
     s.app.now = std.sys.Clock.wall()
     let wait = mint.ui.loop_wait_ms(s, s.app.now.ns)
     if p.results.len() > 0 {
@@ -112,6 +113,7 @@ priv fn turn(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, p: m
     // Every message reads the clock afresh: the loop may have slept a long while before it.
     let ok = r.next(mut s, shell, { w, st, mut v =>
         pace.drawn_ns = std.sys.Clock.now()
+        mint.platform.startup_drew(st.app.booted)
         draw_window(w, st, mut v)
     }, { mut st, move m, mut c =>
         st.app.now = std.sys.Clock.wall()
@@ -120,6 +122,7 @@ priv fn turn(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, p: m
     if !ok {
         return false
     }
+    mint.platform.startup_presented()
     s.app.now = std.sys.Clock.wall()
     // Cleared before the results are read, so a result sent after this wakes the next turn.
     if woken {
@@ -135,6 +138,7 @@ priv fn turn(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, p: m
         s.app.now = std.sys.Clock.wall()
         let _ = r.send(mut s, Win.Main, mint.ui.Msg.App(m), mint.ui.update)
     }
+    mint.platform.startup_booted(s.app.booted)
     true
 }
 
@@ -330,7 +334,7 @@ priv fn keychain_refusal(key: str) -> Option<str> needs { Keychain, ui.desktop.C
     .None
 }
 
-priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, http.Client, Keychain, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.desktop.Host, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.ui.SystemSys, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost, std.os.Libc, mint.platform.WakeSys, StartAlert } {
+priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.Process, std.tasks.Tasks, http.Client, Keychain, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.desktop.Host, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.ui.SystemSys, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost, std.os.Libc, mint.platform.WakeSys, mint.platform.StartupTraceSys, StartAlert } {
     let .Some(dir) = data_dir() else {
         return 1
     }
@@ -361,6 +365,7 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
         let woken = mint.platform.WakeSys.open() > 0
         let hosted = Hosted { main: 0, lesson: 0, panel: 0 }
         mint.app.with_workers(dir, p) {
+            mint.platform.startup_mark(.LoopStarted)
             flush(mut s, p)
             while turn(mut r, mut s, p, mut pace, woken) {
                 // First, while the button that pressed a header is still down.
@@ -554,7 +559,7 @@ priv fn act(mut k: Smoke, move m: mint.ui.Msg, p: mint.app.Pipes) needs { ui.Win
 }
 
 /// Turns the loop until `done` holds. Fails at once when a failure is shown, else after `STEP_TIMEOUT_NS`.
-priv fn wait(mut k: Smoke, p: mint.app.Pipes, done: |mint.ui.Screen| -> bool) -> bool needs { ui.WindowHost, std.sys.Clock, mint.platform.WakeSys } {
+priv fn wait(mut k: Smoke, p: mint.app.Pipes, done: |mint.ui.Screen| -> bool) -> bool needs { ui.WindowHost, std.sys.Clock, mint.platform.WakeSys, mint.platform.StartupTraceSys } {
     let start = std.sys.Clock.now()
     loop {
         if !turn(mut k.r, mut k.s, p, mut k.pace, false) {
@@ -648,7 +653,7 @@ priv fn first_error(s: mint.ui.Screen) -> str {
 }
 
 /// Runs the course journey; the step that failed, or `None`.
-priv fn journey(mut k: Smoke, p: mint.app.Pipes, folder: str) -> Option<str> needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio, mint.platform.WakeSys } {
+priv fn journey(mut k: Smoke, p: mint.app.Pipes, folder: str) -> Option<str> needs { ui.WindowHost, std.sys.Clock, std.sys.Stdio, mint.platform.WakeSys, mint.platform.StartupTraceSys } {
     if !wait(mut k, p, { s => s.app.booted }) || !k.r.is_open(Win.Main) {
         return .Some("boot (headless window ${if k.r.has_open_error(Win.Main) { "failed to open" } else { "closed" }})")
     }
@@ -786,7 +791,7 @@ priv fn journey(mut k: Smoke, p: mint.app.Pipes, folder: str) -> Option<str> nee
     .None
 }
 
-priv fn smoke(folder_arg: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, http.Client, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.WindowHost, std.sys.Process, std.os.Libc, mint.platform.WakeSys, StartAlert } {
+priv fn smoke(folder_arg: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks, http.Client, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.WindowHost, std.sys.Process, std.os.Libc, mint.platform.WakeSys, mint.platform.StartupTraceSys, StartAlert } {
     {
         // Found as the window finds them, from the binary's path: in an app bundle, its own Resources.
         let (fonts, sandbox) = (fonts_dir(), sandbox_dir())
