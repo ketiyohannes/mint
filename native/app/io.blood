@@ -54,7 +54,7 @@ pub fn run_io(dir: mint.store.DataDir, request: IoRequest) -> Msg needs { std.sy
 /// The message for a write's outcome.
 priv fn written(class_id: Option<str>, move outcome: Result<(), StoreFailure>) -> Msg {
     match move outcome {
-        .Ok(_) => .Saved,
+        .Ok(_) => if class_id is .Some(id) { .ClassSaved { class_id: id.clone() } } else { .Saved },
         .Err(e) => .SaveFailed { class_id: class_id.clone(), message: e.message.clone() },
     }
 }
@@ -95,14 +95,16 @@ priv fn create_one(dir: mint.store.DataDir, meta: mint.model.ClassMeta) -> Msg n
     }
 }
 
-/// Removes a class's folder. One already gone counts as deleted.
+/// Removes a class's folder. One already gone counts as deleted. The ids its files list are read
+/// first, so the app can forget what it kept for them even when the class was not loaded.
 priv fn delete_one(dir: mint.store.DataDir, class_id: str) -> Msg needs { std.sys.Fs } {
+    let (sources, sessions) = dir.class_keys(class_id)
     try {
         dir.delete_class(class_id)?
-        .ClassDeleted { class_id: class_id.clone() }
+        .ClassDeleted { class_id: class_id.clone(), sources: sources.clone(), sessions: sessions.clone() }
     } catch {
         std.sys.IoError { kind, path } => .DeleteFailed { class_id: class_id.clone(), message: "${kind} at ${path}" },
-        mint.store.Error.ClassGone { .. } => .ClassDeleted { class_id: class_id.clone() },
+        mint.store.Error.ClassGone { .. } => .ClassDeleted { class_id: class_id.clone(), sources: sources.clone(), sessions: sessions.clone() },
         mint.store.Error.InvalidId { id } => .DeleteFailed { class_id: class_id.clone(), message: "invalid id ${id}" },
         mint.store.Error.NoHome => .DeleteFailed { class_id: class_id.clone(), message: "there is no home folder to keep data in" },
     }
@@ -236,18 +238,44 @@ priv fn time_seed(wall: u64, mono: u64) -> u64 {
     if z == 0 { 1 } else { z }
 }
 
-/// A class's files and the text of each of its sources.
+/// A class's files and the text of each of its sources, and what the read set aside or listed
+/// again on the way. The class reopened at start is read before `survey`, so the read recovers
+/// what the survey would have: what it finds the survey then finds done.
 priv fn load_class(dir: mint.store.DataDir, class_id: str) -> Msg needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    match try read_class_files(dir, class_id) {
-        .Ok((meta, state, materials)) => .ClassLoaded { class_id: class_id.clone(), meta, state, materials },
-        .Err(e) => .LoadFailed { class_id: class_id.clone(), message: e.message },
+    let problems: Vec<str> = []
+    match try read_class_files(dir, class_id, mut problems) {
+        .Ok((meta, state, materials)) => .ClassLoaded { class_id: class_id.clone(), meta, state, materials, problems },
+        .Err(e) => {
+            // A file set aside before the failure is reported here or nowhere.
+            let message = if problems.is_empty() { e.message.clone() } else { "${e.message} ${std.text.join(problems, " ")}" }
+            .LoadFailed { class_id: class_id.clone(), message }
+        },
     }
 }
 
-priv fn read_class_files(dir: mint.store.DataDir, class_id: str) -> (Option<mint.model.ClassMeta>, mint.store.ClassState, Vec<mint.jobs.Material>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreFailure } {
+priv fn read_class_files(dir: mint.store.DataDir, class_id: str, mut problems: Vec<str>) -> (Option<mint.model.ClassMeta>, mint.store.ClassState, Vec<mint.jobs.Material>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { StoreFailure } {
     try {
         let meta = dir.read_class(class_id)?
-        let state = dir.read_state(class_id)?
+        let read = dir.read_state_reported(class_id)?
+        let state = read.state
+        let title = if meta is .Some(m) { m.title.clone() } else { class_id.clone() }
+        // A file set aside is gone from its place once read, so this read alone can report it. A
+        // list file that only skipped records stays in place, and `survey` reports it.
+        let set_aside: Vec<mint.store.Recovery> = [r.clone() for r in read.recovered if r.skipped == 0]
+        if !set_aside.is_empty() {
+            problems.push(recovered_message(title, set_aside))
+        }
+        if meta.is_some() {
+            let relisted: Option<Vec<mint.model.SourceMeta>> = try dir.recover_sources(class_id, state.sources)
+            match relisted {
+                .Some(found) => {
+                    for source in found {
+                        state.sources.push(source.clone())
+                    }
+                },
+                .None => problems.push("Some sources of “$title” could not be listed again. They are still in its folder."),
+            }
+        }
         if recover_interrupted(mut state.proposals) {
             // Written now, so a quit before the next change keeps the proposals approvable. A
             // failed write leaves the files as they were; memory still has them right.

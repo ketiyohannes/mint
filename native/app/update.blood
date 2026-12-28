@@ -32,6 +32,11 @@ priv const MAX_CREATE_TRIES: u64 = 3
 /// Applies `msg`, then every step it queued, then refreshes what the learning rules derive.
 pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     let toasts_before = s.next_toast
+    if class_write_answer(msg) is .Some((id, failed)) {
+        // A class deleted while its writes were queued refuses them on purpose: nothing to keep.
+        let keep = failed && has_summary(s, id)
+        s.class_write_answered(id, keep)
+    }
     // Ids, settings and the class list come from boot: an action before it would build on blanks,
     // so it waits and runs, in order, once boot is in.
     if !s.booted && waits_for_boot(msg) {
@@ -58,6 +63,20 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
+/// The class whose write `msg` answers, and whether it failed. The IO worker answers each write
+/// `State.queue_class_write` queued with exactly one of these.
+priv fn class_write_answer(msg: Msg) -> Option<(str, bool)> {
+    match msg {
+        .ClassSaved { class_id } => .Some((class_id.clone(), false)),
+        .SaveFailed { class_id, .. } => if class_id is .Some(id) { .Some((id.clone(), true)) } else { .None },
+        .Notes(.Written { class_id, error, .. }) => .Some((class_id.clone(), error.is_some())),
+        .Exports(.Written { class_id }) => .Some((class_id.clone(), false)),
+        .Exports(.Failed { class_id, .. }) => .Some((class_id.clone(), true)),
+        .Imports(.SourceRemoved { class_id, .. }) => .Some((class_id.clone(), false)),
+        _ => .None,
+    }
+}
+
 /// Whether `msg` is a learner action that changes data or queues work, which must wait for boot.
 priv fn waits_for_boot(msg: Msg) -> bool {
     match msg {
@@ -65,7 +84,7 @@ priv fn waits_for_boot(msg: Msg) -> bool {
         .Shell(_) | .Focus(_) | .Setup(_) => false,
         .Booted(_) | .Surveyed(_) | .ElectronImported { .. } | .ElectronImportFailed(_) | .Models(.Listed { .. }) | .Models(.ListFailed { .. }) | .ClassCreated { .. } | .CreateFailed { .. } | .ClassLoaded { .. } | .LoadFailed { .. } | .FolderExpanded { .. } | .FileImported { .. } | .ImportFailed { .. } => false,
         .StreamDelta { .. } | .StreamReset { .. } | .JobDone { .. } | .JobFailed { .. } | .ProviderChecked(_) => false,
-        .SettingsSaved(_) | .KeySaved { .. } | .Saved | .SaveFailed { .. } | .ClassDeleted { .. } | .DeleteFailed { .. } => false,
+        .SettingsSaved(_) | .KeySaved { .. } | .Saved | .ClassSaved { .. } | .SaveFailed { .. } | .ClassDeleted { .. } | .DeleteFailed { .. } => false,
         .StartIntake { .. } | .PlanAfterIntake { .. } => false,
         _ => true,
     }
@@ -209,7 +228,7 @@ priv fn handle(mut s: State, move msg: Msg) {
         },
         .ClassCreated { class_id } => class_created(mut s, class_id),
         .CreateFailed { class_id, taken, message } => create_failed(mut s, class_id, taken, message),
-        .ClassLoaded { class_id, meta, state, materials } => class_loaded(mut s, class_id, meta, state, materials),
+        .ClassLoaded { class_id, meta, state, materials, problems } => class_loaded(mut s, class_id, meta, state, materials, problems),
         .LoadFailed { class_id, message } => load_failed(mut s, class_id, message),
         .FolderExpanded { class_id, files, truncated } => folder_expanded(mut s, class_id, files, truncated),
         .FileImported { class_id, material } => file_imported(mut s, class_id, material),
@@ -240,15 +259,15 @@ priv fn handle(mut s: State, move msg: Msg) {
             s.has_key = has_key
             info(mut s, if has_key { KEY_SAVED_MESSAGE } else { KEY_REMOVED_MESSAGE })
         },
-        .Saved => {},
-        .ClassDeleted { class_id } => s.deleting.retain { c => c.id != class_id },
+        // `update` settled the class write before handling it.
+        .Saved | .ClassSaved { .. } => {},
+        .ClassDeleted { class_id, sources, sessions } => class_deleted(mut s, class_id, sources, sessions),
         .DeleteFailed { class_id, message } => delete_failed(mut s, class_id, message),
         .SaveFailed { class_id, message } => {
             // A class deleted while its work was queued: its writes are refused on purpose.
             if class_id is .Some(id) && !has_summary(s, id) {
                 return
             }
-            s.class_save_failed(class_id)
             error(mut s, message)
         },
         .StartIntake { class_id, thread_id, message } => {
@@ -433,14 +452,14 @@ priv fn save_settings(mut s: State) {
 }
 
 priv fn save_meta(mut s: State, d: ClassData) {
-    s.outbox.push(.Io(.WriteClass(d.meta.clone())))
+    s.queue_class_write(d.meta.id, .WriteClass(d.meta.clone()))
     schedule_exports(mut s, d.meta.id)
 }
 
 /// Queues the write of one state file with its whole current value.
 priv fn save_state(mut s: State, d: ClassData, key: mint.store.StateKey) {
     let file = d.state.file(key)
-    s.outbox.push(.Io(.WriteState { class_id: d.meta.id.clone(), file }))
+    s.queue_class_write(d.meta.id, .WriteState { class_id: d.meta.id.clone(), file })
     schedule_exports(mut s, d.meta.id)
 }
 
@@ -772,7 +791,13 @@ priv fn latest_thread(d: ClassData) -> Option<str> {
     best
 }
 
-priv fn class_loaded(mut s: State, class_id: str, move meta: Option<mint.model.ClassMeta>, move state: mint.store.ClassState, move materials: Vec<mint.jobs.Material>) {
+priv fn class_loaded(mut s: State, class_id: str, move meta: Option<mint.model.ClassMeta>, move state: mint.store.ClassState, move materials: Vec<mint.jobs.Material>, problems: Vec<str>) {
+    // The files the read set aside are gone from where they were, so no later read reports them.
+    if has_summary(s, class_id) {
+        for problem in problems {
+            error(mut s, problem)
+        }
+    }
     // Loaded twice, or deleted while it loaded: what is in memory is newer.
     if class_index(s, class_id).is_some() || !has_summary(s, class_id) {
         return
@@ -813,19 +838,22 @@ priv fn delete_class(mut s: State, id: str) {
         s.streams.retain { st => st.job_id != job_id }
     }
     s.jobs.retain { j => j.class_id != id }
-    // Its data goes, with the steps waiting for its import and its unsent lesson answers.
+    // Its data goes, with the steps waiting for its import and its unsent lesson answers. What is
+    // kept by class id goes now, loaded or not; positions and answers kept by source and lesson id
+    // go now for a loaded class, and with the ids its files list once the folder is gone.
+    let sources: Vec<str> = []
+    let sessions: Vec<str> = []
     if take_class(mut s, id) is .Some(d) {
-        let sources: Vec<str> = []
         for source in d.state.sources {
             sources.push(source.id.clone())
         }
-        let sessions: Vec<str> = []
         for session in d.state.sessions {
             sessions.push(session.id.clone())
         }
-        s.prefs.forget_class(id, sources, sessions)
-        s.prefs_changed()
     }
+    s.prefs.forget_class(id, sources, sessions)
+    s.prefs_changed()
+    s.forget_class_writes(id)
     drop_class_drafts(mut s, id)
     if s.classes.find_index({ c => c.id == id }) is .Some(i) {
         if (try s.classes.remove(i)) is .Ok(row) {
@@ -840,6 +868,14 @@ priv fn delete_class(mut s: State, id: str) {
         s.view.dock_open = false
     }
     s.outbox.push(.Io(.DeleteClass(id.clone())))
+}
+
+/// The folder is gone: so are the reading positions and lesson answers of the sources and lessons
+/// it listed, which a class deleted while not loaded could not name before.
+priv fn class_deleted(mut s: State, class_id: str, sources: Vec<str>, sessions: Vec<str>) {
+    s.deleting.retain { c => c.id != class_id }
+    s.prefs.forget_class(class_id, sources, sessions)
+    s.prefs_changed()
 }
 
 /// The class is still on disk: it comes back to the list, to open again from its files.

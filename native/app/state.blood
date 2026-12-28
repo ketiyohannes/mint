@@ -247,6 +247,9 @@ pub struct State {
     priv s5_recent: Vec<str>,
     /// Classes a write failed for: memory holds what the disk does not, so they stay loaded.
     priv s5_unsaved: Vec<str>,
+    /// Writes of each class queued and not answered yet; a class with any stays loaded, so a
+    /// failure that comes back later still finds what memory holds.
+    priv s5_writing: Map<str, u64>,
 }
 
 /// A fresh app at `now`, asking the IO worker to boot it.
@@ -300,13 +303,13 @@ pub fn State.new(now: std.time.Timestamp) -> State {
         prefs_flush_queued: false,
         s5_recent: [],
         s5_unsaved: [],
+        s5_writing: Map.new(),
     }
 }
 
 /// Drops from memory each loaded class past the `KEPT_CLASSES` most recently open, unless work
 /// still needs it in memory (`s5_needs_memory`). `update` calls it after every message, so a class
-/// that was busy goes once its work ends. Its writes are already queued ahead of any read that
-/// loads it again, as the IO worker runs requests in order.
+/// that was busy goes once its work ends and its writes are answered.
 pub fn State.evict_idle_classes(mut s: State) {
     if s.open_class_id is .Some(id) {
         let recent: Vec<str> = [id.clone()]
@@ -340,18 +343,41 @@ pub fn State.evict_idle_classes(mut s: State) {
     s.s5_recent.retain { r => loaded_ids.contains(r) || open == .Some(r.clone()) }
 }
 
-/// Records that a write of class `class_id` failed, so it is never dropped from memory.
-pub fn State.class_save_failed(mut s: State, class_id: Option<str>) {
-    if class_id is .Some(id) && !s.s5_unsaved.contains(id) {
-        s.s5_unsaved.push(id.clone())
+/// Queues `request`, a write of class `class_id`'s files: state, meta, notes, exports or a
+/// source's files. Every class write goes through here, so the class stays loaded until the IO
+/// worker answers it (`class_write_answered`).
+pub fn State.queue_class_write(mut s: State, class_id: str, move request: IoRequest) {
+    let queued = s.s5_writing.get_cloned(class_id) ?? 0
+    s.s5_writing.insert(class_id.clone(), queued + 1)
+    s.outbox.push(.Io(request))
+}
+
+/// The IO worker answered a write of class `class_id`. A failed one keeps the class loaded for the
+/// rest of the run: memory holds what its files lack, and the next write of it saves it whole.
+pub fn State.class_write_answered(mut s: State, class_id: str, failed: bool) {
+    if s.s5_writing.get_cloned(class_id) is .Some(queued) {
+        if queued <= 1 {
+            if s.s5_writing.remove(class_id) is .Some(_) {}
+        } else {
+            s.s5_writing.insert(class_id.clone(), queued - 1)
+        }
+    }
+    if failed && !s.s5_unsaved.contains(class_id) {
+        s.s5_unsaved.push(class_id.clone())
     }
 }
 
+/// A class being deleted: what memory held of it is discarded, so nothing of it waits on a write.
+pub fn State.forget_class_writes(mut s: State, class_id: str) {
+    if s.s5_writing.remove(class_id) is .Some(_) {}
+    s.s5_unsaved.retain { id => id != class_id }
+}
+
 /// Whether class `d` must stay in memory: a job, import or step waits on it, a note of it is
-/// being edited or its exports are due, or a write of it failed.
+/// being edited or its exports are due, or a write of it is unanswered or failed.
 priv fn s5_needs_memory(s: State, d: ClassData) -> bool {
     let id = d.meta.id
-    if d.import.is_some() || !d.waiting.is_empty() || s.s5_unsaved.contains(id) {
+    if d.import.is_some() || !d.waiting.is_empty() || s.s5_unsaved.contains(id) || s.s5_writing.contains(id) {
         return true
     }
     if s.jobs.any({ j => j.class_id == id }) || s.dirty.contains(id) {
