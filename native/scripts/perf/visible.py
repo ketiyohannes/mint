@@ -32,7 +32,7 @@ import threading
 import time
 
 # `bench.py` beside this script: Python puts the script's folder first on the import path.
-from bench import clone_tree, file_sha, spread, tree_digest
+from bench import LinkError, clone_tree, file_sha, spread, tree_digest
 
 DEFAULT_DATA = os.path.expanduser("~/Library/Application Support/mint-native/data")
 MILESTONE = re.compile(r"^mint startup: (?P<name>\S+) (?P<ms>[-\d.]+) ms$")
@@ -240,7 +240,11 @@ def main() -> int:
 
     scratch = tempfile.mkdtemp(prefix="mint-perf-visible-")
     try:
-        before = tree_digest(args.data)
+        try:
+            before = tree_digest(args.data)
+        except LinkError as e:
+            print(f"visible.py: {e}", file=sys.stderr)
+            return 1
         # One snapshot, so every run starts from the same files even if mint writes the original.
         master = os.path.join(scratch, "master")
         clone_tree(args.data, master)

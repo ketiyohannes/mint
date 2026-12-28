@@ -214,31 +214,60 @@ priv fn bench_root(name: str, data: Option<str>, tmp: str) -> std.Result<str, st
     let .Some(from) = data else {
         return .Err("$name needs --data")
     }
-    let copied = try {
-        bench_copy_tree(from, root)?
-    }
-    if copied is .Err(e) {
-        return .Err("copying ${from} (${e.kind} at ${e.path})")
+    try {
+        bench_copy_tree(from, root, std.sys.Fs.resolve(from)?, [])?
+    } catch {
+        std.sys.IoError { kind, path } => return .Err("copying ${from} (${kind} at ${path})"),
+        BenchLink { link, why } => return .Err("copying ${from}: the link ${link} ${why}"),
     }
     .Ok(root)
 }
 
-/// Copies the folder `from` to `to`, which must not exist yet. Files are cloned where the volume
-/// can (`copy_file_with` uses `fclonefileat` on APFS), so a copy of a large library is cheap.
-/// Links are copied as links; sockets and other special files are left out.
-priv fn bench_copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// A link under `--data` the bench cannot copy through, and why.
+priv struct BenchLink {
+    link: str,
+    why: str,
+}
+
+/// Copies the folder `from`, whose real path is `real`, to `to`, which must not exist yet. Files
+/// are cloned where the volume can (`copy_file_with` uses `fclonefileat` on APFS), so a copy of a
+/// large library is cheap. Links are copied through: the copy holds what they point to, as the app
+/// reads it, so the bench never writes through a link into `--data`. `within` holds the real paths
+/// of the folders being copied around this one, so a link back into one of them fails instead of
+/// copying forever. Sockets and other special files are left out.
+priv fn bench_copy_tree(from: str, to: str, real: str, within: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, BenchLink } {
     std.sys.Fs.create_dir_mode(to, 448u32)?
+    let inside = within.clone()
+    inside.push(real.clone())
     for e in std.sys.Fs.list(from)? {
         let src = std.path.join(from, e.name)
         let dst = std.path.join(to, e.name)
         match e.kind {
-            .Dir => bench_copy_tree(src, dst)?,
+            .Dir => bench_copy_tree(src, dst, std.path.join(real, e.name), inside)?,
             .File => {
                 let _ = std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions { overwrite: .FailIfExists })?
             },
-            .Symlink => std.sys.Fs.symlink(std.sys.Fs.read_link(src)?, dst)?,
+            .Symlink => bench_copy_link(src, dst, inside)?,
             .Other => {},
         }
+    }
+}
+
+/// Copies what the link `link` points to, a file or a folder, to `to`.
+priv fn bench_copy_link(link: str, to: str, within: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError, BenchLink } {
+    let target = std.sys.Fs.resolve(link)?
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(target))
+    let .Some(info) = found else {
+        fail BenchLink { link: link.clone(), why: "points to nothing" }
+    }
+    let kind = info.kind
+    if kind == std.sys.FileKind.Dir {
+        if within.any({ w => w == target }) {
+            fail BenchLink { link: link.clone(), why: "leads back into a folder it is in" }
+        }
+        bench_copy_tree(target, to, target, within)?
+    } else if kind == std.sys.FileKind.File {
+        let _ = std.sys.Fs.copy_file_with(target, to, std.sys.CopyOptions { overwrite: .FailIfExists })?
     }
 }
 

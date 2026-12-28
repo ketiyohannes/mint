@@ -10,7 +10,9 @@ Both scripts alternate the two builds, A B, B A, A B and so on, so drift in mach
 arms equally. Both write one JSON line per run as it finishes, failures included, then a summary
 line. They never open the data folder you give them. Each takes one snapshot of the folder, copies
 that snapshot for every run, and deletes each copy afterwards. At the end they check that the
-folder and the snapshot are byte for byte unchanged.
+folder and the snapshot are byte for byte unchanged. Links in the folder are copied through, so a
+run never writes through a link into the original. A link that points nowhere, or back into a
+folder that holds it, stops the script before any run.
 
 Python 3.9 or newer, macOS only. No packages needed.
 
@@ -50,10 +52,25 @@ Before timing, each binary is run once with `--k 0`. The bench refuses that valu
 work, so the run is cheap. It means macOS has already checked the signature of a newly built
 binary, which otherwise adds about 0.3 to 0.5 s to the first `process_to_main_ms`.
 
-The exit status is 1 if any run failed or if the data folder changed. A candidate run fails when a
-requested screen cannot load or measure, or when a screen misses any of its timings or work counts
-(`bench_required` in `bench.blood`). Builds at or before 7d5158b print work counts in an older
-format, so their `work` field in the JSON is empty.
+The exit status is 1 if any run failed or if the data folder changed. `bench.py` does not take a
+bench's word for it: a run of either arm fails when the bench exits non-zero or times out, prints no
+`bench: ok`, or leaves any requested screen without one of its timings or work counts, or with a
+count of 0. The requested screens are those in `--screens`, or else `welcome` and `chat`, plus `pdf`
+and `text` with `--data`. What each screen must print mirrors `bench_required` in `bench.blood`.
+Each run's JSON has `missing` (per screen) and, when it failed, `why`. The summary line lists the
+failed runs of each arm, and the table on screen starts with them.
+
+Builds at or before 7d5158b print their work counts as sentences (`bench chat messages 16`).
+`bench.py` reads those too, and does not ask them for the frame count they never print.
+
+`mint.bench --data` run on its own copies links through in the same way. A link it cannot copy
+fails the screen with the link's path.
+
+Check `bench.py` itself, with stub benches and no build:
+
+```sh
+python3 scripts/perf/test_bench.py
+```
 
 ## Visible launches: `visible.py`
 
