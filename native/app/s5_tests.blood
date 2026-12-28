@@ -28,3 +28,105 @@ test "opening a class reads each source's doc.json and never its content.md" {
     assert reads.filter({ r => r.ends_with("/doc.json") }).len() == 2
     assert !reads.any({ r => r.ends_with("/content.md") })
 }
+
+/// The ids of the loaded classes, sorted.
+priv fn s5_loaded_ids(d: Driver) -> Vec<str> {
+    let ids: Vec<str> = [c.meta.id.clone() for c in d.state.loaded]
+    ids.sort()
+    ids
+}
+
+priv fn s5_sorted(ids: Vec<str>) -> Vec<str> {
+    let out = ids.clone()
+    out.sort()
+    out
+}
+
+/// Runs the export writes waiting for their timer, which `Driver` never fires, so the classes they
+/// keep in memory can go.
+priv fn s5_settle(mut d: Driver) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    d.state.flush_exports()
+    d.send(.FlushPrefs)
+}
+
+/// Opens class `id` and lets its exports run.
+priv fn s5_open(mut d: Driver, id: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    d.send(.OpenClass(id.clone()))
+    s5_settle(mut d)
+}
+
+/// Three Demo classes made from the fixture folder, oldest first.
+priv fn s5_three_classes(mut d: Driver) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    let ids: Vec<str> = []
+    for _ in 0..3 {
+        d.send(.NewCourseFromFolder([FOLDER]))
+        s5_settle(mut d)
+        ids.push(d.state.open_class_id.clone() ?? "")
+    }
+    ids
+}
+
+test "only the open class and the one open before it stay loaded, and a dropped class reads back the same" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        let ids = s5_three_classes(mut d)
+        let (a, b, c) = (ids[0].clone(), ids[1].clone(), ids[2].clone())
+        assert a != b && b != c && a != c
+        assert s5_loaded_ids(d) == s5_sorted([b.clone(), c.clone()])
+        s5_open(mut d, b)
+        s5_open(mut d, a)
+        let before = class_of(d)
+        s5_open(mut d, c)
+        assert s5_loaded_ids(d) == s5_sorted([a.clone(), c.clone()])
+        s5_open(mut d, b)
+        assert s5_loaded_ids(d) == s5_sorted([b.clone(), c.clone()])
+        // Opening the dropped class reads it again, as it was.
+        s5_open(mut d, a)
+        assert d.state.open_class_index().is_some()
+        assert s5_loaded_ids(d) == s5_sorted([a.clone(), b.clone()])
+        let after = class_of(d)
+        assert after.meta == before.meta && after.state == before.state
+        assert [m.doc.clone() for m in after.materials] == [m.doc.clone() for m in before.materials]
+        assert d.state.classes.len() == 3
+        assert !d.state.toasts.any({ t => t.kind == .Error })
+    }
+}
+
+test "a class with a running job or a failed write stays loaded until nothing needs it" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let d = Driver.open(data(), at(NOW))
+        d.send(.SetProvider(.Demo))
+        // The first class's intake waits on the model while three more classes open.
+        d.send(.NewCourseFromFolder([FOLDER]))
+        s5_settle(mut d)
+        let busy = d.state.open_class_id.clone() ?? ""
+        d.hold_model = true
+        d.send(.Send("I want to understand eigenvectors for my graphics course."))
+        assert d.state.jobs.any({ j => j.class_id == busy })
+        d.hold_model = false
+        let _ = s5_three_classes(mut d)
+        assert d.state.loaded.len() == 3
+        assert d.state.loaded.any({ c => c.meta.id == busy })
+        // Its answer arrives with the class still in memory, and then the class goes.
+        d.release()
+        s5_settle(mut d)
+        assert !d.state.jobs.any({ j => j.class_id == busy })
+        assert !d.state.loaded.any({ c => c.meta.id == busy })
+
+        // A class whose write failed keeps what the disk lacks.
+        let failed = d.state.open_class_id.clone() ?? ""
+        d.send(.SaveFailed { class_id: .Some(failed.clone()), message: "disk full" })
+        for id in [c.id.clone() for c in d.state.classes] {
+            if id != failed {
+                s5_open(mut d, id)
+            }
+        }
+        assert d.state.loaded.any({ c => c.meta.id == failed })
+        assert d.state.loaded.len() == 3
+    }
+}
