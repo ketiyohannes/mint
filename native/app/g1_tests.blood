@@ -1,0 +1,46 @@
+namespace mint.app
+
+// Fix round G1: what the reopened class's read rewrites it reports, recovered sources show even
+// when listing them again fails, a deleted class's prefs go without waiting for the IO answer,
+// and every class write settles exactly once.
+
+test "a list file the reopened class rewrites reports the records it skipped" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        first.send(.SetProvider(.Demo))
+        first.send(.NewCourseFromFolder([FOLDER]))
+        let class_id = first.state.classes[0].id.clone()
+        // One record that does not decode: the read skips it and the sources are listed again.
+        let path = std.path.join(data().class_path(class_id)?, "state/sources.json")
+        std.sys.Fs.write(path, b"[{\"id\": 1}]")?
+        f1_reopen_into(class_id)?
+        let reopened = Driver.open(data(), at(NOW))
+        assert data().read_state_reported(class_id)?.state.sources.len() == 2
+        assert class_of(reopened).materials.len() == 2
+        assert reopened.state.toasts.filter({ toast => toast.text.contains("sources.json.skipped-") }).len() == 1
+    }
+}
+
+test "the reopened class shows recovered sources when listing them again fails once" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    let seen: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move seen)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        first.send(.SetProvider(.Demo))
+        first.send(.NewCourseFromFolder([FOLDER]))
+        let class_id = first.state.classes[0].id.clone()
+        data().write_state_file(class_id, .Sources([]))?
+        f1_reopen_into(class_id)?
+        // The first write of the run, the reopened class's `sources.json`, fails.
+        let reopened = provide { mint.store.S5FaultFs("write_all", 1, std.sync.Atomic.new(0u64), seen) } { Driver.open(data(), at(NOW)) }
+        assert class_of(reopened).materials.len() == 2
+        assert class_of(reopened).state.sources.len() == 2
+        // The survey listed them again.
+        assert data().read_state_reported(class_id)?.state.sources.len() == 2
+        assert !reopened.state.toasts.any({ t => t.kind == .Error })
+    }
+}

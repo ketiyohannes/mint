@@ -259,18 +259,22 @@ priv fn read_class_files(dir: mint.store.DataDir, class_id: str, mut problems: V
         let read = dir.read_state_reported(class_id)?
         let state = read.state
         let title = if meta is .Some(m) { m.title.clone() } else { class_id.clone() }
-        // A file set aside is gone from its place once read, so this read alone can report it. A
-        // list file that only skipped records stays in place, and `survey` reports it.
-        let set_aside: Vec<mint.store.Recovery> = [r.clone() for r in read.recovered if r.skipped == 0]
-        if !set_aside.is_empty() {
-            problems.push(recovered_message(title, set_aside))
-        }
+        // The list files this read writes back, which drops the records they skipped.
+        let rewritten: Vec<mint.store.StateKey> = []
         if meta.is_some() {
-            let relisted: Option<Vec<mint.model.SourceMeta>> = try dir.recover_sources(class_id, state.sources)
-            match relisted {
+            let unlisted: Option<Vec<mint.model.SourceMeta>> = try dir.unlisted_sources(class_id, state.sources)
+            match unlisted {
                 .Some(found) => {
-                    for source in found {
-                        state.sources.push(source.clone())
+                    if !found.is_empty() {
+                        // Shown whether or not the list is written: a failed write leaves the file
+                        // as it was, and `survey` lists them again.
+                        for source in found {
+                            state.sources.push(source.clone())
+                        }
+                        let listed: Option<()> = try dir.write_state_file(class_id, .Sources(state.sources.clone()))
+                        if listed.is_some() {
+                            rewritten.push(.Sources)
+                        }
                     }
                 },
                 .None => problems.push("Some sources of “$title” could not be listed again. They are still in its folder."),
@@ -279,7 +283,17 @@ priv fn read_class_files(dir: mint.store.DataDir, class_id: str, mut problems: V
         if recover_interrupted(mut state.proposals) {
             // Written now, so a quit before the next change keeps the proposals approvable. A
             // failed write leaves the files as they were; memory still has them right.
-            let _written: Option<()> = try dir.write_state_file(class_id, .Proposals(state.proposals.clone()))
+            let written: Option<()> = try dir.write_state_file(class_id, .Proposals(state.proposals.clone()))
+            if written.is_some() {
+                rewritten.push(.Proposals)
+            }
+        }
+        // A file set aside is gone from its place once read, so this read alone can report it. A
+        // list file that only skipped records stays in place and `survey` reports it, unless this
+        // read wrote it back: its skipped records are then only in the copy.
+        let reported: Vec<mint.store.Recovery> = [r.clone() for r in read.recovered if r.skipped == 0 || rewritten.any({ key => is_state_file(r.path, key) })]
+        if !reported.is_empty() {
+            problems.push(recovered_message(title, reported))
         }
         let materials: Vec<mint.jobs.Material> = []
         for source in state.sources {
@@ -295,6 +309,11 @@ priv fn read_class_files(dir: mint.store.DataDir, class_id: str, mut problems: V
         mint.store.Error.ClassGone { .. } | mint.store.Error.NoHome => fail StoreFailure { message: CLASS_GONE_MESSAGE },
         mint.store.Error.InvalidId { .. } => fail StoreFailure { message: CLASS_GONE_MESSAGE },
     }
+}
+
+/// Whether `path` is the state file of `key`.
+priv fn is_state_file(path: str, key: mint.store.StateKey) -> bool {
+    base_name(path) == "${key.file_stem()}.json"
 }
 
 /// Imports one file and stores it as a source of the class.
