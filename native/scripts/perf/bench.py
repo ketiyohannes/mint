@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Compares two builds of the headless frame benchmark (`native/bench.blood`).
+
+Runs the base and candidate `mint.bench` binaries k times each, alternating which goes first, each
+run on its own fresh copy of one snapshot of the data folder. Every run is written to a JSON Lines
+file as it finishes, failures included; the summary at the end compares the arms. See README.md.
+
+    python3 scripts/perf/bench.py --base out/bench-base --candidate out/bench \\
+        --data "$HOME/Library/Application Support/mint-native/data" --k 5
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+
+METRIC = re.compile(
+    r"^bench (?P<screen>\S+) (?P<metric>\S+_ms) median (?P<median>[-\d.]+) p95 (?P<p95>[-\d.]+)"
+    r"(?: min (?P<min>[-\d.]+) max (?P<max>[-\d.]+))?(?: n (?P<n>\d+))?$"
+)
+STARTUP = re.compile(r"^bench startup (?P<name>\S+) (?P<ms>[-\d.]+)$")
+WORK = re.compile(r"^bench (?P<screen>\S+) work (?P<what>\S+) (?P<n>\d+)$")
+
+
+def tree_digest(root: str) -> str:
+    """One SHA-256 over every path, file's bytes and link's target under `root`, in sorted order."""
+    h = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames.sort()
+        rel_dir = os.path.relpath(dirpath, root)
+        h.update(b"D\0" + rel_dir.encode() + b"\0")
+        for name in sorted(filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]):
+            path = os.path.join(dirpath, name)
+            rel = os.path.join(rel_dir, name).encode()
+            if os.path.islink(path):
+                h.update(b"L\0" + rel + b"\0" + os.readlink(path).encode() + b"\0")
+            elif os.path.isfile(path):
+                h.update(b"F\0" + rel + b"\0")
+                with open(path, "rb") as f:
+                    for block in iter(lambda: f.read(1 << 20), b""):
+                        h.update(block)
+    return h.hexdigest()
+
+
+def clone_tree(src: str, dst: str) -> None:
+    """Copies `src` to the new path `dst`: an APFS clone (`cp -c`) where the volume allows."""
+    if subprocess.run(["/bin/cp", "-c", "-R", src, dst], capture_output=True).returncode == 0:
+        return
+    shutil.rmtree(dst, ignore_errors=True)
+    shutil.copytree(src, dst, symlinks=True)
+
+
+def file_sha(path: str) -> str:
+    with open(path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def parse(stdout: str) -> dict:
+    metrics, startup, work = {}, {}, {}
+    for line in stdout.splitlines():
+        line = line.strip()
+        if m := METRIC.match(line):
+            metrics[f"{m['screen']}.{m['metric']}"] = {
+                k: (float(m[k]) if k != "n" else int(m[k])) for k in ("median", "p95", "min", "max", "n") if m[k] is not None
+            }
+        elif m := STARTUP.match(line):
+            startup[m["name"]] = float(m["ms"])
+        elif m := WORK.match(line):
+            work[f"{m['screen']}.{m['what']}"] = int(m["n"])
+    return {"metrics": metrics, "startup": startup, "work": work}
+
+
+def one_run(arm: str, binary: str, master: str | None, scratch: str, args, index: int) -> dict:
+    """One bench process on a fresh copy of `master`; the copy is removed afterwards."""
+    run_dir = tempfile.mkdtemp(prefix=f"{arm}-{index}-", dir=scratch)
+    cmd = [os.path.abspath(binary), "--k", str(args.bench_k), "--budget-ms", str(args.budget_ms)]
+    if args.screens:
+        cmd += ["--screens", args.screens]
+    try:
+        if master is not None:
+            data = os.path.join(run_dir, "data")
+            clone_tree(master, data)
+            cmd += ["--data", data]
+        load_before = os.getloadavg()
+        started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        t0 = time.monotonic()
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=args.timeout_s, env={**os.environ, "TMPDIR": run_dir})
+            code, out, err = p.returncode, p.stdout, p.stderr
+        except subprocess.TimeoutExpired as e:
+            partial = e.stdout or ""
+            code, out, err = None, partial.decode(errors="replace") if isinstance(partial, bytes) else partial, "timeout"
+        wall = time.monotonic() - t0
+        load_after = os.getloadavg()
+    finally:
+        shutil.rmtree(run_dir, ignore_errors=True)
+    rec = {
+        "kind": "run",
+        "arm": arm,
+        "index": index,
+        "binary": binary,
+        "started": started,
+        "wall_s": round(wall, 3),
+        "exit": code,
+        "ok": code == 0 and "bench: ok" in out,
+        "loadavg_before": [round(x, 2) for x in load_before],
+        "loadavg_after": [round(x, 2) for x in load_after],
+        **parse(out),
+    }
+    if not rec["ok"]:
+        rec["stdout_tail"] = out.splitlines()[-20:]
+        rec["stderr_tail"] = err.splitlines()[-20:]
+    return rec
+
+
+def warm(binary: str) -> None:
+    """Executes `binary` once, so macOS has checked its signature before the first timed run.
+
+    `--k 0` is refused before the bench does any work. The first exec of a newly written binary
+    otherwise adds about half a second to `process_to_main_ms`.
+    """
+    subprocess.run([os.path.abspath(binary), "--k", "0"], capture_output=True, timeout=60)
+
+
+def pct(values: list[float], q: float) -> float:
+    """Nearest-rank percentile."""
+    s = sorted(values)
+    rank = max(1, -(-len(s) * q // 100))
+    return s[int(rank) - 1]
+
+
+def spread(values: list[float]) -> dict:
+    return {
+        "median": statistics.median(values),
+        "p95": pct(values, 95),
+        "min": min(values),
+        "max": max(values),
+        "n": len(values),
+    }
+
+
+def summarise(runs: list[dict]) -> dict:
+    """Per arm and metric: the spread of each run's median (startup lines: of their single value)."""
+    out: dict = {}
+    for arm in ("base", "candidate"):
+        ok = [r for r in runs if r["arm"] == arm and r["ok"]]
+        series: dict[str, list[float]] = {}
+        for r in ok:
+            for name, v in r["metrics"].items():
+                series.setdefault(name, []).append(v["median"])
+            for name, v in r["startup"].items():
+                series.setdefault(f"startup.{name}", []).append(v)
+        out[arm] = {
+            "runs_ok": len(ok),
+            "runs_failed": len([r for r in runs if r["arm"] == arm and not r["ok"]]),
+            "metrics": {k: spread(v) for k, v in sorted(series.items())},
+        }
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--base", required=True, help="the base mint.bench binary")
+    ap.add_argument("--candidate", required=True, help="the candidate mint.bench binary")
+    ap.add_argument("--data", help="data folder to snapshot once and copy for every run; never opened by a bench")
+    ap.add_argument("--k", type=int, default=5, help="runs per arm (default 5)")
+    ap.add_argument("--screens", help="passed to the bench as --screens")
+    ap.add_argument("--bench-k", type=int, default=30, help="samples per screen inside one run (bench --k)")
+    ap.add_argument("--budget-ms", type=int, default=8000, help="bench --budget-ms")
+    ap.add_argument("--timeout-s", type=int, default=600, help="a run taking longer counts as failed")
+    ap.add_argument("--out", default="bench-runs.jsonl", help="JSON Lines output (appended)")
+    args = ap.parse_args()
+    if args.k < 1:
+        ap.error("--k must be at least 1")
+    for b in (args.base, args.candidate):
+        if not os.access(b, os.X_OK):
+            ap.error(f"not an executable: {b}")
+
+    scratch = tempfile.mkdtemp(prefix="mint-perf-bench-")
+    master = None
+    source_digest = None
+    try:
+        if args.data:
+            if not os.path.isdir(args.data):
+                ap.error(f"not a folder: {args.data}")
+            source_digest = tree_digest(args.data)
+            master = os.path.join(scratch, "master")
+            clone_tree(args.data, master)
+            master_digest = tree_digest(master)
+            if master_digest != source_digest:
+                print("bench.py: the data folder changed while it was copied; quit mint and retry", file=sys.stderr)
+                return 1
+        header = {
+            "kind": "session",
+            "started": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "base": {"path": args.base, "sha256": file_sha(args.base)},
+            "candidate": {"path": args.candidate, "sha256": file_sha(args.candidate)},
+            "data": args.data,
+            "data_digest": source_digest,
+            "k": args.k,
+            "bench_k": args.bench_k,
+            "budget_ms": args.budget_ms,
+            "screens": args.screens,
+            "loadavg": [round(x, 2) for x in os.getloadavg()],
+            "machine": platform.machine(),
+            "macos": platform.mac_ver()[0],
+        }
+        for b in (args.base, args.candidate):
+            warm(b)
+        runs: list[dict] = []
+        with open(args.out, "a") as out:
+            out.write(json.dumps(header) + "\n")
+            out.flush()
+            for i in range(args.k):
+                order = [("base", args.base), ("candidate", args.candidate)]
+                if i % 2 == 1:
+                    order.reverse()
+                for arm, binary in order:
+                    rec = one_run(arm, binary, master, scratch, args, i)
+                    if master is not None:
+                        rec["master_unchanged"] = tree_digest(master) == source_digest
+                    runs.append(rec)
+                    out.write(json.dumps(rec) + "\n")
+                    out.flush()
+                    state = "ok" if rec["ok"] else f"FAILED (exit {rec['exit']})"
+                    print(f"run {i + 1}/{args.k} {arm}: {state} in {rec['wall_s']:.1f} s, load {rec['loadavg_before'][0]:.2f}", file=sys.stderr)
+            summary = summarise(runs)
+            source_unchanged = None if args.data is None else tree_digest(args.data) == source_digest
+            out.write(json.dumps({"kind": "summary", "data_unchanged": source_unchanged, **summary}) + "\n")
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+    print_table(summary)
+    failed = sum(summary[a]["runs_failed"] for a in summary)
+    if source_unchanged is False:
+        print("bench.py: the data folder changed during the session", file=sys.stderr)
+        return 1
+    if any(r.get("master_unchanged") is False for r in runs):
+        print("bench.py: a bench changed the snapshot it was copied from", file=sys.stderr)
+        return 1
+    if failed:
+        print(f"bench.py: {failed} run(s) failed; see {args.out}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def print_table(summary: dict) -> None:
+    base, cand = summary["base"]["metrics"], summary["candidate"]["metrics"]
+    names = sorted(set(base) | set(cand))
+    print(f"{'metric':<40} {'base med':>10} {'cand med':>10} {'delta':>8}   {'base min..max':>19} {'cand min..max':>19}")
+    for name in names:
+        b, c = base.get(name), cand.get(name)
+        if b and c and b["median"]:
+            delta = f"{(c['median'] - b['median']) / b['median'] * 100:+.1f}%"
+        else:
+            delta = "n/a"
+        fmt = lambda s: f"{s['median']:10.3f}" if s else f"{'-':>10}"
+        rng = lambda s: f"{s['min']:8.3f}..{s['max']:<9.3f}" if s else f"{'-':>19}"
+        print(f"{name:<40} {fmt(b)} {fmt(c)} {delta:>8}   {rng(b)} {rng(c)}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
