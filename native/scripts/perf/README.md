@@ -50,10 +50,22 @@ Before timing, each binary is run once with `--k 0`. The bench refuses that valu
 work, so the run is cheap. It means macOS has already checked the signature of a newly built
 binary, which otherwise adds about 0.3 to 0.5 s to the first `process_to_main_ms`.
 
-The exit status is 1 if any run failed or if the data folder changed. A candidate run fails when a
-requested screen cannot load or measure, or when a screen misses any of its timings or work counts
-(`bench_required` in `bench.blood`). Builds at or before 7d5158b print work counts in an older
-format, so their `work` field in the JSON is empty.
+The exit status is 1 if any run failed or if the data folder changed. `bench.py` does not take a
+bench's word for it: a run of either arm fails when the bench exits non-zero or times out, prints no
+`bench: ok`, or leaves any requested screen without one of its timings or work counts, or with a
+count of 0. The requested screens are those in `--screens`, or else `welcome` and `chat`, plus `pdf`
+and `text` with `--data`. What each screen must print mirrors `bench_required` in `bench.blood`.
+Each run's JSON has `missing` (per screen) and, when it failed, `why`. The summary line lists the
+failed runs of each arm, and the table on screen starts with them.
+
+Builds at or before 7d5158b print their work counts as sentences (`bench chat messages 16`).
+`bench.py` reads those too, and does not ask them for the frame count they never print.
+
+Check `bench.py` itself, with stub benches and no build:
+
+```sh
+python3 scripts/perf/test_bench.py
+```
 
 ## Visible launches: `visible.py`
 

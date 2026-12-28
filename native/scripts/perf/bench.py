@@ -31,6 +31,58 @@ METRIC = re.compile(
 )
 STARTUP = re.compile(r"^bench startup (?P<name>\S+) (?P<ms>[-\d.]+)$")
 WORK = re.compile(r"^bench (?P<screen>\S+) work (?P<what>\S+) (?P<n>\d+)$")
+# Builds at or before 7d5158b print the work they timed in sentences, and no frame count.
+OLD_MESSAGES = re.compile(r"^bench (?P<screen>\S+) messages (?P<n>\d+)$")
+OLD_BLOCKS = re.compile(r"^bench (?P<screen>\S+) source \S+ \((?P<n>\d+) blocks\)$")
+OLD_PAGES = re.compile(r"^bench (?P<screen>\S+) pages (?P<pages>\d+), page \d+, (?P<images>\d+) page images$")
+OLD_KEYS = re.compile(r"^bench (?P<screen>\S+) key_frames (?P<frames>\d+) in (?P<keys>\d+) keystrokes$")
+
+SCREENS = ("welcome", "chat", "pdf", "text")
+FIXTURE_SCREENS = ("welcome", "chat")
+KEY_PARTS = ("key_ms", "key_seen_frame_ms", "key_seen_host_ms", "key_shown_frame_ms", "key_shown_host_ms", "key_appkit_ms")
+
+
+def required(screen: str, old_format: bool) -> tuple[list[str], list[str]]:
+    """The timings (metric or startup names) and work counts screen `screen` must print.
+
+    Mirrors `bench_required` in `bench.blood`. The old format has no frame count.
+    """
+    timings = [f"{screen}.draw_ms", f"{screen}.frame_ms", f"{screen}.turn_ms"]
+    work = [] if old_format else [f"{screen}.frames"]
+    if screen != "welcome":
+        timings += [f"startup.{screen}_load_ms", f"startup.{screen}_load_io_ms"]
+    if screen in ("pdf", "text"):
+        timings.append(f"startup.{screen}_open_ms")
+        work.append(f"{screen}.pages" if screen == "pdf" else f"{screen}.blocks")
+    if screen == "pdf":
+        work.append("pdf.page_images")
+    if screen == "chat":
+        work.append("chat.messages")
+    if screen in ("chat", "pdf"):
+        timings += [f"{screen}.{m}" for m in KEY_PARTS]
+        work += [f"{screen}.keystrokes", f"{screen}.key_frames"]
+    return timings, work
+
+
+def requested_screens(screens: str | None, data: str | None) -> list[str]:
+    """The screens a bench run is asked for: those named, or every screen it can run."""
+    if screens:
+        return [n.strip() for n in screens.split(",")]
+    return [n for n in SCREENS if data is not None or n in FIXTURE_SCREENS]
+
+
+def missing(parsed: dict, screens: list[str]) -> dict[str, list[str]]:
+    """Per requested screen, the timings and work counts the run did not print, or counted as 0."""
+    old_format = not parsed["new_work_format"]
+    printed = set(parsed["metrics"]) | {f"startup.{k}" for k in parsed["startup"]}
+    out: dict[str, list[str]] = {}
+    for screen in screens:
+        timings, work = required(screen, old_format)
+        gone = [t for t in timings if t not in printed]
+        gone += [f"work {w}" for w in work if parsed["work"].get(w, 0) == 0]
+        if gone:
+            out[screen] = gone
+    return out
 
 
 def tree_digest(root: str) -> str:
@@ -68,6 +120,7 @@ def file_sha(path: str) -> str:
 
 def parse(stdout: str) -> dict:
     metrics, startup, work = {}, {}, {}
+    new_format = False
     for line in stdout.splitlines():
         line = line.strip()
         if m := METRIC.match(line):
@@ -78,7 +131,18 @@ def parse(stdout: str) -> dict:
             startup[m["name"]] = float(m["ms"])
         elif m := WORK.match(line):
             work[f"{m['screen']}.{m['what']}"] = int(m["n"])
-    return {"metrics": metrics, "startup": startup, "work": work}
+            new_format = True
+        elif m := OLD_MESSAGES.match(line):
+            work.setdefault(f"{m['screen']}.messages", int(m["n"]))
+        elif m := OLD_BLOCKS.match(line):
+            work.setdefault(f"{m['screen']}.blocks", int(m["n"]))
+        elif m := OLD_PAGES.match(line):
+            work.setdefault(f"{m['screen']}.pages", int(m["pages"]))
+            work.setdefault(f"{m['screen']}.page_images", int(m["images"]))
+        elif m := OLD_KEYS.match(line):
+            work.setdefault(f"{m['screen']}.key_frames", int(m["frames"]))
+            work.setdefault(f"{m['screen']}.keystrokes", int(m["keys"]))
+    return {"metrics": metrics, "startup": startup, "work": work, "new_work_format": new_format}
 
 
 def one_run(arm: str, binary: str, master: str | None, scratch: str, args, index: int) -> dict:
@@ -105,6 +169,16 @@ def one_run(arm: str, binary: str, master: str | None, scratch: str, args, index
         load_after = os.getloadavg()
     finally:
         shutil.rmtree(run_dir, ignore_errors=True)
+    parsed = parse(out)
+    gone = missing(parsed, requested_screens(args.screens, args.data))
+    if code != 0:
+        why = "timeout" if code is None else f"exit {code}"
+    elif "bench: ok" not in out:
+        why = "no \"bench: ok\" line"
+    elif gone:
+        why = "missing " + "; ".join(f"{screen}: {', '.join(names)}" for screen, names in gone.items())
+    else:
+        why = None
     rec = {
         "kind": "run",
         "arm": arm,
@@ -113,12 +187,14 @@ def one_run(arm: str, binary: str, master: str | None, scratch: str, args, index
         "started": started,
         "wall_s": round(wall, 3),
         "exit": code,
-        "ok": code == 0 and "bench: ok" in out,
+        "ok": why is None,
         "loadavg_before": [round(x, 2) for x in load_before],
         "loadavg_after": [round(x, 2) for x in load_after],
-        **parse(out),
+        **parsed,
+        "missing": gone,
     }
     if not rec["ok"]:
+        rec["why"] = why
         rec["stdout_tail"] = out.splitlines()[-20:]
         rec["stderr_tail"] = err.splitlines()[-20:]
     return rec
@@ -161,9 +237,11 @@ def summarise(runs: list[dict]) -> dict:
                 series.setdefault(name, []).append(v["median"])
             for name, v in r["startup"].items():
                 series.setdefault(f"startup.{name}", []).append(v)
+        failed = [r for r in runs if r["arm"] == arm and not r["ok"]]
         out[arm] = {
             "runs_ok": len(ok),
-            "runs_failed": len([r for r in runs if r["arm"] == arm and not r["ok"]]),
+            "runs_failed": len(failed),
+            "failed": [{"index": r["index"], "exit": r["exit"], "why": r.get("why")} for r in failed],
             "metrics": {k: spread(v) for k, v in sorted(series.items())},
         }
     return out
@@ -233,7 +311,7 @@ def main() -> int:
                     runs.append(rec)
                     out.write(json.dumps(rec) + "\n")
                     out.flush()
-                    state = "ok" if rec["ok"] else f"FAILED (exit {rec['exit']})"
+                    state = "ok" if rec["ok"] else f"FAILED ({rec['why']})"
                     print(f"run {i + 1}/{args.k} {arm}: {state} in {rec['wall_s']:.1f} s, load {rec['loadavg_before'][0]:.2f}", file=sys.stderr)
             summary = summarise(runs)
             source_unchanged = None if args.data is None else tree_digest(args.data) == source_digest
@@ -256,6 +334,11 @@ def main() -> int:
 
 
 def print_table(summary: dict) -> None:
+    for arm in ("base", "candidate"):
+        a = summary[arm]
+        print(f"{arm}: {a['runs_ok']} run(s) ok, {a['runs_failed']} failed")
+        for f in a["failed"]:
+            print(f"  {arm} run {f['index'] + 1} FAILED: {f['why']}")
     base, cand = summary["base"]["metrics"], summary["candidate"]["metrics"]
     names = sorted(set(base) | set(cand))
     print(f"{'metric':<40} {'base med':>10} {'cand med':>10} {'delta':>8}   {'base min..max':>19} {'cand min..max':>19}")
