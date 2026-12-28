@@ -1,0 +1,73 @@
+namespace mint.ui
+
+// How a PDF's background work reaches the loop: pokes only while the loop can be woken, and a page's
+// text or selection not stuck behind every queued render.
+
+test "f2 a result pokes the loop only while the loop's wake-ups are on" {
+    provide { std.sys.SystemFs, PdfPagesSys, mint.platform.WakeSys, std.mem.Arena } {
+        let path = std.sys.Fs.resolve("sources/testdata/eigen.pdf")?
+        let before = pdfmem_stats()
+        let opening = open_pdf_file("x", path, PDFMEM_BACKGROUND)
+        assert PdfPagesSys.settle(opening.handle) == 1
+        let .Some(doc) = pdfmem_finish(opening) else {
+            assert false
+            return
+        }
+        assert PdfPagesSys.request(doc.handle, 0, 100, 130, 0) == 0
+        assert PdfPagesSys.settle(doc.handle) == 1
+        // Off (tests, headless runs): the open and the render ran, and nothing was poked.
+        let off = pdfmem_stats()
+        assert off[0] == before[0] + 1
+        assert off[1] == before[1] + 1
+        assert off[2] == before[2]
+        assert mint.platform.WakeSys.drain() == 0
+        // On: the render's result wakes the loop.
+        assert mint.platform.WakeSys.open() == 1
+        assert PdfPagesSys.request(doc.handle, 1, 100, 130, 0) == 0
+        assert PdfPagesSys.settle(doc.handle) == 1
+        let on = pdfmem_stats()
+        assert on[0] == off[0] + 1
+        assert on[2] == off[2] + 1
+        assert mint.platform.WakeSys.drain() == 1
+        assert PdfPagesSys.close(doc.handle) == 1
+    }
+}
+
+/// A `pages`-page book written to a file of its own, for PDFKit to open from it.
+priv fn f2_book_file(name: str, pages: u64) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let p = "${std.sys.temp_dir()}/$name"
+    std.sys.Fs.write(p, pdfmem_book(pages))?
+    std.sys.Fs.resolve(p)?
+}
+
+test "f2 a page's text waits for at most the render running, not for every render queued" {
+    let path = provide { std.sys.SystemFs, std.sys.Env.Test } { f2_book_file("mint-f2-select-test.pdf", 12)? }
+    provide { std.sys.SystemFs, std.sys.Clock.Live, PdfPagesSys, std.mem.Arena } {
+        let opening = open_pdf_file("x", path, PDFMEM_BACKGROUND)
+        assert PdfPagesSys.settle(opening.handle) == 1
+        let .Some(doc) = pdfmem_finish(opening) else {
+            assert false
+            return
+        }
+        // Each page at the size a 2x display draws it zoomed in: tens of milliseconds a render.
+        let alone = std.time.Timer.start()
+        assert PdfPagesSys.request(doc.handle, 0, 2400, 3106, 0) == 0
+        assert PdfPagesSys.settle(doc.handle) == 1
+        let one_ns = alone.elapsed_ns()
+        for i in 1..12 {
+            assert PdfPagesSys.request(doc.handle, i, 2400, 3106, 0) == 0
+        }
+        let ran = f2_held(doc.handle)[3]
+        let wait = std.time.Timer.start()
+        let text = page_text(doc, 0)
+        let text_ns = wait.elapsed_ns()
+        let held = f2_held(doc.handle)
+        let _ = dbg("one render ${one_ns / 1000} us; page text behind 11 queued renders ${text_ns / 1000} us; renders run before it ${held[4] - ran}")
+        assert text.contains("Page 1")
+        assert held[4] <= ran + 1
+        assert PdfPagesSys.close(doc.handle) == 1
+    }
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.remove(path)?
+    }
+}

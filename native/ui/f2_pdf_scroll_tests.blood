@@ -1,0 +1,111 @@
+namespace mint.ui
+
+// Scrolling a long PDF against the clock: each frame takes a sixtieth of a second and the renders
+// run on their own queue meanwhile, never waited for, as in the window loop.
+
+priv const F2_FRAME_NS: u64 = 16_666_667
+
+/// What a frame shows of `s`: pages in view without their image.
+priv fn f2_blank(s: Screen) -> u64 {
+    let boxes = current_boxes(s, s.reader.col_w)
+    let (top, bottom) = (s.reader.at, s.reader.at + s.reader.view_h)
+    let blank: u64 = 0
+    for i in 0..boxes.len() {
+        if boxes[i].top + boxes[i].h > top && boxes[i].top < bottom && !s.reader.images.any({ img => img.page == i }) {
+            blank += 1
+        }
+    }
+    blank
+}
+
+/// One frame: the scroll `dy` (none when 0), the draw, the reader's turn and the page images, as
+/// the window loop runs them. Returns the pages the frame drew in view without their image.
+priv fn f2_frame(mut r: ui.app.Runner<ShotWin, Msg>, mut s: Screen, dy: i32) -> u64 needs { ui.WindowHost, PdfPagesSys } {
+    if dy != 0 {
+        zoom_post(mut r, ui.engine.EV_SCROLL, 0, 0, dy)
+    }
+    let _ = r.next(mut s, shot_shell, { _w, st, mut v => draw(st, mut v) }, update)
+    let blank: u64 = 0
+    if r.find_slot(ShotWin.Main) is .Some(ix) {
+        let leased = r.take_slot(ix)
+        if move leased is .Some(lw) {
+            let _ = reader_turn(mut lw.session.scene, mut s)
+            // What this frame drew: the pages in view with the images of the turn before.
+            blank = f2_blank(s)
+            let _ = pdf_images(mut lw.sh, mut s, true)
+            r.restore_slot(ix, move lw)
+        }
+    }
+    s.app.outbox = []
+    r.invalidate(ShotWin.Main)
+    blank
+}
+
+test "f2 scrolling a long PDF against the clock keeps its renders near the view and fills the view soon after it stops" {
+    let path = provide { std.sys.SystemFs, std.sys.Env.Test } {
+        let p = "${std.sys.temp_dir()}/mint-f2-live-scroll-test.pdf"
+        std.sys.Fs.write(p, pdfmem_book(40))?
+        std.sys.Fs.resolve(p)?
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost, PdfPagesSys } {
+        let rig = sources_rig()?
+        let pdf = sources_doc(rig, .Pdf)
+        app(mut rig, .Reader(.Focus { source_id: pdf.meta.id.clone(), section: .None, quote: .None }))
+        sources_turns(mut rig)
+        if rig.screen.reader.doc is .Some(shown) {
+            let _ = PdfPagesSys.close(shown.handle)
+        }
+        let opening = open_pdf_file(pdf.meta.id, path, PDFMEM_BACKGROUND)
+        assert PdfPagesSys.settle(opening.handle) == 1
+        let .Some(book) = pdfmem_finish(opening) else {
+            assert false
+            return
+        }
+        rig.screen.reader.doc = .Some(book.clone())
+        rig.screen.reader.images = []
+        rig.screen.reader.images_window = 0
+        let r = ui.app.Runner.open_headless<ShotWin, Msg>(.Scale1x)
+        r.set_idle_wait_ms(0)
+        pdfmem_frames(mut r, mut rig.screen, 3)
+        let .Some((view, _)) = zoom_place(mut r, id_of(sources_path(["body", "pdf", "pages"]))) else {
+            assert false
+            return
+        }
+        zoom_post(mut r, ui.engine.EV_MOVE, 0, zoom_sixteenths(view.x + view.w / 2.0), zoom_sixteenths(view.y + view.h / 2.0))
+        let start = rig.screen.reader.at
+        let page_h = current_boxes(rig.screen, rig.screen.reader.col_w)[0].h
+        // Pages that reach within the render margin of the view, plus one a request may replace.
+        let near = ((rig.screen.reader.view_h + 2.0 * 600.0) / page_h).to_u64() + 3
+        let blank: u64 = 0
+        let most_held: u64 = 0
+        for _ in 0..200 {
+            let frame = provide { std.sys.Clock.Live } { std.time.Timer.start() }
+            blank += f2_frame(mut r, mut rig.screen, -16 * 60)
+            most_held = std.num.max(most_held, f2_held(book.handle)[0])
+            provide { std.sys.Clock.Live } {
+                while frame.elapsed_ns() < F2_FRAME_NS {
+                }
+            }
+        }
+        let went = rig.screen.reader.at - start
+        // Stopped: frames go on, and the view fills as the renders come.
+        let to_fill: u64 = 0
+        while to_fill < 120 && f2_frame(mut r, mut rig.screen, 0) > 0 {
+            let frame = provide { std.sys.Clock.Live } { std.time.Timer.start() }
+            to_fill += 1
+            provide { std.sys.Clock.Live } {
+                while frame.elapsed_ns() < F2_FRAME_NS {
+                }
+            }
+        }
+        let _ = dbg("went ${went} pt; pages drawn in view without their image ${blank} over 200 frames; most renders held ${most_held} (bound ${near}); frames to fill once stopped ${to_fill}")
+        assert went > 6000.0
+        assert most_held <= near
+        assert to_fill < 120
+        assert PdfPagesSys.close(book.handle) == 1
+        r.close()
+    }
+    provide { std.sys.SystemFs } {
+        std.sys.Fs.remove(path)?
+    }
+}

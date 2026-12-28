@@ -173,8 +173,11 @@ priv fn pdfmem_inked(rgba: [u8]) -> bool {
 }
 
 test "a PDF opened from its file opens and renders on another thread, and each result pokes the loop" {
-    provide { std.sys.SystemFs, PdfPagesSys, std.mem.Arena } {
+    provide { std.sys.SystemFs, PdfPagesSys, mint.platform.WakeSys, std.mem.Arena } {
         let path = std.sys.Fs.resolve("sources/testdata/eigen.pdf")?
+        // Pokes are counted only when a wake is on its way: on, as in the window loop. Each test
+        // runs in a process of its own, so this reaches no other test.
+        assert mint.platform.WakeSys.open() == 1
         let before = pdfmem_stats()
         let doc = open_pdf_file("x", path, PDFMEM_BACKGROUND)
         assert doc.handle != 0
@@ -199,9 +202,10 @@ test "a PDF opened from its file opens and renders on another thread, and each r
         assert PdfPagesSys.request(open.handle, 0, 100, 130, 0) == 0
         assert PdfPagesSys.settle(open.handle) == 1
         let after = pdfmem_stats()
-        assert after[0] >= before[0] + 2
-        assert after[1] >= before[1] + 1
-        assert after[2] >= before[2] + 3
+        assert after[0] == before[0] + 2
+        assert after[1] == before[1] + 1
+        assert after[2] == before[2] + 3
+        assert mint.platform.WakeSys.drain() == 1
         assert PdfPagesSys.close(open.handle) == 1
         assert PdfPagesSys.count(open.handle) == -3
     }
@@ -273,23 +277,24 @@ test "a PDF opening in the background shows the spinner, then its pages, whose i
             assert false
             return
         }
-        // The same PDF again, this time from its file in the background, as the window loop opens it.
+        // The same PDF again, this time from its file in the background, as the window loop opens it,
+        // held opening until the frames below have looked.
         assert PdfPagesSys.close(shown.handle) == 1
         rig.screen.reader.doc = .None
-        let opening = open_pdf_file(pdf.meta.id, path, PDFMEM_BACKGROUND)
+        let opening = open_pdf_file(pdf.meta.id, path, PDFMEM_PAUSED)
         rig.screen.reader.opening = .Some(opening.clone())
         let r = ui.app.Runner.open_headless<ShotWin, Msg>(.Scale1x)
         r.set_idle_wait_ms(0)
         let spinner = id_of(sources_path(["body", "loading", "spinner"]))
-        let shows_spinner = false
-        pdfmem_frames(mut r, mut rig.screen, 1)
-        // A small PDF may open before the first frame looks; until it does, the spinner shows.
-        if rig.screen.reader.doc.is_none() {
-            assert rig.screen.reader.opening.is_some()
-            if zoom_place(mut r, spinner) is .Some(_) {
-                shows_spinner = true
-            }
-        }
+        let pages = id_of(sources_path(["body", "pdf", "pages"]))
+        pdfmem_frames(mut r, mut rig.screen, 2)
+        let opening_shown = rig.screen.reader.doc.is_none() && rig.screen.reader.opening.is_some()
+        let spinner_shown = zoom_place(mut r, spinner).is_some()
+        let pages_shown = zoom_place(mut r, pages).is_some()
+        assert PdfPagesSys.resume(opening.handle) == 1
+        assert opening_shown
+        assert spinner_shown
+        assert !pages_shown
         assert PdfPagesSys.settle(opening.handle) == 1
         pdfmem_frames(mut r, mut rig.screen, 2)
         let .Some(open) = rig.screen.reader.doc.clone() else {
@@ -303,7 +308,8 @@ test "a PDF opening in the background shows the spinner, then its pages, whose i
         assert PdfPagesSys.settle(open.handle) == 1
         pdfmem_frames(mut r, mut rig.screen, 2)
         assert rig.screen.reader.images.len() == 2
-        assert shows_spinner || rig.screen.reader.doc.is_some()
+        assert zoom_place(mut r, spinner).is_none()
+        assert zoom_place(mut r, pages).is_some()
         r.close()
     }
 }
@@ -342,7 +348,9 @@ priv fn pdfmem_book(pages: u64) -> Vec<u8> {
 
 /// Scrolls `book`, shown as the open PDF, 200 frames at 60 points a frame (3,600 points a second at
 /// 60 frames a second); returns how far it went and how many times a frame drew a page in view
-/// without its image. A PDF that renders in the background is given each frame's time to render.
+/// without its image. Every render asked finishes before the next frame (`settle`): this checks
+/// which pages are asked for and when, not how fast they render. `f2_pdf_scroll_tests.blood` scrolls
+/// against the clock.
 priv fn pdfmem_scroll(mut rig: Rig, book: PdfDoc) -> (f32, u64) needs { ui.WindowHost, PdfPagesSys } {
     let handle = book.handle
     rig.screen.reader.doc = .Some(book.clone())
@@ -387,7 +395,7 @@ priv fn pdfmem_scroll(mut rig: Rig, book: PdfDoc) -> (f32, u64) needs { ui.Windo
     (rig.screen.reader.at - start, blank)
 }
 
-test "scrolling a long PDF quickly never shows a page in view without its image" {
+test "scrolling a long PDF quickly asks for each page early enough that, rendered before the next frame, none shows in view without its image" {
     let book = pdfmem_book(40)
     let path = provide { std.sys.SystemFs, std.sys.Env.Test } {
         let p = "${std.sys.temp_dir()}/mint-pdfmem-scroll-test.pdf"
