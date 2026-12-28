@@ -982,6 +982,8 @@ pub fn reader_turn(mut scene: ui.Scene<Msg>, mut s: Screen) -> ReaderTurn needs 
             s.reader.pan_x = 0.0
         }
     }
+    // Only keeps the block in view where it was: not a place of its own.
+    let keeping = false
     let target: Option<f32> = if pages {
         pdf_scroll_turn(mut s, doc, at, r, mut out)
     } else {
@@ -992,12 +994,15 @@ pub fn reader_turn(mut scene: ui.Scene<Msg>, mut s: Screen) -> ReaderTurn needs 
             jump
         } else if kept is .Some(dy) {
             // Spaces became blocks of another height above the block in view: it stays put.
+            keeping = true
             .Some(at + dy)
         } else {
             .None
         }
     }
     if target is .Some(t) {
+        // A place still to record stays to record: keeping the view put does not record it.
+        let pending = keeping && std.f32.abs(at - s.reader.last_at) > 0.5
         let want = std.num.clamp(t, 0.0, std.num.max(most, 0.0))
         if std.f32.abs(want - at) > 0.5 {
             let _ = scene.eph.scroll_by(scroller, want - at, most, scene.now_ns)
@@ -1005,7 +1010,9 @@ pub fn reader_turn(mut scene: ui.Scene<Msg>, mut s: Screen) -> ReaderTurn needs 
         }
         at = scene.scroll_of(scroller)
         // A place set this turn is not the learner scrolling.
-        s.reader.last_at = at
+        if !pending {
+            s.reader.last_at = at
+        }
     }
     s.reader.at = at
     if !pages {
@@ -1057,8 +1064,10 @@ priv fn text_scroll_turn(scene: ui.Scene<Msg>, mut s: Screen, doc: mint.model.So
         return .Some(at + (b.y - r.y) - (saved.offset ?? 0.0).to_f32())
     }
     if std.f32.abs(at - s.reader.last_at) > 0.5 {
-        s.reader.last_at = at
         // The first block whose bottom is below the top of the view. Only drawn blocks have a place.
+        // After a long scroll the view's top may lie past the drawn blocks, or in the estimated
+        // space before them: the place is unknown until the window catches up, so `last_at` stays
+        // behind and a later turn records it.
         let k: u64 = 0
         for sec in doc.sections {
             let start = k
@@ -1069,12 +1078,23 @@ priv fn text_scroll_turn(scene: ui.Scene<Msg>, mut s: Screen, doc: mint.model.So
             if start >= drawn.1 {
                 break
             }
-            for b in sec.blocks {
-                if reader_block_rect(scene, page, sec.id, b.id) is .Some(br) && br.y + br.h > r.y {
-                    let offset = (br.y - r.y).round().to_f64()
-                    out.msgs.push(Msg.App(.Reader(.SetPosition { source_id: doc.meta.id.clone(), position: mint.model.ReadingPosition { block_id: .Some(b.id.clone()), offset: .Some(offset) } })))
+            for j in 0..sec.blocks.len() {
+                let b = sec.blocks[j]
+                let .Some(br) = reader_block_rect(scene, page, sec.id, b.id) else {
+                    continue
+                }
+                if br.y + br.h <= r.y {
+                    continue
+                }
+                // Below an estimated space that reaches into the view, this block is not the first.
+                let after_space = start + j == drawn.0 && drawn.0 > 0 && br.y > r.y + 0.5
+                if after_space {
                     return .None
                 }
+                let offset = (br.y - r.y).round().to_f64()
+                s.reader.last_at = at
+                out.msgs.push(Msg.App(.Reader(.SetPosition { source_id: doc.meta.id.clone(), position: mint.model.ReadingPosition { block_id: .Some(b.id.clone()), offset: .Some(offset) } })))
+                return .None
             }
         }
     }
