@@ -7,23 +7,30 @@ namespace mint
 //
 // It draws the real interface (`draw_window`, `shell`, `mint.ui.update`) into a headless Retina window
 // at the main window's size and times each frame. The native views live in an offscreen host, so the
-// text boxes, PDF pages and the rest of `host_window`'s turns run as in the window. Without `--data`
-// it runs on fixture data folders it writes into a temp folder, so it runs anywhere; with `--data` it
-// also reads a copy of a real one and never writes to it (only reads reach the store).
+// text boxes, PDF pages and the rest of `host_window`'s turns run as in the window. Each screen runs
+// on a data folder of its own in a temp folder: a fixture it writes, or a fresh copy of `--data`
+// (`bench_root`). The bench never opens `--data` itself, so it is left byte for byte as it was.
 //
 // Screens: `welcome` (a fresh data folder) and `chat` (a fixture class whose chat holds 16 rich
-// messages), always; with `--data`, `pdf` (the PDF the learner last read, as pages) and `text` (the
-// longest source, as text). A keystroke in the chat's box is timed on `chat` and `pdf`. Per screen it prints the median and p95 of:
+// messages); with `--data`, `pdf` (the PDF the learner last read, as pages) and `text` (the longest
+// source, as text). With no `--screens` all four run, `pdf` and `text` only with `--data`. Screens
+// named in `--screens` must all run: an unknown name, or `pdf` or `text` without `--data`, is
+// refused (exit 2), and a screen that cannot load or measure fails the run (exit 1).
+//
+// A keystroke in the chat's box is timed on `chat` and `pdf`. Per screen it prints the median, p95,
+// min, max and sample count of:
 //   draw_ms   `draw_window` alone, inside the frame;
 //   frame_ms  one forced frame: draw, layout, tessellation and the Metal present;
 //   turn_ms   the frame plus `host_window`'s turns (text, marks, reader, PDF pages);
 //   key_ms    one typed character until the frame that shows it is presented, with both turns;
 //             `key_*_ms` split it into the text view's insert and each turn's frame and host part.
-// `--k` is the number of samples per screen (default 30), cut short after `--budget-ms` per
-// screen (default 8000) once 3 are in. `bench startup` lines time one-off work once per process:
-// the process before `main`, the math font, the first headless frame, and per screen the boot and
-// class load (`<screen>_load_ms`, store reads in `_load_io_ms`) and opening the source (`_open_ms`).
-// `speed/bench.py` in the speed work's notes runs it k times, alternating binaries.
+// and `bench <screen> work <what> <n>` lines counting the work timed (frames, messages, pages,
+// page images, blocks, keystrokes). A screen missing any of its results (`bench_required`), or
+// with a count of 0, fails. `--k` is the number of samples per screen (default 30), cut short
+// after `--budget-ms` per screen (default 8000) once 3 are in. `bench startup` lines time one-off
+// work once per process: the process before `main`, the math font, the first headless frame, and
+// per screen the boot and class load (`<screen>_load_ms`, store reads in `_load_io_ms`) and
+// opening the source (`_open_ms`). `scripts/perf/bench.py` runs it k times, alternating binaries.
 
 priv const BENCH_SAMPLES: u64 = 30
 priv const BENCH_BUDGET_MS: u64 = 8000
@@ -39,44 +46,88 @@ priv const BENCH_HANDLE: u64 = 7_340_001
 priv const BENCH_CLASS_ID: str = "class_bench0chat"
 priv const BENCH_AT: str = "2026-12-01T10:00:00.000Z"
 
+/// Every screen the bench knows, in the order it runs them by default.
+priv const BENCH_SCREENS: [str; 4] = ["welcome", "chat", "pdf", "text"]
+
 /// What the command line asked for.
 priv struct BenchArgs {
     data: Option<str>,
     samples: u64,
     budget_ns: u64,
     screens: Vec<str>,
+    /// Whether `--screens` named them. Named screens must all run; of the defaults, those that
+    /// read `--data` are skipped without it.
+    named: bool,
 }
 
-priv fn bench_args() -> Option<BenchArgs> needs { std.sys.Env, std.sys.Stdio } {
-    let a = BenchArgs { data: .None, samples: BENCH_SAMPLES, budget_ns: BENCH_BUDGET_MS * 1_000_000, screens: ["welcome", "chat", "pdf", "text"] }
+/// The arguments in `argv`, or why they are refused.
+priv fn bench_parse(argv: Vec<str>) -> std.Result<BenchArgs, str> {
+    let a = BenchArgs { data: .None, samples: BENCH_SAMPLES, budget_ns: BENCH_BUDGET_MS * 1_000_000, screens: [], named: false }
+    for s in BENCH_SCREENS {
+        a.screens.push(s.clone())
+    }
     let i: u64 = 0
-    loop {
-        let .Some(flag) = std.sys.Env.arg(i) else {
-            break
+    while i < argv.len() {
+        let flag = argv[i].clone()
+        if flag != "--data" && flag != "--k" && flag != "--budget-ms" && flag != "--screens" {
+            return .Err("unknown flag $flag")
         }
-        let value = std.sys.Env.arg(i + 1) ?? ""
+        if i + 1 >= argv.len() || argv[i + 1].is_empty() {
+            return .Err("$flag takes a value")
+        }
+        let value = argv[i + 1].clone()
         if flag == "--data" {
             a.data = .Some(value.clone())
         } else if flag == "--k" {
             a.samples = std.text.parse_u64(value) ?? 0
         } else if flag == "--budget-ms" {
             a.budget_ns = (std.text.parse_u64(value) ?? 0) * 1_000_000
-        } else if flag == "--screens" {
-            a.screens = []
-            for name in value.split(",") {
-                a.screens.push(name.trim())
-            }
         } else {
-            say("bench: unknown flag $flag")
-            return .None
+            a.screens = []
+            a.named = true
+            for name in value.split(",") {
+                let n = name.trim()
+                if !BENCH_SCREENS.any({ known => known == n }) {
+                    return .Err("unknown screen \"$n\" (screens: welcome, chat, pdf, text)")
+                }
+                a.screens.push(n)
+            }
         }
         i += 2
     }
     if a.samples == 0 || a.budget_ns == 0 {
-        say("bench: --k and --budget-ms take a number above 0")
-        return .None
+        return .Err("--k and --budget-ms take a number above 0")
     }
-    .Some(a)
+    if a.named && a.data.is_none() {
+        for name in a.screens {
+            if !bench_fixture_screen(name) {
+                return .Err("$name needs --data")
+            }
+        }
+    }
+    .Ok(a)
+}
+
+priv fn bench_args() -> Option<BenchArgs> needs { std.sys.Env, std.sys.Stdio } {
+    let argv: Vec<str> = []
+    loop {
+        let .Some(arg) = std.sys.Env.arg(argv.len()) else {
+            break
+        }
+        argv.push(arg)
+    }
+    match bench_parse(argv) {
+        .Ok { value } => .Some(value),
+        .Err { error } => {
+            say("bench: $error")
+            .None
+        },
+    }
+}
+
+/// Whether screen `name` draws a fixture of its own rather than reading `--data`.
+priv fn bench_fixture_screen(name: str) -> bool {
+    name == "welcome" || name == "chat"
 }
 
 /// Runs the benchmark; `since_ms` is how long the process ran before `mint.bench.main`.
@@ -111,6 +162,10 @@ pub fn bench_run(since_ms: f64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
     }
     let failed: Option<str> = .None
     for name in args.screens {
+        if !args.named && args.data.is_none() && !bench_fixture_screen(name) {
+            say("bench $name skipped (needs --data)")
+            continue
+        }
         let why = bench_screen(name, args, tmp, fonts, math)
         if why is .Some(w) {
             failed = .Some("$name: $w")
@@ -132,21 +187,63 @@ pub fn bench_run(since_ms: f64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys
 
 /// One screen in its own window and data folder; why it could not be measured, or `None`.
 priv fn bench_screen(name: str, args: BenchArgs, tmp: str, fonts: str, math: mint.ui.MathFace) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost } {
-    // The welcome and chat screens always draw their own fixtures; the others read `--data`.
-    let fixture = name == "welcome" || name == "chat"
-    let root = if fixture {
-        std.path.join(tmp, name)
-    } else if args.data is .Some(d) {
-        d.clone()
-    } else {
-        say("bench $name skipped (needs --data)")
-        return .None
+    let root = match bench_root(name, args.data, tmp) {
+        .Ok { value } => value,
+        .Err { error } => return .Some(error),
     }
-    if fixture {
+    let why = bench_screen_at(name, args, root, fonts, math)
+    try {
+        std.sys.Fs.remove_tree(root)?
+    } catch {
+        std.sys.IoError { kind, .. } => say("bench: could not remove ${root} (${kind})"),
+    }
+    why
+}
+
+/// The data folder screen `name` runs on, made fresh under `tmp`: the screen's fixture, or a copy
+/// of `data`. The app claims, repairs and sets aside files in the folder it opens, so the bench
+/// never opens `data` itself, and every screen of every run starts from the same files.
+priv fn bench_root(name: str, data: Option<str>, tmp: str) -> std.Result<str, str> needs { std.sys.Fs, std.sys.Random } {
+    let root = std.path.join(tmp, name)
+    if bench_fixture_screen(name) {
         if bench_fixture(root, name == "chat") is .Some(why) {
-            return .Some(why)
+            return .Err(why)
+        }
+        return .Ok(root)
+    }
+    let .Some(from) = data else {
+        return .Err("$name needs --data")
+    }
+    let copied = try {
+        bench_copy_tree(from, root)?
+    }
+    if copied is .Err(e) {
+        return .Err("copying ${from} (${e.kind} at ${e.path})")
+    }
+    .Ok(root)
+}
+
+/// Copies the folder `from` to `to`, which must not exist yet. Files are cloned where the volume
+/// can (`copy_file_with` uses `fclonefileat` on APFS), so a copy of a large library is cheap.
+/// Links are copied as links; sockets and other special files are left out.
+priv fn bench_copy_tree(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(to, 448u32)?
+    for e in std.sys.Fs.list(from)? {
+        let src = std.path.join(from, e.name)
+        let dst = std.path.join(to, e.name)
+        match e.kind {
+            .Dir => bench_copy_tree(src, dst)?,
+            .File => {
+                let _ = std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions { overwrite: .FailIfExists })?
+            },
+            .Symlink => std.sys.Fs.symlink(std.sys.Fs.read_link(src)?, dst)?,
+            .Other => {},
         }
     }
+}
+
+/// Screen `name` on the data folder at `root`.
+priv fn bench_screen_at(name: str, args: BenchArgs, root: str, fonts: str, math: mint.ui.MathFace) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost } {
     let opened: Option<mint.store.DataDir> = try mint.store.DataDir.open(root)
     let .Some(dir) = opened else {
         return .Some("data folder $root")
@@ -160,7 +257,7 @@ priv fn bench_screen(name: str, args: BenchArgs, tmp: str, fonts: str, math: min
     s.text.math = math.clone()
     mint.ui.install_fonts(mut r, fonts, s.app.settings.font, s.app.settings.mono_font)
     mint.ui.install_preview_fonts(mut r, fonts)
-    let k = BenchRig { r: move r, s: move s, dir: dir.clone(), fonts: fonts.clone(), placed: false, io_ns: 0, frames: 0 }
+    let k = BenchRig { r: move r, s: move s, dir: dir.clone(), fonts: fonts.clone(), placed: false, io_ns: 0, frames: 0, seen: [] }
     if mint.platform.NativeHost.offscreen(BENCH_HANDLE, 1440.0, 920.0) != 1 {
         k.r.close()
         return .Some("offscreen host")
@@ -172,7 +269,44 @@ priv fn bench_screen(name: str, args: BenchArgs, tmp: str, fonts: str, math: min
     let why = bench_measure(name, args, mut k)
     let _ = mint.platform.drop_window(BENCH_HANDLE)
     k.r.close()
-    why
+    if why.is_some() {
+        return why
+    }
+    let missing = bench_missing(name, k.seen)
+    if !missing.is_empty() {
+        return .Some("no ${std.text.join(missing, ", ")}")
+    }
+    .None
+}
+
+/// The results screen `name` must print: its timings, and the counts of the work they timed.
+priv fn bench_required(name: str) -> Vec<str> {
+    let out: Vec<str> = ["draw_ms", "frame_ms", "turn_ms", "work frames"]
+    if name != "welcome" {
+        out.push("${name}_load_ms")
+        out.push("${name}_load_io_ms")
+    }
+    if name == "pdf" || name == "text" {
+        out.push("${name}_open_ms")
+        out.push(if name == "pdf" { "work pages" } else { "work blocks" })
+    }
+    if name == "pdf" {
+        out.push("work page_images")
+    }
+    if name == "chat" {
+        out.push("work messages")
+    }
+    if name == "chat" || name == "pdf" {
+        for m in ["key_ms", "key_seen_frame_ms", "key_seen_host_ms", "key_shown_frame_ms", "key_shown_host_ms", "key_appkit_ms", "work keystrokes", "work key_frames"] {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+/// The required results of screen `name` missing from `seen`.
+priv fn bench_missing(name: str, seen: Vec<str>) -> Vec<str> {
+    [m.clone() for m in bench_required(name) if !seen.any({ x => x == m })]
 }
 
 /// The window and what the bench keeps between turns.
@@ -187,6 +321,8 @@ priv struct BenchRig {
     io_ns: u64,
     /// Frames drawn since it was last cleared.
     frames: u64,
+    /// The results printed for this screen (`bench_required`).
+    seen: Vec<str>,
 }
 
 /// Loads screen `name`, checks it shows what it should, and prints its numbers.
@@ -218,13 +354,12 @@ priv fn bench_measure(name: str, args: BenchArgs, mut k: BenchRig) -> Option<str
         return .Some("the class did not load")
     }
     // Boot and the class, with whatever its panel opens; the store reads within it.
-    bench_startup("${name}_load_ms", std.sys.Clock.now() - t0)
-    bench_startup("${name}_load_io_ms", k.io_ns)
+    bench_load(mut k, "${name}_load_ms", std.sys.Clock.now() - t0)
+    bench_load(mut k, "${name}_load_io_ms", k.io_ns)
     if name == "chat" {
         let messages = if k.s.app.open_thread() is .Some(t) { t.messages.len() } else { 0 }
-        say("bench chat messages $messages")
-        if messages == 0 {
-            return .Some("the chat is empty")
+        if bench_work(mut k, name, "messages", messages) is .Some(why) {
+            return .Some(why)
         }
         if bench_frames(name, args, mut k) is .Some(why) {
             return .Some(why)
@@ -236,21 +371,29 @@ priv fn bench_measure(name: str, args: BenchArgs, mut k: BenchRig) -> Option<str
     let .Some(source_id) = pick else {
         return .Some("the class has no ${if name == "pdf" { "PDF" } else { "source" }}")
     }
-    say("bench $name source $source_id (${bench_blocks(d, source_id)} blocks)")
+    say("bench $name source $source_id")
+    if name == "text" {
+        if bench_work(mut k, name, "blocks", bench_blocks(d, source_id)) is .Some(why) {
+            return .Some(why)
+        }
+    }
     bench_send(mut k, mint.ui.Msg.App(.OpenSource { source_id: source_id.clone(), section: .None }))
     bench_send(mut k, mint.ui.Msg.App(.Reader(if name == "pdf" { .ShowPages(source_id.clone()) } else { .ShowText(source_id.clone()) })))
     let t1 = std.sys.Clock.now()
     bench_settle(mut k)
-    bench_startup("${name}_open_ms", std.sys.Clock.now() - t1)
+    bench_load(mut k, "${name}_open_ms", std.sys.Clock.now() - t1)
     let want = "$source_id/${if name == "pdf" { "pdf" } else { "text" }}"
     if k.s.reader.shown != want {
         return .Some("the reader shows \"${k.s.reader.shown}\", not \"$want\"")
     }
     if name == "pdf" {
         let pages = if k.s.reader.doc is .Some(doc) { doc.sizes.len() } else { 0 }
-        say("bench pdf pages $pages, page ${k.s.reader.page_now}, ${k.s.reader.images.len()} page images")
-        if pages == 0 || k.s.reader.images.is_empty() {
-            return .Some("the PDF has no pages drawn")
+        say("bench pdf page ${k.s.reader.page_now}")
+        if bench_work(mut k, name, "pages", pages) is .Some(why) {
+            return .Some(why)
+        }
+        if bench_work(mut k, name, "page_images", k.s.reader.images.len()) is .Some(why) {
+            return .Some(why)
         }
     }
     if bench_frames(name, args, mut k) is .Some(why) {
@@ -310,6 +453,7 @@ priv fn bench_frames(name: str, args: BenchArgs, mut k: BenchRig) -> Option<str>
     let draws: Vec<u64> = []
     let frames: Vec<u64> = []
     let turns: Vec<u64> = []
+    let drawn: u64 = 0
     let start = std.sys.Clock.now()
     let i: u64 = 0
     while draws.len() < args.samples {
@@ -325,19 +469,20 @@ priv fn bench_frames(name: str, args: BenchArgs, mut k: BenchRig) -> Option<str>
             draws.push(t.draw_ns)
             frames.push(t.frame_ns)
             turns.push(t.frame_ns + t.host_ns)
+            drawn += k.frames
             if draws.len() >= BENCH_MIN_SAMPLES && std.sys.Clock.now() - start > args.budget_ns {
                 break
             }
         }
         i += 1
     }
-    bench_report(name, "draw_ms", mut draws)
-    bench_report(name, "frame_ms", mut frames)
-    bench_report(name, "turn_ms", mut turns)
+    bench_report(mut k, name, "draw_ms", mut draws)
+    bench_report(mut k, name, "frame_ms", mut frames)
+    bench_report(mut k, name, "turn_ms", mut turns)
     if !no_errors(k.s) {
         return .Some("an error was shown: ${first_error(k.s)}")
     }
-    .None
+    bench_work(mut k, name, "frames", drawn)
 }
 
 /// Times typing one character into the chat's box until the frame that shows it.
@@ -388,13 +533,15 @@ priv fn bench_keys(name: str, args: BenchArgs, mut k: BenchRig) -> Option<str> n
         return .Some("the draft has ${after - before} new characters, not $typed")
     }
     let n = keys.len()
-    bench_report(name, "key_ms", mut keys)
+    bench_report(mut k, name, "key_ms", mut keys)
     let labels = ["key_seen_frame_ms", "key_seen_host_ms", "key_shown_frame_ms", "key_shown_host_ms", "key_appkit_ms"]
     for i in 0..5u64 {
-        bench_report(name, labels[i], mut parts[i])
+        bench_report(mut k, name, labels[i], mut parts[i])
     }
-    say("bench $name key_frames $drawn in $n keystrokes")
-    .None
+    if bench_work(mut k, name, "keystrokes", n) is .Some(why) {
+        return .Some(why)
+    }
+    bench_work(mut k, name, "key_frames", drawn)
 }
 
 @derive(Copy)
@@ -496,7 +643,8 @@ priv fn bench_host(mut k: BenchRig) -> bool needs { ui.WindowHost, std.sys.Clock
 }
 
 /// Runs the store reads `update` queued and sends their answers, until none are left; how many ran.
-/// Writes, model jobs and the rest are dropped: the bench never changes the data folder.
+/// Writes, model jobs and the rest are dropped: a measured turn does only the reads its screen needs.
+/// Reads can still change the folder (claim it, set a bad file aside), which is why it is a copy.
 priv fn bench_io(mut k: BenchRig) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.WindowHost } {
     let ran: u64 = 0
     loop {
@@ -577,11 +725,30 @@ priv fn bench_startup(name: str, ns: u64) needs { std.sys.Stdio } {
     say("bench startup $name ${bench_ns_ms(ns)}")
 }
 
-/// Prints the median and p95 of `samples` (nanoseconds), sorting them.
-priv fn bench_report(screen: str, metric: str, mut samples: Vec<u64>) needs { std.sys.Stdio } {
+/// A one-off timing of the screen's load, printed as a startup line and kept in `k.seen`.
+priv fn bench_load(mut k: BenchRig, metric: str, ns: u64) needs { std.sys.Stdio } {
+    bench_startup(metric, ns)
+    k.seen.push(metric.clone())
+}
+
+/// Prints how much work of kind `what` screen `screen` did, as `bench <screen> work <what> <n>`.
+/// None is a failure: the timings next to it would measure nothing.
+priv fn bench_work(mut k: BenchRig, screen: str, what: str, n: u64) -> Option<str> needs { std.sys.Stdio } {
+    say("bench $screen work $what $n")
+    if n == 0 {
+        return .Some("no $what")
+    }
+    k.seen.push("work $what")
+    .None
+}
+
+/// Prints the median and p95 of `samples` (nanoseconds), sorting them, and keeps `metric` in
+/// `k.seen`. No samples prints nothing, so `bench_missing` reports the metric.
+priv fn bench_report(mut k: BenchRig, screen: str, metric: str, mut samples: Vec<u64>) needs { std.sys.Stdio } {
     if samples.is_empty() {
         return
     }
+    k.seen.push(metric.clone())
     samples.sort_by { a, b => a.cmp(b) }
     let n = samples.len()
     let median = if n % 2 == 1 { samples[n / 2] } else { (samples[n / 2 - 1] + samples[n / 2]) / 2 }

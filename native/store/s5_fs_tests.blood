@@ -276,7 +276,10 @@ test "a save that fails at any step leaves the old file or the new one, never a 
     }
 }
 
-test "a save flushes the file and then its folder, both ordered, never a full flush" {
+test "a save asks for ordered flushes of the file and its folder, not the full flush that empties the drive cache" {
+    // This pins the chosen tradeoff (`s5_flush_folder` in `store/fs.blood`): ordering keeps a save
+    // whole or absent, never torn, but a power cut inside the drive's cache window can still undo
+    // an acknowledged save. MemFs cannot cut power, so durability itself is not tested here.
     let seen: std.sync.Channel<str> = std.sync.Channel.unbounded()
     defer std.sync.Channel.release(move seen)
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
@@ -289,13 +292,70 @@ test "a save flushes the file and then its folder, both ordered, never a full fl
     assert flushes == ["sync ordered", "open /data/plain", "sync ordered"]
 }
 
+/// A folder of this test run's own in the temp folder: created here, so no other run or person
+/// has anything in it. Each try takes a new random name; one already there is never reused.
+priv fn s5_own_temp_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    for _ in 0..16u64 {
+        let name = "$prefix-"
+        for b in std.sys.Random.bytes(8)? {
+            std.text.push_u64(mut name, b.to_u64())
+        }
+        let path = std.path.join(std.sys.temp_dir(), name)
+        let made = try std.sys.Fs.create_dir_mode(path, 448u32)
+        if made is .Err(e) {
+            if e.kind == .Exists {
+                continue
+            }
+            fail e
+        }
+        return path
+    }
+    fail std.sys.IoError { kind: .Exists, path: std.path.join(std.sys.temp_dir(), prefix) }
+}
+
+/// Saves twice into the folder `base` on a real disk and reads the second value back. `base` must
+/// not exist: it is created here, exclusively, and it alone is removed afterwards.
+priv fn s5_real_disk_save(base: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    std.sys.Fs.create_dir_mode(base, 448u32)?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(base)
+    }
+    let path = std.path.join(base, "state.json")
+    write_json(path, S5Pair { a: 1 })?
+    write_json(path, S5Pair { a: 2 })?
+    assert std.json.decode<S5Pair>(std.sys.Fs.read_text(path)?)? == S5Pair { a: 2 }
+}
+
 test "a save on a real disk flushes its folder and leaves the new file" {
-    provide { std.sys.SystemFs, std.sys.Random.Fixed } {
-        let base = "/tmp/mint-s5-flush-test"
-        let path = std.path.join(base, "state.json")
-        write_json(path, S5Pair { a: 1 })?
-        write_json(path, S5Pair { a: 2 })?
-        assert std.json.decode<S5Pair>(std.sys.Fs.read_text(path)?)? == S5Pair { a: 2 }
-        std.sys.Fs.remove_tree(base)?
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.SystemEnv } {
+        let parent = s5_own_temp_dir("mint-s5-flush")?
+        defer {
+            let _ = try std.sys.Fs.remove_tree(parent)
+        }
+        let base = std.path.join(parent, "save")
+        s5_real_disk_save(base)?
+        assert !std.sys.Fs.exists(base)?
+    }
+}
+
+test "the real-disk save test leaves a folder it did not create alone" {
+    provide { std.sys.SystemFs, std.sys.Random.Live, std.sys.SystemEnv } {
+        let theirs = s5_own_temp_dir("mint-s5-theirs")?
+        defer {
+            let _ = try std.sys.Fs.remove_tree(theirs)
+        }
+        let keep = std.path.join(theirs, "keep.txt")
+        std.sys.Fs.write(keep, b"keep")?
+        // Someone else's folder already at the path: the save test refuses it and removes nothing.
+        let saved: Option<()> = try s5_real_disk_save(theirs)
+        assert saved.is_none()
+        assert std.sys.Fs.read(keep)? == b"keep"
+        assert !std.sys.Fs.exists(std.path.join(theirs, "state.json"))?
+        // Two runs never share a folder.
+        let a = s5_own_temp_dir("mint-s5-theirs")?
+        let b = s5_own_temp_dir("mint-s5-theirs")?
+        assert a != b
+        std.sys.Fs.remove_tree(a)?
+        std.sys.Fs.remove_tree(b)?
     }
 }
