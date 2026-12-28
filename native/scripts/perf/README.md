@@ -10,7 +10,9 @@ Both scripts alternate the two builds, A B, B A, A B and so on, so drift in mach
 arms equally. Both write one JSON line per run as it finishes, failures included, then a summary
 line. They never open the data folder you give them. Each takes one snapshot of the folder, copies
 that snapshot for every run, and deletes each copy afterwards. At the end they check that the
-folder and the snapshot are byte for byte unchanged.
+folder and the snapshot are byte for byte unchanged. Links in the folder are copied through, so a
+run never writes through a link into the original. A link that points nowhere, or back into a
+folder that holds it, stops the script before any run.
 
 Python 3.9 or newer, macOS only. No packages needed.
 
@@ -60,6 +62,9 @@ failed runs of each arm, and the table on screen starts with them.
 
 Builds at or before 7d5158b print their work counts as sentences (`bench chat messages 16`).
 `bench.py` reads those too, and does not ask them for the frame count they never print.
+
+`mint.bench --data` run on its own copies links through in the same way. A link it cannot copy
+fails the screen with the link's path.
 
 Check `bench.py` itself, with stub benches and no build:
 

@@ -68,6 +68,15 @@ if "--screens" in argv:
 else:
     screens = ["welcome", "chat"] + (["pdf", "text"] if data else [])
 out = {out!r}
+if {check_data!r} and data:
+    import os
+    classes = os.path.join(argv[argv.index("--data") + 1], "classes")
+    # What the bench would copy through: a link here would lead back to the original folder.
+    if os.path.islink(classes) or not os.path.isfile(os.path.join(classes, "c", "class.json")):
+        print("bench: failed at text: classes is not a copy")
+        sys.exit(1)
+    with open(os.path.join(classes, "c", "class.json"), "a") as f:
+        f.write("written by the bench")
 print("bench startup process_to_main_ms 4.0")
 print("bench startup math_face_ms 0.3")
 for s in screens:
@@ -83,10 +92,10 @@ sys.exit({code})
 """
 
 
-def stub(folder: str, name: str, out: dict, *, skip=(), drop=(), ok=True, code=0) -> str:
+def stub(folder: str, name: str, out: dict, *, skip=(), drop=(), ok=True, code=0, check_data=False) -> str:
     path = os.path.join(folder, name)
     with open(path, "w") as f:
-        f.write(STUB.format(python=sys.executable, out=out, skip=list(skip), drop=list(drop), ok=ok, code=code))
+        f.write(STUB.format(python=sys.executable, out=out, skip=list(skip), drop=list(drop), ok=ok, code=code, check_data=check_data))
     os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
     return path
 
@@ -182,6 +191,40 @@ class BenchPyTest(unittest.TestCase):
 
     def test_a_nonzero_exit_fails(self) -> None:
         self.assert_fails(stub(self.dir, "exit1", NEW, code=1), "exit 1")
+
+    def linked_data(self) -> tuple[str, str]:
+        """A data folder whose classes folder is a relative link to a folder beside it."""
+        real = os.path.join(self.dir, "real")
+        os.makedirs(os.path.join(real, "c"))
+        with open(os.path.join(real, "c", "class.json"), "w") as f:
+            f.write("{}")
+        data = os.path.join(self.dir, "data")
+        os.mkdir(data)
+        os.symlink("../real", os.path.join(data, "classes"))
+        return data, real
+
+    def test_a_linked_classes_folder_is_copied_through(self) -> None:
+        data, real = self.linked_data()
+        checking = stub(self.dir, "checking", NEW, check_data=True)
+        code, lines, printed = self.run_bench(checking, "--data", data, base=checking)
+        self.assertEqual(code, 0, printed)
+        self.assertTrue(lines[-1]["data_unchanged"])
+        # The runs wrote to their copies, never through the link.
+        with open(os.path.join(real, "c", "class.json")) as f:
+            self.assertEqual(f.read(), "{}")
+
+    def test_a_link_to_nothing_or_back_is_refused(self) -> None:
+        data, real = self.linked_data()
+        for target, why in ((os.path.join(self.dir, "gone"), "points to nothing"), (real, "leads back into a folder it is in")):
+            link = os.path.join(real, "c", "link")
+            os.symlink(target, link)
+            out = os.path.join(self.dir, "refused.jsonl")
+            cmd = [sys.executable, BENCH_PY, "--base", self.full, "--candidate", self.full, "--data", data, "--out", out]
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            self.assertEqual(p.returncode, 1, p.stderr)
+            self.assertIn(f"bench.py: the link {data}/classes/c/link {why}", p.stderr)
+            self.assertFalse(os.path.exists(out))
+            os.remove(link)
 
     def test_a_run_without_ok_fails(self) -> None:
         self.assert_fails(stub(self.dir, "no_ok", NEW, ok=False), 'no "bench: ok" line')

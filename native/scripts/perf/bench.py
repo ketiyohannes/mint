@@ -85,32 +85,47 @@ def missing(parsed: dict, screens: list[str]) -> dict[str, list[str]]:
     return out
 
 
+class LinkError(Exception):
+    """A link in the data folder that cannot be copied through."""
+
+
 def tree_digest(root: str) -> str:
-    """One SHA-256 over every path, file's bytes and link's target under `root`, in sorted order."""
+    """One SHA-256 over every path and file's bytes under `root`, in sorted order, read through
+    links as `clone_tree` and the bench copy them. Raises `LinkError` for a link that points
+    nowhere or back into a folder that holds it."""
     h = hashlib.sha256()
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-        dirnames.sort()
-        rel_dir = os.path.relpath(dirpath, root)
-        h.update(b"D\0" + rel_dir.encode() + b"\0")
-        for name in sorted(filenames + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]):
-            path = os.path.join(dirpath, name)
-            rel = os.path.join(rel_dir, name).encode()
-            if os.path.islink(path):
-                h.update(b"L\0" + rel + b"\0" + os.readlink(path).encode() + b"\0")
-            elif os.path.isfile(path):
-                h.update(b"F\0" + rel + b"\0")
-                with open(path, "rb") as f:
+
+    def walk(path: str, rel: str, within: frozenset[str]) -> None:
+        real = os.path.realpath(path)
+        if real in within:
+            raise LinkError(f"the link {path} leads back into a folder it is in")
+        within = within | {real}
+        h.update(b"D\0" + rel.encode() + b"\0")
+        for name in sorted(os.listdir(path)):
+            child = os.path.join(path, name)
+            rel_child = os.path.join(rel, name)
+            if os.path.isdir(child):
+                walk(child, rel_child, within)
+            elif os.path.isfile(child):
+                h.update(b"F\0" + rel_child.encode() + b"\0")
+                with open(child, "rb") as f:
                     for block in iter(lambda: f.read(1 << 20), b""):
                         h.update(block)
+            elif os.path.islink(child):
+                raise LinkError(f"the link {child} points to nothing")
+
+    walk(root, ".", frozenset())
     return h.hexdigest()
 
 
 def clone_tree(src: str, dst: str) -> None:
-    """Copies `src` to the new path `dst`: an APFS clone (`cp -c`) where the volume allows."""
-    if subprocess.run(["/bin/cp", "-c", "-R", src, dst], capture_output=True).returncode == 0:
+    """Copies `src` to the new path `dst` through its links, so the copy holds what they point to
+    and nothing run on it can write through a link into `src`. An APFS clone (`cp -c`) where the
+    volume allows. Call `tree_digest` on `src` first: it refuses links that cannot be copied."""
+    if subprocess.run(["/bin/cp", "-c", "-R", "-L", src, dst], capture_output=True).returncode == 0:
         return
     shutil.rmtree(dst, ignore_errors=True)
-    shutil.copytree(src, dst, symlinks=True)
+    shutil.copytree(src, dst, symlinks=False)
 
 
 def file_sha(path: str) -> str:
@@ -272,7 +287,11 @@ def main() -> int:
         if args.data:
             if not os.path.isdir(args.data):
                 ap.error(f"not a folder: {args.data}")
-            source_digest = tree_digest(args.data)
+            try:
+                source_digest = tree_digest(args.data)
+            except LinkError as e:
+                print(f"bench.py: {e}", file=sys.stderr)
+                return 1
             master = os.path.join(scratch, "master")
             clone_tree(args.data, master)
             master_digest = tree_digest(master)

@@ -130,3 +130,48 @@ test "a screen that misses a timing or a work count fails" {
     assert bench_required("chat").any({ m => m == "key_ms" })
     assert bench_required("text").any({ m => m == "work blocks" })
 }
+
+test "links under --data are copied through, and a link that points nowhere or back is refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Fixed, std.sys.Clock.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()) } {
+        let td = std.r#test.TempDir.with_prefix("mint_bench_links")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let scratch = td.join("scratch")?
+        std.sys.Fs.make_dir_all(scratch)?
+        // A profile whose classes folder lives elsewhere, behind a relative link.
+        let data = td.join("data")?
+        assert bench_fixture(data, true).is_none()
+        let real = td.join("real")?
+        std.sys.Fs.rename(std.path.join(data, "classes"), real)?
+        std.sys.Fs.symlink("../real", std.path.join(data, "classes"))?
+        let before = bench_test_tree(real)?
+        let .Ok { value: root } = bench_root("text", .Some(data.clone()), scratch) else {
+            assert false
+            return
+        }
+        // The copy holds a real folder, equal to what the link points to.
+        assert std.sys.Fs.list(root)?.any({ e => e.name == "classes" && e.kind == .Dir })
+        assert bench_test_tree(std.path.join(root, "classes"))? == before
+        // The app opens the copy, and writes to the copy's classes stay in the copy.
+        bench_test_open(root)?
+        std.sys.Fs.write(std.path.join(std.path.join(std.path.join(root, "classes"), BENCH_CLASS_ID), "probe"), b"x")?
+        assert bench_test_tree(real)? == before
+        std.sys.Fs.remove_tree(root)?
+        // A link back into a folder being copied would copy forever.
+        let class_dir = std.path.join(real, BENCH_CLASS_ID)
+        std.sys.Fs.symlink(real, std.path.join(class_dir, "loop"))?
+        let looped = bench_root("text", .Some(data.clone()), scratch)
+        assert looped is .Err(_)
+        if looped is .Err(why) {
+            assert why.contains("loop leads back into a folder it is in")
+        }
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.remove(std.path.join(class_dir, "loop"))?
+        // A link to nothing is named, not copied as a link into the original.
+        std.sys.Fs.symlink(td.join("gone")?, std.path.join(class_dir, "gone"))?
+        let dangling = bench_root("text", .Some(data.clone()), scratch)
+        assert dangling is .Err(_)
+        if dangling is .Err(why) {
+            assert why.contains("gone points to nothing")
+        }
+    }
+}
