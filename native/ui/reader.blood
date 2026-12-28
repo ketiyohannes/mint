@@ -115,6 +115,34 @@ pub struct ReaderLocal {
     pub video_window: u64 = 0,
     /// The player's place has scrolled past the top of the reader: it is drawn pinned there.
     pub video_pinned: bool = false,
+    /// What the text view of a long source draws, and the heights of what it leaves out.
+    pub rows: ReaderRows = ReaderRows {},
+}
+
+/// A long source's text view draws only the blocks near the view, and stands a space for the rest
+/// as tall as they were when last drawn or, never drawn, as tall as `reader_guess` expects. Drawing
+/// every block of a long book costs a second a frame. `reader_turn` measures what was drawn, moves
+/// the drawn blocks with the view, and keeps the first block in view where it was when a space
+/// turns into blocks taller or shorter than it was.
+@derive(std.Eq)
+pub struct ReaderRows {
+    /// The source and layout the heights are for (`reader_rows_key`); others are guessed.
+    pub key: str = "",
+    /// Each block's height, in reading order (sections, then their blocks); 0 until drawn.
+    pub heights: Vec<f32> = [],
+    /// Each section label's height; 0 until drawn.
+    pub labels: Vec<f32> = [],
+    /// What comes before the first section (title, origin, video, transcript); 0 until drawn.
+    pub head: f32 = 0.0,
+    /// The blocks drawn, `first` up to `end` in reading order, for source `source_id`.
+    pub source_id: str = "",
+    pub first: u64 = 0,
+    pub end: u64 = 0,
+    /// The drawn blocks changed: the next turn keeps `anchor` where it was.
+    pub moved: bool = false,
+    /// A block in view, and its top's distance from the column's top as last drawn.
+    pub anchor: Option<u64> = .None,
+    pub anchor_y: f32 = 0.0,
 }
 
 @derive(std.Eq)
@@ -300,7 +328,7 @@ pub fn text_reader(s: Screen, f: Frame, doc: mint.model.SourceDoc, mut v: ui.Vie
     let now = s.app.now.ns
     let flash: Option<Flash> = if s.reader.flash is .Some(fl) && fl.source_id == doc.meta.id && fl.page == 0 { .Some(fl.clone()) } else { .None }
     let marks = marks_of_source(s, l, doc.meta.id)
-    v.scroll("reader", ui.Box { h: .Fill, pad: ui.Insets { top: 26.0, bottom: 120.0, left: side + 48.0, right: side + 64.0 } }) { mut v =>
+    v.scroll("reader", ui.Box { h: .Fill, pad: ui.Insets { top: READER_SCROLL_TOP, bottom: 120.0, left: side + 48.0, right: side + 64.0 } }) { mut v =>
         v.col("doc", ui.Box { w: .Fixed(width), gap: 0.0 }) { mut v =>
             // `.reader-title` and the list marker grow with the Text size, as the reading text does.
             v.text("title", doc.meta.title, v.style(ui.Style { pad: ui.Insets { bottom: 4.0 }, ..type_of(l.fg, 19.0 * f.text_scale, .Semibold) }))
@@ -317,14 +345,63 @@ pub fn text_reader(s: Screen, f: Frame, doc: mint.model.SourceDoc, mut v: ui.Vie
             if doc.meta.needs_transcript == .Some(true) {
                 transcript_card(s, f, doc.meta.id, width, mut v)
             }
-            for sec in doc.sections {
-                v.col(sec.id, ui.Box { w: .Fill, gap: 14.0, pad: ui.Insets { top: 26.0 } }) { mut v =>
+            let model = reader_model(s, doc, width, f.text_scale)
+            let (first, end) = reader_drawn(s, doc, model, mut v)
+            let targets = reader_targets(s, doc)
+            // The flat index of the section's first block, and the space standing for the sections
+            // left out before this one.
+            let k: u64 = 0
+            let gap: f32 = 0.0
+            let gap_key = ""
+            for si in 0..doc.sections.len() {
+                let sec = doc.sections[si]
+                let n = sec.blocks.len()
+                let start = k
+                k += n
+                if !reader_any_drawn(start, k, first, end, targets) {
+                    if gap_key.is_empty() {
+                        gap_key = "gap-${sec.id}"
+                    }
+                    gap += reader_section_h(model, doc, si, start)
+                    continue
+                }
+                if !gap_key.is_empty() {
+                    v.spacer(gap_key, .Fill, .Fixed(gap))
+                    gap_key = ""
+                    gap = 0.0
+                }
+                v.col(sec.id, ui.Box { w: .Fill, gap: READER_GAP, pad: ui.Insets { top: READER_SECTION_TOP } }) { mut v =>
                     section_label(f, doc.meta, sec, mut v)
-                    for b in sec.blocks {
+                    // A run of blocks left out stands as one space; the column's gaps between them
+                    // are in it.
+                    let skip: f32 = 0.0
+                    let skipped: u64 = 0
+                    let skip_key = ""
+                    for j in 0..n {
+                        let b = sec.blocks[j]
+                        if !reader_any_drawn(start + j, start + j + 1, first, end, targets) {
+                            if skipped == 0 {
+                                skip_key = "gap-${b.id}"
+                            }
+                            skip += reader_height(model, b, start + j)
+                            skipped += 1
+                            continue
+                        }
+                        if skipped > 0 {
+                            v.spacer(skip_key, .Fill, .Fixed(skip + (skipped - 1).to_f32() * READER_GAP))
+                            skip = 0.0
+                            skipped = 0
+                        }
                         let lit: Option<Flash> = if flash is .Some(fl) && fl.block_id == b.id { .Some(fl.clone()) } else { .None }
                         reader_block(s, f, doc.meta, b, marks, width, lit, now, mut v)
                     }
+                    if skipped > 0 {
+                        v.spacer(skip_key, .Fill, .Fixed(skip + (skipped - 1).to_f32() * READER_GAP))
+                    }
                 }
+            }
+            if !gap_key.is_empty() {
+                v.spacer(gap_key, .Fill, .Fixed(gap))
             }
         }
     }
@@ -456,6 +533,341 @@ priv fn transcript_card(s: Screen, f: Frame, source_id: str, width: f32, mut v: 
 }
 
 // ---------------------------------------------------------------------------------------------
+// Drawing only the blocks near the view
+// ---------------------------------------------------------------------------------------------
+
+/// Sources with at most this many blocks are drawn whole.
+priv const READER_WHOLE_MAX: u64 = 80
+/// The column's gap between a section's label and blocks, and its padding above each section.
+priv const READER_GAP: f32 = 14.0
+priv const READER_SECTION_TOP: f32 = 26.0
+/// The reader's padding above the column.
+priv const READER_SCROLL_TOP: f32 = 26.0
+
+/// What the spaces for blocks left out are sized by: the heights measured for this layout, if
+/// they are for it, else guesses.
+priv struct ReaderModel {
+    width: f32,
+    scale: f32,
+    heights: Vec<f32>,
+    labels: Vec<f32>,
+    head: f32,
+}
+
+/// The layout heights hold for: the source, the column's width, the text size and the faces.
+priv fn reader_rows_key(s: Screen, source_id: str, width: f32, scale: f32) -> str {
+    "$source_id|${(width * 2.0).round()}|$scale|${s.app.settings.font}|${s.app.settings.mono_font}"
+}
+
+priv fn reader_block_count(doc: mint.model.SourceDoc) -> u64 {
+    let n: u64 = 0
+    for sec in doc.sections {
+        n += sec.blocks.len()
+    }
+    n
+}
+
+priv fn reader_model(s: Screen, doc: mint.model.SourceDoc, width: f32, scale: f32) -> ReaderModel {
+    let r = s.reader.rows
+    if r.key == reader_rows_key(s, doc.meta.id, width, scale) && r.heights.len() == reader_block_count(doc) && r.labels.len() == doc.sections.len() {
+        return ReaderModel { width, scale, heights: r.heights.clone(), labels: r.labels.clone(), head: r.head }
+    }
+    ReaderModel { width, scale, heights: [], labels: [], head: 0.0 }
+}
+
+/// How tall block `b` is likely to be in a column `width` wide, before it is drawn: its characters
+/// in lines of half-em letters, at the reading text's size and line height.
+priv fn reader_guess(b: mint.model.SourceBlock, width: f32, scale: f32) -> f32 {
+    let size: f32 = match b.kind {
+        .Heading => 14.0 * 1.1,
+        .Code => 13.5,
+        _ => 14.0,
+    } * scale
+    let room = std.num.max(60.0, width - match b.kind {
+        .ListItem => 20.0,
+        .Quote => 17.0,
+        .Cue => 64.0,
+        _ => 0.0,
+    })
+    let per_line = std.num.max(1.0, (room / (size * 0.5)).floor())
+    let lines = if b.kind == .Code {
+        (b.text.split("\n").len() + 2).to_f32()
+    } else {
+        std.num.max(1.0, (b.text.len().to_f32() / per_line).ceil())
+    }
+    lines * size * 1.75 + if b.kind == .Heading { 8.0 } else { 0.0 }
+}
+
+/// Block `b`'s height, the `i`th of its source in reading order.
+priv fn reader_height(m: ReaderModel, b: mint.model.SourceBlock, i: u64) -> f32 {
+    if i < m.heights.len() && m.heights[i] > 0.0 { m.heights[i] } else { reader_guess(b, m.width, m.scale) }
+}
+
+priv fn reader_label_h(m: ReaderModel, si: u64) -> f32 {
+    if si < m.labels.len() && m.labels[si] > 0.0 { m.labels[si] } else { 16.0 }
+}
+
+priv fn reader_head_h(m: ReaderModel) -> f32 {
+    if m.head > 0.0 { m.head } else { 26.0 * m.scale + 40.0 }
+}
+
+/// Section `si`'s height, whose first block is the `start`th of the source.
+priv fn reader_section_h(m: ReaderModel, doc: mint.model.SourceDoc, si: u64, start: u64) -> f32 {
+    let sec = doc.sections[si]
+    let h = READER_SECTION_TOP + reader_label_h(m, si)
+    for j in 0..sec.blocks.len() {
+        h += READER_GAP + reader_height(m, sec.blocks[j], start + j)
+    }
+    h
+}
+
+/// How far past each edge of a view `vh` tall blocks are drawn.
+priv fn reader_over(vh: f32) -> f32 {
+    std.num.max(300.0, vh * 0.75)
+}
+
+/// The blocks to draw for a view `vh` tall scrolled to `at`: those within `reader_over` of it.
+priv fn reader_window(m: ReaderModel, doc: mint.model.SourceDoc, at: f32, vh: f32) -> (u64, u64) {
+    let over = reader_over(vh)
+    let top = at - READER_SCROLL_TOP - over
+    let bottom = at - READER_SCROLL_TOP + vh + over
+    let y = reader_head_h(m)
+    let k: u64 = 0
+    let first: Option<u64> = .None
+    for si in 0..doc.sections.len() {
+        let sec = doc.sections[si]
+        y += READER_SECTION_TOP + reader_label_h(m, si)
+        for b in sec.blocks {
+            y += READER_GAP
+            if y > bottom {
+                let f = first ?? k
+                return (f, std.num.max(k, f + 1))
+            }
+            let h = reader_height(m, b, k)
+            if first.is_none() && y + h > top {
+                first = .Some(k)
+            }
+            y += h
+            k += 1
+        }
+    }
+    let n = k
+    (first ?? (if n > 0 { n - 1 } else { 0 }), n)
+}
+
+/// The blocks the text view draws now, `first` up to `end`: all of a short source; the ones
+/// `reader_turn` picked; or, before it has, the ones near where the view is.
+priv fn reader_drawn_at(s: Screen, doc: mint.model.SourceDoc, m: ReaderModel, vp_h: f32) -> (u64, u64) {
+    let n = reader_block_count(doc)
+    if n <= READER_WHOLE_MAX {
+        return (0, n)
+    }
+    let r = s.reader.rows
+    if r.source_id == doc.meta.id && r.end > r.first && r.end <= n {
+        return (r.first, r.end)
+    }
+    reader_window(m, doc, s.reader.at, if s.reader.view_h > 0.0 { s.reader.view_h } else { vp_h })
+}
+
+priv fn reader_drawn(s: Screen, doc: mint.model.SourceDoc, m: ReaderModel, mut v: ui.View<Msg>) -> (u64, u64) {
+    let vp = v.vp()
+    reader_drawn_at(s, doc, m, vp.h)
+}
+
+/// Blocks drawn wherever the view is, for `reader_turn` to find this frame: a citation's, and
+/// the one the learner left the source at while the reader has not gone back to it.
+priv fn reader_targets(s: Screen, doc: mint.model.SourceDoc) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if reader_block_count(doc) <= READER_WHOLE_MAX {
+        return out
+    }
+    if s.app.pending_jump(doc.meta.id) is .Some(j) && mint.learning.citation_target(doc, j.section, j.quote) is .Some(hit) && reader_index_of(doc, hit.block_id) is .Some(i) {
+        out.push(i)
+    }
+    if s.reader.shown != "${doc.meta.id}/text" || !s.reader.placed {
+        if s.app.prefs.reading_positions.get_view(doc.meta.id) is .Some(saved) && saved.block_id is .Some(id) && reader_index_of(doc, id) is .Some(i) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// Block `block_id`'s place in its source's reading order.
+priv fn reader_index_of(doc: mint.model.SourceDoc, block_id: str) -> Option<u64> {
+    let k: u64 = 0
+    for sec in doc.sections {
+        for b in sec.blocks {
+            if b.id == block_id {
+                return .Some(k)
+            }
+            k += 1
+        }
+    }
+    .None
+}
+
+/// Whether any of blocks `a` up to `b` is drawn.
+priv fn reader_any_drawn(a: u64, b: u64, first: u64, end: u64, targets: [u64]) -> bool {
+    if a < end && first < b {
+        return true
+    }
+    targets.any({ i => i >= a && i < b })
+}
+
+/// The column of the text view under the Sources page `page`.
+priv fn reader_doc_id(page: ui.Id) -> ui.Id {
+    page.child("body").child("reader").child("doc")
+}
+
+/// After a frame of the text view of a long source: what was drawn is measured, and when the
+/// drawn blocks or the layout changed, how far the block kept in view moved, to scroll by.
+priv fn reader_rows_turn(scene: ui.Scene<Msg>, mut s: Screen, doc: mint.model.SourceDoc, page: ui.Id, drawn: (u64, u64), targets: [u64]) -> Option<f32> {
+    let n = reader_block_count(doc)
+    if n <= READER_WHOLE_MAX {
+        return .None
+    }
+    let doc_id = reader_doc_id(page)
+    let .Some(col) = scene.rect_of(doc_id) else {
+        return .None
+    }
+    let key = reader_rows_key(s, doc.meta.id, col.w, s.app.settings.font_size.scale())
+    let fresh = s.reader.rows.key != key || s.reader.rows.heights.len() != n || s.reader.rows.labels.len() != doc.sections.len()
+    let changed = fresh || s.reader.rows.moved
+    if fresh {
+        let same_source = s.reader.rows.source_id == doc.meta.id
+        let heights: Vec<f32> = Vec.filled(n, 0.0)
+        let labels: Vec<f32> = Vec.filled(doc.sections.len(), 0.0)
+        s.reader.rows = ReaderRows { key, heights, labels, source_id: doc.meta.id.clone(), first: s.reader.rows.first, end: s.reader.rows.end, anchor: if same_source { s.reader.rows.anchor } else { .None }, anchor_y: s.reader.rows.anchor_y }
+        if !same_source {
+            // The drawn blocks were picked for another source.
+            s.reader.rows.first = 0
+            s.reader.rows.end = 0
+        }
+    }
+    s.reader.rows.moved = false
+    // The head: the title, the origin line, and the video and transcript cards.
+    let head: f32 = 0.0
+    for key in ["title", "origin", "video", "transcript"] {
+        if scene.rect_of(doc_id.child(key)) is .Some(r) {
+            head = std.num.max(head, r.y + r.h - col.y)
+        }
+    }
+    s.reader.rows.head = head
+    let k: u64 = 0
+    for si in 0..doc.sections.len() {
+        let sec = doc.sections[si]
+        let start = k
+        k += sec.blocks.len()
+        if !reader_any_drawn(start, k, drawn.0, drawn.1, targets) {
+            continue
+        }
+        let sec_id = doc_id.child(sec.id)
+        if scene.rect_of(sec_id.child("label")) is .Some(r) {
+            s.reader.rows.labels[si] = r.h
+        }
+        for j in 0..sec.blocks.len() {
+            if reader_any_drawn(start + j, start + j + 1, drawn.0, drawn.1, targets) && scene.rect_of(sec_id.child(sec.blocks[j].id)) is .Some(r) {
+                s.reader.rows.heights[start + j] = r.h
+            }
+        }
+    }
+    if !changed {
+        return .None
+    }
+    let .Some(a) = s.reader.rows.anchor else {
+        return .None
+    }
+    let .Some(y) = reader_block_y(scene, doc, col, doc_id, a) else {
+        return .None
+    }
+    let moved = y - s.reader.rows.anchor_y
+    if std.f32.abs(moved) > 0.5 { .Some(moved) } else { .None }
+}
+
+/// The top of the `i`th block of `doc`, from the top of the column `col`, when it is drawn.
+priv fn reader_block_y(scene: ui.Scene<Msg>, doc: mint.model.SourceDoc, col: ui.Rect, doc_id: ui.Id, i: u64) -> Option<f32> {
+    let k: u64 = 0
+    for sec in doc.sections {
+        let n = sec.blocks.len()
+        if i < k + n {
+            let r = scene.rect_of(doc_id.child(sec.id).child(sec.blocks[i - k].id))?
+            return .Some(r.y - col.y)
+        }
+        k += n
+    }
+    .None
+}
+
+/// Once the view's place for this turn is known (`at`, `vh` tall): moves the drawn blocks with it
+/// when it nears their edge, and notes the first block in it that the frame just drawn has
+/// (`drawn`, `targets`), to keep in place.
+priv fn reader_rows_place(scene: ui.Scene<Msg>, mut s: Screen, doc: mint.model.SourceDoc, page: ui.Id, at: f32, vh: f32, drawn: (u64, u64), targets: [u64], mut out: ReaderTurn) {
+    let n = reader_block_count(doc)
+    if n <= READER_WHOLE_MAX {
+        return
+    }
+    let doc_id = reader_doc_id(page)
+    let .Some(col) = scene.rect_of(doc_id) else {
+        return
+    }
+    let m = reader_model(s, doc, col.w, s.app.settings.font_size.scale())
+    let top = at - READER_SCROLL_TOP
+    let bottom = top + vh
+    let keep = reader_over(vh) / 3.0
+    let (r_first, r_end) = (s.reader.rows.first, s.reader.rows.end)
+    let ours = s.reader.rows.source_id == doc.meta.id && r_end > r_first && r_end <= n
+    // Where the drawn blocks start and end, from the column's top.
+    let from: f32 = 0.0
+    let to: f32 = 0.0
+    let y = reader_head_h(m)
+    let k: u64 = 0
+    let anchor: Option<u64> = .None
+    let anchor_y: f32 = 0.0
+    for si in 0..doc.sections.len() {
+        let sec = doc.sections[si]
+        y += READER_SECTION_TOP + reader_label_h(m, si)
+        for b in sec.blocks {
+            y += READER_GAP
+            let h = reader_height(m, b, k)
+            if ours && k == r_first {
+                from = y
+            }
+            if ours && k + 1 == r_end {
+                to = y + h
+            }
+            // The first block drawn last frame that reaches into the view is the one kept in place.
+            if anchor.is_none() && y + h > top && reader_any_drawn(k, k + 1, drawn.0, drawn.1, targets) {
+                anchor = .Some(k)
+                anchor_y = y
+            }
+            y += h
+            k += 1
+        }
+    }
+    let covered = ours && (r_first == 0 || from <= top - keep) && (r_end == n || to >= bottom + keep)
+    if anchor is .Some(a) && reader_block_y(scene, doc, col, doc_id, a) is .Some(drawn_y) {
+        // Measured where it was drawn, so the next frame's place compares like with like.
+        anchor_y = drawn_y
+    } else {
+        anchor = .None
+    }
+    s.reader.rows.anchor = anchor
+    s.reader.rows.anchor_y = anchor_y
+    if covered {
+        return
+    }
+    let (first, end) = reader_window(m, doc, at, vh)
+    if ours && first == r_first && end == r_end {
+        return
+    }
+    s.reader.rows.source_id = doc.meta.id.clone()
+    s.reader.rows.first = first
+    s.reader.rows.end = end
+    s.reader.rows.moved = true
+    out.redraw = true
+}
+
+// ---------------------------------------------------------------------------------------------
 // Once a turn: jumps, places, positions
 // ---------------------------------------------------------------------------------------------
 
@@ -541,6 +953,15 @@ pub fn reader_turn(mut scene: ui.Scene<Msg>, mut s: Screen) -> ReaderTurn needs 
     let .Some(r) = scene.rect_of(scroller) else {
         return out
     }
+    // The blocks the frame just drawn has, worked out as the draw did, before this turn moves them.
+    let drawn: (u64, u64) = if pages {
+        (0, 0)
+    } else if scene.rect_of(reader_doc_id(page)) is .Some(col) {
+        reader_drawn_at(s, doc, reader_model(s, doc, col.w, s.app.settings.font_size.scale()), scene.vp().h)
+    } else {
+        (0, reader_block_count(doc))
+    }
+    let targets: Vec<u64> = if pages { [] } else { reader_targets(s, doc) }
     if std.f32.abs(r.w - s.reader.col_w) > 0.5 {
         s.reader.col_w = r.w
         out.redraw = true
@@ -563,7 +984,16 @@ pub fn reader_turn(mut scene: ui.Scene<Msg>, mut s: Screen) -> ReaderTurn needs 
         pdf_scroll_turn(mut s, doc, at, r, mut out)
     } else {
         video_pin_turn(scene, mut s, doc.meta, page, r, mut out)
-        text_scroll_turn(scene, mut s, doc, page, at, r, mut out)
+        let kept = reader_rows_turn(scene, mut s, doc, page, drawn, targets)
+        let jump = text_scroll_turn(scene, mut s, doc, page, at, r, drawn, mut out)
+        if jump.is_some() {
+            jump
+        } else if kept is .Some(dy) {
+            // Spaces became blocks of another height above the block in view: it stays put.
+            .Some(at + dy)
+        } else {
+            .None
+        }
     }
     if target is .Some(t) {
         let want = std.num.clamp(t, 0.0, std.num.max(most, 0.0))
@@ -576,11 +1006,14 @@ pub fn reader_turn(mut scene: ui.Scene<Msg>, mut s: Screen) -> ReaderTurn needs 
         s.reader.last_at = at
     }
     s.reader.at = at
+    if !pages {
+        reader_rows_place(scene, mut s, doc, page, at, r.h, drawn, targets, mut out)
+    }
     out
 }
 
 /// The text view's turn: the scroll offset to go to, if any.
-priv fn text_scroll_turn(scene: ui.Scene<Msg>, mut s: Screen, doc: mint.model.SourceDoc, page: ui.Id, at: f32, r: ui.Rect, mut out: ReaderTurn) -> Option<f32> {
+priv fn text_scroll_turn(scene: ui.Scene<Msg>, mut s: Screen, doc: mint.model.SourceDoc, page: ui.Id, at: f32, r: ui.Rect, drawn: (u64, u64), mut out: ReaderTurn) -> Option<f32> {
     let now = s.app.now.ns
     if s.app.pending_jump(doc.meta.id) is .Some(j) {
         out.msgs.push(Msg.App(.Reader(.JumpDone(j.seq))))
@@ -623,8 +1056,17 @@ priv fn text_scroll_turn(scene: ui.Scene<Msg>, mut s: Screen, doc: mint.model.So
     }
     if std.f32.abs(at - s.reader.last_at) > 0.5 {
         s.reader.last_at = at
-        // The first block whose bottom is below the top of the view.
+        // The first block whose bottom is below the top of the view. Only drawn blocks have a place.
+        let k: u64 = 0
         for sec in doc.sections {
+            let start = k
+            k += sec.blocks.len()
+            if k <= drawn.0 {
+                continue
+            }
+            if start >= drawn.1 {
+                break
+            }
             for b in sec.blocks {
                 if reader_block_rect(scene, page, sec.id, b.id) is .Some(br) && br.y + br.h > r.y {
                     let offset = (br.y - r.y).round().to_f64()

@@ -269,7 +269,7 @@ test "the video reader draws its player frame at the top of the column" {
 }
 
 // ---------------------------------------------------------------------------------------------
-// A long source in the class
+// A long source: only the blocks near the view are drawn
 // ---------------------------------------------------------------------------------------------
 
 priv const LONG_ID: str = "long-1"
@@ -327,6 +327,53 @@ priv fn long_rig(saved: Option<mint.model.ReadingPosition>) -> Rig needs { std.s
     r
 }
 
+priv fn long_block(r: Rig, p: u64, i: u64) -> Option<ui.Rect> {
+    let page = sources_page_in(r.scene) ?? ui.Id.root()
+    reader_block_rect(r.scene, page, "p$p", "p${p}b$i")
+}
+
+priv fn long_view(r: Rig) -> ui.Rect {
+    r.scene.rect_of(id_of(sources_path(["body", "reader"]))) ?? ui.Rect.new(0.0, 0.0, 0.0, 0.0)
+}
+
+/// The first block of the long book reaching into the view, and its top.
+priv fn long_first_in_view(r: Rig) -> Option<(str, f32)> {
+    let view = long_view(r)
+    for p in 0..LONG_PARTS {
+        for i in 0..LONG_BLOCKS {
+            if long_block(r, p, i) is .Some(b) && b.y + b.h > view.y {
+                return .Some(("p${p}b$i", b.y))
+            }
+        }
+    }
+    .None
+}
+
+priv fn long_top_of(r: Rig, block_id: str) -> f32 {
+    let page = sources_page_in(r.scene) ?? ui.Id.root()
+    let p = block_id[1..(try block_id.find("b")).ok() ?? 1].clone()
+    if reader_block_rect(r.scene, page, "p$p", block_id) is .Some(b) { b.y } else { -1.0e9 }
+}
+
+test "a long source draws the blocks near the view, in a frame that stays small and quick" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = long_rig(.None)?
+        sources_turns(mut r)
+        assert long_block(r, 0, 0).is_some()
+        assert long_block(r, LONG_PARTS - 1, LONG_BLOCKS - 1).is_none()
+        // Every block drawn would be tens of thousands of nodes.
+        assert r.scene.node_count() < 2000
+        let allocs = std.perf.heap_allocs()
+        let ns = provide { std.sys.Clock.Live } {
+            let t0 = std.sys.Clock.now()
+            redraw(mut r)
+            std.sys.Clock.now() - t0
+        }
+        assert std.perf.heap_allocs() - allocs < 20_000
+        assert ns < 100_000_000
+    }
+}
+
 /// The heap bytes one frame of the main window and the reader's, marks' and course's turns after
 /// it allocate.
 priv fn long_frame_bytes(mut r: Rig) -> u64 needs { PdfPagesSys } {
@@ -359,5 +406,75 @@ test "drawing a frame and the reader's turns do not copy the class's sources" {
         let without = long_frame_bytes(mut r)
         // A copy of the class would copy the long book's text, so a frame would grow with it.
         assert with_long < without + held / 4
+    }
+}
+
+test "a citation deep in a long source is drawn there, in the middle of the view, and stays put" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = long_rig(.None)?
+        sources_turns(mut r)
+        app(mut r, .Reader(.Focus { source_id: LONG_ID, section: .Some("Part 24"), quote: .Some("Paragraph 1210 of part 24") }))
+        sources_turns(mut r)
+        assert r.screen.app.pending_jump(LONG_ID).is_none()
+        let .Some(fl) = r.screen.reader.flash.clone() else {
+            assert false
+            return
+        }
+        assert fl.block_id == "p24b10"
+        let .Some(b) = long_block(r, 24, 10) else {
+            assert false
+            return
+        }
+        let view = long_view(r)
+        // The blocks drawn around it, never drawn before, did not move it.
+        assert std.f32.abs((b.y + b.h / 2.0) - (view.y + view.h / 2.0)) < 1.0
+        assert long_block(r, 0, 0).is_none()
+        assert long_block(r, 24, 9).is_some() && long_block(r, 24, 11).is_some()
+    }
+}
+
+test "a long source comes back to the block the learner left it at, and keeps the view put while scrolling up" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = long_rig(.Some(mint.model.ReadingPosition { block_id: .Some("p20b5"), offset: .Some(30.0) }))?
+        sources_turns(mut r)
+        let .Some(b) = long_block(r, 20, 5) else {
+            assert false
+            return
+        }
+        let view = long_view(r)
+        assert std.f32.abs((b.y - view.y) - 30.0) < 1.0
+        // Up into blocks never drawn: once they are, the block at the top of the view is where it was.
+        let reader = sources_path(["body", "reader"])
+        for _ in 0..4 {
+            let _ = r.scene.eph.scroll_by(id_of(reader), -350.0, 1.0e7, r.scene.now_ns)
+            redraw(mut r)
+            let .Some((id, y)) = long_first_in_view(r) else {
+                assert false
+                return
+            }
+            sources_turns(mut r)
+            assert std.f32.abs(long_top_of(r, id) - y) < 1.0
+        }
+    }
+}
+
+test "scrolling a long source to its end draws its last block" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, PdfPagesSys } {
+        let r = long_rig(.None)?
+        sources_turns(mut r)
+        let reader = sources_path(["body", "reader"])
+        // Each turn draws the blocks where the view went, so the end grows as it is reached.
+        for _ in 0..8 {
+            let _ = r.scene.eph.scroll_by(id_of(reader), 1.0e7, 1.0e7, r.scene.now_ns)
+            redraw(mut r)
+            sources_turns(mut r)
+        }
+        let .Some(b) = long_block(r, LONG_PARTS - 1, LONG_BLOCKS - 1) else {
+            assert false
+            return
+        }
+        let view = long_view(r)
+        assert b.y + b.h > view.y && b.y + b.h <= view.y + view.h
+        assert long_block(r, 0, 0).is_none()
     }
 }
