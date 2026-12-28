@@ -93,6 +93,10 @@ priv struct Pace {
     deltas: u64,
     /// When a window last drew, on the monotonic clock; 0 before the first frame.
     drawn_ns: u64,
+    /// The class the learner had open is still being read at start: its answer goes in at once,
+    /// not `mint.ui.LOOP_RESULT_GAP_NS` after the first frame. The window keeps two drawables
+    /// (`mint.platform.s1_cap_drawables`), so a frame right after the first makes no third.
+    reopening: bool = false,
 }
 
 /// One turn: draw, sleep until something is due, handle input, then apply what the workers sent,
@@ -107,7 +111,7 @@ priv fn turn(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, p: m
     let wait = mint.ui.loop_wait_ms(s, s.app.now.ns)
     if p.results.len() > 0 {
         // Results held for the frame's end.
-        wait = std.num.min(wait, mint.ui.results_hold_ms(pace.drawn_ns, std.sys.Clock.now()))
+        wait = std.num.min(wait, if pace.reopening { 0 } else { mint.ui.results_hold_ms(pace.drawn_ns, std.sys.Clock.now()) })
     }
     r.set_idle_wait_ms(if woken { wait } else { std.num.min(wait, NO_WAKE_WAIT_MS) })
     // Every message reads the clock afresh: the loop may have slept a long while before it.
@@ -128,7 +132,7 @@ priv fn turn(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, p: m
     if woken {
         let _ = mint.platform.WakeSys.drain()
     }
-    if mint.ui.results_hold_ms(pace.drawn_ns, std.sys.Clock.now()) > 0 {
+    if !pace.reopening && mint.ui.results_hold_ms(pace.drawn_ns, std.sys.Clock.now()) > 0 {
         return true
     }
     while p.results.try_recv() is .Ok(m) {
@@ -138,8 +142,17 @@ priv fn turn(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, p: m
         s.app.now = std.sys.Clock.wall()
         let _ = r.send(mut s, Win.Main, mint.ui.Msg.App(m), mint.ui.update)
     }
+    pace.reopening = pace.reopening && s1_reopening(s)
     mint.platform.startup_booted(s.app.booted)
     true
+}
+
+/// Whether the class open at start is still being read: open, not loaded, and not failed.
+priv fn s1_reopening(s: mint.ui.Screen) -> bool {
+    if s.app.open_class_id is .Some(id) {
+        return s.app.open_class_index().is_none() && !(s.app.view.load_error is .Some(e) && e.class_id == id)
+    }
+    false
 }
 
 /// Hands the queued requests to the workers.
@@ -353,6 +366,10 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
         s.app.electron_dir = mint.store.electron_data_root()
         s.expand.sandbox_root = sandbox_dir()
         s.app.updates = mint.app.updates_at_start(dir.root, std.sys.Clock.wall())
+        // Boot reads a few small files, well under a millisecond: read before the window opens, the
+        // first frame already has the learner's theme, classes and windows, and the class they had
+        // open is queued first. What its update asked of the window waits for the window.
+        let booting = s1_boot(mut s, dir)
         let p = mint.app.Pipes.new()
         let r = ui.app.Runner.open<Win, mint.ui.Msg>()
         // Closing the main window hides it; mint quits when macOS asks (`mint.ui.lifecycle_turn`).
@@ -364,13 +381,16 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
         let faces = (s.app.settings.font, s.app.settings.mono_font)
         mint.ui.install_fonts(mut r, fonts, faces.0, faces.1)
         mint.ui.install_preview_fonts(mut r, fonts)
-        let pace = Pace { deltas: 0, drawn_ns: 0 }
+        let pace = Pace { deltas: 0, drawn_ns: 0, reopening: s1_reopening(s) }
         let woken = mint.platform.WakeSys.open() > 0
         let hosted = Hosted { main: 0, lesson: 0, panel: 0 }
         mint.app.with_workers(dir, p) {
             mint.platform.startup_mark(.LoopStarted)
             flush(mut s, p)
             while turn(mut r, mut s, p, mut pace, woken) {
+                if !booting.is_empty() {
+                    s1_booted_cmds(mut r, mut s, mut booting)
+                }
                 // First, while the button that pressed a header is still down.
                 let _ = mint.ui.window_drag_turn(mut s)
                 host_views(mut r, mut s, mut hosted, fonts)
@@ -411,6 +431,26 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
         mint.app.Pipes.release(move p)
     }
     0
+}
+
+/// Applies boot's answer to `s` before the window opens, in place of the IO worker's `Boot`, and
+/// returns what its update asked of the window (toasts' timers).
+priv fn s1_boot(mut s: mint.ui.Screen, dir: mint.store.DataDir) -> ui.Cmds<mint.ui.Msg> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost } {
+    s.app.outbox.retain { q => !(q is .Io(.Boot)) }
+    let booted = mint.app.boot(dir)
+    let cmds: ui.Cmds<mint.ui.Msg> = ui.Cmds.new()
+    s.app.now = std.sys.Clock.wall()
+    mint.ui.update(mut s, mint.ui.Msg.App(booted), mut cmds)
+    cmds
+}
+
+/// Hands the window what boot's update asked of it, once the window is open.
+priv fn s1_booted_cmds(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, mut cmds: ui.Cmds<mint.ui.Msg>) needs { ui.WindowHost } {
+    let _ = r.send(mut s, Win.Main, mint.ui.Msg.App(.Saved), { mut _st, move _m, mut c =>
+        while cmds.pop() is .Some(e) {
+            c.push(e)
+        }
+    })
 }
 
 /// The bundled font files, found from where the running binary is.
