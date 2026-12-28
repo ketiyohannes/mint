@@ -1,0 +1,716 @@
+namespace mint
+
+// The headless frame benchmark, started by `mint.bench.main` (`bench/main.blood`):
+//
+//   blood build mint.bench --release -o out/bench
+//   out/bench [--data <folder>] [--k N] [--screens a,b] [--budget-ms MS]
+//
+// It draws the real interface (`draw_window`, `shell`, `mint.ui.update`) into a headless Retina window
+// at the main window's size and times each frame. The native views live in an offscreen host, so the
+// text boxes, PDF pages and the rest of `host_window`'s turns run as in the window. Without `--data`
+// it writes a fixture data folder into a temp folder, so it runs anywhere; with `--data` it reads a
+// copy of a real one and never writes to it (only reads reach the store).
+//
+// Screens: `welcome` (a fresh data folder), `chat` (a class whose chat holds 16 rich messages),
+// `pdf` (the PDF the learner last read, as pages) and `text` (the longest source, as text), plus a
+// keystroke in the chat's box on `chat` and `pdf`. Per screen it prints the median and p95 of:
+//   draw_ms   `draw_window` alone, inside the frame;
+//   frame_ms  one forced frame: draw, layout, tessellation and the Metal present;
+//   turn_ms   the frame plus `host_window`'s turns (text, marks, reader, PDF pages);
+//   key_ms    one typed character until the frame that shows it is presented, with both turns;
+//             `key_*_ms` split it into the text view's insert and each turn's frame and host part.
+// `--k` is the number of samples per screen (default 30), cut short after `--budget-ms` per
+// screen (default 8000) once 3 are in. `bench startup` lines time one-off work once per process:
+// the process before `main`, the math font, the first headless frame, and per screen the boot and
+// class load (`<screen>_load_ms`, store reads in `_load_io_ms`) and opening the source (`_open_ms`).
+// `speed/bench.py` in the speed work's notes runs it k times, alternating binaries.
+
+priv const BENCH_SAMPLES: u64 = 30
+priv const BENCH_BUDGET_MS: u64 = 8000
+priv const BENCH_MIN_SAMPLES: u64 = 3
+priv const BENCH_WARMUP: u64 = 2
+/// A frame this slow counts even during warm-up.
+priv const BENCH_SLOW_NS: u64 = 1_000_000_000
+/// Turns a screen may take to load before it is measured, and how long.
+priv const BENCH_SETTLE_TURNS: u64 = 60
+priv const BENCH_SETTLE_NS: u64 = 120_000_000_000
+/// The offscreen host the native views live in; any id no window uses.
+priv const BENCH_HANDLE: u64 = 7_340_001
+priv const BENCH_CLASS_ID: str = "class_bench0chat"
+priv const BENCH_AT: str = "2026-12-01T10:00:00.000Z"
+
+/// What the command line asked for.
+priv struct BenchArgs {
+    data: Option<str>,
+    samples: u64,
+    budget_ns: u64,
+    screens: Vec<str>,
+}
+
+priv fn bench_args() -> Option<BenchArgs> needs { std.sys.Env, std.sys.Stdio } {
+    let a = BenchArgs { data: .None, samples: BENCH_SAMPLES, budget_ns: BENCH_BUDGET_MS * 1_000_000, screens: ["welcome", "chat", "pdf", "text"] }
+    let i: u64 = 0
+    loop {
+        let .Some(flag) = std.sys.Env.arg(i) else {
+            break
+        }
+        let value = std.sys.Env.arg(i + 1) ?? ""
+        if flag == "--data" {
+            a.data = .Some(value.clone())
+        } else if flag == "--k" {
+            a.samples = std.text.parse_u64(value) ?? 0
+        } else if flag == "--budget-ms" {
+            a.budget_ns = (std.text.parse_u64(value) ?? 0) * 1_000_000
+        } else if flag == "--screens" {
+            a.screens = []
+            for name in value.split(",") {
+                a.screens.push(name.trim())
+            }
+        } else {
+            say("bench: unknown flag $flag")
+            return .None
+        }
+        i += 2
+    }
+    if a.samples == 0 || a.budget_ns == 0 {
+        say("bench: --k and --budget-ms take a number above 0")
+        return .None
+    }
+    .Some(a)
+}
+
+/// Runs the benchmark; `since_ms` is how long the process ran before `mint.bench.main`.
+pub fn bench_run(since_ms: f64) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, http.Client, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.WindowHost, std.os.Libc, mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost } {
+    let .Some(args) = bench_args() else {
+        return 2
+    }
+    say("bench startup process_to_main_ms ${bench_ms(since_ms)}")
+    let fonts = fonts_dir()
+    let t0 = std.sys.Clock.now()
+    let math = mint.ui.load_math_face(mint.ui.MATH_FONT_PATH)
+    bench_startup("math_face_ms", std.sys.Clock.now() - t0)
+    let tmp = try {
+        let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let bytes = std.sys.Random.bytes(6)?
+        let name = "mint-bench-"
+        for b in bytes {
+            std.text.push_u64(mut name, b.to_u64())
+        }
+        let path = std.path.join(base, name)
+        std.sys.Fs.make_dir_all(path)?
+        path
+    } catch {
+        std.sys.IoError { kind, path } => {
+            say("bench: failed at temp folder (${kind} at ${path})")
+            return 1
+        },
+        std.os.Errno { .. } => {
+            say("bench: failed at temp folder (no random bytes)")
+            return 1
+        },
+    }
+    let failed: Option<str> = .None
+    for name in args.screens {
+        let why = bench_screen(name, args, tmp, fonts, math)
+        if why is .Some(w) {
+            failed = .Some("$name: $w")
+            break
+        }
+    }
+    try {
+        std.sys.Fs.remove_tree(tmp)?
+    } catch {
+        std.sys.IoError { kind, .. } => say("bench: could not remove ${tmp} (${kind})"),
+    }
+    if failed is .Some(w) {
+        say("bench: failed at $w")
+        return 1
+    }
+    say("bench: ok")
+    0
+}
+
+/// One screen in its own window and data folder; why it could not be measured, or `None`.
+priv fn bench_screen(name: str, args: BenchArgs, tmp: str, fonts: str, math: mint.ui.MathFace) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost } {
+    let root = if name == "welcome" {
+        std.path.join(tmp, "welcome")
+    } else if args.data is .Some(d) {
+        d.clone()
+    } else if name == "chat" {
+        std.path.join(tmp, "fixture")
+    } else {
+        // The fixture has no books: the real-data screens need `--data`.
+        say("bench $name skipped (needs --data)")
+        return .None
+    }
+    if name == "welcome" || (name == "chat" && args.data.is_none()) {
+        if bench_fixture(root, name == "chat") is .Some(why) {
+            return .Some(why)
+        }
+    }
+    let opened: Option<mint.store.DataDir> = try mint.store.DataDir.open(root)
+    let .Some(dir) = opened else {
+        return .Some("data folder $root")
+    }
+    let t0 = std.sys.Clock.now()
+    let r = ui.app.Runner.open_headless<Win, mint.ui.Msg>(.Retina2x)
+    r.set_quit_policy(.Explicit)
+    r.set_idle_wait_ms(0)
+    let s = mint.ui.Screen.new(mint.app.State.new(std.sys.Clock.wall()), false, dir.root)
+    s.text.fonts = fonts.clone()
+    s.text.math = math.clone()
+    mint.ui.install_fonts(mut r, fonts, s.app.settings.font, s.app.settings.mono_font)
+    mint.ui.install_preview_fonts(mut r, fonts)
+    let k = BenchRig { r: move r, s: move s, dir: dir.clone(), fonts: fonts.clone(), placed: false, io_ns: 0, frames: 0 }
+    if mint.platform.NativeHost.offscreen(BENCH_HANDLE, 1440.0, 920.0) != 1 {
+        k.r.close()
+        return .Some("offscreen host")
+    }
+    let _ = bench_turn(mut k, true)
+    if name == "welcome" {
+        bench_startup("headless_first_frame_ms", std.sys.Clock.now() - t0)
+    }
+    let why = bench_measure(name, args, mut k)
+    let _ = mint.platform.drop_window(BENCH_HANDLE)
+    k.r.close()
+    why
+}
+
+/// The window and what the bench keeps between turns.
+priv struct BenchRig {
+    r: ui.app.Runner<Win, mint.ui.Msg>,
+    s: mint.ui.Screen,
+    dir: mint.store.DataDir,
+    fonts: str,
+    /// Whether the native views were placed in the offscreen host.
+    placed: bool,
+    /// Time spent in store reads since it was last cleared.
+    io_ns: u64,
+    /// Frames drawn since it was last cleared.
+    frames: u64,
+}
+
+/// Loads screen `name`, checks it shows what it should, and prints its numbers.
+priv fn bench_measure(name: str, args: BenchArgs, mut k: BenchRig) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost } {
+    // Boot, and the class the data folder reopens.
+    k.s.app.outbox.push(.Io(.Boot))
+    k.io_ns = 0
+    let t0 = std.sys.Clock.now()
+    bench_settle(mut k)
+    if !k.s.app.booted {
+        return .Some("boot")
+    }
+    if name == "welcome" {
+        if !k.s.app.classes.is_empty() {
+            return .Some("the fresh data folder has classes")
+        }
+        return bench_frames(name, args, mut k)
+    }
+    if k.s.app.open_class_index().is_none() {
+        // A folder that reopens no class opens its most recent one.
+        if k.s.app.classes.is_empty() {
+            return .Some("no class to open")
+        }
+        let id = k.s.app.classes[0].id.clone()
+        bench_send(mut k, mint.ui.Msg.App(.OpenClass(id)))
+        bench_settle(mut k)
+    }
+    let .Some(ci) = k.s.app.open_class_index() else {
+        return .Some("the class did not load")
+    }
+    // Boot and the class, with whatever its panel opens; the store reads within it.
+    bench_startup("${name}_load_ms", std.sys.Clock.now() - t0)
+    bench_startup("${name}_load_io_ms", k.io_ns)
+    if name == "chat" {
+        let messages = if k.s.app.open_thread() is .Some(t) { t.messages.len() } else { 0 }
+        say("bench chat messages $messages")
+        if messages == 0 {
+            return .Some("the chat is empty")
+        }
+        if bench_frames(name, args, mut k) is .Some(why) {
+            return .Some(why)
+        }
+        return bench_keys(name, args, mut k)
+    }
+    let d = k.s.app.loaded[ci].clone()
+    let pick = if name == "pdf" { bench_pdf_source(k.s, d) } else { bench_text_source(d) }
+    let .Some(source_id) = pick else {
+        return .Some("the class has no ${if name == "pdf" { "PDF" } else { "source" }}")
+    }
+    say("bench $name source $source_id (${bench_blocks(d, source_id)} blocks)")
+    bench_send(mut k, mint.ui.Msg.App(.OpenSource { source_id: source_id.clone(), section: .None }))
+    bench_send(mut k, mint.ui.Msg.App(.Reader(if name == "pdf" { .ShowPages(source_id.clone()) } else { .ShowText(source_id.clone()) })))
+    let t1 = std.sys.Clock.now()
+    bench_settle(mut k)
+    bench_startup("${name}_open_ms", std.sys.Clock.now() - t1)
+    let want = "$source_id/${if name == "pdf" { "pdf" } else { "text" }}"
+    if k.s.reader.shown != want {
+        return .Some("the reader shows \"${k.s.reader.shown}\", not \"$want\"")
+    }
+    if name == "pdf" {
+        let pages = if k.s.reader.doc is .Some(doc) { doc.sizes.len() } else { 0 }
+        say("bench pdf pages $pages, page ${k.s.reader.page_now}, ${k.s.reader.images.len()} page images")
+        if pages == 0 || k.s.reader.images.is_empty() {
+            return .Some("the PDF has no pages drawn")
+        }
+    }
+    if bench_frames(name, args, mut k) is .Some(why) {
+        return .Some(why)
+    }
+    if name == "pdf" { bench_keys(name, args, mut k) } else { .None }
+}
+
+/// The PDF the learner last read in class `d`, else its longest.
+priv fn bench_pdf_source(s: mint.ui.Screen, d: mint.app.ClassData) -> Option<str> {
+    let best: Option<str> = .None
+    let words: u64 = 0
+    for m in d.materials {
+        if m.doc.meta.kind != .Pdf {
+            continue
+        }
+        if s.app.prefs.reading_positions.get_view(m.doc.meta.id) is .Some(p) && p.page.is_some() {
+            return .Some(m.doc.meta.id.clone())
+        }
+        let n = m.doc.meta.word_count
+        if best.is_none() || n > words {
+            best = .Some(m.doc.meta.id.clone())
+            words = n
+        }
+    }
+    best
+}
+
+/// The source of class `d` with the most blocks.
+priv fn bench_text_source(d: mint.app.ClassData) -> Option<str> {
+    let best: Option<str> = .None
+    let most: u64 = 0
+    for m in d.materials {
+        let n = bench_blocks(d, m.doc.meta.id)
+        if best.is_none() || n > most {
+            best = .Some(m.doc.meta.id.clone())
+            most = n
+        }
+    }
+    best
+}
+
+priv fn bench_blocks(d: mint.app.ClassData, source_id: str) -> u64 {
+    let n: u64 = 0
+    for m in d.materials {
+        if m.doc.meta.id == source_id {
+            for sec in m.doc.sections {
+                n += sec.blocks.len()
+            }
+        }
+    }
+    n
+}
+
+/// Times forced frames and full turns on the screen as it stands.
+priv fn bench_frames(name: str, args: BenchArgs, mut k: BenchRig) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost } {
+    let draws: Vec<u64> = []
+    let frames: Vec<u64> = []
+    let turns: Vec<u64> = []
+    let start = std.sys.Clock.now()
+    let i: u64 = 0
+    while draws.len() < args.samples {
+        k.frames = 0
+        let t = bench_turn(mut k, true)
+        // Work the turn queued (a reader that moved, pages to draw) is not part of the next frame.
+        bench_settle_quiet(mut k)
+        if k.frames == 0 {
+            return .Some("a forced frame did not draw")
+        }
+        // A frame slower than `BENCH_SLOW_NS` is no warm-up: caches cannot matter at that length.
+        if i >= BENCH_WARMUP || t.frame_ns > BENCH_SLOW_NS {
+            draws.push(t.draw_ns)
+            frames.push(t.frame_ns)
+            turns.push(t.frame_ns + t.host_ns)
+            if draws.len() >= BENCH_MIN_SAMPLES && std.sys.Clock.now() - start > args.budget_ns {
+                break
+            }
+        }
+        i += 1
+    }
+    bench_report(name, "draw_ms", mut draws)
+    bench_report(name, "frame_ms", mut frames)
+    bench_report(name, "turn_ms", mut turns)
+    if !no_errors(k.s) {
+        return .Some("an error was shown: ${first_error(k.s)}")
+    }
+    .None
+}
+
+/// Times typing one character into the chat's box until the frame that shows it.
+priv fn bench_keys(name: str, args: BenchArgs, mut k: BenchRig) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.Client, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost } {
+    if mint.ui.TextHost.focus(BENCH_HANDLE, mint.ui.COMPOSER_SLOT) != 1 {
+        return .Some("the chat's box is not mounted")
+    }
+    bench_settle(mut k)
+    let before = k.s.app.draft().len()
+    let keys: Vec<u64> = []
+    // Each keystroke's two frames and two host turns, and the text view's own insert, to see where
+    // its time goes.
+    let parts: Vec<Vec<u64>> = [[], [], [], [], []]
+    let drawn: u64 = 0
+    let start = std.sys.Clock.now()
+    let typed: u64 = 0
+    while keys.len() < args.samples {
+        k.frames = 0
+        let t0 = std.sys.Clock.now()
+        if mint.ui.TextHost.type_text(BENCH_HANDLE, mint.ui.COMPOSER_SLOT, std.bytes.of_str("x").view_of()) != 1 {
+            return .Some("typing into the chat's box")
+        }
+        typed += 1
+        let t_typed = std.sys.Clock.now()
+        // The window loop's turn that sees the edit, then the one that draws it.
+        let seen = bench_turn(mut k, false)
+        let shown = bench_turn(mut k, false)
+        let took = std.sys.Clock.now() - t0
+        if k.frames == 0 {
+            return .Some("a keystroke drew no frame")
+        }
+        bench_settle_quiet(mut k)
+        if typed > BENCH_WARMUP {
+            keys.push(took)
+            parts[4].push(t_typed - t0)
+            parts[0].push(seen.frame_ns)
+            parts[1].push(seen.host_ns)
+            parts[2].push(shown.frame_ns)
+            parts[3].push(shown.host_ns)
+            drawn += k.frames
+            if keys.len() >= BENCH_MIN_SAMPLES && std.sys.Clock.now() - start > args.budget_ns {
+                break
+            }
+        }
+    }
+    let after = k.s.app.draft().len()
+    if after != before + typed {
+        return .Some("the draft has ${after - before} new characters, not $typed")
+    }
+    let n = keys.len()
+    bench_report(name, "key_ms", mut keys)
+    let labels = ["key_seen_frame_ms", "key_seen_host_ms", "key_shown_frame_ms", "key_shown_host_ms", "key_appkit_ms"]
+    for i in 0..5u64 {
+        bench_report(name, labels[i], mut parts[i])
+    }
+    say("bench $name key_frames $drawn in $n keystrokes")
+    .None
+}
+
+@derive(Copy)
+priv struct BenchTurn {
+    draw_ns: u64,
+    frame_ns: u64,
+    host_ns: u64,
+    redraw: bool,
+}
+
+/// One turn of the window loop as `run_window` takes it: the frame, forced when `force`, then the
+/// native views' turns. Store reads the turn queued are not run.
+priv fn bench_turn(mut k: BenchRig, force: bool) -> BenchTurn needs { std.sys.Clock, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost } {
+    if force {
+        k.r.invalidate(Win.Main)
+    }
+    k.s.app.now = std.sys.Clock.wall()
+    let drawn: u64 = 0
+    let count: u64 = 0
+    let t0 = std.sys.Clock.now()
+    let _ = k.r.next(mut k.s, shell, { w, st, mut v =>
+        let d0 = std.sys.Clock.now()
+        draw_window(w, st, mut v)
+        drawn += std.sys.Clock.now() - d0
+        count += 1
+    }, { mut st, move m, mut c =>
+        st.app.now = std.sys.Clock.wall()
+        mint.ui.update(mut st, move m, mut c)
+    })
+    let t1 = std.sys.Clock.now()
+    k.s.app.now = std.sys.Clock.wall()
+    let redraw = bench_host(mut k)
+    let t2 = std.sys.Clock.now()
+    k.frames += count
+    BenchTurn { draw_ns: drawn, frame_ns: t1 - t0, host_ns: t2 - t1, redraw }
+}
+
+/// The main window's part of `host_window`, in the offscreen host: places the native views, then
+/// runs the chat, course, verdict, web, browser, video, text, note, marks, reader and PDF page turns
+/// and sends what they return. `true` when the window must draw again.
+priv fn bench_host(mut k: BenchRig) -> bool needs { ui.WindowHost, std.sys.Clock, mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost } {
+    let handle = BENCH_HANDLE
+    let texts: Vec<mint.ui.Msg> = []
+    let redraw = false
+    if k.r.find_slot(Win.Main) is .Some(ix) {
+        let leased = k.r.take_slot(ix)
+        if move leased is .Some(lw) {
+            if !k.placed || lw.session.scene.surfaces_changed() {
+                let placements: Vec<ui.engine.SurfacePlacement> = []
+                for at in lw.session.scene.surfaces() {
+                    placements.push(at)
+                }
+                let _ = mint.platform.place_surfaces(handle, placements.view_of())
+                k.placed = true
+            }
+            let moved = mint.ui.chat_turn(mut lw.session.scene, mut k.s)
+            let course = mint.ui.course_scroll_turn(mut lw.session.scene, mut k.s)
+            let verdict = mint.ui.verdict_scroll_turn(mut lw.session.scene, mut k.s)
+            texts = mint.ui.web_turn(lw.session.scene, handle, mut k.s)
+            for m in move mint.ui.browser_turn(lw.session.scene, handle, mut k.s) {
+                texts.push(m)
+            }
+            for m in move mint.ui.video_turn(lw.session.scene, handle, mut k.s) {
+                texts.push(m)
+            }
+            for m in move mint.ui.text_turn(lw.session.scene, handle, mut k.s, { st, mut v => draw_window(Win.Main, st, mut v) }) {
+                texts.push(m)
+            }
+            for m in move mint.ui.note_turn(lw.session.scene, handle, k.s, k.fonts) {
+                texts.push(m)
+            }
+            if course.remember is .Some(m) {
+                texts.push(m)
+            }
+            let mk = if k.s.app.windows.panel_detached { mint.ui.MarksTurn { msgs: [], redraw: false } } else { mint.ui.marks_turn(mut lw.session.scene, mut k.s) }
+            for m in move mk.msgs {
+                texts.push(move m)
+            }
+            let read = mint.ui.reader_turn(mut lw.session.scene, mut k.s)
+            let drew = mint.ui.pdf_images(mut lw.sh, mut k.s, read.here)
+            for m in move read.msgs {
+                texts.push(move m)
+            }
+            k.r.restore_slot(ix, move lw)
+            redraw = moved || course.moved || verdict || read.redraw || drew || mk.redraw
+        }
+    }
+    for m in move texts {
+        k.s.app.now = std.sys.Clock.wall()
+        let _ = k.r.send(mut k.s, Win.Main, move m, mint.ui.update)
+    }
+    if redraw {
+        k.r.invalidate(Win.Main)
+    }
+    redraw
+}
+
+/// Runs the store reads `update` queued and sends their answers, until none are left; how many ran.
+/// Writes, model jobs and the rest are dropped: the bench never changes the data folder.
+priv fn bench_io(mut k: BenchRig) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.WindowHost } {
+    let ran: u64 = 0
+    loop {
+        let queued = std.mem.replace(mut k.s.app.outbox, [])
+        if queued.is_empty() {
+            return ran
+        }
+        for q in move queued {
+            if move q is .Io(x) && bench_reads(x) {
+                let t0 = std.sys.Clock.now()
+                let m = mint.app.run_io(k.dir, x)
+                k.io_ns += std.sys.Clock.now() - t0
+                ran += 1
+                k.s.app.now = std.sys.Clock.wall()
+                let _ = k.r.send(mut k.s, Win.Main, mint.ui.Msg.App(m), mint.ui.update)
+            }
+        }
+    }
+}
+
+/// The requests that only read the data folder.
+priv fn bench_reads(x: mint.app.IoRequest) -> bool {
+    x is .Boot || x is .Survey || x is .LoadClass(_) || x is .Reader(.Original { .. })
+}
+
+priv fn bench_send(mut k: BenchRig, move m: mint.ui.Msg) needs { std.sys.Clock, ui.WindowHost } {
+    k.s.app.now = std.sys.Clock.wall()
+    let _ = k.r.send(mut k.s, Win.Main, move m, mint.ui.update)
+}
+
+/// Turns the loop until three turns in a row read nothing and draw nothing new.
+priv fn bench_settle(mut k: BenchRig) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost } {
+    let start = std.sys.Clock.now()
+    let quiet: u64 = 0
+    for _ in 0..BENCH_SETTLE_TURNS {
+        let read = bench_io(mut k)
+        let t = bench_turn(mut k, false)
+        let more = bench_io(mut k)
+        quiet = if read == 0 && more == 0 && !t.redraw && t.draw_ns == 0 { quiet + 1 } else { 0 }
+        if quiet >= 3 || std.sys.Clock.now() - start > BENCH_SETTLE_NS {
+            return
+        }
+    }
+}
+
+/// Runs the reads and redraws one measured turn left behind, without timing them.
+priv fn bench_settle_quiet(mut k: BenchRig) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client, ui.desktop.CredentialHost, mint.sources.PdfReader, ui.WindowHost, mint.platform.NativeHost, mint.ui.TextHost, mint.platform.WebHost, mint.ui.PdfPagesSys, mint.ui.NoteHost } {
+    let frames = k.frames
+    for _ in 0..8 {
+        let read = bench_io(mut k)
+        let t = bench_turn(mut k, false)
+        if read == 0 && !t.redraw && t.draw_ns == 0 {
+            break
+        }
+    }
+    k.frames = frames
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reporting
+// ---------------------------------------------------------------------------------------------
+
+/// Nanoseconds as milliseconds with three decimals.
+priv fn bench_ns_ms(ns: u64) -> str {
+    bench_ms(ns.to_f64() / 1_000_000.0)
+}
+
+priv fn bench_ms(ms: f64) -> str {
+    let micros = (ms * 1000.0).round().to_i64()
+    let sign = if micros < 0 { "-" } else { "" }
+    let a = if micros < 0 { -micros } else { micros }
+    let frac = "${a % 1000}"
+    let pad = if frac.len() == 1 { "00" } else if frac.len() == 2 { "0" } else { "" }
+    "$sign${a / 1000}.$pad$frac"
+}
+
+priv fn bench_startup(name: str, ns: u64) needs { std.sys.Stdio } {
+    say("bench startup $name ${bench_ns_ms(ns)}")
+}
+
+/// Prints the median and p95 of `samples` (nanoseconds), sorting them.
+priv fn bench_report(screen: str, metric: str, mut samples: Vec<u64>) needs { std.sys.Stdio } {
+    if samples.is_empty() {
+        return
+    }
+    samples.sort_by { a, b => a.cmp(b) }
+    let n = samples.len()
+    let median = if n % 2 == 1 { samples[n / 2] } else { (samples[n / 2 - 1] + samples[n / 2]) / 2 }
+    // Nearest rank.
+    let rank = (n * 95 + 99) / 100
+    let p95 = samples[if rank == 0 { 0 } else { rank - 1 }]
+    say("bench $screen $metric median ${bench_ns_ms(median)} p95 ${bench_ns_ms(p95)} min ${bench_ns_ms(samples[0])} max ${bench_ns_ms(samples[n - 1])} n $n")
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fixture
+// ---------------------------------------------------------------------------------------------
+
+/// A data folder at `root`: empty, or with one class whose chat holds 16 rich messages and which
+/// reopens at start. Why it could not be written, or `None`.
+priv fn bench_fixture(root: str, chat: bool) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let written = try {
+        std.sys.Fs.make_dir_all(root)?
+        let dir = mint.store.DataDir.open(root)?
+        if chat {
+            let meta = std.json.decode<mint.model.ClassMeta>(BENCH_CLASS_JSON)?
+            dir.create_class(meta)?
+            let thread = mint.model.Thread { id: "thread_bench0chat", class_id: BENCH_CLASS_ID, anchor: .General { context: .None }, title: "Rayleigh scattering", messages: bench_messages(), rung: 0, pinned: false, session_id: .None, item_id: .None, created_at: BENCH_AT, updated_at: BENCH_AT }
+            dir.write_state_file(BENCH_CLASS_ID, mint.store.StateFile.Threads([thread]))?
+            dir.write_ui(mint.model.UiPrefs { last_class: .Some(BENCH_CLASS_ID) })?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        mint.store.ForeignProfile { .. } => false,
+        mint.store.Error.NoHome | mint.store.Error.InvalidId { .. } | mint.store.Error.ClassGone { .. } => false,
+        std.json.Bad { .. } => false,
+    }
+    if written { .None } else { .Some("fixture at $root") }
+}
+
+/// Eight questions and eight rich replies, alternating.
+priv fn bench_messages() -> Vec<mint.model.ThreadMessage> {
+    let out: Vec<mint.model.ThreadMessage> = []
+    for i in 0..8u64 {
+        out.push(mint.model.ThreadMessage { id: "msg_bench_q$i", role: .User, text: bench_question(i), at: BENCH_AT, rung: .None, error: .None, widget: .None })
+        out.push(mint.model.ThreadMessage { id: "msg_bench_a$i", role: .Tutor, text: bench_reply(i), at: BENCH_AT, rung: .None, error: .None, widget: .None })
+    }
+    out
+}
+
+priv fn bench_question(i: u64) -> str {
+    match i % 4 {
+        0 => "Why is the sky blue and not violet?",
+        1 => "Can you show me how to compute that in Rust?",
+        2 => "What does the formula look like with the constants in?",
+        _ => "So how does this connect to sunsets and to the colour of the sea?",
+    }
+}
+
+priv fn bench_reply(i: u64) -> str {
+    match i % 4 {
+        0 => BENCH_REPLY_TABLE,
+        1 => BENCH_REPLY_CODE,
+        2 => BENCH_REPLY_MATH,
+        _ => BENCH_REPLY_PROSE,
+    }
+}
+
+priv const BENCH_CLASS_JSON: str = r#"{"id":"class_bench0chat","title":"Optics","createdAt":"2026-12-01T10:00:00.000Z","updatedAt":"2026-12-01T10:00:00.000Z","stage":"active","mode":"course","mission":{"topic":"Optics","why":"","successLooksLike":[],"constraints":[],"outOfScope":[]},"intake":{"timeline":"","timePerWeek":"","sessionLength":"30 minutes","priorExperience":"","preferences":"","materialsMode":"own"},"trustedDomains":["wikipedia.org"],"hue":200,"schemaVersion":1}"#
+
+priv const BENCH_REPLY_TABLE: str = r"## Why the sky is blue
+
+Sunlight holds every colour. Air molecules scatter **short wavelengths** far more than long ones, as *Rayleigh* found [[cite:src-1|p. 12]] — the strength goes as $1/\lambda^4$, so blue light (about `450 nm`) scatters roughly five times more than red.
+
+$$I(\lambda) \propto \frac{1}{\lambda^4}$$
+
+- Blue scatters most, so it reaches you from ***every*** direction.
+- At sunset light crosses more air, and the blue is scattered away.
+  - What is left is red and orange.
+
+| Colour | Wavelength | Scattered |
+|:--|--:|:-:|
+| Violet | 400 nm | more still |
+| Blue | 450 nm | most seen |
+| Red | 700 nm | least |
+
+Violet scatters even more, but the Sun gives less of it and our eyes are less sensitive to it. [[offer:quiz|Rayleigh scattering]]";
+
+priv const BENCH_REPLY_CODE: str = r#"Here is the ratio for any two wavelengths, first in Rust:
+
+```rust
+/// Relative Rayleigh scattering of `a` against `b`, both in nanometres.
+fn ratio(a: f64, b: f64) -> f64 {
+    (b / a).powi(4)
+}
+
+fn main() {
+    for (name, nm) in [("violet", 400.0), ("blue", 450.0), ("red", 700.0)] {
+        println!("{name}: {:.2}x red", ratio(nm, 700.0));
+    }
+}
+```
+
+and the same in Python:
+
+```python
+def ratio(a, b):
+    # Relative strength of scattering
+    return (b / a) ** 4
+
+for name, nm in [("violet", 400), ("blue", 450), ("red", 700)]:
+    print(f"{name}: {ratio(nm, 700):.2f}x red")
+```
+
+1. Blue against red comes out near **5.9**.
+2. Violet against red is near **9.4**.
+3. The fourth power is what makes the difference so large."#;
+
+priv const BENCH_REPLY_MATH: str = r"With the constants in, the scattered intensity at distance $R$ and angle $\theta$ is
+
+$$I = I_0 \frac{1 + \cos^2\theta}{2R^2} \left(\frac{2\pi}{\lambda}\right)^4 \left(\frac{n^2 - 1}{n^2 + 2}\right)^2 \left(\frac{d}{2}\right)^6$$
+
+where $n$ is the refractive index and $d$ the particle's diameter. Summed over all directions it gives the cross-section
+
+$$\sigma_s = \frac{2\pi^5}{3} \frac{d^6}{\lambda^4} \left(\frac{n^2 - 1}{n^2 + 2}\right)^2$$
+
+Two things to notice:
+
+- The $\lambda^{-4}$ term is the colour dependence.
+- The $d^6$ term is why it only holds for particles much smaller than $\lambda$; larger ones scatter by *Mie* theory and look white, like clouds. [[cite:src-1|p. 14]]";
+
+priv const BENCH_REPLY_PROSE: str = r"At sunset the light reaches you through far more air than at noon, often forty times as much near the horizon. Along that long path most of the blue has been scattered out sideways, so what arrives straight from the Sun is the red and orange that was left. The clouds lit from below pick up the same colours, which is why the whole western sky can glow. [[cite:src-1|p. 15]]
+
+The sea is a different story. Water absorbs red light a little, about $0.3\,\mathrm{m}^{-1}$ at `700 nm` against almost nothing in the blue, so over a few metres the light that comes back up out of the water is blue even without any sky to reflect. Reflection of the sky adds to it near the horizon, where the surface acts more like a mirror.
+
+> So two different processes give two similar blues: scattering in the air and absorption in the water.
+
+If you want to check yourself, think about what colour the sky would be on a planet whose air was made of particles larger than the wavelength of light. [[offer:explain|Mie scattering]]";
