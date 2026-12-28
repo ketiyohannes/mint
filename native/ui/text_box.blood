@@ -69,6 +69,10 @@ pub struct TextLocal {
     pub heights: Map<str, f32> = Map.new(),
     /// The specs of the boxes on screen, by slot, as their owners last drew them.
     pub specs: Map<u32, TextSpec> = Map.new(),
+    /// Each window's specs, by window handle, while it shows a box.
+    pub windows: Map<u64, TextboxWindow> = Map.new(),
+    /// How many times specs were read by drawing the window again (`respec`), for the tests.
+    pub scratch_reads: u64 = 0,
     /// A box an owner wants the caret in (`focus_box`), counted so it is given once.
     pub focus_want: str = "",
     pub focus_seq: u64 = 0,
@@ -77,6 +81,16 @@ pub struct TextLocal {
     pub respec: bool = false,
     /// The folder of the bundled font files (`fonts_dir_for`). Empty: the system's faces.
     pub fonts: str = "",
+}
+
+/// One window's boxes: the routes of the frame they were last read in, the specs that frame drew,
+/// and the specs the views run on. The last two differ only after `respec`, until the window's
+/// frame changes its routes or its specs.
+@derive(std.Eq)
+pub struct TextboxWindow {
+    pub frame: ui.authority.Stamp,
+    pub drawn: Map<u32, TextSpec> = Map.new(),
+    pub specs: Map<u32, TextSpec> = Map.new(),
 }
 
 /// Text an owner put in a box, and how many times one was put there.
@@ -271,9 +285,10 @@ pub struct TextSpec {
     pub initial: str = "",
 }
 
-/// Asks the next `text_turn` to read the boxes' specs again. A box's spec is read when its view
-/// reports a key or the box moves; an owner that changes a spec without either (the slash list
-/// opening above the composer) calls this so the view gets the new one.
+/// Asks the next `text_turn` to read the boxes' specs again by drawing the window. Specs are read
+/// from each frame the window draws; an owner that changes the screen between frames in a way that
+/// changes a spec (the slash list opening above the composer) calls this so the view gets the new
+/// one before the window draws again.
 pub fn respec(mut t: TextLocal) {
     t.respec = true
 }
@@ -445,7 +460,8 @@ priv fn is_text_slot(slot: u32) -> bool {
 /// The boxes' specs go into `s.text.specs` directly (they change nothing drawn); what does change
 /// the screen comes back as messages for the window loop to send: `Edited`, `Height`, `Focus`,
 /// `Blur`, `CopiedDone`, and each spec's `on_*` messages for the keys pressed.
-/// `draw` is the window's draw: the specs are read from the frame it makes.
+/// The specs are the ones `scene`'s frame bound to its boxes; `draw` is the window's draw, run
+/// again only after `respec`.
 pub fn text_turn(scene: ui.Scene<Msg>, handle: u64, mut s: Screen, draw: |Screen, mut ui.View<Msg>| -> () from { draw }) -> Vec<Msg> needs { TextHost } {
     let out: Vec<Msg> = []
     let shown: Vec<u32> = []
@@ -454,17 +470,10 @@ pub fn text_turn(scene: ui.Scene<Msg>, handle: u64, mut s: Screen, draw: |Screen
             shown.push(p.slot_id)
         }
     }
+    textbox_read_specs(scene, handle, shown.view_of(), mut s, draw)
     let events: Map<u32, u32> = Map.new()
-    let any = false
     for slot in shown {
-        let e = TextHost.poll(handle, slot)
-        events.insert(slot, e)
-        any = any || e != 0
-    }
-    let same = shown.len() == s.text.specs.len() && all_known(shown.view_of(), s.text.specs)
-    if any || !same || s.text.respec || scene.surfaces_changed() {
-        s.text.respec = false
-        read_specs(scene.vp(), mut s, draw)
+        events.insert(slot, TextHost.poll(handle, slot))
     }
     let look = look_for(s.app.settings.theme, s.system_dark)
     let colors = view_colors(look)
@@ -493,6 +502,66 @@ pub fn text_turn(scene: ui.Scene<Msg>, handle: u64, mut s: Screen, draw: |Screen
     out
 }
 
+/// Puts window `handle`'s specs in `s.text.specs`. They come from the messages its frame bound to
+/// its boxes, which costs no drawing. After `respec` the window is drawn again into a scratch scene
+/// instead, as the screen changed since its frame, and those specs hold until the frame changes its
+/// routes or its specs: an owner calls `respec` for each change it makes between frames.
+priv fn textbox_read_specs(scene: ui.Scene<Msg>, handle: u64, shown: [u32], mut s: Screen, draw: |Screen, mut ui.View<Msg>| -> () from { draw }) {
+    if shown.is_empty() {
+        s.text.windows.remove(handle)
+        s.text.specs = Map.new()
+        return
+    }
+    let frame = scene.latch.routes().stamp
+    let drawn = textbox_bound_specs(scene)
+    let specs = if s.text.respec {
+        s.text.respec = false
+        read_specs(scene.vp(), mut s, draw)
+        s.text.specs.clone()
+    } else if s.text.windows.get_cloned(handle) is .Some(was) && was.frame == frame && was.drawn == drawn && all_known(shown, was.specs) {
+        was.specs
+    } else {
+        drawn.clone()
+    }
+    s.text.specs = specs.clone()
+    s.text.windows.insert(handle, TextboxWindow { frame, drawn, specs })
+}
+
+/// The specs `scene`'s frame bound to the boxes it shows: each box's click message, read as a
+/// click on it would read it (`ui.take_pick_msg`), without dispatching it.
+priv fn textbox_bound_specs(scene: ui.Scene<Msg>) -> Map<u32, TextSpec> {
+    let out: Map<u32, TextSpec> = Map.new()
+    for p in scene.surfaces() {
+        if !p.visible || !is_text_slot(p.slot_id) {
+            continue
+        }
+        let r = p.rect
+        if textbox_bound_msg(scene, r.x + r.w / 2.0, r.y + r.h / 2.0) is .Some(.Text(.Mount(list))) {
+            for spec in list {
+                out.insert(spec.slot, spec.clone())
+            }
+        }
+    }
+    out
+}
+
+/// The message bound to the control at `x, y` in `scene`'s displayed frame.
+priv fn textbox_bound_msg(scene: ui.Scene<Msg>, x: f32, y: f32) -> Option<Msg> {
+    let p = scene.pick(.Control, x, y)?
+    let frozen = scene.routing.pointer_frozen && scene.routing.pointer_routes.stamp == p.stamp
+    if !frozen && scene.latch.routes().stamp != p.stamp {
+        return .None
+    }
+    let t = ui.authority.admit(scene.authority, p)?
+    let b = (if frozen { scene.routing.pointer_frame.block } else { scene.routing.displayed.block })?
+    for action in scene.bindings[b].actions {
+        if action.key == t.owner.key {
+            return .Some(scene.bindings[b].msgs[action.msg.to_u64()].clone())
+        }
+    }
+    .None
+}
+
 priv fn all_known(shown: [u32], specs: Map<u32, TextSpec>) -> bool {
     for slot in shown {
         if !specs.contains(slot) {
@@ -506,6 +575,7 @@ priv fn all_known(shown: [u32], specs: Map<u32, TextSpec>) -> bool {
 /// The scratch scene keeps this off the live one, whose frame the runner owns.
 priv fn read_specs(size: ui.Size, mut s: Screen, draw: |Screen, mut ui.View<Msg>| -> () from { draw }) {
     s.text.specs = Map.new()
+    s.text.scratch_reads += 1
     let scratch = ui.Scene.open<Msg>(16384, size.w, size.h)
     let sh = ui.FakeShell {}
     let _ = scratch.step_with(s, mut sh, ui.OutlineText {}, draw)
