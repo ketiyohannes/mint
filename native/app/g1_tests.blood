@@ -45,6 +45,107 @@ test "the reopened class shows recovered sources when listing them again fails o
     }
 }
 
+test "deleting a class that left memory and quitting at once forgets its reading positions" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let driver = Driver.open(data(), at(NOW))
+        driver.send(.SetProvider(.Demo))
+        let ids = s5_three_classes(mut driver)
+        let source = class_of(driver).state.sources[0].id.clone()
+        driver.send(.Reader(.SetPosition { source_id: source.clone(), position: mint.model.ReadingPosition { page: .Some(1) } }))
+        s5_open(mut driver, ids[0])
+        s5_open(mut driver, ids[1])
+        assert !driver.state.loaded.any({ loaded => loaded.meta.id == ids[2] })
+        send_now(mut driver.state, .DeleteClass(ids[2].clone()))
+        // The quit: the last writes run and no answer comes back.
+        driver.state.flush_prefs()
+        driver.state.flush_exports()
+        for request in driver.state.outbox {
+            if request is .Io(work) { let _ = run_io(data(), work) }
+        }
+        let reopened = Driver.open(data(), at(NOW))
+        assert !reopened.state.classes.any({ row => row.id == ids[2] })
+        assert !data().read_ui()?.reading_positions.contains(source)
+        assert !reopened.state.prefs.reading_positions.contains(source)
+    }
+}
+
+/// Two Demo classes, each with a reading position; the second is open, so it is the one a
+/// restart reopens. Answers the first class, its source and the second class's source.
+priv fn g1_two_read_classes(mut first: Driver) -> (str, str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    first.send(.SetProvider(.Demo))
+    first.send(.NewCourseFromFolder([FOLDER]))
+    let gone = class_of(first).meta.id.clone()
+    let source = class_of(first).state.sources[0].id.clone()
+    first.send(.Reader(.SetPosition { source_id: source.clone(), position: mint.model.ReadingPosition { page: .Some(1) } }))
+    first.send(.NewCourseFromFolder([FOLDER]))
+    let kept = class_of(first).state.sources[0].id.clone()
+    first.send(.Reader(.SetPosition { source_id: kept.clone(), position: mint.model.ReadingPosition { page: .Some(2) } }))
+    s5_settle(mut first)
+    (gone, source, kept)
+}
+
+/// A restart that has booted and not yet heard from the survey, with class `gone` deleted.
+priv fn g1_delete_before_survey(gone: str, source: str) -> State needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client } {
+    let s = State.new(at(NOW))
+    s.outbox = []
+    send_now(mut s, run_io(data(), .Boot))
+    assert s.outbox.any({ r => r is .Io(.Survey) })
+    send_now(mut s, .DeleteClass(gone.clone()))
+    // Not loaded and not surveyed yet: its ids are not known.
+    assert s.prefs.reading_positions.contains(source)
+    assert s.prefs.forget_pending == [gone.clone()]
+    s.flush_prefs()
+    s
+}
+
+test "a class deleted before the survey answers forgets its reading positions when the survey does" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        let (gone, source, kept) = g1_two_read_classes(mut first)
+        let s = g1_delete_before_survey(gone, source)
+        // Every answer but the deletion's comes back.
+        for request in std.mem.replace(mut s.outbox, []) {
+            if request is .Io(work) {
+                let answer = run_io(data(), work)
+                if !(answer is .ClassDeleted { .. }) {
+                    send_now(mut s, answer)
+                }
+            }
+        }
+        assert !s.prefs.reading_positions.contains(source)
+        assert s.prefs.reading_positions.contains(kept)
+        assert s.prefs.forget_pending.is_empty()
+    }
+}
+
+test "a class deleted before the survey answers, in a run that quit at once, is forgotten at the next start" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        let (gone, source, kept) = g1_two_read_classes(mut first)
+        let s = g1_delete_before_survey(gone, source)
+        // The quit: the queued work runs and no answer comes back.
+        for request in s.outbox {
+            if request is .Io(work) { let _ = run_io(data(), work) }
+        }
+        assert data().read_ui()?.forget_pending == [gone.clone()]
+        let reopened = Driver.open(data(), at(NOW))
+        assert !reopened.state.prefs.reading_positions.contains(source)
+        assert reopened.state.prefs.reading_positions.contains(kept)
+        assert reopened.state.prefs.forget_pending.is_empty()
+        reopened.send(.FlushPrefs)
+        let saved = data().read_ui()?
+        assert !saved.reading_positions.contains(source)
+        assert saved.reading_positions.contains(kept)
+        assert saved.forget_pending.is_empty()
+    }
+}
+
 test "a transcript for a source whose doc.json names another class settles its write" {
     let files = provide { std.sys.SystemFs } { fixtures()? }
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {

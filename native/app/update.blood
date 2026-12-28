@@ -505,7 +505,16 @@ priv fn booted(mut s: State, move boot: Boot) {
 /// deleted stays gone; one new on disk (an import) joins the list.
 priv fn surveyed(mut s: State, move survey: Survey) {
     for c in survey.classes {
-        if class_index(s, c.meta.id).is_some() || s.deleting.find_index({ r => r.id == c.meta.id }).is_some() {
+        if s.deleting.find_index({ r => r.id == c.meta.id }).is_some() {
+            // Deleted before this answer came: the survey read it first, on the one IO worker, so
+            // these are the ids its deletion forgets.
+            s.prefs.forget_class(c.meta.id, c.keys.sources, c.keys.sessions)
+            s.prefs.forget_pending.retain { id => id != c.meta.id }
+            s.prefs_changed()
+            continue
+        }
+        s.remember_class_keys(c.meta.id, c.keys)
+        if class_index(s, c.meta.id).is_some() {
             continue
         }
         let row = summarize(c.meta, c.curriculum, c.progress, s.now)
@@ -516,6 +525,14 @@ priv fn surveyed(mut s: State, move survey: Survey) {
         if class_index(s, id).is_none() {
             s.classes.retain { c => c.id != id }
         }
+    }
+    // Classes an earlier run deleted and quit before its answer came: their folders are gone, so
+    // only the ids every other class has are kept, once the survey could read every class.
+    if !s.prefs.forget_pending.is_empty() && survey.complete {
+        let (sources, sessions) = s.known_keys()
+        s.prefs.keep_only(sources, sessions)
+        s.prefs.forget_pending = []
+        s.prefs_changed()
     }
     sort_summaries(mut s)
     for problem in survey.problems {
@@ -839,19 +856,25 @@ priv fn delete_class(mut s: State, id: str) {
     }
     s.jobs.retain { j => j.class_id != id }
     // Its data goes, with the steps waiting for its import and its unsent lesson answers. What is
-    // kept by class id goes now, loaded or not; positions and answers kept by source and lesson id
-    // go now for a loaded class, and with the ids its files list once the folder is gone.
-    let sources: Vec<str> = []
-    let sessions: Vec<str> = []
+    // kept by class id goes now, and so do positions and answers kept by the source and lesson ids
+    // memory or the survey knows, so a quit before the folder is gone keeps none of them. A class
+    // deleted before the survey named its ids waits in `forget_pending` until an answer does.
+    let recorded = s.take_class_keys(id)
+    let known = recorded.is_some()
+    let keys = recorded ?? ClassKeys {}
     if take_class(mut s, id) is .Some(d) {
+        known = true
         for source in d.state.sources {
-            sources.push(source.id.clone())
+            keys.sources.push(source.id.clone())
         }
         for session in d.state.sessions {
-            sessions.push(session.id.clone())
+            keys.sessions.push(session.id.clone())
         }
     }
-    s.prefs.forget_class(id, sources, sessions)
+    s.prefs.forget_class(id, keys.sources, keys.sessions)
+    if !known && !s.prefs.forget_pending.contains(id) {
+        s.prefs.forget_pending.push(id.clone())
+    }
     s.prefs_changed()
     s.forget_class_writes(id)
     drop_class_drafts(mut s, id)
@@ -875,6 +898,7 @@ priv fn delete_class(mut s: State, id: str) {
 priv fn class_deleted(mut s: State, class_id: str, sources: Vec<str>, sessions: Vec<str>) {
     s.deleting.retain { c => c.id != class_id }
     s.prefs.forget_class(class_id, sources, sessions)
+    s.prefs.forget_pending.retain { id => id != class_id }
     s.prefs_changed()
 }
 

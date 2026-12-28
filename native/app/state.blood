@@ -153,6 +153,19 @@ priv fn check_kind_key(kind: mint.model.CheckKind) -> str {
     }
 }
 
+/// The ids of a class's sources and lessons: what its deletion forgets in `State.prefs`, as the
+/// reading positions and lesson answers kept there are by those ids.
+@derive(std.Eq, Show)
+pub struct ClassKeys {
+    pub sources: Vec<str> = [],
+    pub sessions: Vec<str> = [],
+}
+
+/// The ids `state` lists.
+pub fn ClassKeys.of(state: mint.store.ClassState) -> ClassKeys {
+    ClassKeys { sources: [m.id.clone() for m in state.sources], sessions: [x.id.clone() for x in state.sessions] }
+}
+
 /// A message `update` sends itself after `millis`.
 @derive(std.Eq)
 pub struct Timer {
@@ -250,6 +263,9 @@ pub struct State {
     /// Writes of each class queued and not answered yet; a class with any stays loaded, so a
     /// failure that comes back later still finds what memory holds.
     priv s5_writing: Map<str, u64>,
+    /// The source and lesson ids of each class as last read, by the survey or from memory as the
+    /// class left it, so deleting a class that is not loaded forgets them at once.
+    priv class_keys: Map<str, ClassKeys>,
 }
 
 /// A fresh app at `now`, asking the IO worker to boot it.
@@ -304,6 +320,7 @@ pub fn State.new(now: std.time.Timestamp) -> State {
         s5_recent: [],
         s5_unsaved: [],
         s5_writing: Map.new(),
+        class_keys: Map.new(),
     }
 }
 
@@ -334,6 +351,11 @@ pub fn State.evict_idle_classes(mut s: State) {
     for d in s.loaded {
         if !keep.contains(d.meta.id) && !s5_needs_memory(s, d) {
             drop.push(d.meta.id.clone())
+        }
+    }
+    for d in s.loaded {
+        if drop.contains(d.meta.id) {
+            s.class_keys.insert(d.meta.id.clone(), ClassKeys.of(d.state))
         }
     }
     s.loaded.retain { d => !drop.contains(d.meta.id) }
@@ -393,11 +415,44 @@ pub fn State.forget_class_writes(mut s: State, class_id: str) {
     s.s5_unsaved.retain { id => id != class_id }
 }
 
+/// Records the source and lesson ids class `class_id` has on disk.
+pub fn State.remember_class_keys(mut s: State, class_id: str, keys: ClassKeys) {
+    s.class_keys.insert(class_id.clone(), keys.clone())
+}
+
+/// The ids recorded for class `class_id`, which no longer needs them.
+pub fn State.take_class_keys(mut s: State, class_id: str) -> Option<ClassKeys> {
+    s.class_keys.remove(class_id)
+}
+
+/// Every source and lesson id recorded or in memory.
+pub fn State.known_keys(s: State) -> (Set<str>, Set<str>) {
+    let sources: Set<str> = Set.new()
+    let sessions: Set<str> = Set.new()
+    for keys in s.class_keys.values_view() {
+        for id in keys.sources {
+            let _ = sources.insert(id.clone())
+        }
+        for id in keys.sessions {
+            let _ = sessions.insert(id.clone())
+        }
+    }
+    for d in s.loaded {
+        for m in d.state.sources {
+            let _ = sources.insert(m.id.clone())
+        }
+        for x in d.state.sessions {
+            let _ = sessions.insert(x.id.clone())
+        }
+    }
+    (sources, sessions)
+}
+
 /// Whether class `d` must stay in memory: a job, import or step waits on it, a note of it is
 /// being edited or its exports are due, or a write of it is unanswered or failed.
 priv fn s5_needs_memory(s: State, d: ClassData) -> bool {
     let id = d.meta.id
-    if d.import.is_some() || !d.waiting.is_empty() || s.s5_unsaved.contains(id) || s.s5_writing.contains(id) {
+    if d.import.is_some() || !d.waiting.is_empty() || s.s5_unsaved.contains(id) || s.class_writes_pending(id) > 0 {
         return true
     }
     if s.jobs.any({ j => j.class_id == id }) || s.dirty.contains(id) {
