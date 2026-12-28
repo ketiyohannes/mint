@@ -15,8 +15,15 @@ pub const SEARCH_OUTPUT_BUDGET: u64 = 12_000
 pub struct Material {
     pub doc: mint.model.SourceDoc,
     /// The doc in `content.md` form, as `mint.sources` renders it (`## [<label>]` section headings, every
-    /// block ending with `^<blockId>`).
-    pub content: str,
+    /// block ending with `^<blockId>`). Empty when only `doc` is held: a loaded class keeps no second
+    /// copy of its sources' text, and `content_text` renders it for the job that reads it.
+    pub content: str = "",
+}
+
+/// The source in `content.md` form: `content` when it is held, else rendered from `doc`, which is
+/// what `content.md` holds.
+pub fn Material.content_text(m: Material) -> str {
+    if m.content.is_empty() { mint.sources.content_md(m.doc) } else { m.content.clone() }
 }
 
 /// Everything a job may need to know about a class, assembled by the caller. No I/O happens in `jobs/`.
@@ -175,14 +182,18 @@ priv fn read_materials(ctx: ClassContext, planned: Vec<mint.model.SourceRef>) ->
     if ctx.materials.is_empty() {
         return no_sources()
     }
+    // Each source is rendered once for the job, then dropped with it.
+    let contents: Vec<str> = []
     let total: u64 = 0
     for m in ctx.materials {
-        total += m.content.len()
+        let text = m.content_text()
+        total += text.len()
+        contents.push(text)
     }
     if total <= ctx.source_budget {
         let texts: Vec<str> = []
-        for m in ctx.materials {
-            texts.push(m.content.trim())
+        for text in contents {
+            texts.push(text.trim())
         }
         return SourceAccess {
             note: .Some("${SOURCE_TEXT_NOTE}\n${MATERIAL_GUARD}"),
@@ -192,10 +203,10 @@ priv fn read_materials(ctx: ClassContext, planned: Vec<mint.model.SourceRef>) ->
     }
     let sections: Vec<str> = []
     for r in planned {
-        if find_material(ctx.materials, r.source_id) is .Some(m) {
-            if find_label(m.doc, r.section) is .Some(label) {
-                if slice_section(m.content, label) is .Some(text) {
-                    sections.push("${content_header(m.content)}\n\n${text}")
+        if ctx.materials.find_index({ m => m.doc.meta.id == r.source_id }) is .Some(i) {
+            if find_label(ctx.materials[i].doc, r.section) is .Some(label) {
+                if slice_section(contents[i], label) is .Some(text) {
+                    sections.push("${content_header(contents[i])}\n\n${text}")
                 }
             }
         }
@@ -275,10 +286,11 @@ pub fn answer_tool(call: mint.agent.ToolCall, materials: Vec<Material>, course: 
         let .Some(label) = find_label(m.doc, input.section) else {
             return tool_error("Source ${input.source_id} has no section \"${input.section}\". Its sections: ${std.text.join(labels_of(m.doc), " | ")}")
         }
-        let .Some(text) = slice_section(m.content, label) else {
+        let content = m.content_text()
+        let .Some(text) = slice_section(content, label) else {
             return tool_error("Section \"${label}\" of source ${input.source_id} is empty.")
         }
-        return mint.agent.ToolOutput { content: "${content_header(m.content)}\n\n${text}" }
+        return mint.agent.ToolOutput { content: "${content_header(content)}\n\n${text}" }
     }
     if call.name == SEARCH_SOURCES_TOOL {
         let input = try { std.json.decode<SearchSourcesInput>(call.input)? } catch {
