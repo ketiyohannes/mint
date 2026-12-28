@@ -411,6 +411,36 @@ priv fn close_pdf(mut s: Screen) needs { PdfPagesSys } {
     s.reader.doc = .None
 }
 
+/// Lets go of PDF work no reader shows once the source shown as pages (`pages_of`) is another one, its
+/// text, or nothing: a PDF still opening is closed, and the renders asked of the open one are
+/// dropped with their pixels. The open PDF itself stays, to show again at once.
+priv fn pdf_unshown_turn(mut s: Screen, pages_of: Option<str>) needs { PdfPagesSys } {
+    if s.reader.opening is .Some(o) && !pdf_is(pages_of, o.source_id) {
+        let _ = PdfPagesSys.close(o.handle)
+        s.reader.opening = .None
+    }
+    if s.reader.doc is .Some(d) && !pdf_is(pages_of, d.source_id) {
+        pdf_drop_renders(mut s)
+    }
+}
+
+priv fn pdf_is(pages_of: Option<str>, source_id: str) -> bool {
+    if pages_of is .Some(id) { id == source_id } else { false }
+}
+
+/// Drops every render asked of the open PDF, running, waiting, or done and not taken; their pixels
+/// go with them.
+priv fn pdf_drop_renders(mut s: Screen) needs { PdfPagesSys } {
+    if !s.reader.pdf_asked {
+        return
+    }
+    s.reader.pdf_asked = false
+    if s.reader.doc is .Some(d) && d.handle != 0 {
+        // Every page is before page 1 or after page 0.
+        let _ = PdfPagesSys.cancel_outside(d.handle, 1, 0)
+    }
+}
+
 /// The page view's turn: the scroll offset to go to, if any.
 priv fn pdf_scroll_turn(mut s: Screen, doc: mint.model.SourceDoc, at: f32, r: ui.Rect, mut out: ReaderTurn) -> Option<f32> needs { PdfPagesSys } {
     let .Some(open) = s.reader.doc.clone() else {
@@ -522,11 +552,14 @@ priv fn pdf_images_in(mut sh: ui.Window, mut s: Screen, here: bool) -> bool need
     let open: Option<PdfDoc> = s.reader.doc.clone()
     let showing = here && open is .Some(d) && d.error.is_none() && d.handle != 0 && shows_pages(s, d.source_id)
     if !showing {
+        // This window's reader stopped showing the pages: their images go, and so do the renders
+        // it asked for, which no turn would take.
         changed = !s.reader.images.is_empty()
         for img in s.reader.images {
             sh.release_image(img.id)
         }
         s.reader.images = []
+        pdf_drop_renders(mut s)
         return changed
     }
     let .Some(doc) = open else {
@@ -584,7 +617,11 @@ priv fn pdf_images_in(mut sh: ui.Window, mut s: Screen, here: bool) -> bool need
             continue
         }
         let shade: u32 = if dark { 1 } else { 0 }
-        if PdfPagesSys.request(doc.handle, i, w_px, h_px, shade) != 1 {
+        let asked = PdfPagesSys.request(doc.handle, i, w_px, h_px, shade)
+        if asked >= 0 {
+            s.reader.pdf_asked = true
+        }
+        if asked != 1 {
             continue
         }
         if rendered >= RENDERS_PER_TURN {

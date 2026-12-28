@@ -1,0 +1,111 @@
+namespace mint.ui
+
+// What the PDF shim holds for a document once the reader stops showing its pages: renders dropped
+// with their pixels, and a PDF still opening closed.
+
+/// What the shim holds for `handle`: renders asked for, those still to run, pixel buffers alive,
+/// renders run, and renders run when a page's text or selection last ran.
+priv fn f2_held(handle: u64) -> Vec<u64> needs { PdfPagesSys } {
+    provide { std.mem.Arena } {
+        let out: [u64] = std.slice.new<u64>(5, 0u64)
+        let _ = PdfPagesSys.held(handle, mut out)
+        [out[0], out[1], out[2], out[3], out[4]]
+    }
+}
+
+/// The Sources rig showing the fixture PDF as pages, opened from `path` in the background and open,
+/// with a frame drawn and its page images asked for but not taken.
+priv fn f2_asked(mut r: ui.app.Runner<ShotWin, Msg>, path: str) -> (Rig, PdfDoc) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process, ui.WindowHost, PdfPagesSys } fails { std.sys.IoError } {
+    let rig = sources_rig()?
+    let pdf = sources_doc(rig, .Pdf)
+    app(mut rig, .Reader(.Focus { source_id: pdf.meta.id.clone(), section: .None, quote: .None }))
+    sources_turns(mut rig)
+    if rig.screen.reader.doc is .Some(shown) {
+        let _ = PdfPagesSys.close(shown.handle)
+    }
+    let opening = open_pdf_file(pdf.meta.id, path, PDFMEM_BACKGROUND)
+    let _ = PdfPagesSys.settle(opening.handle)
+    let book = pdfmem_finish(opening) ?? PdfDoc { source_id: "", handle: 0, sizes: [] }
+    rig.screen.reader.doc = .Some(book.clone())
+    rig.screen.reader.images = []
+    rig.screen.reader.images_window = 0
+    pdfmem_frames(mut r, mut rig.screen, 1)
+    let _ = PdfPagesSys.settle(book.handle)
+    (rig, book)
+}
+
+test "f2 a PDF shown as text drops the renders it asked for, and their pixels" {
+    let path = provide { std.sys.SystemFs } { std.sys.Fs.resolve("sources/testdata/eigen.pdf")? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost, PdfPagesSys } {
+        let r = ui.app.Runner.open_headless<ShotWin, Msg>(.Scale1x)
+        r.set_idle_wait_ms(0)
+        let (rig, book) = f2_asked(mut r, path)?
+        assert book.handle != 0
+        // Rendered and waiting to be taken: pixels the reader holds through the shim.
+        let asked = f2_held(book.handle)
+        assert asked[0] == 2
+        assert asked[2] == 2
+        app(mut rig, .Reader(.ShowText(book.source_id.clone())))
+        pdfmem_frames(mut r, mut rig.screen, 1)
+        assert PdfPagesSys.settle(book.handle) == 1
+        let after = f2_held(book.handle)
+        assert after[0] == 0
+        assert after[2] == 0
+        // Back to pages, they are asked for again.
+        app(mut rig, .Reader(.ShowPages(book.source_id.clone())))
+        pdfmem_frames(mut r, mut rig.screen, 1)
+        assert PdfPagesSys.settle(book.handle) == 1
+        pdfmem_frames(mut r, mut rig.screen, 2)
+        assert rig.screen.reader.images.len() == 2
+        r.close()
+    }
+}
+
+test "f2 closing the class drops the renders its PDF asked for, and their pixels" {
+    let path = provide { std.sys.SystemFs } { std.sys.Fs.resolve("sources/testdata/eigen.pdf")? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost, PdfPagesSys } {
+        let r = ui.app.Runner.open_headless<ShotWin, Msg>(.Scale1x)
+        r.set_idle_wait_ms(0)
+        let (rig, book) = f2_asked(mut r, path)?
+        assert f2_held(book.handle)[2] == 2
+        app(mut rig, .CloseClass)
+        assert rig.screen.app.open_class_index().is_none()
+        pdfmem_frames(mut r, mut rig.screen, 1)
+        assert PdfPagesSys.settle(book.handle) == 1
+        let after = f2_held(book.handle)
+        assert after[0] == 0
+        assert after[2] == 0
+        r.close()
+    }
+}
+
+test "f2 a PDF still opening is closed once the reader stops showing it" {
+    let path = provide { std.sys.SystemFs } { std.sys.Fs.resolve("sources/testdata/eigen.pdf")? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test, ui.WindowHost, PdfPagesSys } {
+        let rig = sources_rig()?
+        let pdf = sources_doc(rig, .Pdf)
+        app(mut rig, .Reader(.Focus { source_id: pdf.meta.id.clone(), section: .None, quote: .None }))
+        sources_turns(mut rig)
+        if rig.screen.reader.doc is .Some(shown) {
+            let _ = PdfPagesSys.close(shown.handle)
+        }
+        rig.screen.reader.doc = .None
+        // Held opening, as a large PDF is for a while.
+        let opening = open_pdf_file(pdf.meta.id, path, PDFMEM_PAUSED)
+        rig.screen.reader.opening = .Some(opening.clone())
+        let r = ui.app.Runner.open_headless<ShotWin, Msg>(.Scale1x)
+        r.set_idle_wait_ms(0)
+        pdfmem_frames(mut r, mut rig.screen, 1)
+        assert rig.screen.reader.opening.is_some()
+        assert PdfPagesSys.count(opening.handle) == -5
+        app(mut rig, .Reader(.ShowText(pdf.meta.id.clone())))
+        pdfmem_frames(mut r, mut rig.screen, 1)
+        let gone = rig.screen.reader.opening.is_none()
+        let closed = PdfPagesSys.count(opening.handle) == -3
+        // Let a queue the reader left behind go, so the process can end.
+        let _ = PdfPagesSys.resume(opening.handle)
+        assert gone
+        assert closed
+        r.close()
+    }
+}
