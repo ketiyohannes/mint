@@ -21,18 +21,26 @@ enum {
     MARK_FRAME = 3,
     MARK_DATA = 4,
     MARK_READY = 5,
-    MARK_COUNT = 6,
+    MARK_CLASS = 6,
+    MARK_COUNT = 7,
 };
 
 static const char *const g_names[MARK_COUNT] = {
-    "main_entered", "loop_started", "window_opened", "first_frame", "data_booted", "first_booted_frame",
+    "main_entered", "loop_started", "window_opened", "first_frame", "data_booted", "first_booted_frame", "first_class_frame",
+};
+
+// What a drawn frame showed (`mint_startup_drew`); the same bits mark it pending until presented.
+enum {
+    DREW_ANY = 1u,
+    DREW_BOOTED = 2u,
+    DREW_CLASS = 4u,
 };
 
 // -1 until the environment was read, then 0 or 1.
 static atomic_int g_on = -1;
 // One bit per milestone already printed.
 static atomic_uint g_done = 0;
-// Frames drawn but not yet seen presented: bit 0 any frame, bit 1 a frame with booted data.
+// Frames drawn but not yet seen presented, as `DREW_*` bits.
 static atomic_uint g_pending = 0;
 
 // When the kernel started this process, in microseconds of wall time; -1 when it cannot say.
@@ -77,11 +85,17 @@ int32_t mint_startup_mark(int32_t which) {
     return mark(which);
 }
 
+// 1 when MINT_STARTUP_TRACE is set, so a caller can skip working out what a frame showed.
+int32_t mint_startup_on(void) {
+    return trace_on();
+}
+
 // The frames drawn since the last call are on screen.
 static void presented(void) {
     unsigned bits = atomic_exchange(&g_pending, 0u);
-    if (bits & 1u) mark(MARK_FRAME);
-    if (bits & 2u) mark(MARK_READY);
+    if (bits & DREW_ANY) mark(MARK_FRAME);
+    if (bits & DREW_BOOTED) mark(MARK_READY);
+    if (bits & DREW_CLASS) mark(MARK_CLASS);
 }
 
 void mint_startup_presented(void) {
@@ -89,15 +103,19 @@ void mint_startup_presented(void) {
     presented();
 }
 
-// A window starts drawing a frame. The frame is presented before the loop next waits for input; a
-// block on the main queue runs as that wait begins, so it marks the frame then. Headless runs have no
-// main-queue wait: `mint_startup_presented` after the turn marks theirs.
-void mint_startup_drew(int32_t booted) {
+// A window starts drawing a frame that shows what `drew`'s `DREW_*` bits say. The frame is presented
+// before the loop next waits for input; a block on the main queue runs as that wait begins, so it
+// marks the frame then. Headless runs have no main-queue wait: `mint_startup_presented` after the
+// turn marks theirs.
+void mint_startup_drew(int32_t drew) {
     if (!trace_on()) return;
     mark(MARK_WINDOW);
-    unsigned want = booted ? 3u : 1u;
+    unsigned want = ((unsigned)drew & (DREW_BOOTED | DREW_CLASS)) | DREW_ANY;
     unsigned done = atomic_load(&g_done);
-    unsigned left = ((want & 1u) && !(done & (1u << MARK_FRAME)) ? 1u : 0u) | ((want & 2u) && !(done & (1u << MARK_READY)) ? 2u : 0u);
+    unsigned left = 0;
+    if ((want & DREW_ANY) && !(done & (1u << MARK_FRAME))) left |= DREW_ANY;
+    if ((want & DREW_BOOTED) && !(done & (1u << MARK_READY))) left |= DREW_BOOTED;
+    if ((want & DREW_CLASS) && !(done & (1u << MARK_CLASS))) left |= DREW_CLASS;
     if (left == 0) return;
     if (atomic_fetch_or(&g_pending, left) & left) return;
     dispatch_async(dispatch_get_main_queue(), ^{

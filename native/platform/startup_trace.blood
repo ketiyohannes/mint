@@ -2,13 +2,25 @@ namespace mint.platform
 
 // The startup trace (`platform/darwin/startup_trace_darwin.m`). With MINT_STARTUP_TRACE=1 a launch
 // prints each milestone once to stderr, as `mint startup: <name> <ms>`: milliseconds since the kernel
-// started the process. `speed/harness.md` in the speed work's notes reads them. Unset, each call is
-// an atomic load in the shim.
+// started the process. `scripts/perf/visible.py` reads them. Unset, each call is an atomic load in
+// the shim, and the window loop asks `startup_tracing` before it works out what a frame shows.
+//
+// The milestones, in the order a launch that reopens a class reaches them:
+//   main_entered        the first line of `main`
+//   data_booted         boot has read the data folder (before the window opens)
+//   loop_started        data folder, key, fonts queued and workers started; the loop's first turn
+//   window_opened       a window started its first frame
+//   first_frame         that frame was presented
+//   first_booted_frame  the first frame drawn with boot's answer in was presented
+//   first_class_frame   the first main-window frame drawn with the open class loaded was presented:
+//                       at a launch that reopens a class, that class on screen. A launch that opens
+//                       no class never prints it.
 
 @target(os: "macos")
 pub extern service StartupTraceSys {
     fn mark(which: i32) -> i32 = "mint_startup_mark"
-    fn drew(booted: i32) = "mint_startup_drew"
+    fn on() -> i32 = "mint_startup_on"
+    fn drew(drew: i32) = "mint_startup_drew"
     fn presented() = "mint_startup_presented"
     fn since_ms() -> f64 = "mint_startup_since_ms"
 }
@@ -20,6 +32,8 @@ pub enum StartupMark {
     MainEntered,
     /// Everything before the first turn is done: data folder, key, fonts queued, workers started.
     LoopStarted,
+    /// Boot's read of the data folder has returned.
+    DataBooted,
 }
 
 /// The shim's number for `m`, as its `MARK_*` constants have it.
@@ -27,28 +41,30 @@ priv fn startup_code(m: StartupMark) -> i32 {
     match m {
         .MainEntered => 0,
         .LoopStarted => 1,
+        .DataBooted => 4,
     }
 }
 
-/// The shim's number for `data_booted`.
-priv const STARTUP_DATA_BOOTED: i32 = 4
+/// The shim's `DREW_*` bits for a frame showing booted data or not, and the open class or not.
+priv fn startup_drew_bits(booted: bool, class_shown: bool) -> i32 {
+    1 | (if booted { 2 } else { 0 }) | (if class_shown { 4 } else { 0 })
+}
 
 /// Prints milestone `m` the first time it is reached, when the trace is on.
 pub fn startup_mark(m: StartupMark) needs { StartupTraceSys } {
     let _ = StartupTraceSys.mark(startup_code(m))
 }
 
-/// Prints `data_booted` the first turn the boot answer is in.
-pub fn startup_booted(booted: bool) needs { StartupTraceSys } {
-    if booted {
-        let _ = StartupTraceSys.mark(STARTUP_DATA_BOOTED)
-    }
+/// Whether MINT_STARTUP_TRACE is set: one atomic load once it has been read.
+pub fn startup_tracing() -> bool needs { StartupTraceSys } {
+    StartupTraceSys.on() == 1
 }
 
-/// A window starts drawing a frame, showing booted data or not. The first marks `window_opened`;
-/// the first frame and the first frame with booted data are marked once presented.
-pub fn startup_drew(booted: bool) needs { StartupTraceSys } {
-    StartupTraceSys.drew(if booted { 1 } else { 0 })
+/// A window starts drawing a frame, showing booted data or not, and (the main window only) the
+/// open class loaded or not. The first marks `window_opened`; the first frame, the first with
+/// booted data and the first with the class are marked once presented.
+pub fn startup_drew(booted: bool, class_shown: bool) needs { StartupTraceSys } {
+    StartupTraceSys.drew(startup_drew_bits(booted, class_shown))
 }
 
 /// The turn's frames are presented: marks them in headless runs, where no main-queue wait does.
