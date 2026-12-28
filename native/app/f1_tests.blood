@@ -1,0 +1,207 @@
+namespace mint.app
+
+// Fix round F1: the class reopened at start is recovered as the survey would recover it, a file
+// set aside is reported once, a class with a write in flight or failed stays in memory, and a
+// deleted class leaves nothing of itself in `ui.json`.
+
+priv fn f1_reopen_into(class_id: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    data().write_ui(mint.model.UiPrefs { last_class: .Some(class_id.clone()) })?
+}
+
+test "the class reopened at start lists the sources an interrupted import stored" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        first.send(.SetProvider(.Demo))
+        first.send(.NewCourseFromFolder([FOLDER]))
+        let class_id = first.state.classes[0].id.clone()
+        // The quit came after both sources were stored and before `sources.json` listed them.
+        data().write_state_file(class_id, .Sources([]))?
+        f1_reopen_into(class_id)?
+        let reopened = Driver.open(data(), at(NOW))
+        assert data().read_state_reported(class_id)?.state.sources.len() == 2
+        assert reopened.state.open_class_id == .Some(class_id.clone())
+        assert reopened.state.open_class_index().is_some()
+        assert class_of(reopened).materials.len() == 2
+        assert class_of(reopened).state.sources.len() == 2
+        assert !reopened.state.toasts.any({ t => t.kind == .Error })
+    }
+}
+
+test "a state file the reopened class sets aside is reported once" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        first.send(.SetProvider(.Demo))
+        first.send(.NewCourseFromFolder([FOLDER]))
+        let class_id = first.state.classes[0].id.clone()
+        let path = std.path.join(data().class_path(class_id)?, "state/notes.json")
+        std.sys.Fs.write(path, b"[broken")?
+        f1_reopen_into(class_id)?
+        let reopened = Driver.open(data(), at(NOW))
+        assert !std.sys.Fs.exists(path)?
+        assert reopened.state.toasts.filter({ t => t.text.contains("notes.json.corrupt-") }).len() == 1
+    }
+}
+
+test "records a list file skips are reported once when the reopened class reads them first" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        first.send(.SetProvider(.Demo))
+        first.send(.NewCourseFromFolder([FOLDER]))
+        let class_id = first.state.classes[0].id.clone()
+        // A list whose one element does not decode stays in place, with a copy beside it.
+        let path = std.path.join(data().class_path(class_id)?, "state/notes.json")
+        std.sys.Fs.write(path, b"[{\"id\": 1}]")?
+        f1_reopen_into(class_id)?
+        let reopened = Driver.open(data(), at(NOW))
+        assert std.sys.Fs.exists(path)?
+        assert reopened.state.toasts.filter({ t => t.text.contains("notes.json.skipped-") }).len() == 1
+    }
+}
+
+test "a note that fails to save keeps its class in memory however many classes open after" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    let seen: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move seen)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let driver = Driver.open(data(), at(NOW))
+        driver.send(.SetProvider(.Demo))
+        let ids = s5_three_classes(mut driver)
+        driver.send(.Send("I want to understand eigenvectors for my graphics course."))
+        s5_settle(mut driver)
+        let class_id = class_of(driver).meta.id.clone()
+        let thread = class_of(driver).state.threads[0].id.clone()
+        provide { mint.store.S5FaultFs("write_all", 1, std.sync.Atomic.new(0u64), seen) } {
+            driver.send(.Notes(.FromThread(thread)))
+        }
+        assert driver.state.toasts.any({ toast => toast.text.contains("could not write your notes") })
+        assert class_of(driver).state.notes.len() == 1
+        s5_settle(mut driver)
+        s5_open(mut driver, ids[0])
+        s5_open(mut driver, ids[1])
+        assert driver.state.loaded.any({ c => c.meta.id == class_id })
+        s5_open(mut driver, ids[2])
+        assert class_of(driver).state.notes.len() == 1
+    }
+}
+
+/// Three classes, the first busy with a held model job and the last open with a chat, every
+/// export settled. Answers the busy class, the middle one and the open one.
+priv fn f1_three_busy(mut driver: Driver) -> (str, str, str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client, std.sys.Process } {
+    driver.send(.NewCourseFromFolder([FOLDER]))
+    let busy = class_of(driver).meta.id.clone()
+    driver.hold_model = true
+    driver.send(.Send("I want to understand eigenvectors for my graphics course."))
+    driver.hold_model = false
+    driver.send(.NewCourseFromFolder([FOLDER]))
+    let other = class_of(driver).meta.id.clone()
+    driver.send(.NewCourseFromFolder([FOLDER]))
+    driver.send(.Send("I want to understand eigenvectors for my graphics course."))
+    s5_settle(mut driver)
+    (busy, other, class_of(driver).meta.id.clone())
+}
+
+/// Deletes the open class's chat without running the write it queues, leaves for the other two
+/// classes and fires its export timer, so only the write in flight still needs the class.
+priv fn f1_write_in_flight(mut driver: Driver, busy: str, other: str) -> (str, str) {
+    let current = class_of(driver).meta.id.clone()
+    let thread = class_of(driver).state.threads[0].id.clone()
+    send_now(mut driver.state, .DeleteChat(thread.clone()))
+    assert class_of(driver).state.threads.is_empty()
+    let change = driver.state.notes.exports.pending.get_cloned(current) ?? 0
+    send_now(mut driver.state, .OpenClass(other.clone()))
+    send_now(mut driver.state, .OpenClass(busy.clone()))
+    send_now(mut driver.state, .Exports(.Due { class_id: current.clone(), change }))
+    (current, thread)
+}
+
+test "a class stays in memory while its write is in flight, and a failed write keeps it there" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    let seen: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move seen)
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let driver = Driver.open(data(), at(NOW))
+        driver.send(.SetProvider(.Demo))
+        let (busy, other, _) = f1_three_busy(mut driver)
+        assert driver.state.loaded.len() == 3
+        let (current, thread) = f1_write_in_flight(mut driver, busy, other)
+        assert driver.state.loaded.any({ c => c.meta.id == current })
+        provide { mint.store.S5FaultFs("write_all", 1, std.sync.Atomic.new(0u64), seen) } {
+            driver.send(.FlushPrefs)
+        }
+        assert driver.state.toasts.any({ toast => toast.kind == .Error })
+        assert driver.state.loaded.any({ c => c.meta.id == current })
+        s5_open(mut driver, current)
+        assert !class_of(driver).state.threads.any({ item => item.id == thread })
+    }
+}
+
+test "a class whose writes all succeed leaves memory once they are answered" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let driver = Driver.open(data(), at(NOW))
+        driver.send(.SetProvider(.Demo))
+        let (busy, other, _) = f1_three_busy(mut driver)
+        let (current, thread) = f1_write_in_flight(mut driver, busy, other)
+        assert driver.state.loaded.any({ c => c.meta.id == current })
+        driver.send(.FlushPrefs)
+        assert !driver.state.toasts.any({ toast => toast.kind == .Error })
+        assert !driver.state.loaded.any({ c => c.meta.id == current })
+        s5_open(mut driver, current)
+        assert !class_of(driver).state.threads.any({ item => item.id == thread })
+    }
+}
+
+test "deleting a class that left memory forgets its reading positions, pages and drafts" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let driver = Driver.open(data(), at(NOW))
+        driver.send(.SetProvider(.Demo))
+        let ids = s5_three_classes(mut driver)
+        let gone = ids[2].clone()
+        let source = class_of(driver).state.sources[0].id.clone()
+        driver.send(.Reader(.SetPosition { source_id: source.clone(), position: mint.model.ReadingPosition { page: .Some(1) } }))
+        driver.state.prefs.browser_pages.insert(gone.clone(), "https://example.com")
+        driver.state.prefs.quick_positions.insert(gone.clone(), 120.0)
+        assert driver.state.prefs.reading_positions.contains(source)
+        s5_open(mut driver, ids[0])
+        s5_open(mut driver, ids[1])
+        assert !driver.state.loaded.any({ c => c.meta.id == gone })
+        driver.send(.DeleteClass(gone.clone()))
+        assert !driver.state.classes.any({ row => row.id == gone })
+        assert !driver.state.prefs.reading_positions.contains(source)
+        assert !driver.state.prefs.browser_pages.contains(gone)
+        assert !driver.state.prefs.quick_positions.contains(gone)
+    }
+}
+
+test "deleting a class never loaded this run forgets what an earlier run kept for it" {
+    let files = provide { std.sys.SystemFs } { fixtures()? }
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()), std.sys.Process.Test, std.sys.Env.Test } {
+        put_folder(files)?
+        let first = Driver.open(data(), at(NOW))
+        first.send(.SetProvider(.Demo))
+        first.send(.NewCourseFromFolder([FOLDER]))
+        let gone = class_of(first).meta.id.clone()
+        let source = class_of(first).state.sources[0].id.clone()
+        let prefs = mint.model.UiPrefs {}
+        prefs.reading_positions.insert(source.clone(), mint.model.ReadingPosition { page: .Some(3) })
+        prefs.browser_pages.insert(gone.clone(), "https://example.com")
+        data().write_ui(prefs)?
+        let later = Driver.open(data(), at(NOW))
+        assert later.state.loaded.is_empty()
+        assert later.state.prefs.reading_positions.contains(source)
+        later.send(.DeleteClass(gone.clone()))
+        assert !later.state.prefs.reading_positions.contains(source)
+        assert !later.state.prefs.browser_pages.contains(gone)
+    }
+}
