@@ -359,10 +359,7 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
     }
     defer std.sys.Fs.close_quiet(move lock)
     {
-        if Keychain.load() is .Some(key) && (try mint.store.save_api_key(key)) is .Err(_) {
-            std.sys.Stdio.eprintln("mint: the saved API key could not be loaded.")
-        }
-        let s = mint.ui.Screen.new(mint.app.State.new(std.sys.Clock.wall()), mint.ui.system_is_dark(), dir.root)
+        let s = mint.ui.Screen.new(mint.app.State.new(std.sys.Clock.wall()), false, dir.root)
         s.app.electron_dir = mint.store.electron_data_root()
         s.expand.sandbox_root = sandbox_dir()
         s.app.updates = mint.app.updates_at_start(dir.root, std.sys.Clock.wall())
@@ -370,6 +367,12 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
         // first frame already has the learner's theme, classes and windows, and the class they had
         // open is queued first. What its update asked of the window waits for the window.
         let booting = s1_boot(mut s, dir)
+        // Only the System theme follows macOS, so only it reads the appearance before the first frame.
+        let later = S1Later { appearance: false, math: false, key: false, previews: false }
+        if s.app.settings.theme is .System {
+            s.system_dark = mint.ui.system_is_dark()
+            later.appearance = true
+        }
         let p = mint.app.Pipes.new()
         let r = ui.app.Runner.open<Win, mint.ui.Msg>()
         // Closing the main window hides it; mint quits when macOS asks (`mint.ui.lifecycle_turn`).
@@ -377,20 +380,19 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
         let fonts = fonts_dir()
         // The text boxes and code editors draw in the same font files as the rest of the window.
         s.text.fonts = fonts.clone()
-        s.text.math = mint.ui.load_math_face(mint.ui.MATH_FONT_PATH)
         let faces = (s.app.settings.font, s.app.settings.mono_font)
         mint.ui.install_fonts(mut r, fonts, faces.0, faces.1)
-        mint.ui.install_preview_fonts(mut r, fonts)
         let pace = Pace { deltas: 0, drawn_ns: 0, reopening: s1_reopening(s) }
         let woken = mint.platform.WakeSys.open() > 0
         let hosted = Hosted { main: 0, lesson: 0, panel: 0 }
         mint.app.with_workers(dir, p) {
             mint.platform.startup_mark(.LoopStarted)
-            flush(mut s, p)
+            s1_flush(mut s, p, mut later)
             while turn(mut r, mut s, p, mut pace, woken) {
                 if !booting.is_empty() {
                     s1_booted_cmds(mut r, mut s, mut booting)
                 }
+                s1_later_turn(mut r, mut s, mut later, pace.reopening, fonts)
                 // First, while the button that pressed a header is still down.
                 let _ = mint.ui.window_drag_turn(mut s)
                 host_views(mut r, mut s, mut hosted, fonts)
@@ -416,7 +418,7 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
                     let _ = r.send(mut s, Win.Main, mint.ui.Msg.FolderPicked(picked), mint.ui.update)
                 }
                 persist_keys(mut r, mut s)
-                flush(mut s, p)
+                s1_flush(mut s, p, mut later)
             }
             // What the last frame queued still goes to the workers, which make every write before
             // they stop, interface state included.
@@ -425,7 +427,7 @@ priv fn run_window() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, st
             mint.app.apply_update_on_quit(mut s.app)
             s.app.flush_prefs()
             s.app.flush_exports()
-            flush(mut s, p)
+            s1_flush(mut s, p, mut later)
             r.close()
         }
         mint.app.Pipes.release(move p)
@@ -442,6 +444,67 @@ priv fn s1_boot(mut s: mint.ui.Screen, dir: mint.store.DataDir) -> ui.Cmds<mint.
     s.app.now = std.sys.Clock.wall()
     mint.ui.update(mut s, mint.ui.Msg.App(booted), mut cmds)
     cmds
+}
+
+/// What start leaves until the window has drawn, each done once on a later turn.
+@derive(Copy)
+priv struct S1Later {
+    /// macOS's appearance, read before the first frame only under the System theme.
+    appearance: bool,
+    /// The formula font's measures: only a class's text has formulas.
+    math: bool,
+    /// The saved key, copied from the Keychain for the model workers.
+    key: bool,
+    /// The faces the font cards in Settings are set in.
+    previews: bool,
+}
+
+/// Does what start left for later once its turn comes: the appearance before `mint.ui.macos_turn`
+/// reads it, so a non-System theme draws no frame for it; the formula font before a loaded class's
+/// first frame; the key and the font cards' faces once the class open at start has drawn.
+priv fn s1_later_turn(mut r: ui.app.Runner<Win, mint.ui.Msg>, mut s: mint.ui.Screen, mut later: S1Later, reopening: bool, fonts: str) needs { Keychain, ui.desktop.CredentialHost, mint.ui.SystemSys, std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    if !later.appearance {
+        s.system_dark = mint.ui.system_is_dark()
+        later.appearance = true
+    }
+    if !later.math && !s.app.loaded.is_empty() {
+        s.text.math = mint.ui.load_math_face(mint.ui.MATH_FONT_PATH)
+        later.math = true
+    }
+    if reopening {
+        return
+    }
+    let had_key = s.app.has_key
+    s1_load_key(mut s, mut later)
+    if s.app.has_key != had_key {
+        // Settings, if open, shows whether a key is saved.
+        r.invalidate(Win.Main)
+    }
+    if !later.previews {
+        mint.ui.install_preview_fonts(mut r, fonts)
+        later.previews = true
+    }
+}
+
+/// Copies the saved key from the Keychain into the in-memory copy the workers read, once.
+priv fn s1_load_key(mut s: mint.ui.Screen, mut later: S1Later) needs { Keychain, ui.desktop.CredentialHost, std.sys.Stdio } {
+    if later.key {
+        return
+    }
+    later.key = true
+    if Keychain.load() is .Some(key) && (try mint.store.save_api_key(key)) is .Err(_) {
+        std.sys.Stdio.eprintln("mint: the saved API key could not be loaded.")
+    }
+    // Boot ran before the copy was filled.
+    s.app.has_key = mint.store.has_api_key()
+}
+
+/// Hands the queued requests to the workers, the key first copied when model work is among them.
+priv fn s1_flush(mut s: mint.ui.Screen, p: mint.app.Pipes, mut later: S1Later) needs { Keychain, ui.desktop.CredentialHost, std.sys.Stdio } {
+    if !later.key && s.app.outbox.any({ q => q is .Model(_) }) {
+        s1_load_key(mut s, mut later)
+    }
+    flush(mut s, p)
 }
 
 /// Hands the window what boot's update asked of it, once the window is open.
