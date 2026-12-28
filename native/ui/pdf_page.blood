@@ -3,8 +3,10 @@ namespace mint.ui
 // The page view of PDF sources (PdfView.tsx). The original's pages are drawn as images PDFKit
 // renders (`platform/darwin/pdfview_darwin.m`), fitted to the column (less 84 points, 240 to 980)
 // times the zoom, on `surface_2`, 14 points apart, each with its number at its left. Only pages
-// within 1200 points of the view are rendered; the others give their image back. A page bar at the
-// bottom right shows "3 / 12" (pressed, a field to go to a page) and − / 100% / + zoom steps.
+// within 600 points of the view are rendered; the others give their image back. In the window loop
+// PDFKit opens the file and renders pages off the main thread, and the loop takes each image on the
+// turn after it is ready (`pdf_images`). A page bar at the bottom right shows "3 / 12" (pressed, a
+// field to go to a page) and − / 100% / + zoom steps.
 //
 // Why images and not an embedded PDFView: Blood's popovers, the selection toolbar and pins then
 // draw above the page, and pages show in headless screenshots. Where text sits on a page comes from
@@ -19,18 +21,32 @@ namespace mint.ui
 // handler is `pdf_wheel`, on the page view and on each page's marks layer, which takes the wheel
 // before the page view could.
 
-/// PDFKit's pages, through `platform/darwin/pdfview_darwin.m`. AppKit objects, main thread only.
+/// PDFKit's pages, through `platform/darwin/pdfview_darwin.m`. A PDF opened from its file opens and
+/// renders its pages on a queue of its own while the window loop's wake-ups are on, and pokes the
+/// loop with each result; otherwise each call does its work at once.
 @target(os: "macos")
 pub extern service PdfPagesSys {
     fn open(data: [u8]) -> i64 = "mint_pages_open"
+    fn open_file(path: [u8], mode: u32) -> i64 = "mint_pages_open_file"
     fn close(handle: u64) -> i32 = "mint_pages_close"
     fn count(handle: u64) -> i64 = "mint_pages_count"
-    fn size(handle: u64, page: u64, mut out: [f32]) -> i32 = "mint_pages_size"
+    fn sizes(handle: u64, mut out: [f32]) -> i64 = "mint_pages_sizes"
     fn render(handle: u64, page: u64, w: u64, h: u64, dark: u32, mut out: [u8]) -> i32 = "mint_pages_render"
+    fn request(handle: u64, page: u64, w: u64, h: u64, dark: u32) -> i32 = "mint_pages_request"
+    fn take(handle: u64, page: u64, w: u64, h: u64, dark: u32, mut out: [u8]) -> i32 = "mint_pages_take"
+    fn cancel_outside(handle: u64, first: u64, last: u64) -> i64 = "mint_pages_cancel_outside"
+    fn settle(handle: u64) -> i32 = "mint_pages_settle"
+    fn stats(mut out: [u64]) -> i32 = "mint_pages_stats"
     fn text(handle: u64, page: u64, mut out: [u8]) -> i64 = "mint_pages_text"
     fn rects(handle: u64, page: u64, start: u64, len: u64, mut out: [f32]) -> i64 = "mint_pages_rects"
     fn select(handle: u64, page: u64, x0: f32, y0: f32, x1: f32, y1: f32, mut out: [f32], mut text: [u8], mut text_len: u64) -> i64 = "mint_pages_select"
 }
+
+/// `PdfPagesSys.count` while the document is still opening, and `take` while a page renders.
+priv const PDFMEM_PENDING: i64 = -5
+/// `PdfPagesSys.open_file` modes: in the background while the loop can be woken, or always.
+pub const PDFMEM_AUTO: u32 = 0
+pub const PDFMEM_BACKGROUND: u32 = 1
 
 /// Zoom steps against fitting the column (PdfView.tsx `ZOOM_STEPS`).
 pub const ZOOM_STEPS: [f64; 9] = [0.5, 0.67, 0.8, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
@@ -41,8 +57,10 @@ pub const PAGES_TOP: f32 = 20.0
 priv const PAGES_BOTTOM: f32 = 80.0
 priv const PAGES_SIDE: f32 = 42.0
 pub const PAGE_GAP: f32 = 14.0
-/// Pages this far outside the view are rendered ahead, and released past it.
-priv const RENDER_MARGIN: f32 = 1200.0
+/// Pages this far outside the view are rendered ahead, and released past it. Ten frames of a fast
+/// wheel (60 points a frame) ahead, against renders of a few milliseconds; each page image kept
+/// costs its pixels on the GPU.
+priv const RENDER_MARGIN: f32 = 600.0
 /// Page images are drawn again this long after the zoom settles; until then they stretch.
 priv const RENDER_SETTLE_NS: i64 = 140_000_000
 /// When the open PDF's zoom settles and its page images are drawn again, on the app's clock;
@@ -193,35 +211,66 @@ pub fn cited_page(doc: mint.model.SourceDoc, section: Option<str>, quote: Option
 // PDFKit
 // ---------------------------------------------------------------------------------------------
 
-/// Opens `bytes` in PDFKit with each page's size.
+/// Opens `bytes` in PDFKit with each page's size. PDFKit keeps a copy: for PDFs only in memory.
 pub fn open_pdf(source_id: str, bytes: [u8]) -> PdfDoc needs { PdfPagesSys } {
-    provide { std.mem.Arena } { open_pdf_in(source_id, bytes) }
+    let h = PdfPagesSys.open(bytes)
+    pdfmem_opened(source_id, h) ?? pdfmem_failed(source_id, PDFMEM_PENDING)
 }
 
-priv fn open_pdf_in(source_id: str, bytes: [u8]) -> PdfDoc needs { PdfPagesSys, std.mem.Arena } {
-    let h = PdfPagesSys.open(bytes)
-    if h == -2 {
-        return PdfDoc { source_id: source_id.clone(), handle: 0, sizes: [], error: .Some("the PDF is locked with a password") }
-    }
+/// Starts opening the PDF at `path`, which PDFKit reads from the file as it needs it. In the
+/// background (`mode`) the document comes back without its pages; `pdfmem_finish` gives them once
+/// it is open.
+pub fn open_pdf_file(source_id: str, path: str, mode: u32) -> PdfDoc needs { PdfPagesSys } {
+    let h = PdfPagesSys.open_file(std.bytes.of_str(path).view_of(), mode)
     if h <= 0 {
-        return PdfDoc { source_id: source_id.clone(), handle: 0, sizes: [], error: .Some("the file is not a readable PDF") }
+        return pdfmem_failed(source_id, h)
+    }
+    PdfDoc { source_id: source_id.clone(), handle: h.to_u64(), sizes: [] }
+}
+
+/// `doc`, from `open_pdf_file`, with its pages once it is open; `None` while it is still opening.
+pub fn pdfmem_finish(doc: PdfDoc) -> Option<PdfDoc> needs { PdfPagesSys } {
+    if doc.handle == 0 || !doc.sizes.is_empty() {
+        return .Some(doc.clone())
+    }
+    pdfmem_opened(doc.source_id, doc.handle.to_i64())
+}
+
+priv fn pdfmem_failed(source_id: str, code: i64) -> PdfDoc {
+    let error = if code == -2 { "the PDF is locked with a password" } else { "the file is not a readable PDF" }
+    PdfDoc { source_id: source_id.clone(), handle: 0, sizes: [], error: .Some(error) }
+}
+
+/// The document under handle `h` with each page's size; `None` while it opens. One that could not
+/// open, or has no pages, is closed and says why.
+priv fn pdfmem_opened(source_id: str, h: i64) -> Option<PdfDoc> needs { PdfPagesSys } {
+    provide { std.mem.Arena } { pdfmem_opened_in(source_id, h) }
+}
+
+priv fn pdfmem_opened_in(source_id: str, h: i64) -> Option<PdfDoc> needs { PdfPagesSys, std.mem.Arena } {
+    if h <= 0 {
+        return .Some(pdfmem_failed(source_id, h))
     }
     let handle = h.to_u64()
     let n = PdfPagesSys.count(handle)
+    if n == PDFMEM_PENDING {
+        return .None
+    }
+    if n < 0 {
+        let _ = PdfPagesSys.close(handle)
+        return .Some(pdfmem_failed(source_id, n))
+    }
+    let buf: [f32] = std.slice.new<f32>(n.to_u64() * 2, 0.0)
+    let _ = PdfPagesSys.sizes(handle, mut buf)
     let sizes: Vec<(f32, f32)> = []
-    let buf: [f32] = std.slice.new<f32>(2, 0.0)
-    for i in 0..std.num.max(n, 0).to_u64() {
-        if PdfPagesSys.size(handle, i, mut buf) == 0 {
-            sizes.push((buf[0], buf[1]))
-        } else {
-            sizes.push((612.0, 792.0))
-        }
+    for i in 0..n.to_u64() {
+        sizes.push((buf[i * 2], buf[i * 2 + 1]))
     }
     if sizes.is_empty() {
         let _ = PdfPagesSys.close(handle)
-        return PdfDoc { source_id: source_id.clone(), handle: 0, sizes: [], error: .Some("the PDF has no pages") }
+        return .Some(PdfDoc { source_id: source_id.clone(), handle: 0, sizes: [], error: .Some("the PDF has no pages") })
     }
-    PdfDoc { source_id: source_id.clone(), handle, sizes }
+    .Some(PdfDoc { source_id: source_id.clone(), handle, sizes })
 }
 
 /// The text of page `page` (0-based), whose UTF-16 offsets `page_rects` reads.
@@ -300,27 +349,53 @@ pub fn quote_boxes(doc: PdfDoc, page: u64, quote: str) -> Vec<ui.Rect> needs { P
     page_rects(doc, page, a, b)
 }
 
-/// Opens the PDF of `doc` once its original is read, asking for it first; closes the one shown
-/// before.
+/// Opens the PDF of `doc` once its original is found, asking for it first; closes the one shown
+/// before. A PDF opening in the background shows the spinner until it is open, as while its file
+/// is found.
 priv fn pdf_open_turn(mut s: Screen, doc: mint.model.SourceDoc, mut out: ReaderTurn) needs { PdfPagesSys } {
     let id = doc.meta.id.clone()
     if s.reader.doc is .Some(open) && open.source_id == id {
         return
     }
+    if s.reader.opening is .Some(o) && o.source_id != id {
+        let _ = PdfPagesSys.close(o.handle)
+        s.reader.opening = .None
+    }
     if s.app.reader.failed is .Some(f) && f.source_id == id {
         return
     }
-    if s.app.reader.original is .Some(o) && o.source_id == id {
+    if s.reader.opening.is_none() {
+        let .Some(o) = s.app.reader.original.clone() else {
+            pdfmem_ask(s, id, mut out)
+            return
+        }
+        if o.source_id != id {
+            pdfmem_ask(s, id, mut out)
+            return
+        }
         close_pdf(mut s)
-        s.reader.doc = .Some(open_pdf(id, o.bytes.view_of()))
-        s.reader.page_now = 1
-        s.reader.zoom = 1.0
-        s.reader.pan_x = 0.0
-        out.redraw = true
+        s.reader.opening = .Some(match o.data {
+            .File(path) => open_pdf_file(id, path, PDFMEM_AUTO),
+            .Bytes(bytes) => open_pdf(id, bytes.view_of()),
+        })
+    }
+    let .Some(opening) = s.reader.opening.clone() else {
         return
     }
+    let .Some(ready) = pdfmem_finish(opening) else {
+        return
+    }
+    s.reader.opening = .None
+    s.reader.doc = .Some(ready)
+    s.reader.page_now = 1
+    s.reader.zoom = 1.0
+    s.reader.pan_x = 0.0
+    out.redraw = true
+}
+
+priv fn pdfmem_ask(s: Screen, id: str, mut out: ReaderTurn) {
     if s.app.reader.loading != .Some(id.clone()) {
-        out.msgs.push(Msg.App(.Reader(.LoadOriginal(id))))
+        out.msgs.push(Msg.App(.Reader(.LoadOriginal(id.clone()))))
     }
 }
 
@@ -460,11 +535,12 @@ priv fn pdf_images_in(mut sh: ui.Window, mut s: Screen, here: bool) -> bool need
     let lo = s.reader.at - RENDER_MARGIN
     let hi = s.reader.at + s.reader.view_h + RENDER_MARGIN
     let settled = s.app.now.ns - s.reader.zoomed_at >= RENDER_SETTLE_NS
-    // Far pages give their image back.
+    // Far pages give their image back. A near one drawn at another size or shade stays until its
+    // new image comes, so the page never shows blank in between.
     let kept: Vec<PageImage> = []
     for img in s.reader.images {
         let near = img.page < boxes.len() && boxes[img.page].top + boxes[img.page].h >= lo && boxes[img.page].top <= hi
-        if near && img.dark == dark {
+        if near {
             kept.push(img)
         } else {
             sh.release_image(img.id)
@@ -472,23 +548,48 @@ priv fn pdf_images_in(mut sh: ui.Window, mut s: Screen, here: bool) -> bool need
         }
     }
     s.reader.images = kept
-    let rendered: u64 = 0
-    for i in 0..boxes.len() {
-        let b = boxes[i]
-        if b.top + b.h < lo || b.top > hi || rendered >= RENDERS_PER_TURN {
-            continue
+    let (first, last) = pdfmem_near(boxes, lo, hi)
+    // Renders asked for pages that have since gone far are dropped.
+    let _ = PdfPagesSys.cancel_outside(doc.handle, first, last)
+    if first > last {
+        return changed
+    }
+    // The pages in view first, then those ahead and behind: renders run in the order asked.
+    let order: Vec<u64> = []
+    let (top, bottom) = (s.reader.at, s.reader.at + s.reader.view_h)
+    for i in first..last + 1 {
+        if boxes[i].top + boxes[i].h >= top && boxes[i].top <= bottom {
+            order.push(i)
         }
+    }
+    for i in first..last + 1 {
+        if !(boxes[i].top + boxes[i].h >= top && boxes[i].top <= bottom) {
+            order.push(i)
+        }
+    }
+    let rendered: u64 = 0
+    for i in order {
+        let b = boxes[i]
         let w_px = (b.w * scale).round().to_u64()
         let h_px = (b.h * scale).round().to_u64()
         let have = s.reader.images.find_index({ img => img.page == i })
-        if have is .Some(k) && (s.reader.images[k].w_px == w_px || !settled) {
+        if have is .Some(k) && s.reader.images[k].dark == dark && (s.reader.images[k].w_px == w_px || !settled) {
             continue
         }
         if w_px == 0 || h_px == 0 || w_px > 8192 || h_px > 8192 {
             continue
         }
+        let shade: u32 = if dark { 1 } else { 0 }
+        if PdfPagesSys.request(doc.handle, i, w_px, h_px, shade) != 1 {
+            continue
+        }
+        if rendered >= RENDERS_PER_TURN {
+            // Ready, but this turn has taken its share: the next turn takes it.
+            changed = true
+            continue
+        }
         let rgba: [u8] = std.slice.new<u8>(w_px * h_px * 4, 0u8)
-        if PdfPagesSys.render(doc.handle, i, w_px, h_px, if dark { 1 } else { 0 }, mut rgba) != 0 {
+        if PdfPagesSys.take(doc.handle, i, w_px, h_px, shade, mut rgba) != 0 {
             continue
         }
         rendered += 1
@@ -505,6 +606,28 @@ priv fn pdf_images_in(mut sh: ui.Window, mut s: Screen, here: bool) -> bool need
         }
     }
     changed
+}
+
+/// The first and last page (0-based) that reach between `lo` and `hi`; `first > last` when none do.
+priv fn pdfmem_near(boxes: [PageBox], lo: f32, hi: f32) -> (u64, u64) {
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        if b.top > hi {
+            break
+        }
+        if b.top + b.h >= lo {
+            if first.is_none() {
+                first = .Some(i)
+            }
+            last = i
+        }
+    }
+    match first {
+        .Some(f) => (f, last),
+        .None => (1, 0),
+    }
 }
 
 /// Whether the Sources tab shows `source_id` as pages now.
