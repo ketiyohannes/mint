@@ -1,0 +1,132 @@
+namespace mint
+
+// The frame benchmark's command line, its data folders and its results check (`bench.blood`).
+
+/// A file under a folder, by its path from that folder.
+@derive(Eq, Show)
+priv struct BenchTestFile {
+    path: str,
+    bytes: Vec<u8>,
+}
+
+/// Every file and folder under `root`, by path from `root`, with each file's bytes.
+priv fn bench_test_tree(root: str) -> Vec<BenchTestFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<BenchTestFile> = []
+    bench_test_walk(root, "", mut out)?
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+priv fn bench_test_walk(root: str, rel: str, mut out: Vec<BenchTestFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(if rel.is_empty() { root } else { std.path.join(root, rel) })? {
+        let path = if rel.is_empty() { e.name.clone() } else { std.path.join(rel, e.name) }
+        if e.kind == .Dir {
+            out.push(BenchTestFile { path: "$path/", bytes: [] })
+            bench_test_walk(root, path, mut out)?
+        } else {
+            out.push(BenchTestFile { path: path.clone(), bytes: std.sys.Fs.read(std.path.join(root, path))? })
+        }
+    }
+}
+
+/// Opens the data folder at `root` and boots, surveys and loads its classes, as a screen does.
+priv fn bench_test_open(root: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, ui.desktop.CredentialHost, mint.sources.PdfReader, http.Client } fails { std.sys.IoError, mint.store.ForeignProfile } {
+    let dir = mint.store.DataDir.open(root)?
+    let _ = mint.app.boot(dir)
+    let _ = mint.app.run_io(dir, .Survey)
+    let _ = mint.app.run_io(dir, .LoadClass(BENCH_CLASS_ID))
+}
+
+test "a screen runs on a copy of --data and leaves the folder byte for byte as it was" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/scratch")?
+        // A class with interface state the app sets aside as unreadable.
+        let data = "/profile"
+        assert bench_fixture(data, true).is_none()
+        std.sys.Fs.write(std.path.join(data, "ui.json"), b"{bad")?
+        // A folder the app claims as its own when it opens it.
+        let empty = "/empty"
+        std.sys.Fs.make_dir_all(empty)?
+        for (from, screen) in [(data, "text"), (empty, "pdf")] {
+            let before = bench_test_tree(from)?
+            let .Ok { value: root } = bench_root(screen, .Some(from.clone()), "/scratch") else {
+                assert false
+                return
+            }
+            let copied = bench_test_tree(root)?
+            bench_test_open(root)?
+            // The original is untouched; the copy started equal and took the app's changes.
+            assert bench_test_tree(from)? == before
+            assert copied == before
+            assert bench_test_tree(root)? != before
+            std.sys.Fs.remove_tree(root)?
+        }
+    }
+}
+
+test "each screen of a run gets a fresh copy" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, ui.desktop.CredentialHost.Memory, mint.sources.PdfReader.Builtin, http.Client.Stub(.empty()) } {
+        std.sys.Fs.make_dir_all("/scratch")?
+        let data = "/profile"
+        assert bench_fixture(data, true).is_none()
+        let before = bench_test_tree(data)?
+        let .Ok { value: first } = bench_root("text", .Some(data.clone()), "/scratch") else {
+            assert false
+            return
+        }
+        let .Ok { value: second } = bench_root("pdf", .Some(data.clone()), "/scratch") else {
+            assert false
+            return
+        }
+        assert first != second
+        bench_test_open(first)?
+        assert bench_test_tree(second)? == before
+        // A copy never lands on a folder that is already there.
+        assert bench_root("text", .Some(data.clone()), "/scratch") is .Err(_)
+    }
+}
+
+priv fn bench_test_refused(argv: Vec<str>) -> str {
+    match bench_parse(argv) {
+        .Ok { .. } => "",
+        .Err { error } => error,
+    }
+}
+
+test "named screens are checked before the bench starts" {
+    // Unknown names, including an empty one, are refused.
+    assert bench_test_refused(["--screens", "bogus"]).contains("unknown screen \"bogus\"")
+    assert bench_test_refused(["--data", "/d", "--screens", "text,,pdf"]).contains("unknown screen \"\"")
+    // A named screen that reads --data cannot be skipped for want of it.
+    assert bench_test_refused(["--screens", "pdf"]) == "pdf needs --data"
+    assert bench_test_refused(["--screens", "chat,text"]) == "text needs --data"
+    assert bench_test_refused(["--data"]) == "--data takes a value"
+    assert bench_test_refused(["--k", "0"]).contains("above 0")
+    assert bench_test_refused(["--frames", "3"]) == "unknown flag --frames"
+    let .Ok { value: named } = bench_parse(["--screens", "text,pdf", "--data", "/d", "--k", "5"]) else {
+        assert false
+        return
+    }
+    assert named.named && named.screens == ["text", "pdf"] && named.samples == 5
+    // Without --screens all four are asked for, and those that need --data may be skipped.
+    let .Ok { value: defaults } = bench_parse([]) else {
+        assert false
+        return
+    }
+    assert !defaults.named && defaults.screens == ["welcome", "chat", "pdf", "text"]
+}
+
+test "a screen that misses a timing or a work count fails" {
+    for screen in ["welcome", "chat", "pdf", "text"] {
+        let all = bench_required(screen)
+        assert bench_missing(screen, all).is_empty()
+        // Each result on its own is required.
+        for i in 0..all.len() {
+            let some = [all[j].clone() for j in 0..all.len() if j != i]
+            assert bench_missing(screen, some) == [all[i].clone()]
+        }
+    }
+    assert bench_required("pdf").any({ m => m == "work page_images" })
+    assert bench_required("chat").any({ m => m == "key_ms" })
+    assert bench_required("text").any({ m => m == "work blocks" })
+}
