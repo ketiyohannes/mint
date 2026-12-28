@@ -238,6 +238,8 @@ pub struct FlowBlock {
     pub text_start: u64,
     pub text_len: u64,
     lines: Vec<Line>,
+    /// A display formula as its height was measured, so it is typeset once.
+    formula: Option<Formula> = .None,
 }
 
 /// The font of a run in `s`.
@@ -306,12 +308,34 @@ priv fn chip_metrics(look: u8) -> (ui.Font, f32, f32) {
     }
 }
 
-/// A piece for one token, measured, at x 0.
-priv fn piece_of(mut v: ui.View<Msg>, t: Token, start: u64, spans: [Inline], s: Setting, f: Frame) -> Piece {
+/// The width of `text`, and of each of its characters when `chars` is set (`measure_chars`).
+/// Without `chars` the characters are left unmeasured: only a click, a selection or a mark reads
+/// them, and a word too wide for its line measures them when it is split.
+priv fn richcache_measure(mut v: ui.View<Msg>, text: str, font: ui.Font, chars: bool) -> (f32, Vec<f32>) {
+    if !chars {
+        let whole = v.measure_text(text, font)
+        if whole > 0.0 {
+            return (whole, [])
+        }
+    }
+    measure_chars(mut v, text, font)
+}
+
+/// `p` with the advance of each of its characters, measured now if it has none yet.
+priv fn richcache_with_chars(mut v: ui.View<Msg>, p: Piece) -> Piece {
+    if !p.adv.is_empty() || p.text.is_empty() {
+        return p.clone()
+    }
+    let (_, adv) = measure_chars(mut v, p.text, p.font)
+    Piece { adv, ..p.clone() }
+}
+
+/// A piece for one token, measured, at x 0. `chars` also measures each character.
+priv fn piece_of(mut v: ui.View<Msg>, t: Token, start: u64, spans: [Inline], s: Setting, f: Frame, chars: bool) -> Piece {
     let font = run_font(s, t.ink)
     let blank = Piece { kind: t.kind, x: 0.0, w: 0.0, text: t.text.clone(), font, ink: t.ink, link: t.link.clone(), start, count: t.count, adv: [], asc: 0.0, desc: 0.0, formula: .None, chip: .None }
     if t.kind == KIND_WORD || t.kind == KIND_SPACE || t.kind == KIND_CARET {
-        let (w, adv) = measure_chars(mut v, t.text, font)
+        let (w, adv) = richcache_measure(mut v, t.text, font, chars)
         let pad = if t.ink.code { CODE_PAD * 2.0 } else { 0.0 }
         let size = font.size_pt
         return Piece { w: w + pad, adv, asc: size * TEXT_ASCENT, desc: size * TEXT_DESCENT, ..blank }
@@ -323,7 +347,7 @@ priv fn piece_of(mut v: ui.View<Msg>, t: Token, start: u64, spans: [Inline], s: 
         // TeX that does not parse shows as code.
         let code_font = ui.Font.sized(s.size * CODE_SCALE, FACE_CODE)
         let shown = "$$${t.text}$$"
-        let (w, adv) = measure_chars(mut v, shown, code_font)
+        let (w, adv) = richcache_measure(mut v, shown, code_font, chars)
         return Piece { kind: KIND_WORD, w: w + CODE_PAD * 2.0, text: shown, font: code_font, ink: Ink { code: true }, adv, asc: code_font.size_pt * TEXT_ASCENT, desc: code_font.size_pt * TEXT_DESCENT, ..blank }
     }
     let .Some(chip) = chip_of(spans[t.span], f) else {
@@ -364,9 +388,14 @@ priv fn split_piece(p: Piece, width: f32) -> Vec<Piece> {
     out
 }
 
-/// Lines of inline runs set in `s`, at the block's own top. `caret` adds the streaming caret.
-priv fn lay_out_inline(mut v: ui.View<Msg>, spans: [Inline], text_start: u64, s: Setting, caret: bool, f: Frame) -> Vec<Line> {
-    let tokens = tokens_of(spans)
+/// Lines of inline runs set in `s`, at the block's own top. `caret` adds the streaming caret;
+/// `chars` measures each character for a click, a selection or a mark.
+priv fn lay_out_inline(mut v: ui.View<Msg>, spans: [Inline], text_start: u64, s: Setting, caret: bool, f: Frame, chars: bool = true) -> Vec<Line> {
+    lay_out_tokens(mut v, tokens_of(spans), spans, text_start, s, caret, f, chars)
+}
+
+/// `lay_out_inline` from the runs' tokens.
+priv fn lay_out_tokens(mut v: ui.View<Msg>, move tokens: Vec<Token>, spans: [Inline], text_start: u64, s: Setting, caret: bool, f: Frame, chars: bool) -> Vec<Line> {
     if caret {
         tokens.push(Token { kind: KIND_CARET, text: CARET, ink: Ink {}, link: "", count: 0, span: 0 })
     }
@@ -377,7 +406,7 @@ priv fn lay_out_inline(mut v: ui.View<Msg>, spans: [Inline], text_start: u64, s:
     let pending_space: Option<Piece> = .None
     let group: Vec<Piece> = []
     for t in tokens {
-        let p = piece_of(mut v, t, at, spans, s, f)
+        let p = piece_of(mut v, t, at, spans, s, f, chars)
         at += t.count
         if t.kind == KIND_SPACE {
             if !group.is_empty() {
@@ -421,7 +450,7 @@ priv fn lay_out_inline(mut v: ui.View<Msg>, spans: [Inline], text_start: u64, s:
         }
         for p in groups[g] {
             if p.w > s.width && (p.kind == KIND_WORD) {
-                for part in split_piece(p, s.width) {
+                for part in split_piece(richcache_with_chars(mut v, p), s.width) {
                     if !current.is_empty() && x + part.w > s.width {
                         lines.push(finish_line(std.mem.replace(mut current, []), s))
                         x = 0.0
@@ -599,10 +628,122 @@ pub fn rich_scaled_opts(o: RichOpts, f: Frame) -> RichOpts {
 
 /// Tutor-written text at `o.width`, selectable when `o.block_id` is set, at the Text size setting
 /// unless `o.fixed_size`. Returns its height.
+///
+/// Text drawn as it was last frame is not laid out again: the window replays what it declared
+/// then (`ui.View.begin_memo`), keyed by everything the text is drawn from (`richcache_stamp`)
+/// and the fonts it was measured in. The window keeps only what its last frame drew, so the cache
+/// holds one entry for each text on screen.
 pub fn rich_text_in(mut v: ui.View<Msg>, key: str, text: str, f: Frame, opts: RichOpts) -> f32 {
     let o = rich_scaled_opts(opts, f)
+    let first = v.decl.len()
+    let .Some(g) = v.begin_memo(key, richcache_stamp(text, f, o)) else {
+        return richcache_replayed_height(v, first)
+    }
+    let completed = false
+    defer {
+        if completed { v.end_memo(move g) } else { v.abort_memo(move g) }
+    }
+    let total = richcache_draw(mut v, key, text, f, o)
+    completed = true
+    total
+}
+
+/// The height of the text a memo replay just declared from `first` on: its column is fixed to it.
+priv fn richcache_replayed_height(v: ui.View<Msg>, first: u64) -> f32 {
+    if first < v.decl.len() && v.decl.h[first] is .Fixed(h) { h } else { 0.0 }
+}
+
+/// Whether the text's characters are measured one by one: only a click or a drag reads them
+/// (when the window draws to deliver input), and a selection or mark painted over them.
+priv fn richcache_wants_chars(v: ui.View<Msg>, o: RichOpts) -> bool {
+    v.is_probe || v.input_request.is_some() || o.selection.is_some() || !o.marks.is_empty()
+}
+
+/// A stamp of everything tutor text is drawn from besides its fonts, which the window tracks
+/// itself: the text, its options, the look's colours, the source titles cites show, the text
+/// scale and the math face.
+priv fn richcache_stamp(text: str, f: Frame, o: RichOpts) -> u64 {
+    let h = std.hash.Fnv64.new()
+    h.update(text)
+    richcache_str(mut h, o.block_id)
+    if o.selection is .Some(r) {
+        richcache_str(mut h, r.block_id)
+        richcache_u64(mut h, r.start)
+        richcache_u64(mut h, r.end)
+    } else {
+        richcache_u64(mut h, 0xffff_ffff_ffff_ffff)
+    }
+    richcache_u64(mut h, (if o.dragging { 1 } else { 0 }) | (if o.streaming { 2 } else { 0 }) | (if o.fixed_size { 4 } else { 0 }))
+    richcache_f32(mut h, o.width)
+    richcache_f32(mut h, o.size)
+    richcache_f32(mut h, o.line)
+    richcache_color_opt(mut h, o.color)
+    if o.copied is .Some(c) {
+        richcache_str(mut h, c)
+    } else {
+        richcache_u64(mut h, 0xffff_ffff_ffff_fffe)
+    }
+    richcache_u64(mut h, o.marks.len())
+    for m in o.marks {
+        richcache_u64(mut h, m.start)
+        richcache_u64(mut h, m.end)
+        richcache_color_opt(mut h, m.fill)
+        richcache_color_opt(mut h, m.line)
+    }
+    let l = f.look
+    richcache_u64(mut h, if l.dark { 1 } else { 0 })
+    for c in [l.bg, l.bg_sidebar, l.surface, l.surface_2, l.surface_3, l.fg, l.fg_2, l.muted, l.border, l.border_strong, l.primary, l.primary_hover, l.primary_soft, l.primary_fg, l.accent, l.ring, l.ok, l.ok_soft, l.warn, l.warn_soft, l.danger, l.danger_soft, l.highlight, l.highlight_strong, l.thread_underline, l.note_color, l.selection, l.scroll_thumb, l.scroll_thumb_hover, l.code_keyword, l.code_string, l.code_number, l.code_type, l.code_name, l.code_atom, l.code_builtin, l.sidebar, l.raised, l.text, l.on_accent, l.good, l.bad, l.code_bg] {
+        richcache_color(mut h, c)
+    }
+    richcache_u64(mut h, f.titles.len())
+    for (id, title) in f.titles.entries() {
+        richcache_str(mut h, id)
+        richcache_str(mut h, title)
+    }
+    richcache_f32(mut h, f.text_scale)
+    richcache_u64(mut h, f.math.glyphs.len())
+    richcache_u64(mut h, if f.math.constants.is_some() { 1 } else { 0 })
+    richcache_f32(mut h, f.math.overlap)
+    richcache_f32(mut h, f.math.ascent)
+    richcache_f32(mut h, f.math.descent)
+    h.finish()
+}
+
+priv fn richcache_u64(mut h: std.hash.Fnv64, x: u64) {
+    let b: [u8; 8] = [x.to_u8(), (x >> 8).to_u8(), (x >> 16).to_u8(), (x >> 24).to_u8(), (x >> 32).to_u8(), (x >> 40).to_u8(), (x >> 48).to_u8(), (x >> 56).to_u8()]
+    h.update(b)
+}
+
+priv fn richcache_f32(mut h: std.hash.Fnv64, x: f32) {
+    richcache_u64(mut h, x.to_bits().to_u64())
+}
+
+/// A string and its length, so neighbouring strings cannot run into each other.
+priv fn richcache_str(mut h: std.hash.Fnv64, s: str) {
+    richcache_u64(mut h, s.len())
+    h.update(s)
+}
+
+priv fn richcache_color(mut h: std.hash.Fnv64, c: ui.Color) {
+    richcache_f32(mut h, c.r)
+    richcache_f32(mut h, c.g)
+    richcache_f32(mut h, c.b)
+    richcache_f32(mut h, c.a)
+}
+
+priv fn richcache_color_opt(mut h: std.hash.Fnv64, c: Option<ui.Color>) {
+    if c is .Some(x) {
+        richcache_u64(mut h, 1)
+        richcache_color(mut h, x)
+    } else {
+        richcache_u64(mut h, 0)
+    }
+}
+
+/// `rich_text_in` with its options scaled, laid out and declared afresh.
+priv fn richcache_draw(mut v: ui.View<Msg>, key: str, text: str, f: Frame, o: RichOpts) -> f32 {
     let blocks = parse(text)
-    let flow = lay_out(mut v, blocks, f, o)
+    let flow = lay_out(mut v, blocks, f, o, richcache_wants_chars(v, o))
     let total: f32 = 0.0
     if flow.len() > 0 {
         total = flow[flow.len() - 1].y + flow[flow.len() - 1].h
@@ -665,8 +806,8 @@ priv fn gap_before(b: Block, prev: Option<Block>) -> f32 {
     if heading { 12.0 } else if in_list { 2.0 } else if p is .Heading { .. } { 4.0 } else { 8.0 }
 }
 
-/// Every block laid out, top to bottom.
-priv fn lay_out(mut v: ui.View<Msg>, blocks: [Block], f: Frame, o: RichOpts) -> Vec<FlowBlock> {
+/// Every block laid out, top to bottom. `chars` measures each character (`lay_out_inline`).
+priv fn lay_out(mut v: ui.View<Msg>, blocks: [Block], f: Frame, o: RichOpts, chars: bool = true) -> Vec<FlowBlock> {
     let l = f.look
     let color = o.color ?? l.text
     let out: Vec<FlowBlock> = []
@@ -685,42 +826,54 @@ priv fn lay_out(mut v: ui.View<Msg>, blocks: [Block], f: Frame, o: RichOpts) -> 
         let b = blocks[i]
         let prev: Option<Block> = if i > 0 { .Some(blocks[i - 1].clone()) } else { .None }
         y += gap_before(b, prev)
-        let text_len = char_count(block_text(b))
         let caret = caret_at == .Some(i)
         let body = Setting { size: o.size, face: FACE_SANS, line: o.line, color, x0: 0.0, width: o.width }
         let lines: Vec<Line> = []
         let h: f32 = 0.0
+        let formula: Option<Formula> = .None
+        // Inline blocks count their text from the tokens they are laid out from.
+        let inline_len: Option<u64> = .None
         match b {
             .Para(spans) => {
-                lines = lay_out_inline(mut v, spans, at, body, caret, f)
+                let tokens = tokens_of(spans)
+                inline_len = .Some(char_count(tokens_text(tokens)))
+                lines = lay_out_tokens(mut v, tokens, spans, at, body, caret, f, chars)
                 h = lines_height(lines)
             },
             .Heading { level, spans } => {
                 let scale: f32 = if level <= 1 { 1.38 } else if level == 2 { 1.2 } else if level == 3 { 1.06 } else { 1.0 }
                 let s = Setting { size: o.size * scale, face: FACE_SANS_SEMIBOLD, line: HEADING_LINE, ..body }
-                lines = lay_out_inline(mut v, spans, at, s, caret, f)
+                let tokens = tokens_of(spans)
+                inline_len = .Some(char_count(tokens_text(tokens)))
+                lines = lay_out_tokens(mut v, tokens, spans, at, s, caret, f, chars)
                 h = lines_height(lines)
             },
             .Item { depth, spans, .. } => {
                 let x0 = (depth.to_u64() + 1).to_f64().to_f32() * LIST_INDENT
                 let s = Setting { x0, width: std.num.max(o.width - x0, 40.0), ..body }
-                lines = lay_out_inline(mut v, spans, at, s, caret, f)
+                let tokens = tokens_of(spans)
+                inline_len = .Some(char_count(tokens_text(tokens)))
+                lines = lay_out_tokens(mut v, tokens, spans, at, s, caret, f, chars)
                 h = lines_height(lines)
             },
             .Quote(spans) => {
                 let s = Setting { color: o.color ?? l.muted, x0: 13.0, width: std.num.max(o.width - 13.0, 40.0), ..body }
-                lines = lay_out_inline(mut v, spans, at, s, caret, f)
+                let tokens = tokens_of(spans)
+                inline_len = .Some(char_count(tokens_text(tokens)))
+                lines = lay_out_tokens(mut v, tokens, spans, at, s, caret, f, chars)
                 h = lines_height(lines)
             },
             .Code { text, .. } => h = text.split("\n").len().to_f64().to_f32() * o.size * o.line + 18.0,
             .Math(tex) => {
-                h = if typeset_math(tex, true, o.size * MATH_SCALE, f.math) is .Some(m) { m.ascent + m.descent + 8.0 } else { tex.split("\n").len().to_f64().to_f32() * o.size * CODE_SCALE * 1.6 + 16.0 }
+                formula = typeset_math(tex, true, o.size * MATH_SCALE, f.math)
+                h = if formula is .Some(m) { m.ascent + m.descent + 8.0 } else { tex.split("\n").len().to_f64().to_f32() * o.size * CODE_SCALE * 1.6 + 16.0 }
             },
             .Table { rows, .. } => h = (rows.len() + 1).to_f64().to_f32() * table_row_h(o.size) + 1.0,
             .Array { rows, matrix } => h = if matrix { (rows.len() + 1).to_f64().to_f32() * 31.0 + 2.0 } else { 31.0 + 20.0 },
             .Rule => h = 9.0,
         }
-        out.push(FlowBlock { y, h, text_start: at, text_len, lines })
+        let text_len = inline_len ?? char_count(block_text(b))
+        out.push(FlowBlock { y, h, text_start: at, text_len, lines, formula })
         y += h
         at += text_len + 1
     }
@@ -749,7 +902,7 @@ priv fn draw_block(mut v: ui.View<Msg>, i: u64, b: Block, fb: FlowBlock, f: Fram
             let _ = code_block(mut v, i, text, lang, o.width, o.size, o.line, copied, f)
         },
         .Math(tex) => {
-            let _ = display_math(mut v, i, tex, o.size, o.width, f)
+            let _ = display_formula(mut v, i, tex, fb.formula, o.size, o.width, f)
         },
         .Table { head, rows, align } => draw_table(mut v, i, head, rows, align, fb.h, f, o),
         .Array { rows, matrix } => draw_array(mut v, i, rows, matrix, fb.h, f),
@@ -996,7 +1149,7 @@ priv fn draw_array(mut v: ui.View<Msg>, i: u64, rows: [Vec<str>], matrix: bool, 
 /// the line. No chips, no selection.
 pub fn rich_line(mut v: ui.View<Msg>, key: str, text: str, f: Frame, width: f32, size: f32, color: ui.Color) {
     let s = Setting { size, face: FACE_SANS, line: BODY_LINE, color, x0: 0.0, width: 100000.0 }
-    let lines = lay_out_inline(mut v, parse_inline(text.replace("\n", " ")), 0, s, false, f)
+    let lines = lay_out_inline(mut v, parse_inline(text.replace("\n", " ")), 0, s, false, f, false)
     let o = RichOpts { width, color: .Some(color), size }
     let h = if lines.len() > 0 { lines[0].h } else { size * BODY_LINE }
     v.col(key, ui.Box { w: .Fixed(width), h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
