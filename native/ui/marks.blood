@@ -137,36 +137,62 @@ pub fn marks_open_thread(s: Screen) -> Option<str> {
     if s.sticky.side is .Some(side) { side.thread_id.clone() } else { .None }
 }
 
-/// The open class's annotations and side chats on source `source_id`.
-priv fn marks_class(s: Screen) -> Option<mint.app.ClassData> {
+/// The open class, lent from `s` rather than copied: it holds every source's text, and this runs
+/// for each block drawn.
+priv fn marks_class(s: Screen) -> Option<view mint.app.ClassData> {
     let ci = s.app.open_class_index()?
-    .Some(s.app.loaded[ci].clone())
+    .Some(s.app.loaded[ci])
 }
 
-/// The marks in block `b` of source `source_id`, as drawn.
-pub fn block_marks(s: Screen, l: Look, source_id: str, b: mint.model.SourceBlock) -> Vec<TextMark> {
-    let out: Vec<TextMark> = []
+/// A mark on one block of a source, before it is placed in the block's text as drawn. Offsets
+/// are UTF-16 units of the block's `text`, as anchors store them.
+@derive(std.Eq)
+pub struct MarksRun {
+    pub block_id: str,
+    pub start: u64,
+    pub end: u64,
+    pub fill: Option<ui.Color> = .None,
+    pub line: Option<ui.Color> = .None,
+}
+
+/// The marks and pins of one source, gathered once a frame for all of its blocks: the class's
+/// annotations and side chats are read once instead of once per block.
+@derive(std.Eq)
+pub struct MarksOfSource {
+    /// Highlights and notes first, then side chats' lines, each in the class's order.
+    pub runs: Vec<MarksRun>,
+    /// Each pin with the block it sits by: notes first, then side chats.
+    pub pins: Vec<(str, Pin)>,
+}
+
+/// The marks and pins of source `source_id` in the open class.
+pub fn marks_of_source(s: Screen, l: Look, source_id: str) -> MarksOfSource {
+    MarksOfSource { runs: marks_runs_of(s, l, source_id), pins: marks_pins_of(s, source_id) }
+}
+
+priv fn marks_runs_of(s: Screen, l: Look, source_id: str) -> Vec<MarksRun> {
+    let out: Vec<MarksRun> = []
     let .Some(d) = marks_class(s) else {
         return out
     }
-    let shown = rich_block_text(source_markdown(b))
     for a in d.state.annotations {
         if a.anchor is .Source { source_id: sid, ranges, .. } && sid == source_id {
             let fill = if a.kind == .Note { ui.Color.with_alpha(l.note_color, 0.18) } else { l.highlight }
             for r in ranges {
-                if r.block_id == b.id && r.end > r.start {
-                    out.push(TextMark { start: chars_in_shown(b.text, shown, r.start), end: chars_in_shown(b.text, shown, r.end), fill: .Some(fill) })
+                if r.end > r.start {
+                    out.push(MarksRun { block_id: r.block_id.clone(), start: r.start, end: r.end, fill: .Some(fill) })
                 }
             }
         }
     }
-    if !s.reader.hide_pins {
-        for t in d.state.threads {
-            if t.anchor is .Source { source_id: sid, ranges, .. } && sid == source_id {
-                for r in ranges {
-                    if r.block_id == b.id && r.end > r.start {
-                        out.push(TextMark { start: chars_in_shown(b.text, shown, r.start), end: chars_in_shown(b.text, shown, r.end), line: .Some(l.thread_underline) })
-                    }
+    if s.reader.hide_pins {
+        return out
+    }
+    for t in d.state.threads {
+        if t.anchor is .Source { source_id: sid, ranges, .. } && sid == source_id {
+            for r in ranges {
+                if r.end > r.start {
+                    out.push(MarksRun { block_id: r.block_id.clone(), start: r.start, end: r.end, line: .Some(l.thread_underline) })
                 }
             }
         }
@@ -174,26 +200,52 @@ pub fn block_marks(s: Screen, l: Look, source_id: str, b: mint.model.SourceBlock
     out
 }
 
-/// The pins in the gutter of block `b`: a note's on the block where it starts, a side chat's
-/// while it is pinned or open.
-pub fn block_pins(s: Screen, source_id: str, block_id: str) -> Vec<Pin> {
-    let out: Vec<Pin> = []
+/// A note's pin sits on the block where it starts; a side chat's while it is pinned or open.
+priv fn marks_pins_of(s: Screen, source_id: str) -> Vec<(str, Pin)> {
+    let out: Vec<(str, Pin)> = []
     if s.reader.hide_pins {
         return out
     }
     let .Some(d) = marks_class(s) else {
         return out
     }
-    let open = marks_open_thread(s)
     for a in d.state.annotations {
-        if a.kind == .Note && a.anchor is .Source { source_id: sid, ranges, .. } && sid == source_id && ranges.get_view(0) is .Some(r) && r.block_id == block_id {
-            out.push(Pin { thread: false, id: a.id.clone() })
+        if a.kind == .Note && a.anchor is .Source { source_id: sid, ranges, .. } && sid == source_id && ranges.get_view(0) is .Some(r) {
+            out.push((r.block_id.clone(), Pin { thread: false, id: a.id.clone() }))
         }
     }
+    let open = marks_open_thread(s)
     for t in d.state.threads {
         let shown = t.pinned || open == .Some(t.id.clone())
-        if shown && t.anchor is .Source { source_id: sid, ranges, .. } && sid == source_id && ranges.get_view(0) is .Some(r) && r.block_id == block_id {
-            out.push(Pin { thread: true, id: t.id.clone() })
+        if shown && t.anchor is .Source { source_id: sid, ranges, .. } && sid == source_id && ranges.get_view(0) is .Some(r) {
+            out.push((r.block_id.clone(), Pin { thread: true, id: t.id.clone() }))
+        }
+    }
+    out
+}
+
+/// The marks of `m` in block `b`, as drawn; `source` is the block's `source_markdown`. The text as
+/// drawn is worked out only when the block has a mark.
+pub fn marks_in_block(m: MarksOfSource, b: mint.model.SourceBlock, source: str) -> Vec<TextMark> {
+    let out: Vec<TextMark> = []
+    if !m.runs.any({ r => r.block_id == b.id }) {
+        return out
+    }
+    let shown = rich_block_text(source)
+    for r in m.runs {
+        if r.block_id == b.id {
+            out.push(TextMark { start: chars_in_shown(b.text, shown, r.start), end: chars_in_shown(b.text, shown, r.end), fill: r.fill, line: r.line })
+        }
+    }
+    out
+}
+
+/// The pins of `m` in the gutter of block `block_id`.
+pub fn marks_pins_in_block(m: MarksOfSource, block_id: str) -> Vec<Pin> {
+    let out: Vec<Pin> = []
+    for (bid, p) in m.pins {
+        if bid == block_id {
+            out.push(p.clone())
         }
     }
     out
@@ -221,10 +273,9 @@ priv fn marks_pin(mut v: ui.View<Msg>, l: Look, p: Pin) {
     }
 }
 
-/// The gutter of a text block `width` wide: its pins just right of it (`.gutter`). Drawn inside
+/// The gutter of a text block `width` wide: its `pins` just right of it (`.gutter`). Drawn inside
 /// the block's stack, past its right edge.
-pub fn reader_pins(s: Screen, f: Frame, source_id: str, block_id: str, width: f32, mut v: ui.View<Msg>) {
-    let pins = block_pins(s, source_id, block_id)
+pub fn marks_gutter(f: Frame, pins: Vec<Pin>, width: f32, mut v: ui.View<Msg>) {
     if pins.is_empty() {
         return
     }
@@ -471,9 +522,11 @@ priv fn marks_pages_turn(scene: ui.Scene<Msg>, mut s: Screen, mut out: MarksTurn
         }
         return
     }
-    let .Some(d) = marks_class(s) else {
+    let .Some(ci) = s.app.open_class_index() else {
         return
     }
+    // A view of the class alone, so the sticky state beside it stays writable.
+    let d = s.app.loaded[ci]
     if open.handle != 0 {
         let key = marks_page_key(s, d, open)
         if key != s.sticky.page_marks_key {
