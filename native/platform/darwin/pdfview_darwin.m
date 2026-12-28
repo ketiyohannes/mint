@@ -14,7 +14,9 @@
  * needs, so its bytes are not copied into memory. While the window loop's wake-ups are on
  * (`wake_darwin.m`), opening it and rendering its pages run on the document's own serial queue:
  * the loop asks (`mint_pages_request`), each result pokes the loop, and the loop picks it up
- * (`mint_pages_take`). Without wake-ups (headless runs, tests) nothing could bring a result back,
+ * (`mint_pages_take`). Renders run one per block on that queue, so a page's text or selection,
+ * which the loop waits for, waits for the render running and not for every render asked before
+ * it. Without wake-ups (headless runs, tests) nothing could bring a result back,
  * so the same calls do the work on the caller's thread. Every use of a PDFDocument goes through its
  * queue, so PDFKit never sees two threads at once.
  *
@@ -26,6 +28,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #if !__has_feature(objc_arc)
@@ -44,6 +47,9 @@
 #define MINT_PAGES_AUTO 0u
 #define MINT_PAGES_BACKGROUND 1u
 #define MINT_PAGES_HERE 2u
+/* For tests: in the background, with the document's queue held until `mint_pages_resume`, so the
+ * document is still opening for as long as a test needs. */
+#define MINT_PAGES_PAUSED 3u
 
 /* The largest page image, in pixels per side, so a huge zoom cannot ask for gigabytes. */
 #define MINT_PAGES_MAX_SIDE 8192u
@@ -58,9 +64,20 @@ static atomic_uint_fast64_t g_renders_elsewhere = 0;
 static atomic_uint_fast64_t g_opens_elsewhere = 0;
 static atomic_uint_fast64_t g_results_poked = 0;
 
+/* How many page pixel buffers of a document are alive. Its own object, as a buffer can outlive the
+ * document that rendered it. */
+@interface MintPagesBuffers : NSObject {
+@public
+    _Atomic int64_t live;
+}
+@end
+@implementation MintPagesBuffers
+@end
+
 /* One page image asked for in the background. Guarded by its document's lock. */
 @interface MintPagesJob : NSObject {
 @public
+    uint64_t index;
     uint64_t w, h;
     uint32_t dark;
     BOOL cancelled;
@@ -84,7 +101,16 @@ static atomic_uint_fast64_t g_results_poked = 0;
     /* Each page's displayed width and height in points, two floats a page. */
     NSData *sizes;
     BOOL closed;
+    /* The queue is held (MINT_PAGES_PAUSED) until `mint_pages_resume` or close. */
+    BOOL paused;
     NSMutableDictionary<NSNumber *, MintPagesJob *> *jobs;
+    /* Renders still to run, in the order asked, and whether a block that runs them is queued. */
+    NSMutableArray<MintPagesJob *> *waiting;
+    BOOL pumping;
+    /* Renders run, finished or not, and how many had run when a page's text or selection last ran. */
+    uint64_t renders_run;
+    uint64_t renders_before_page;
+    MintPagesBuffers *buffers;
 }
 @end
 @implementation MintPagesDoc
@@ -120,16 +146,34 @@ static int64_t keep_doc(MintPagesDoc *rec) {
     }
 }
 
-static MintPagesDoc *new_doc(BOOL background) {
+static MintPagesDoc *new_doc(BOOL background, BOOL paused) {
     MintPagesDoc *rec = [[MintPagesDoc alloc] init];
     // Each block drains its own autoreleased objects, so a page's pixels go once taken rather than
     // when the queue's thread next idles.
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_autorelease_frequency(DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+    if (paused) {
+        attr = dispatch_queue_attr_make_initially_inactive(attr);
+    }
     rec->queue = dispatch_queue_create("mint.pages", attr);
     rec->background = background;
+    rec->paused = paused;
     rec->state = MINT_PAGES_PENDING;
     rec->jobs = [NSMutableDictionary dictionary];
+    rec->waiting = [NSMutableArray array];
+    rec->buffers = [[MintPagesBuffers alloc] init];
     return rec;
+}
+
+/* Lets a held queue run. An inactive queue must be activated before it is released. */
+static void unpause(MintPagesDoc *rec) {
+    BOOL was;
+    @synchronized (rec) {
+        was = rec->paused;
+        rec->paused = NO;
+    }
+    if (was) {
+        dispatch_activate(rec->queue);
+    }
 }
 
 static int rotation_of(PDFPage *page) {
@@ -174,10 +218,12 @@ static void load_doc(MintPagesDoc *rec, NSURL *url, NSData *data) {
     }
 }
 
-/* A result is ready on another thread: the loop's next turn picks it up. */
+/* A result is ready on another thread: the loop's next turn picks it up. Counted only when a wake
+ * is on its way, which it is not while the loop's wake-ups are off. */
 static void announce(void) {
-    atomic_fetch_add(&g_results_poked, 1);
-    (void)mint_wake_poke();
+    if (mint_wake_poke() != 0) {
+        atomic_fetch_add(&g_results_poked, 1);
+    }
 }
 
 /* Opens `data` as a PDF, on the caller's thread. Returns a handle above zero, or a negative error.
@@ -187,7 +233,7 @@ int64_t mint_pages_open(const uint8_t *data, uint64_t len) {
         if (data == NULL || len == 0) {
             return MINT_PAGES_NOT_PDF;
         }
-        MintPagesDoc *rec = new_doc(NO);
+        MintPagesDoc *rec = new_doc(NO, NO);
         load_doc(rec, nil, [NSData dataWithBytes:data length:(NSUInteger)len]);
         if (rec->state < 0) {
             return rec->state;
@@ -210,8 +256,9 @@ int64_t mint_pages_open_file(const uint8_t *path, size_t n, uint32_t mode) {
             return MINT_PAGES_NOT_PDF;
         }
         NSURL *url = [NSURL fileURLWithPath:p];
-        BOOL background = mode == MINT_PAGES_BACKGROUND || (mode == MINT_PAGES_AUTO && mint_wake_enabled() != 0);
-        MintPagesDoc *rec = new_doc(background);
+        BOOL paused = mode == MINT_PAGES_PAUSED;
+        BOOL background = paused || mode == MINT_PAGES_BACKGROUND || (mode == MINT_PAGES_AUTO && mint_wake_enabled() != 0);
+        MintPagesDoc *rec = new_doc(background, paused);
         if (!background) {
             load_doc(rec, url, nil);
             if (rec->state < 0) {
@@ -257,7 +304,9 @@ int32_t mint_pages_close(uint64_t handle) {
                 job->cancelled = YES;
             }
             [rec->jobs removeAllObjects];
+            [rec->waiting removeAllObjects];
         }
+        unpause(rec);
         // After the work already queued, which now does nothing, so the document goes now.
         dispatch_async(rec->queue, ^{
             rec->doc = nil;
@@ -316,6 +365,9 @@ static int64_t with_page(uint64_t handle, uint64_t index, int64_t (^body)(PDFPag
         }
         __block int64_t result = MINT_PAGES_NO_DOC;
         dispatch_sync(rec->queue, ^{
+            @synchronized (rec) {
+                rec->renders_before_page = rec->renders_run;
+            }
             PDFPage *page = rec->doc != nil ? [rec->doc pageAtIndex:(NSUInteger)index] : nil;
             if (page != nil) {
                 result = body(page);
@@ -387,32 +439,93 @@ int32_t mint_pages_render(uint64_t handle, uint64_t index, uint64_t w, uint64_t 
 }
 
 /* Renders the job's page in the background, unless it was dropped while it waited. */
-static void run_job(MintPagesDoc *rec, uint64_t index, MintPagesJob *job, pthread_t asker) {
+static void run_job(MintPagesDoc *rec, MintPagesJob *job, pthread_t asker) {
+    uint64_t index = job->index;
     @synchronized (rec) {
         if (job->cancelled || rec->closed) {
             return;
         }
     }
-    NSMutableData *px = [[NSMutableData alloc] initWithLength:(NSUInteger)(job->w * job->h * 4)];
+    // draw_page paints every pixel, so the buffer needs no clearing. Each buffer is counted while
+    // it lives, so tests can see dropped renders give their pixels back.
+    NSUInteger len = (NSUInteger)(job->w * job->h * 4);
+    uint8_t *bytes = malloc(len);
+    MintPagesBuffers *buffers = rec->buffers;
+    if (bytes != NULL) {
+        atomic_fetch_add(&buffers->live, 1);
+    }
     BOOL ok;
     @autoreleasepool {
         PDFPage *page = rec->doc != nil ? [rec->doc pageAtIndex:(NSUInteger)index] : nil;
-        ok = page != nil && px != nil && draw_page(page, job->w, job->h, job->dark, (uint8_t *)px.mutableBytes) == 0;
+        ok = page != nil && bytes != NULL && draw_page(page, job->w, job->h, job->dark, bytes) == 0;
+    }
+    NSData *px = nil;
+    if (ok) {
+        px = [[NSData alloc] initWithBytesNoCopy:bytes length:len deallocator:^(void *gone, NSUInteger n) {
+            (void)n;
+            free(gone);
+            atomic_fetch_sub(&buffers->live, 1);
+        }];
+    } else if (bytes != NULL) {
+        free(bytes);
+        atomic_fetch_sub(&buffers->live, 1);
     }
     BOOL kept = NO;
     @synchronized (rec) {
+        rec->renders_run += 1;
         if (!job->cancelled && !rec->closed) {
-            job->pixels = ok ? px : nil;
+            job->pixels = px;
             job->done = YES;
             kept = YES;
         }
     }
+    px = nil;
     if (kept) {
         if (!pthread_equal(asker, pthread_self())) {
             atomic_fetch_add(&g_renders_elsewhere, 1);
         }
         announce();
     }
+}
+
+/* Runs the next render still wanted, then queues itself again behind whatever was queued
+ * meanwhile, until none is left. */
+static void pump(MintPagesDoc *rec, pthread_t asker) {
+    MintPagesJob *job = nil;
+    @synchronized (rec) {
+        while (rec->waiting.count > 0 && job == nil) {
+            MintPagesJob *next = rec->waiting[0];
+            [rec->waiting removeObjectAtIndex:0];
+            if (!next->cancelled && !rec->closed) {
+                job = next;
+            }
+        }
+        if (job == nil) {
+            rec->pumping = NO;
+            return;
+        }
+    }
+    run_job(rec, job, asker);
+    BOOL more;
+    @synchronized (rec) {
+        more = rec->waiting.count > 0 && !rec->closed;
+        rec->pumping = more;
+    }
+    if (more) {
+        dispatch_async(rec->queue, ^{
+            pump(rec, asker);
+        });
+    }
+}
+
+/* Drops the renders no longer wanted from those still to run. Under the document's lock. */
+static void forget_cancelled(MintPagesDoc *rec) {
+    NSIndexSet *gone = [rec->waiting indexesOfObjectsPassingTest:^BOOL(MintPagesJob *job, NSUInteger i, BOOL *stop) {
+        (void)i;
+        (void)stop;
+        return job->cancelled;
+    }];
+    [rec->waiting removeObjectsAtIndexes:gone];
 }
 
 /* Asks for page `index` as `w` by `h` pixels, dark or not. Returns 1 when `mint_pages_take` has
@@ -427,7 +540,7 @@ int32_t mint_pages_request(uint64_t handle, uint64_t index, uint64_t w, uint64_t
         if (bad_size(w, h)) {
             return MINT_PAGES_BAD_ARG;
         }
-        MintPagesJob *job;
+        BOOL start;
         @synchronized (rec) {
             if (rec->state < 0 || index >= (uint64_t)rec->state) {
                 return rec->state == MINT_PAGES_PENDING ? MINT_PAGES_PENDING : MINT_PAGES_NO_DOC;
@@ -441,17 +554,24 @@ int32_t mint_pages_request(uint64_t handle, uint64_t index, uint64_t w, uint64_t
             }
             if (had != nil) {
                 had->cancelled = YES;
+                [rec->waiting removeObjectIdenticalTo:had];
             }
-            job = [[MintPagesJob alloc] init];
+            MintPagesJob *job = [[MintPagesJob alloc] init];
+            job->index = index;
             job->w = w;
             job->h = h;
             job->dark = dark;
             rec->jobs[@(index)] = job;
+            [rec->waiting addObject:job];
+            start = !rec->pumping;
+            rec->pumping = YES;
         }
-        pthread_t asker = pthread_self();
-        dispatch_async(rec->queue, ^{
-            run_job(rec, index, job, asker);
-        });
+        if (start) {
+            pthread_t asker = pthread_self();
+            dispatch_async(rec->queue, ^{
+                pump(rec, asker);
+            });
+        }
         return 0;
     }
 }
@@ -509,21 +629,72 @@ int64_t mint_pages_cancel_outside(uint64_t handle, uint64_t first, uint64_t last
                     dropped += 1;
                 }
             }
+            forget_cancelled(rec);
         }
         return dropped;
     }
 }
 
-/* Waits until the work queued so far for a document is done. 1 when it was open. */
+/* Waits until the work queued so far for a document is done, every render asked included. 1 when
+ * it was open. A held queue (MINT_PAGES_PAUSED) must be resumed first. */
 int32_t mint_pages_settle(uint64_t handle) {
     @autoreleasepool {
         MintPagesDoc *rec = doc_of(handle);
         if (rec == nil) {
             return 0;
         }
-        dispatch_sync(rec->queue, ^{
-        });
-        return 1;
+        // Renders queue one block at a time behind other work: wait until none is left to run.
+        for (;;) {
+            dispatch_sync(rec->queue, ^{
+            });
+            BOOL busy;
+            @synchronized (rec) {
+                busy = rec->pumping;
+            }
+            if (!busy) {
+                return 1;
+            }
+        }
+    }
+}
+
+/* Lets a document opened with MINT_PAGES_PAUSED open and render. 1 when it was open. */
+int32_t mint_pages_resume(uint64_t handle) {
+    MintPagesDoc *rec = doc_of(handle);
+    if (rec == nil) {
+        return 0;
+    }
+    unpause(rec);
+    return 1;
+}
+
+/* Writes what a document holds into `out`, for tests: renders asked for and not yet taken or
+ * dropped, those of them still waiting to run, page pixel buffers alive, renders run, and how many
+ * had run when a page's text or selection last ran. Returns how many it wrote. */
+int64_t mint_pages_held(uint64_t handle, uint64_t *out, size_t n) {
+    @autoreleasepool {
+        MintPagesDoc *rec = doc_of(handle);
+        if (rec == nil) {
+            return MINT_PAGES_NO_DOC;
+        }
+        uint64_t all[5] = {0, 0, 0, 0, 0};
+        @synchronized (rec) {
+            all[0] = (uint64_t)rec->jobs.count;
+            for (MintPagesJob *job in rec->jobs.allValues) {
+                if (!job->done) {
+                    all[1] += 1;
+                }
+            }
+            all[3] = rec->renders_run;
+            all[4] = rec->renders_before_page;
+        }
+        int64_t live = atomic_load(&rec->buffers->live);
+        all[2] = live > 0 ? (uint64_t)live : 0;
+        size_t take = n < 5 ? n : 5;
+        for (size_t i = 0; i < take; i++) {
+            out[i] = all[i];
+        }
+        return (int64_t)take;
     }
 }
 
